@@ -10,7 +10,9 @@ sonora = "0.3.0"
 thiserror = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-audio = { version = "0.3", features = ["AudioHardware"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-audio = { version = "0.3", features = ["AudioHardware", "block2", "dispatch2"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com"] }

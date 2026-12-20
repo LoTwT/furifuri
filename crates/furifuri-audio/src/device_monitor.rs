@@ -34,58 +34,35 @@ impl DefaultDeviceMonitor {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::ffi::c_void;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr::NonNull;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use block2::RcBlock;
+    use dispatch2::{DispatchQueue, DispatchRetained};
     use objc2_core_audio::{
-        AudioObjectAddPropertyListener, AudioObjectID, AudioObjectPropertyAddress,
-        AudioObjectRemovePropertyListener, kAudioHardwarePropertyDefaultInputDevice,
+        AudioObjectAddPropertyListenerBlock, AudioObjectID, AudioObjectPropertyAddress,
+        AudioObjectRemovePropertyListenerBlock, kAudioHardwarePropertyDefaultInputDevice,
         kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
         kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
     };
 
     use super::{AudioDeviceKind, DeviceChangeCallback};
 
-    struct ListenerCtx {
-        on_change: Arc<DeviceChangeCallback>,
-    }
-
-    unsafe extern "C-unwind" fn property_listener(
-        _in_object_id: AudioObjectID,
-        in_number_addresses: u32,
-        in_addresses: NonNull<AudioObjectPropertyAddress>,
-        in_client_data: *mut c_void,
-    ) -> i32 {
-        if in_client_data.is_null() {
-            return 0;
-        }
-        // SAFETY: `in_client_data` is kept alive until `AudioObjectRemovePropertyListener`
-        // completes in `Drop`.
-        let ctx = unsafe { &*(in_client_data as *const ListenerCtx) };
-        let addresses = unsafe {
-            std::slice::from_raw_parts(in_addresses.as_ptr(), in_number_addresses as usize)
-        };
-
-        for addr in addresses {
-            if addr.mSelector == kAudioHardwarePropertyDefaultInputDevice {
-                (ctx.on_change)(AudioDeviceKind::Input);
-            } else if addr.mSelector == kAudioHardwarePropertyDefaultOutputDevice {
-                (ctx.on_change)(AudioDeviceKind::Output);
-            }
-        }
-        0
-    }
+    type ListenerBlock = RcBlock<dyn Fn(u32, NonNull<AudioObjectPropertyAddress>)>;
 
     pub(super) struct PlatformMonitor {
-        ctx_ptr: *mut ListenerCtx,
+        queue: DispatchRetained<DispatchQueue>,
+        block: Option<ListenerBlock>,
+        stopped: Arc<AtomicBool>,
         input_registered: bool,
         output_registered: bool,
     }
 
-    // SAFETY: `ctx_ptr` points to a heap-allocated `ListenerCtx` containing only
-    // `Arc<DeviceChangeCallback>` (Send + Sync) and is only mutated/freed in `Drop`
-    // after unregistering from CoreAudio.
+    // SAFETY: `DispatchRetained<DispatchQueue>` and `RcBlock` are thread-safe ObjC/GCD
+    // reference-counted objects; all callbacks are serialized onto our private serial
+    // `DispatchQueue` and drained via `exec_sync` in `Drop` before releasing resources.
     unsafe impl Send for PlatformMonitor {}
     unsafe impl Sync for PlatformMonitor {}
 
@@ -99,34 +76,62 @@ mod platform {
         }
 
         pub(super) fn start(on_change: DeviceChangeCallback) -> Self {
-            let ctx = Box::new(ListenerCtx {
-                on_change: Arc::new(on_change),
-            });
-            let ctx_ptr = Box::into_raw(ctx);
+            let queue = DispatchQueue::new("dev.eruoo.furifuri.audio-devmon", None);
+            let on_change = Arc::new(on_change);
+            let stopped = Arc::new(AtomicBool::new(false));
+
+            let cb = Arc::clone(&on_change);
+            let cb_stopped = Arc::clone(&stopped);
+            let block: ListenerBlock = RcBlock::new(
+                move |in_number_addresses: u32, in_addresses: NonNull<AudioObjectPropertyAddress>| {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        if cb_stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        // SAFETY: CoreAudio passes `in_number_addresses` valid property addresses.
+                        let addresses = unsafe {
+                            std::slice::from_raw_parts(
+                                in_addresses.as_ptr(),
+                                in_number_addresses as usize,
+                            )
+                        };
+                        for addr in addresses {
+                            if addr.mSelector == kAudioHardwarePropertyDefaultInputDevice {
+                                cb(AudioDeviceKind::Input);
+                            } else if addr.mSelector == kAudioHardwarePropertyDefaultOutputDevice {
+                                cb(AudioDeviceKind::Output);
+                            }
+                        }
+                    }));
+                },
+            );
 
             let input_addr = Self::address(kAudioHardwarePropertyDefaultInputDevice);
             let output_addr = Self::address(kAudioHardwarePropertyDefaultOutputDevice);
 
-            // SAFETY: Valid pointers and matching removal in `Drop`.
+            // SAFETY: Valid address pointers, serial dispatch queue, and matching removal +
+            // synchronous barrier drain in `Drop`.
             let input_status = unsafe {
-                AudioObjectAddPropertyListener(
+                AudioObjectAddPropertyListenerBlock(
                     kAudioObjectSystemObject as AudioObjectID,
                     NonNull::from(&input_addr),
-                    Some(property_listener),
-                    ctx_ptr.cast::<c_void>(),
+                    Some(&queue),
+                    RcBlock::as_ptr(&block),
                 )
             };
             let output_status = unsafe {
-                AudioObjectAddPropertyListener(
+                AudioObjectAddPropertyListenerBlock(
                     kAudioObjectSystemObject as AudioObjectID,
                     NonNull::from(&output_addr),
-                    Some(property_listener),
-                    ctx_ptr.cast::<c_void>(),
+                    Some(&queue),
+                    RcBlock::as_ptr(&block),
                 )
             };
 
             Self {
-                ctx_ptr,
+                queue,
+                block: Some(block),
+                stopped,
                 input_registered: input_status == 0,
                 output_registered: output_status == 0,
             }
@@ -143,34 +148,49 @@ mod platform {
 
     impl Drop for PlatformMonitor {
         fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            let Some(block) = self.block.take() else {
+                return;
+            };
+
+            let mut all_removed = true;
             if self.input_registered {
                 let addr = Self::address(kAudioHardwarePropertyDefaultInputDevice);
-                unsafe {
-                    let _ = AudioObjectRemovePropertyListener(
+                let status = unsafe {
+                    AudioObjectRemovePropertyListenerBlock(
                         kAudioObjectSystemObject as AudioObjectID,
                         NonNull::from(&addr),
-                        Some(property_listener),
-                        self.ctx_ptr.cast::<c_void>(),
-                    );
+                        Some(&self.queue),
+                        RcBlock::as_ptr(&block),
+                    )
+                };
+                if status != 0 {
+                    all_removed = false;
                 }
             }
             if self.output_registered {
                 let addr = Self::address(kAudioHardwarePropertyDefaultOutputDevice);
-                unsafe {
-                    let _ = AudioObjectRemovePropertyListener(
+                let status = unsafe {
+                    AudioObjectRemovePropertyListenerBlock(
                         kAudioObjectSystemObject as AudioObjectID,
                         NonNull::from(&addr),
-                        Some(property_listener),
-                        self.ctx_ptr.cast::<c_void>(),
-                    );
+                        Some(&self.queue),
+                        RcBlock::as_ptr(&block),
+                    )
+                };
+                if status != 0 {
+                    all_removed = false;
                 }
             }
-            if !self.ctx_ptr.is_null() {
-                // SAFETY: Both CoreAudio listeners have been unregistered above.
-                unsafe {
-                    drop(Box::from_raw(self.ctx_ptr));
-                }
-                self.ctx_ptr = std::ptr::null_mut();
+
+            // Synchronous barrier on our private serial queue drains any in-flight
+            // property notifications before dropping our block reference.
+            self.queue.exec_sync(|| {});
+
+            if !all_removed {
+                // If CoreAudio rejected removal, leak the block handle rather than
+                // risking a dangling reference in HAL.
+                std::mem::forget(block);
             }
         }
     }

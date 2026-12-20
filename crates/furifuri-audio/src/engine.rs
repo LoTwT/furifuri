@@ -40,6 +40,10 @@ const CAPTURE_RING_SAMPLES: usize = 65_536;
 /// Render-reference ring capacity (~1 second at 48 kHz mono, rounded to 65,536).
 const RENDER_REF_RING_SAMPLES: usize = 65_536;
 
+/// Upper bound on queued 16 kHz mono render-reference samples (200 ms = 20 frames)
+/// to prevent unbounded growth under heterogeneous clock drift or bursty output callbacks.
+const MAX_REF_16K_SAMPLES: usize = CAPTURE_FRAME_SAMPLES * 20;
+
 /// Stack-allocated chunk size used inside real-time `cpal` callbacks (zero heap alloc).
 const RT_STACK_CHUNK: usize = 256;
 
@@ -421,6 +425,31 @@ impl Drop for AudioEngine {
     }
 }
 
+/// Publishes a terminal `playing: false` meter snapshot whenever playback has drained
+/// or stopped while `MeterBus` still reports `playing: true`.
+fn sync_terminal_playback_meter(shared: &SharedState) -> bool {
+    if !shared.playing.load(Ordering::Acquire) && shared.meter_bus.latest().playing {
+        let prev = shared.meter_bus.latest();
+        let capturing = shared.capturing.load(Ordering::Acquire);
+        shared.set_out_rms(0.0);
+        shared.meter_bus.publish(AudioMeterSnapshot {
+            in_rms: if capturing { prev.in_rms } else { 0.0 },
+            out_rms: 0.0,
+            vad_active: capturing && prev.vad_active,
+            capturing,
+            playing: false,
+        });
+        return true;
+    }
+    false
+}
+
+fn handle_output_rebuild_failure(shared: &SharedState) {
+    shared.playing.store(false, Ordering::Release);
+    shared.set_out_rms(0.0);
+    sync_terminal_playback_meter(shared);
+}
+
 fn run_control_loop(
     cmd_rx: mpsc::Receiver<ControlCommand>,
     shared: Arc<SharedState>,
@@ -433,17 +462,24 @@ fn run_control_loop(
     let tick = Duration::from_millis(options.meter_interval_ms.clamp(33, 50));
 
     loop {
-        let recv_result = if shared.playing.load(Ordering::Acquire) && active_capture.is_none() {
+        // Never enter blocking `cmd_rx.recv()` while `MeterBus` still reports `playing: true`
+        // after the output callback has already drained `shared.playing` to `false`.
+        sync_terminal_playback_meter(&shared);
+
+        let should_poll_playback = active_capture.is_none()
+            && (shared.playing.load(Ordering::Acquire) || shared.meter_bus.latest().playing);
+
+        let recv_result = if should_poll_playback {
             match cmd_rx.recv_timeout(tick) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Publish playback-only 25 Hz meter updates while tone/TTS is playing.
                     let still_playing = shared.playing.load(Ordering::Acquire);
-                    let out_rms = if still_playing {
-                        shared.current_out_rms()
-                    } else {
-                        0.0
-                    };
+                    if !still_playing {
+                        sync_terminal_playback_meter(&shared);
+                        continue;
+                    }
+                    // Publish playback-only 25 Hz meter updates while tone/TTS is playing.
+                    let out_rms = shared.current_out_rms();
                     if let Some(snap) = playback_downsampler.push(
                         Instant::now(),
                         AudioMeterSnapshot {
@@ -451,7 +487,7 @@ fn run_control_loop(
                             out_rms,
                             vad_active: false,
                             capturing: false,
-                            playing: still_playing,
+                            playing: true,
                         },
                     ) {
                         shared.meter_bus.publish(snap);
@@ -587,6 +623,17 @@ fn run_control_loop(
 
                     pb.producer.push_slice(&mono_resampled);
                     shared.playing.store(true, Ordering::Release);
+                    let prev = shared.meter_bus.latest();
+                    if !prev.playing {
+                        let capturing = shared.capturing.load(Ordering::Acquire);
+                        shared.meter_bus.publish(AudioMeterSnapshot {
+                            in_rms: if capturing { prev.in_rms } else { 0.0 },
+                            out_rms: shared.current_out_rms(),
+                            vad_active: capturing && prev.vad_active,
+                            capturing,
+                            playing: true,
+                        });
+                    }
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -638,8 +685,7 @@ fn run_control_loop(
                                     shared.hotswap_rebuilds.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(_) => {
-                                    shared.playing.store(false, Ordering::Release);
-                                    shared.set_out_rms(0.0);
+                                    handle_output_rebuild_failure(&shared);
                                 }
                             }
                         }
@@ -756,10 +802,7 @@ fn start_cpal_capture(
     let stream_cfg: CpalStreamConfig = supported.into();
 
     let (mut cap_prod, mut cap_cons, _cap_ctrl) = spsc_ring(CAPTURE_RING_SAMPLES);
-    let (ref_prod, mut ref_cons, _ref_ctrl) = spsc_ring(RENDER_REF_RING_SAMPLES);
-    if let Ok(mut guard) = render_ref_prod_slot.lock() {
-        *guard = Some(ref_prod);
-    }
+    let (ref_prod, mut ref_cons, ref_ctrl) = spsc_ring(RENDER_REF_RING_SAMPLES);
 
     let ch = native_channels as usize;
     let err_fn = |err: cpal::Error| {
@@ -808,6 +851,13 @@ fn start_cpal_capture(
         .play()
         .map_err(|e| AudioError::StreamPlay(e.to_string()))?;
 
+    // Attach the render-reference tap ONLY after `stream.play()` succeeds so cold-start
+    // `open_ms` latency (95–428 ms) never pre-backlogs stale far-end audio into AEC3.
+    ref_ctrl.clear();
+    if let Ok(mut guard) = render_ref_prod_slot.lock() {
+        *guard = Some(ref_prod);
+    }
+
     let open_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -819,7 +869,7 @@ fn start_cpal_capture(
         agc2_enabled: config.agc2_enabled,
     };
 
-    let dsp_thread = thread::Builder::new()
+    let dsp_thread = match thread::Builder::new()
         .name("furifuri-audio-dsp".to_owned())
         .spawn(move || {
             run_capture_dsp_loop(
@@ -831,8 +881,17 @@ fn start_cpal_capture(
                 dsp_stop,
                 meter_interval_ms,
             );
-        })
-        .map_err(|e| AudioError::StreamPlay(format!("failed to spawn DSP thread: {e}")))?;
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            if let Ok(mut guard) = render_ref_prod_slot.lock() {
+                *guard = None;
+            }
+            return Err(AudioError::StreamPlay(format!(
+                "failed to spawn DSP thread: {e}"
+            )));
+        }
+    };
 
     let report = CaptureStartReport {
         device_id,
@@ -1134,6 +1193,136 @@ fn fill_output_u16(
     shared.playing.store(still_has_audio, Ordering::Release);
 }
 
+/// Encapsulates resampling and AEC3 frame feeding between asynchronous render-reference
+/// and capture ring buffers without 1:1 zero-insertion drift.
+pub(crate) struct CaptureAecPipeline {
+    aec: AecProcessor,
+    cap_resampler: MonoResampler,
+    ref_resampler: MonoResampler,
+    ref_rate_hz: u32,
+    raw_cap_buf: [f32; 1024],
+    raw_ref_buf: [f32; 1024],
+    cap_16k: Vec<f32>,
+    ref_16k: Vec<f32>,
+    cap_frame: [f32; CAPTURE_FRAME_SAMPLES],
+    ref_frame: [f32; CAPTURE_FRAME_SAMPLES],
+    cleaned_frame: [f32; CAPTURE_FRAME_SAMPLES],
+}
+
+impl CaptureAecPipeline {
+    pub(crate) fn new(input_rate_hz: u32, initial_out_rate_hz: u32, aec_cfg: AecConfig) -> Self {
+        let out_rate = initial_out_rate_hz.max(8_000);
+        Self {
+            aec: AecProcessor::new(aec_cfg),
+            cap_resampler: MonoResampler::new(input_rate_hz, CAPTURE_SAMPLE_RATE_HZ),
+            ref_resampler: MonoResampler::new(out_rate, CAPTURE_SAMPLE_RATE_HZ),
+            ref_rate_hz: out_rate,
+            raw_cap_buf: [0.0; 1024],
+            raw_ref_buf: [0.0; 1024],
+            cap_16k: Vec::with_capacity(2048),
+            ref_16k: Vec::with_capacity(MAX_REF_16K_SAMPLES),
+            cap_frame: [0.0; CAPTURE_FRAME_SAMPLES],
+            ref_frame: [0.0; CAPTURE_FRAME_SAMPLES],
+            cleaned_frame: [0.0; CAPTURE_FRAME_SAMPLES],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stream_delay_ms(&mut self, delay_ms: i32) {
+        self.aec.set_stream_delay_ms(delay_ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_ref_samples(&self) -> usize {
+        self.ref_16k.len()
+    }
+
+    /// Drains all available samples from `ref_cons`, caps `ref_16k` to prevent unbounded
+    /// drift, and feeds every complete 10 ms render frame into `sonora` AEC3 before capture
+    /// frames run (relying on AEC3's internal `RenderDelayBuffer` rather than inserting zeros).
+    pub(crate) fn drain_render_frames(
+        &mut self,
+        ref_cons: &mut RingConsumer,
+        latest_out_rate_hz: u32,
+    ) -> usize {
+        let latest_out_rate = latest_out_rate_hz.max(8_000);
+        if latest_out_rate != self.ref_rate_hz {
+            self.ref_rate_hz = latest_out_rate;
+            self.ref_resampler = MonoResampler::new(self.ref_rate_hz, CAPTURE_SAMPLE_RATE_HZ);
+            self.ref_16k.clear();
+        }
+
+        loop {
+            let popped = ref_cons.pop_slice(&mut self.raw_ref_buf);
+            if popped == 0 {
+                break;
+            }
+            self.ref_resampler
+                .process_mono(&self.raw_ref_buf[..popped], &mut self.ref_16k);
+            if self.ref_16k.len() > MAX_REF_16K_SAMPLES {
+                let excess = self.ref_16k.len() - MAX_REF_16K_SAMPLES;
+                self.ref_16k.drain(..excess);
+            }
+        }
+
+        let mut fed = 0usize;
+        while self.ref_16k.len() >= CAPTURE_FRAME_SAMPLES {
+            self.ref_frame
+                .copy_from_slice(&self.ref_16k[..CAPTURE_FRAME_SAMPLES]);
+            self.ref_16k.drain(..CAPTURE_FRAME_SAMPLES);
+            let _ = self.aec.process_render_10ms(&self.ref_frame);
+            fed += 1;
+        }
+        fed
+    }
+
+    /// Drains all available samples from `cap_cons` and processes every complete 10 ms
+    /// capture frame through `sonora` AEC3, invoking `on_frame` for each cleaned frame.
+    pub(crate) fn drain_capture_frames<F>(
+        &mut self,
+        cap_cons: &mut RingConsumer,
+        mut on_frame: F,
+    ) -> usize
+    where
+        F: FnMut(&[f32; CAPTURE_FRAME_SAMPLES], &[f32; CAPTURE_FRAME_SAMPLES], crate::aec::AecFrameMetrics),
+    {
+        loop {
+            let popped = cap_cons.pop_slice(&mut self.raw_cap_buf);
+            if popped == 0 {
+                break;
+            }
+            self.cap_resampler
+                .process_mono(&self.raw_cap_buf[..popped], &mut self.cap_16k);
+        }
+
+        let mut processed = 0usize;
+        while self.cap_16k.len() >= CAPTURE_FRAME_SAMPLES {
+            self.cap_frame
+                .copy_from_slice(&self.cap_16k[..CAPTURE_FRAME_SAMPLES]);
+            self.cap_16k.drain(..CAPTURE_FRAME_SAMPLES);
+
+            let metrics = match self
+                .aec
+                .process_capture_10ms(&self.cap_frame, &mut self.cleaned_frame)
+            {
+                Ok(m) => m,
+                Err(_) => {
+                    self.cleaned_frame.copy_from_slice(&self.cap_frame);
+                    let rms = compute_rms(&self.cleaned_frame);
+                    crate::aec::AecFrameMetrics {
+                        raw_in_rms: rms,
+                        cleaned_rms: rms,
+                        vad_active: rms > 0.02,
+                    }
+                }
+            };
+            on_frame(&self.cap_frame, &self.cleaned_frame, metrics);
+            processed += 1;
+        }
+        processed
+    }
+}
+
 fn run_capture_dsp_loop(
     cap_cons: &mut RingConsumer,
     ref_cons: &mut RingConsumer,
@@ -1143,75 +1332,24 @@ fn run_capture_dsp_loop(
     stop_flag: Arc<AtomicBool>,
     meter_interval_ms: u64,
 ) {
-    let mut aec = AecProcessor::new(aec_cfg);
-    let mut cap_resampler = MonoResampler::new(input_rate_hz, CAPTURE_SAMPLE_RATE_HZ);
-    let mut ref_rate_hz = shared.output_rate_hz.load(Ordering::Acquire).max(8_000);
-    let mut ref_resampler = MonoResampler::new(ref_rate_hz, CAPTURE_SAMPLE_RATE_HZ);
+    let initial_out_rate = shared.output_rate_hz.load(Ordering::Acquire).max(8_000);
+    let mut pipeline = CaptureAecPipeline::new(input_rate_hz, initial_out_rate, aec_cfg);
     let mut downsampler = MeterDownsampler::new(meter_interval_ms);
-
-    let mut raw_cap_buf = [0.0f32; 1024];
-    let mut raw_ref_buf = [0.0f32; 1024];
-    let mut cap_16k: Vec<f32> = Vec::with_capacity(2048);
-    let mut ref_16k: Vec<f32> = Vec::with_capacity(2048);
-    let mut cap_frame = [0.0f32; CAPTURE_FRAME_SAMPLES];
-    let mut ref_frame = [0.0f32; CAPTURE_FRAME_SAMPLES];
-    let mut cleaned_frame = [0.0f32; CAPTURE_FRAME_SAMPLES];
     let mut pcm_i16 = [0i16; CAPTURE_FRAME_SAMPLES];
 
     while !stop_flag.load(Ordering::Acquire) {
-        // Track output sample rate changes if output device hot-swapped.
         let latest_out_rate = shared.output_rate_hz.load(Ordering::Acquire).max(8_000);
-        if latest_out_rate != ref_rate_hz {
-            ref_rate_hz = latest_out_rate;
-            ref_resampler = MonoResampler::new(ref_rate_hz, CAPTURE_SAMPLE_RATE_HZ);
-            ref_16k.clear();
-        }
+        let fed_render = pipeline.drain_render_frames(ref_cons, latest_out_rate);
 
-        let popped_ref = ref_cons.pop_slice(&mut raw_ref_buf);
-        if popped_ref > 0 {
-            ref_resampler.process_mono(&raw_ref_buf[..popped_ref], &mut ref_16k);
-        }
-
-        let popped_cap = cap_cons.pop_slice(&mut raw_cap_buf);
-        if popped_cap > 0 {
-            cap_resampler.process_mono(&raw_cap_buf[..popped_cap], &mut cap_16k);
-        }
-
-        let mut processed_any = false;
-        while cap_16k.len() >= CAPTURE_FRAME_SAMPLES {
-            processed_any = true;
-            cap_frame.copy_from_slice(&cap_16k[..CAPTURE_FRAME_SAMPLES]);
-            cap_16k.drain(..CAPTURE_FRAME_SAMPLES);
-
-            if ref_16k.len() >= CAPTURE_FRAME_SAMPLES {
-                ref_frame.copy_from_slice(&ref_16k[..CAPTURE_FRAME_SAMPLES]);
-                ref_16k.drain(..CAPTURE_FRAME_SAMPLES);
-            } else {
-                ref_frame.fill(0.0);
-            }
-
-            let _ = aec.process_render_10ms(&ref_frame);
-            let metrics = match aec.process_capture_10ms(&cap_frame, &mut cleaned_frame) {
-                Ok(m) => m,
-                Err(_) => {
-                    cleaned_frame.copy_from_slice(&cap_frame);
-                    let rms = compute_rms(&cleaned_frame);
-                    crate::aec::AecFrameMetrics {
-                        raw_in_rms: rms,
-                        cleaned_rms: rms,
-                        vad_active: rms > 0.02,
-                    }
-                }
-            };
-
+        let processed_capture = pipeline.drain_capture_frames(cap_cons, |_raw, cleaned, metrics| {
             if let Ok(guard) = shared.capture_sink.lock()
                 && let Some(sink) = guard.as_ref()
             {
-                for (dst, &src) in pcm_i16.iter_mut().zip(cleaned_frame.iter()) {
+                for (dst, &src) in pcm_i16.iter_mut().zip(cleaned.iter()) {
                     *dst = f32_to_i16(src);
                 }
                 let frame = CaptureFrame {
-                    pcm_f32: cleaned_frame,
+                    pcm_f32: *cleaned,
                     pcm_i16,
                     rms: metrics.cleaned_rms,
                     vad_active: metrics.vad_active,
@@ -1237,10 +1375,205 @@ fn run_capture_dsp_loop(
             ) {
                 shared.meter_bus.publish(snap);
             }
-        }
+        });
 
-        if !processed_any {
+        if fed_render == 0 && processed_capture == 0 {
             thread::sleep(Duration::from_millis(2));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies Fix 1: discarding cold-start `open_ms` render pre-backlog and aligning
+    /// mismatched render/capture callback chunk sizes without injecting zero render frames.
+    #[test]
+    fn aec_pipeline_discards_pre_backlog_and_aligns_mismatched_blocks() {
+        let native_rate = 48_000u32;
+        let (mut ref_prod, mut ref_cons, ref_ctrl) = spsc_ring(RENDER_REF_RING_SAMPLES);
+        let (mut cap_prod, mut cap_cons, _cap_ctrl) = spsc_ring(CAPTURE_RING_SAMPLES);
+
+        // Simulate 350 ms of active playback that occurred during `open_ms` before `stream.play()`.
+        let stale_backlog = vec![0.4f32; (native_rate as usize * 350) / 1000];
+        let _ = ref_prod.push_slice(&stale_backlog);
+        assert!(ref_ctrl.occupied_len() > 16_000);
+
+        // Attach/clear right after `stream.play()` succeeds (discards stale cold-start backlog).
+        let discarded = ref_ctrl.clear();
+        assert_eq!(discarded, stale_backlog.len());
+        assert!(ref_ctrl.is_empty());
+
+        let mut pipeline = CaptureAecPipeline::new(
+            native_rate,
+            native_rate,
+            AecConfig {
+                aec_enabled: true,
+                noise_suppression: false,
+                agc2_enabled: false,
+            },
+        );
+        pipeline.set_stream_delay_ms(30);
+
+        // Generate 4.5 s of broadband far-end audio at 48 kHz and 30 ms delayed room echo.
+        let total_samples = (native_rate as usize * 45) / 10;
+        let mut far_48k = vec![0.0f32; total_samples];
+        let mut rng_state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut lp = 0.0f32;
+        for (i, slot) in far_48k.iter_mut().enumerate() {
+            rng_state ^= rng_state >> 12;
+            rng_state ^= rng_state << 25;
+            rng_state ^= rng_state >> 27;
+            let raw = (rng_state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32
+                / ((1u32 << 24) as f32)
+                * 2.0
+                - 1.0;
+            lp = 0.72 * lp + 0.28 * raw;
+            let env = 0.55 + 0.45 * (TAU * 2.5 * i as f32 / native_rate as f32).sin();
+            *slot = (lp * 0.55 * env).clamp(-0.85, 0.85);
+        }
+
+        let delay_samples = (native_rate as usize * 30) / 1000; // 1440 samples = 30 ms @ 48 kHz
+        let mut mic_48k = vec![0.0f32; total_samples];
+        for i in delay_samples..total_samples {
+            mic_48k[i] = far_48k[i - delay_samples] * 0.40;
+        }
+
+        // Feed render in 1440-sample (30 ms) bursts and capture in 256-sample (~5.33 ms) chunks
+        // to simulate asynchronous OS audio callbacks with mismatched block sizes.
+        let mut ref_cursor = 0usize;
+        let mut cap_cursor = 0usize;
+        let mut frame_index = 0usize;
+        let mut steady_in_energy = 0.0f64;
+        let mut steady_out_energy = 0.0f64;
+
+        while cap_cursor < total_samples {
+            // Output callback burst (30 ms) whenever render lags behind capture cursor.
+            if ref_cursor <= cap_cursor && ref_cursor < total_samples {
+                let ref_end = (ref_cursor + 1440).min(total_samples);
+                let _ = ref_prod.push_slice(&far_48k[ref_cursor..ref_end]);
+                ref_cursor = ref_end;
+            }
+
+            // Input callback small chunk (~5.33 ms).
+            let cap_end = (cap_cursor + 256).min(total_samples);
+            let _ = cap_prod.push_slice(&mic_48k[cap_cursor..cap_end]);
+            cap_cursor = cap_end;
+
+            pipeline.drain_render_frames(&mut ref_cons, native_rate);
+            assert!(
+                pipeline.queued_ref_samples() < CAPTURE_FRAME_SAMPLES,
+                "drain_render_frames must leave < 1 partial 10ms frame queued"
+            );
+
+            pipeline.drain_capture_frames(&mut cap_cons, |raw, cleaned, _| {
+                if frame_index >= 200 {
+                    for &s in raw {
+                        steady_in_energy += (s as f64) * (s as f64);
+                    }
+                    for &s in cleaned {
+                        steady_out_energy += (s as f64) * (s as f64);
+                    }
+                }
+                frame_index += 1;
+            });
+        }
+
+        let erle_db = 10.0 * (steady_in_energy / steady_out_energy.max(1e-12)).log10();
+        assert!(
+            erle_db > 15.0,
+            "expected ERLE > 15 dB under pre-backlog discard + mismatched 30ms/5.33ms blocks, got {erle_db:.2} dB"
+        );
+    }
+
+    /// Verifies Fix 3: `MeterBus` never freezes on `playing: true` when output drains
+    /// before the control loop blocks or when default output hot-swap rebuild fails.
+    #[test]
+    fn meter_bus_emits_terminal_playing_false_on_drain_and_output_rebuild_failure() {
+        let shared = Arc::new(SharedState::new());
+        shared.playing.store(true, Ordering::Release);
+        shared.set_out_rms(0.25);
+        shared.meter_bus.publish(AudioMeterSnapshot {
+            in_rms: 0.0,
+            out_rms: 0.25,
+            vad_active: false,
+            capturing: false,
+            playing: true,
+        });
+        assert!(shared.meter_bus.latest().playing);
+
+        // Case A: Audio output callback drains buffer (`shared.playing -> false`) right before
+        // `run_control_loop` decides whether to block in `cmd_rx.recv()`.
+        shared.playing.store(false, Ordering::Release);
+        assert!(sync_terminal_playback_meter(&shared));
+        let after_drain = shared.meter_bus.latest();
+        assert!(!after_drain.playing);
+        assert_eq!(after_drain.out_rms, 0.0);
+        // Repeated sync is a clean no-op.
+        assert!(!sync_terminal_playback_meter(&shared));
+
+        // Case B: `DefaultDeviceChanged(Output)` rebuild fails while `playing: true` was published.
+        shared.playing.store(true, Ordering::Release);
+        shared.set_out_rms(0.30);
+        shared.meter_bus.publish(AudioMeterSnapshot {
+            in_rms: 0.12,
+            out_rms: 0.30,
+            vad_active: true,
+            capturing: true,
+            playing: true,
+        });
+        shared.capturing.store(true, Ordering::Release);
+        handle_output_rebuild_failure(&shared);
+        let after_fail = shared.meter_bus.latest();
+        assert!(!after_fail.playing);
+        assert_eq!(after_fail.out_rms, 0.0);
+        assert!(after_fail.capturing);
+        assert!(after_fail.vad_active);
+
+        // Case C: Real `run_control_loop` woken by a command right after drain must emit
+        // terminal `playing: false` before parking in blocking `cmd_rx.recv()`.
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let loop_shared = Arc::new(SharedState::new());
+        loop_shared.playing.store(true, Ordering::Release);
+        loop_shared.meter_bus.publish(AudioMeterSnapshot {
+            in_rms: 0.0,
+            out_rms: 0.20,
+            vad_active: false,
+            capturing: false,
+            playing: true,
+        });
+        let thread_shared = Arc::clone(&loop_shared);
+        let handle = thread::spawn(move || {
+            run_control_loop(
+                cmd_rx,
+                thread_shared,
+                AudioEngineOptions {
+                    meter_interval_ms: 40,
+                    enable_device_monitor: false,
+                    simulate_no_devices: true,
+                },
+            );
+        });
+
+        // Simulate output callback finishing immediately, then send an unrelated command.
+        loop_shared.playing.store(false, Ordering::Release);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        cmd_tx.send(ControlCommand::ListDevices(reply_tx)).unwrap();
+        let _ = reply_rx.recv().unwrap();
+
+        // Wait briefly for the loop top to run `sync_terminal_playback_meter` before blocking.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while loop_shared.meter_bus.latest().playing && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !loop_shared.meter_bus.latest().playing,
+            "control loop must publish terminal playing:false before blocking"
+        );
+        assert_eq!(loop_shared.meter_bus.latest().out_rms, 0.0);
+
+        cmd_tx.send(ControlCommand::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 }
