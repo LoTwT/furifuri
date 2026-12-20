@@ -1,6 +1,6 @@
 # Furifuri 架构设计（v3）
 
-> **状态**：定稿（v3，已完成 Sunna / Phoenix 双人评审与 Artideck 过审，作为 M0 / Phase 1 基准架构）  
+> **状态**：定稿（v3，已吸收 M0 全部实证结论并完成收口修订，作为 Phase 1 / M1+ 基准架构，详见 [M0 总览报告](references/m0-summary.md)）  
 > **应用/仓库命名**：统一使用全称 `furifuri`（避免使用 `furi` 与开源项目混淆）  
 > **技术栈**：`nsh`（Native Shell `0.10.0`，`--template mixed`：TSX 表现层 + Rust 核心/原生扩展 `nshm`）  
 > **目标平台**：macOS（AppKit）+ Windows（Win32 / Direct2D）
@@ -35,9 +35,9 @@
 | 决策项 | 定稿默认值 | 说明 |
 |---|---|---|
 | **Phase 1 截屏与记忆边界** | 分步纳入（M1/M2 对话底座 → M3 单帧截屏与记忆） | 先跑稳底座与语音闭环，M3 再接屏幕录制权限与本地轻量人设/记忆 |
-| **默认 PTT 触发键** | 单修饰键（macOS 右 `Option` / Windows 右 `Alt`） | macOS 走零 TCC 权限 `NSEvent.flagsChanged`，极少冲突；支持自定义组合键与 Hold/Tap-to-Latch 双模 |
+| **默认 PTT 触发键** | 单修饰键（macOS 右 `Option` / Windows 右 `Alt`） | macOS 组合键走 Carbon `RegisterEventHotKey`，单修饰键走 `NSEvent.flagsChanged` 全局+本地 Monitor（干净 TCC 权限边界待 `tccutil reset` 实测确认，提供一键切换组合键回退）；Windows 走独立线程 `WH_KEYBOARD_LL` + `VK 0xE8` 菜单栏抑制与 AltGr 检测降级；支持自定义组合键与 `250ms` 单阈值 Hold/Tap-to-Latch 双模 |
 | **L0 桌面微浮标默认显隐** | 默认仅托盘常驻（设置中可一键开启微浮标） | 开箱零屏幕遮挡，语音交互时弹 L1 胶囊 |
-| **蓝牙耳机播后追问窗口** | 蓝牙耳机自动关闭播后 5–8s 追问（优先保音质） | 播完立即释放麦克风切回高音质 A2DP，外放/有线麦保留追问窗口 |
+| **蓝牙耳机播后追问窗口** | 蓝牙耳机自动关闭播后 5–8s 追问（优先保音质） | 播完立即释放麦克风恢复高音质 A2DP，外放/有线麦保留追问窗口；蓝牙同设备传输类型自动检测归入 M2，M0/M1 已先行提供“蓝牙输出时指定电脑内置麦”能力 |
 
 ---
 
@@ -93,7 +93,7 @@ flowchart LR
    - **开放式 `ContentPart` 联合体**（每个部件携带 `provenance` 来源与 `sensitivity` 敏感度）：
      - `TextPart { markdown: String }`（合并纯文本与富文本，v1 不维护独立富文本 AST）；
      - `ContextRefPart { kind, target_id, label, span? }`（承载 `@引用`、消息引用、链接卡、前台窗口上下文）；
-     - `ImagePart { blob_id, mime, width, height }`（粘贴/拖拽/单帧截屏由 Rust 落盘内容寻址存储，仅传 `blob_id` 与缩略图 URI）；
+     - `ImagePart { blob_id, mime, width, height }`（粘贴/拖拽/单帧截屏由 Rust 落盘内容寻址 `BlobStore`，严禁 Base64 进 QuickJS；`nsh 0.10.0` 在启用 `capabilities` 白名单且未授予 `fs.read` 时会拒绝 `<Image src="file:///..." />`，因此 UI 缩略图预览直接使用 NSH 原生 `File` 句柄的 `URL.createObjectURL(file)` 并在卸载时 `URL.revokeObjectURL`，不扩大 `fs.read` 权限）；
      - `AudioPart { blob_id?, transcript, duration_ms }`（默认以 `transcript` 进入 LLM，原始音频按需留存不重复计费）；
      - 预留：`FilePart`、`ScreenContextPart`、`SystemEventPart`。
 
@@ -125,7 +125,7 @@ flowchart LR
 
 - **音频数据面零跨界**：PCM 音频仅在 Rust `TtsStreamSession -> RingBuffer (cpal) -> AEC3 Reference` 内流转；UI 仅接收 **20–30Hz 降采样后的 `AudioMeterSnapshot { in_rms, out_rms, vad_active }`** 与 `SpeechPlayback`。
 - **权威投影 + 批处理补丁**：Rust 维护 `SessionProjection`（含 `revision`）；NSH TSX 在 L1/L2 打开或热重载（`<Window>` 关闭会销毁其 signals/effects）时先调用 `core.getSnapshot()` 拉取完整当前态，随后按 **16–33ms 帧窗口合并**接收 `UiPatchBatch`（合并同窗口多条 `BlockDelta` 后再跨 QuickJS 边界）。
-- **块级冻结渲染**：流式 Markdown 渲染中，已完成的段落与代码块冻结，仅重渲当前活跃块，避免长输出 $O(n^2)$ 卡顿。
+- **块级冻结渲染**：流式 Markdown 渲染中，已完成的段落与代码块冻结并由 NSH 原生虚拟化 `<List>`（`ReadonlyListSource.spliceFrom` + `maintainVisibleContentPosition`）承载，仅当前活跃块置于独立 `footer` 槽位实时更新，彻底避免长输出 $O(n^2)$ 卡顿（macOS AppKit / Windows Direct2D 5,000 行双平台实测结论见 [m0-stream-bench.md](references/m0-stream-bench.md)）。
 
 ---
 
@@ -155,11 +155,11 @@ flowchart LR
 | 层级与窗口 | NSH 窗口类型 | 交互职责与默认行为 |
 |---|---|---|
 | **L0 托盘 + 可选微浮标** | 系统托盘 + 可开关小浮标槽位（`CompanionBadge`） | 首版默认仅托盘常驻零遮挡，微浮标设为内置可开关选项；后续悬浮球/桌宠皮肤直接挂载同一状态契约 |
-| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 语音状态、声纹波、同步字幕与简短回复，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位）**、**Windows 右下角托盘上方**（按鼠标/活动窗口所在屏定位）；播完自动倒计时收起（悬停/固定保活） |
-| **L1.5 `QuickAsk`（快输弹窗）** | `<Window kind="popup" />` | 全局快捷键唤起的 Spotlight 式文字/图片快输入口，获得焦点但不激活整个应用，失焦自动收起（解决非抢焦点窗口无法打字的问题） |
+| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 语音状态、声纹波、同步字幕与简短回复，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位，支持刘海 `cutouts` 避让）**、**Windows 右下角托盘上方**；注：`nsh 0.10.0` 尚未暴露全局鼠标所在屏坐标，多屏定位暂以**主屏**为基线，M1 结合原生桥接跟进多屏跟随；播完自动倒计时收起（悬停/固定保活） |
+| **L1.5 `QuickAsk`（快输弹窗）** | `<Window kind="popup" />` | 全局快捷键唤起的 Spotlight 式文字/图片快输入口，获得焦点但不激活整个应用，失焦自动收起（解决非抢焦点窗口无法打字的问题）；默认快捷键避开 `Alt+Space`，首版采用 `mod+shift+k` 等可配置组合（冲突时显式提示并支持切换候选键）；macOS 零权限前台采集通过 `NSWorkspace` 稳定获取 `app_name` 与 `pid`，`window_title` 在未授权屏幕录制时静默省略，作为可选增强字段不阻塞焦点归还 |
 | **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、长流式 Markdown/代码块/折叠思考与工具卡、历史会话、设置 |
 
-- **形变动画原则**：`Capsule` 使用固定尺寸透明大窗 + 内部布局动画 + `pointerEvents: "box-none"`，避免每帧调整 OS 窗口外框造成卡顿。
+- **形变动画原则**：`Capsule` 使用固定尺寸透明大窗 + 内部布局动画 + 透明区点击穿透，避免每帧调整 OS 窗口外框造成卡顿。实测写法注意：`<Window pointerEvents="box-none" />` 为顶层 prop，内部 `<View>` 需写在 `style={{ pointerEvents: "box-none" }}` 中。
 - **Win10 降级**：Windows 11 用 Mica/Acrylic 与原生圆角，Windows 10 自动降级为纯色圆角描边皮肤。
 
 ### 4.2 NSH 0.10.0 源码级配置红线（不可违背）
@@ -175,19 +175,19 @@ flowchart LR
 
 ### 5.1 本地音频前端（Rust `nshm`）
 
-1. **按需开麦原则**：**`Idle` 态严禁打开麦克风采集流**（避免 macOS 常亮橙色隐私灯与蓝牙 HFP 常驻降质）；仅在 PTT 按下或 `FollowUp` 期间开流，配合按下提示音与环形预缓冲零丢字。
-2. **进程内软件 WebRTC AEC3（禁用系统 `VoiceProcessingIO`）**：
-   - **禁止使用 macOS `kAudioUnitSubType_VoiceProcessingIO`**（会强制将后台音乐/视频音量压低 80%，并迫使 AirPods 切入 16kHz HFP 电话音质）；Windows 同样通过 `SetDuckingPreference` 退出通信流压音。
-   - 采用普通非 VoIP 音频流 + **进程内 WebRTC AEC3**，参考信号直接取自本进程 `VoiceSink` 播放缓冲，兼顾外放 Barge-in 与零系统音量干扰。
-3. **采集、播放与热切换**：采集重采样至 `16kHz mono PCM`，播放使用 `24kHz/48kHz` 环形缓冲（10ms 内可清空实现瞬时打断）；自建默认设备变更监听（macOS `kAudioHardwarePropertyDefault*Device` / Windows `IMMNotificationClient`）在设备热切换时无缝重建 `cpal` 流。
+1. **按需开麦原则与蓝牙 HFP 边界**：**`Idle` 态严禁打开麦克风采集流**（避免 macOS 常亮橙色隐私灯与蓝牙耳机常驻降质）；仅在 PTT 按下或 `FollowUp` 期间开流，配合按下提示音与环形预缓冲零丢字。需要明确的是：**只要从蓝牙耳机麦克风采集音频，蓝牙协议在物理上必然切入 HFP（与是否启用 `VoiceProcessingIO` 无关）**；因此实际工程不变量是 **Idle 零开麦保 A2DP、采集释放后尽快恢复 A2DP、并支持“蓝牙输出时显式指定电脑内置麦克风”（`CaptureConfig::device_id`）** 以彻底规避 HFP 降质。
+2. **进程内纯 Rust WebRTC AEC3（锁定 `sonora = "0.3.0"`，禁用系统 `VoiceProcessingIO`）**：
+   - **禁止使用 macOS `kAudioUnitSubType_VoiceProcessingIO`**（会强制将后台音乐/视频音量压低约 80% 并强耦合系统 VoIP 音频会话）；Windows 通过 `cpal 0.18` 默认走 WASAPI `eConsole` 非通信流，若特定音频驱动仍触发系统压音则以 `IAudioSessionControl2::SetDuckingPreference(TRUE)` 显式退出通信流压音。
+   - 进程内 AEC3 选型**明确锁定纯 Rust `sonora = "0.3.0"`**（放弃 C++ `webrtc-audio-processing`，因其引入 C/C++ 编译脚本、`bindgen` 与 Windows MSVC 工具链构建复杂度；`sonora = "0.3.0"` 零 C/C++ 依赖，在 macOS 与 Windows MSVC `14.44` 均 0 错误 0 警告一次构建通过，Release 实测 ERLE 46.65–46.66 dB、10 ms 单帧 0.045–0.064 ms，详见 [m0-audio.md](references/m0-audio.md)），参考信号直接取自本进程 `VoiceSink` 播放缓冲，兼顾外放 Barge-in 与零系统音量干扰。
+3. **采集、播放与热切换**：采集重采样至 `16kHz mono PCM`（支持按 `CaptureConfig::device_id` 显式锁定输入设备），播放使用 `24kHz/48kHz` 无锁 SPSC 环形缓冲（双平台实测打断清空 `<= 0.0014ms`，远低于 `10ms` 目标）；自建默认设备变更监听（macOS CoreAudio `AudioObjectAddPropertyListenerBlock` + 私有串行 `DispatchQueue` / Windows `IMMNotificationClient`）在默认设备热切换时无缝重建 `cpal` 流。
 4. **跨平台 PTT 与防“卡麦”看门狗**：
-   - **macOS**：组合键走零 TCC 权限的 Carbon `RegisterEventHotKey`（同时注册 `kEventHotKeyPressed` + `kEventHotKeyReleased`）；单修饰键走 `NSEvent.flagsChanged` 全局+本地 Monitor。
-   - **Windows**：组合键用 `RegisterHotKey(MOD_NOREPEAT)` + 轮询释放；修饰键用独立原生消息泵线程的 `WH_KEYBOARD_LL`。
-   - **双平台 50ms 物理按键态看门狗 + 60s 硬超时**：只要处于 `PttListening`，每 50ms 核验物理键态（macOS `CGEventSourceKeyState`/`modifierFlags`，Windows `GetAsyncKeyState`），一旦发现松开立即补发合成 `keyUp`，彻底解决 Secure Input / Windows UIPI 丢键卡麦。
-   - **交互双模**：同键支持长按 Hold（>300ms 松手发送）与短按 Tap-to-Latch（<250ms 锁定免提连说、再按发送）；默认快捷键必须可配置并在注册冲突时提示用户。
+   - **macOS**：组合键走 Carbon `RegisterEventHotKey`（`kEventHotKeyExclusive = 1 << 0`，同时注册 `kEventHotKeyPressed` + `kEventHotKeyReleased`，实测捕获冲突码 `OSStatus -9878`）；单修饰键（右 `Option`）走 `NSEvent.flagsChanged` 全局+本地 Monitor。**权限边界诚实标注**：`NSEvent.flagsChanged` 全局监听与 `CGEventSourceKeyState` 在干净未授权 App Bundle 中的 TCC 权限边界**待 `tccutil reset` 实测确认**（不再无条件断言零 TCC），UI 暴露权限诊断并提供一键切换至 Carbon 组合键回退。
+   - **Windows**：组合键用 `RegisterHotKey(MOD_NOREPEAT)` + 20ms `GetAsyncKeyState` 轮询释放；单修饰键（右 `Alt` / `VK_RMENU`）用独立非阻塞原生消息泵线程的 `WH_KEYBOARD_LL`，通过注入空虚拟键 **`VK 0xE8`** 抑制单按 Alt 激活前台窗口菜单栏/Ribbon，并结合静态 `VkKeyScanExW` + 运行时 `VK_LCONTROL` 双通道检测 **AltGr 键盘布局**，检出时告警并支持一键降级至右 `Ctrl` 或组合键。
+   - **双平台 50ms 物理按键态看门狗 + 60s 硬超时**：只要处于 `PttListening`，每 50ms 核验物理键态（macOS `CGEventSourceKeyState`，干净 TCC 边界同上待 `tccutil reset` 实测确认；Windows `GetAsyncKeyState`），一旦连续探测松开立即补发合成 `keyUp` 并强制回到 `Idle`（不误锁 `Latched`），彻底解决 Secure Input / Windows UIPI 丢键卡麦。
+   - **交互双模（单阈值统一）**：同键统一采用单阈值 **`250ms`**——短按 Tap-to-Latch（`< 250ms` 松手锁定免提连说、再按发送）与长按 Hold（`>= 250ms` 松手即结束发送），消除原 `250–300ms` 模糊空档；默认快捷键必须可配置并在注册冲突时提示用户。
 5. **追问窗口（Follow-up 5–8s）防误触**：
    - 仅在语音轮次后开启，且显示明确可视倒计时与一键关闭；
-   - **蓝牙耳机自适应**：检测到输入输出同为蓝牙耳机时，默认关闭播后免按键驻留，播完即刻释放麦克风秒回 A2DP 立体声；
+   - **蓝牙耳机自适应（归入 M2）**：蓝牙同设备传输类型自动检测与追问窗口自适应关闭后移至 M2 实现（播完即刻释放麦克风恢复 A2DP 立体声）；M0/M1 已先行提供显式指定电脑内置麦能力；
    - **视频/远场人声过滤**：叠加近场 RMS 能量基线（对照本轮 PTT 音量）与系统媒体播放态感知，外放看视频时自动收敛为仅 PTT 追问。
    - **VAD 选型**：PTT 静音裁剪先复用 APM 自带 VAD，追问窗口再按需引入 Silero VAD，避免初期打包 10–20MB ONNX 运行库。
 
@@ -228,14 +228,14 @@ flowchart LR
 
 ## 8. Phase 1 演进切片与 M0 Spike 清单
 
-- **M0（技术边界验证 Spike）**：初始化 `nsh --template mixed` 骨架，在 macOS（及 Windows）实测以下 7 项高风险边界，全部有实证结果后再铺开业务代码：
-  1. `Capsule`（`kind="panel"`, `activate:false`）在无父窗口/点击不激活/固定大窗 `pointerEvents:"box-none"` 下的表现；
-  2. `QuickAsk`（`kind="popup"`）关闭后焦点是否可靠归还给原活动应用（重点测 Windows `SetForegroundWindow`）；
-  3. `nshm` 跨平台 PTT（macOS Carbon Pressed+Released / `NSEvent.flagsChanged`、Windows 独立线程钩子 + `GetAsyncKeyState`）与 50ms 防卡麦看门狗；
-  4. 普通音频流 + 进程内 WebRTC AEC3（确认不压低系统背景音乐、不触发蓝牙 HFP 常驻降质）及 `cpal` 设备热切换；
-  5. `nsh.json` 的 `capabilities` 白名单全集 + `quitMode: "explicit"` + macOS `accessory` 模式；
-  6. Rust → QuickJS 按 30Hz 合并补丁的吞吐量，以及 Windows Direct2D 下 5,000 行流式 Markdown 渲染性能；
-  7. `onPaste` 图片附件 + `onFileDrop` 在 macOS/Windows 的实际行为与输入法候选框位置。
+- **M0（技术边界验证 Spike — 已收口，批准进入 M1，详见 [M0 总览报告](references/m0-summary.md)）**：已完成 `nsh --template mixed` 骨架初始化与以下 7 项高风险边界验证（其中自动化与双平台核心指标已实证，剩余人工目视/硬件签收项集中记录于 [m0-summary.md](references/m0-summary.md#5-人工实机签收清单manual-sign-off)）：
+  1. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`Capsule`（`kind="panel"`, `activate:false`）不抢焦点、固定透明大窗 `420×168` `pointerEvents:"box-none"` 与主屏基线定位（macOS/Windows 无头验证全绿；透明穿透观感与 Win11 真机待签收）；
+  2. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`QuickAsk`（`kind="popup"`，默认 `mod+shift+k`）前台上下文采集与关闭焦点归还（macOS AppKit 实测通过 + Windows 交叉检查通过；Win11 `SetForegroundWindow` / UIPI 真机待签收）；
+  3. **Conditional Go**（[m0-ptt.md](references/m0-ptt.md)）：`nshm` 跨平台 PTT（macOS `NSEvent.flagsChanged` + Carbon Pressed/Released、Windows `WH_KEYBOARD_LL` + `VK 0xE8` 抑制 + AltGr 检测）与 `250ms` 双模 / 50ms 看门狗 / 60s 硬超时（Gate A 12/12 + macOS 探针 + Windows 交叉检查通过；干净 TCC、Secure Input 与 Windows Session 1 探针/UIPI 待签收）；
+  4. **Conditional Go**（[m0-audio.md](references/m0-audio.md)）：普通音频流 + 纯 Rust `sonora = "0.3.0"` 进程内 AEC3 + 瞬时打断与 `cpal` 设备热切换（macOS 与 Windows `LO-WINDOWS` 自动化及硬件探针双平台实测通过：ERLE 46.65–46.66 dB、0.045–0.064 ms/帧、打断 ≤0.0014 ms；外放零 ducking 听感、蓝牙 A2DP 恢复与物理热切待签收）；
+  5. **Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`nsh.json` 显式 `capabilities` 白名单全集 + `singleInstance: true` + `quitMode: "explicit"` + macOS `accessory` 模式（`nsh build` 零警告、`App.test.tsx` 双平台无头测试全绿）；
+  6. **双平台 Go**（[m0-stream-bench.md](references/m0-stream-bench.md)）：Rust → QuickJS 30Hz 批合并补丁吞吐与 5,000 行流式 Markdown 渲染性能（macOS AppKit 115.42 fps / Windows Direct2D 137.15 fps 双平台实测通过，`spikes/stream-bench/` 作为隔离回归基准保留）；
+  7. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`onPaste` 图片附件（`BlobStore` + `URL.createObjectURL`，零 Base64）+ `onFileDrop`（`file://` Rust 解码落盘）+ IME 组合态防误提交（macOS 自动化全绿；Windows 真实截图/拖放与双平台中文 IME 候选框位置待人工签收）。
 - **M1（Rust Core 底座 + 多模态图文 Agent 闭环）**：完成 `TurnInput` / 正交状态轴 / `SessionProjection` / `ConversationStore` / Gemini LLM 流式 + 黄金样本回放单测 + L0/QuickAsk/L2 视图。
 - **M2（音频前端 + Progressive 语音闭环）**：接入 `cpal` + AEC3 + `DraftTurn` + `gemini-transcribe-live-1` + `Progressive` 语音路由（含 `Tail Handoff` & `SpeakableSanitizer`）+ `gemini-3.8-flash-lite-tts` + Barge-in + Follow-up 窗口。
 - **M3（陪伴打磨与上下文增强）**：单帧截屏上下文附带、人设与轻量长期记忆、用量与延迟看板（TTFT/TTFA/成本）、多供应商扩展（国内火山/MiniMax/CosyVoice 与本地兜底）。

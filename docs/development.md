@@ -1,6 +1,6 @@
 # 开发与验证指南
 
-本文档记录 Furifuri 的本地环境要求、目录边界、常用开发/验证命令、根 Cargo Workspace 实测结论及多 PR 协作约定。
+本文档记录 Furifuri 的本地环境要求、目录边界、根 Cargo Workspace 实测结论、常用开发/压测命令、M1+ 跨平台 Windows 验证策略及 lockfile 冲突约定。
 
 ## 1. 本机依赖
 
@@ -23,26 +23,33 @@ nsh.lock                    # NSH 模块锁文件（入库）
 App.tsx                     # 薄 TSX 组合根（系统托盘、reopen 与窗口槽位挂载）
 App.test.tsx                # 托盘常驻与显式退出生命周期测试
 crates/
-├── furifuri-core/          # 纯 Rust headless 核心（状态机、事件、投影、流式压测底座）
-├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗
-└── furifuri-audio/         # cpal 采集/播放、WebRTC AEC3、设备热切换
+├── furifuri-core/          # 纯 Rust headless 核心（状态机、事件、投影、UiPatchCoalescer、BlobStore）
+├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗（M0-PR3）
+└── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、设备热切换（M0-PR4）
 ext/furifuri-native/        # 薄 nshm 胶水层，依赖上述 3 个纯 Rust crate
 └── src/
     ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，调用 3 个桥接桩
-    ├── bridge_ui.rs        # UI / 流式压测原生导出槽位（M0-PR1 / M0-PR2）
+    ├── bridge_ui.rs        # UI 桥接原生导出槽位（M0-PR1）
     ├── bridge_ptt.rs       # PTT 原生导出槽位（M0-PR3）
     └── bridge_audio.rs     # 音频原生导出槽位（M0-PR4）
 src/
+├── components/
+│   ├── AttachmentChips.tsx     # 零 Base64 附件芯片与 ObjectURL 预览（M0-PR1）
+│   └── FrozenMarkdownStream.tsx # 块级冻结 Markdown 渲染组件（M0-PR1）
 ├── windows/
 │   ├── Capsule.tsx         # L1 胶囊窗口槽位（M0-PR1）
 │   ├── QuickAsk.tsx        # L1.5 快输弹窗槽位（M0-PR1）
-│   └── Main.tsx            # L2 主窗口与 dev 面板宿主（M0-PR1 / M0-PR2）
+│   ├── Main.tsx            # L2 主窗口与 dev 面板宿主（M0-PR1）
+│   ├── window-store.ts     # 窗口共享响应式状态与快照同步（M0-PR1）
+│   └── window-ui.test.tsx  # 多窗交互、粘贴/拖拽与 IME 无头测试（M0-PR1）
 └── dev/
     ├── PttPanel.tsx        # PTT 诊断面板槽位（M0-PR3）
     └── AudioPanel.tsx      # 音频诊断面板槽位（M0-PR4）
+spikes/
+└── stream-bench/           # 独立 NSH 0.10.x mixed 5,000 行流式压测基准（M0-PR2，隔离保留，不进根 Workspace/主 bundle）
 ```
 
-> 后续并行 PR（M0-PR1 ~ M0-PR4）各自修改独立子 crate、对应 `bridge_*.rs` 与对应 TSX 槽位文件，无需修改 `nsh.json`、`ext/furifuri-native/src/lib.rs`、`App.tsx` 或 `docs/index.md`。
+> 注：M0-PR2 的流式吞吐与 5,000 行 Markdown 压测未改动主应用 `Main.tsx` 或 `bridge_ui.rs`，而是落在完全独立的 `spikes/stream-bench/**`，并作为隔离回归基准保留（详见 [m0-summary.md](references/m0-summary.md#4-spikesstream-bench-去留决定)）。
 
 ## 3. 根 Cargo Workspace 实测结论（`nsh 0.10.0`）
 
@@ -88,7 +95,39 @@ nsh dev
 
 > **代理提示**：首次运行 `nsh check` 从 `registry.npmjs.org` 下载 TypeScript 7 时，若终端设置了 `all_proxy=socks5://...` 导致 `ureq` 出现 `io: unexpected end of file`，可临时使用 `env -u all_proxy nsh check` 完成一次性缓存，之后直接运行 `nsh check` 即可。
 
-## 5. Lockfile 冲突规则（`Cargo.lock` 与 `nsh.lock`）
+### 独立流式压测回归基准（`spikes/stream-bench/`）
+
+`spikes/stream-bench/` 是 M0-PR2 产出的独立 `nsh 0.10.x` mixed 应用，排除在根 Cargo Workspace 与主应用打包产物之外，**作为长期隔离回归基准保留**，便于未来升级 `nsh` 或调整流式 Markdown 渲染路径时复测 5,000 行 @ 200 tok/s 性能（完整说明见 [`spikes/stream-bench/README.md`](../spikes/stream-bench/README.md) 与 [m0-stream-bench.md](references/m0-stream-bench.md)）。
+
+```sh
+cd spikes/stream-bench
+
+# 基础检查与单测
+nsh check
+nsh test
+nsh build
+
+# 自动化 5,000 行 @ 200 tok/s 双模对比压测（输出 JSON 与 nsh::fps 原生指标）
+FURIFURI_AUTO_BENCH=1 nsh run --fps -v
+# 或通过显式参数落盘 JSON 报告
+nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-ms=33 --out=bench-report.json
+```
+
+> **`nsh 0.10.0` 旧环境排查提示**：未升级至 `nsh 0.10.1` 的机器在 `spikes/stream-bench/` 运行 `nsh run` 若遇 `nsh-testing 0.10.0` 与 `nsh-dev 0.10.1` 漂移（`TestStep::PressButton`），可直接升级 CLI（`nsh upgrade`）或对生成的开发宿主按需执行 `cargo update --manifest-path .nsh/rust/Cargo.toml -p nsh-dev --precise 0.10.0`；主仓与压测仓 `Cargo.toml` 保持 `nsh-core = "0.10.0"` 语义版本范围不锁死 `=`。
+
+## 5. M1+ 跨平台 Windows 验证策略
+
+为兼顾日常 PR 吞吐速度与跨平台质量，M1 起执行分级 Windows 验证策略：
+
+| PR 变更范围 | macOS 本地必跑 | Windows 验证机（`LO-WINDOWS`）策略 |
+|---|---|---|
+| **日常纯 Rust / 协议 / 通用 TSX PR**（不涉及 Windows 原生 FFI 或驱动） | 全量验证：`cargo test --workspace`、`nsh check`、`nsh build`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo check --target x86_64-pc-windows-msvc --workspace` | **无需逐 PR 调度**（省去重复排队开销） |
+| **直接修改 `#[cfg(target_os = "windows")]` FFI / 驱动的 PR**（Win32 / WASAPI / 钩子等） | 同上（macOS 全量 + Windows 交叉检查） | **按需单跑**：在 `LO-WINDOWS` 交互式 Session 1 针对该 PR 分支执行 MSVC 编译、单测与对应真机探针 |
+| **每个 Milestone 收尾阶段**（M1 / M2 / M3 收口） | `main` 全量验证通过 | **统一全量真机回归**：由 Windows 验证机在 `main` 上执行一次统一全量真机回归（MSVC `cargo test --workspace`、`nsh check`、`nsh test`、`nsh build` 及对应里程碑交互/硬件探针） |
+
+> 注：macOS 上的 `cargo check --target x86_64-pc-windows-msvc --workspace` 仅校验类型与条件编译分支，**不替代** MSVC 链接器与 Windows 真机运行时验收；因此任何直接改动 Windows 原生 FFI/驱动的 PR 仍须按需实机验证。
+
+## 6. Lockfile 冲突规则（`Cargo.lock` 与 `nsh.lock`）
 
 - 本仓库提交 `Cargo.lock` 与 `nsh.lock` 以保证可复现构建。
 - 并行 PR 合入 `main` 后若发生 `Cargo.lock` 或 `nsh.lock` 冲突，**严禁手工编辑合并 lockfile**；由**后合入方**执行以下流程重新生成：
