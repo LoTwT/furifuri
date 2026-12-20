@@ -1,0 +1,241 @@
+# Furifuri 架构设计（v3）
+
+> **状态**：定稿（v3，已完成 Sunna / Phoenix 双人评审与 Artideck 过审，作为 M0 / Phase 1 基准架构）  
+> **应用/仓库命名**：统一使用全称 `furifuri`（避免使用 `furi` 与开源项目混淆）  
+> **技术栈**：`nsh`（Native Shell `0.10.0`，`--template mixed`：TSX 表现层 + Rust 核心/原生扩展 `nshm`）  
+> **目标平台**：macOS（AppKit）+ Windows（Win32 / Direct2D）
+
+## 章节导航
+
+1. [定位、分阶段路线与核心原则](#1-定位分阶段路线与核心原则)
+2. [可扩展多模态底座（Core Substrate）](#2-可扩展多模态底座core-substrate)
+3. [场景化语音输出与 Progressive 流水线](#3-场景化语音输出与-progressive-流水线)
+4. [视觉呈现（L0 / L1 / L2）与 NSH 0.10.0 跨平台红线](#4-视觉呈现l0--l1--l2与-nsh-0100-跨平台红线)
+5. [语音链路与本地音频前端](#5-语音链路与本地音频前端)
+6. [Provider 抽象与开发期默认栈](#6-provider-抽象与开发期默认栈)
+7. [安全、隐私与离线验证基准](#7-安全隐私与离线验证基准)
+8. [Phase 1 演进切片与 M0 Spike 清单](#8-phase-1-演进切片与-m0-spike-清单)
+
+---
+
+## 1. 定位、分阶段路线与核心原则
+
+- **产品定位**：有亲和力、日常愿意常开的个人桌面 AI 伙伴，兼顾陪伴聊天、上下文问答与通用 Agent（General Agent）能力，不局限于纯像素级桌面操控。
+- **分阶段演进**：
+  - **Phase 1（底座 + 陪伴与通用对话 MVP）**：跨平台常驻桌面 + 语音/文字/图片多模态输入 + 流式 Agent 展示与场景化语音播报 + 可选单帧截屏上下文与轻量本地记忆。
+  - **Phase 2（只指不动 + 工具扩展）**：全屏透明点击穿透 Overlay 高亮引导、接入 MCP 与本地工具链（含审批流）。
+  - **Phase 3（按需桌面操控）**：混合路由（CLI / MCP / 系统接口 → OS Accessibility 树 → 变化触发截屏 + GUI 模型）。
+- **核心架构原则**：
+  1. **底座先行，I/O 开放扩展**：先建立 UI 无关、类型安全的多模态会话与事件底座，后续新增输入（截屏流、文件、划词、系统事件）与输出（Overlay、动作卡、通知）不推翻状态机。
+  2. **Rust 扛底座，TSX 做轻壳**：核心会话引擎、状态机、Agent 循环、音频前后端与 OS 原生桥接全部落在 Rust（headless 可独立单测）；NSH TSX 层仅做响应式渲染与输入采集。
+  3. **数据面与控制面物理分离**：音频 PCM 与大图二进制严禁进入事件总线或跨 QuickJS 边界，仅在 Rust 侧零拷贝/环形缓冲流转。
+
+### Phase 1 已定稿默认偏好
+
+| 决策项 | 定稿默认值 | 说明 |
+|---|---|---|
+| **Phase 1 截屏与记忆边界** | 分步纳入（M1/M2 对话底座 → M3 单帧截屏与记忆） | 先跑稳底座与语音闭环，M3 再接屏幕录制权限与本地轻量人设/记忆 |
+| **默认 PTT 触发键** | 单修饰键（macOS 右 `Option` / Windows 右 `Alt`） | macOS 走零 TCC 权限 `NSEvent.flagsChanged`，极少冲突；支持自定义组合键与 Hold/Tap-to-Latch 双模 |
+| **L0 桌面微浮标默认显隐** | 默认仅托盘常驻（设置中可一键开启微浮标） | 开箱零屏幕遮挡，语音交互时弹 L1 胶囊 |
+| **蓝牙耳机播后追问窗口** | 蓝牙耳机自动关闭播后 5–8s 追问（优先保音质） | 播完立即释放麦克风切回高音质 A2DP，外放/有线麦保留追问窗口 |
+
+---
+
+## 2. 可扩展多模态底座（Core Substrate）
+
+```mermaid
+flowchart LR
+    subgraph Ingress["1. Input Ingress（输入适配层）"]
+        I1["VoiceAdapter (PTT / VAD / Follow-up)"]
+        I2["ComposerAdapter (Markdown / Paste Image / Drop)"]
+        I3["Future: Screen / Selection / OS Events"]
+    end
+
+    subgraph Core["2. Rust Headless Core（权威状态与控制面）"]
+        C1["DraftTurn & TurnNormalizer"]
+        C2["Orthogonal State Axes & Turn/Task/Request"]
+        C3["ConversationStore & Memory"]
+        C4["AgentRuntime (LLM / Tool Loop / Approval / MCP)"]
+        C5["Sequenced Control Event Bus + SessionProjection"]
+    end
+
+    subgraph Policy["3. Presentation Policy"]
+        P1["PresentationPlan (Display + Speech Unified)"]
+        P2["Progressive Speech Router + Tail Handoff"]
+    end
+
+    subgraph Egress["4. Output Sinks（可插拔输出通道）"]
+        O1["DisplaySink -> Snapshot + 16-33ms UiPatchBatch -> NSH TSX"]
+        O2["VoiceSink -> TtsStreamSession -> Rust Audio Graph (Data Plane)"]
+        O3["Future: OverlaySink / ActionSink / NotificationSink"]
+    end
+
+    Ingress --> C1 --> C2 --> C3 --> C4 --> C5
+    C5 --> Policy
+    Policy --> O1
+    Policy --> O2
+    C5 --> O3
+```
+
+### 2.1 输入生命周期：`DraftTurn` → `TurnInput`
+
+1. **`DraftTurn`（流式草稿态）**：
+   - 用于语音流式转写期间在 L1 展示实时临时字幕（`DraftInputStarted` → `DraftTranscriptUpdated { stable, provisional }` → `DraftCommitted(TurnInput)` | `DraftCancelled`）。
+   - 空录音（<300ms / 纯静音）或按 `Esc` 取消时无痕丢弃，不污染会话历史。
+   - **瞬时上下文快照**：PTT `keyDown` 瞬间异步抓取当前前台应用名/窗口标题（及可选选中文本引用）挂到 `DraftTurn`，避免焦点切换后丢失上下文。
+2. **`TurnInput`（标准化统一输入）**：
+   - **意图区分（`intent`）**：
+     - `NewTurn`：开启新一轮对话；
+     - `Steer { turn_id }`：向运行中的轮次追加指令；
+     - `Reply { request_id }`：回复 Agent 的反问或权限审批（支持语音确认）；
+     - `Control`：静音、停止播报、取消任务、展开面板等控制动作。
+   - **并发策略（`ConcurrencyPolicy`）**：显式区分 `Interrupt`（语音插话/短闲聊覆盖）、`Queue`（排队执行）、`Background`（长任务转后台 Task，语音闲聊照常进行）。
+   - **开放式 `ContentPart` 联合体**（每个部件携带 `provenance` 来源与 `sensitivity` 敏感度）：
+     - `TextPart { markdown: String }`（合并纯文本与富文本，v1 不维护独立富文本 AST）；
+     - `ContextRefPart { kind, target_id, label, span? }`（承载 `@引用`、消息引用、链接卡、前台窗口上下文）；
+     - `ImagePart { blob_id, mime, width, height }`（粘贴/拖拽/单帧截屏由 Rust 落盘内容寻址存储，仅传 `blob_id` 与缩略图 URI）；
+     - `AudioPart { blob_id?, transcript, duration_ms }`（默认以 `transcript` 进入 LLM，原始音频按需留存不重复计费）；
+     - 预留：`FilePart`、`ScreenContextPart`、`SystemEventPart`。
+
+### 2.2 正交状态轴（Orthogonal State Axes）
+
+摒弃单一互斥 `phase` 枚举，拆分为 4 条正交状态轴，UI 表现态由 Rust 纯函数派生，杜绝“显示已待机但仍在播报/跑工具”的矛盾：
+
+| 状态轴 | 取值 |
+|---|---|
+| `capture` | `Off \| PttListening \| VadListening \| Finalizing \| FollowUp { expires_at }` |
+| `agent` | `Idle \| Thinking \| Streaming \| ToolRunning(tool_ids) \| AwaitingApproval(req_id)` |
+| `speech` | `Silent \| Synthesizing \| Speaking { segment_id, played_ms } \| Muted` |
+| `tasks` | `Vec<TaskSummary>`（后台运行中的长任务列表） |
+
+### 2.3 控制面事件、工具取消与打断事务闭环
+
+- **单调序号与过期丢弃**：所有控制面 `AgentEvent` 携带 `turn_id` 与单调递增 `seq`；已取消轮次的迟到增量在 Rust 侧直接丢弃。
+- **核心事件集**：
+  - 轮次与草稿：`Draft*`、`TurnStarted`、`TurnCompleted`、`TurnInterrupted`、`TurnFailed`；
+  - 展示块：`BlockStarted / BlockDelta / BlockCompleted`（类型：`reasoning`、`markdown`、`code`、`tool_call`、`image`、`artifact_card`、`error_notice`；未来扩展 `overlay_hint`、`action_proposal`）；
+  - 交互与后台任务：`ApprovalRequested / ApprovalResolved`、`InputRequested`、`TaskSpawned / TaskProgress`；
+  - 语音控制：`SpeechPlanUpdated`、`SpeechSegmentReady`、`SpeechPlayback { segment_id, played_ms }`、`SpeechStopped`。
+- **工具取消策略（`cancel_policy`）**：每个工具声明 `Abortable`（只读检索，可直接中止）、`MustFinish`（已提交的原子写操作）或 `AskUser`。
+- **Barge-in 事务闭环（双硬性约束）**：
+  1. **防 API 400 死锁**：工具执行中途被打断落库时，Rust Core 必须扫描所有未闭合的 `tool_call`，自动注入合成 `ToolResult { is_error: true, content: "[Cancelled by user barge-in]" }`；
+  2. **真实听觉历史截断**：被打断的语音轮次在上下文中记录 `Interrupted { generated, spoken_until }`，后续轮次以用户实际听到的截断点（`spoken_until`）告知模型，避免模型误以为用户已听完全文。
+
+### 2.4 Rust ↔ NSH QuickJS 同步契约
+
+- **音频数据面零跨界**：PCM 音频仅在 Rust `TtsStreamSession -> RingBuffer (cpal) -> AEC3 Reference` 内流转；UI 仅接收 **20–30Hz 降采样后的 `AudioMeterSnapshot { in_rms, out_rms, vad_active }`** 与 `SpeechPlayback`。
+- **权威投影 + 批处理补丁**：Rust 维护 `SessionProjection`（含 `revision`）；NSH TSX 在 L1/L2 打开或热重载（`<Window>` 关闭会销毁其 signals/effects）时先调用 `core.getSnapshot()` 拉取完整当前态，随后按 **16–33ms 帧窗口合并**接收 `UiPatchBatch`（合并同窗口多条 `BlockDelta` 后再跨 QuickJS 边界）。
+- **块级冻结渲染**：流式 Markdown 渲染中，已完成的段落与代码块冻结，仅重渲当前活跃块，避免长输出 $O(n^2)$ 卡顿。
+
+---
+
+## 3. 场景化语音输出与 Progressive 流水线
+
+- **全局 3 档安全阀**：`自动（默认，跟随输入模态）` / `静音（绝不出声）` / `语音优先（打字也开口）`。
+- **统一输出编排（`PresentationPlan`）**：Policy 层同时面向 Display 与 Voice：L1 字幕由 `SpeechPlayback` 驱动（展示“正在说的话”），L2 展示完整 General Agent 流式块。
+- **Progressive 统一语音流水线（方案 B + A-lite，淘汰 `<speak>` 标签双轨）**：
+  1. **A-lite 软提示（零标签侵入）**：仅对语音触发轮次注入一句软风格提示——“先用一两句自然口语给出结论，再展开细节或代码”，不破坏推理与工具调用稳定性。
+  2. **输入侧形态预判 + 前瞻承诺闸门**：
+     - 纯闲聊短问走 `FastTrack`，首句短句完整即可开口；
+     - 含代码/图片/报错特征或挂载重工具集时走 `Guarded`，缓冲向后看 ~40–80 字确认无代码块/表格/工具调用后再放行 `Verbatim`；
+     - 若 ~600ms 仍无首句可念文本（深度思考/调用工具），播一句限频轻状态提示（如“我查一下…”每轮最多 1–2 次）。
+  3. **已开口后的 `Tail Handoff` + 播报预算**：
+     - 单轮语音播报设软预算（约 **20–25 秒或 ~120 汉字**）；
+     - 若首句已按 `Verbatim` 念出，后续流中才撞上代码块/长列表/超预算：**严禁从头复读总结**——简单代码引导直接播零延迟衔接语（“具体代码我放面板里了”），复杂长文转轻量快模型提炼收尾时**必须传入 `already_spoken_text`**，要求只用 1–2 句自然接续并引导看卡片。
+  4. **前置 `SpeakableSanitizer` + 渐进切句**：
+     - 清洗 Markdown 符号、`[文本](url)` 仅读文本、裸 URL 改读“这个链接”、长文件路径缩略为文件名、超 35 字符行内代码降级为桥接提示；
+     - **首句激进短切（6–12 字遇逗号/顿号/句号即发）**抢占首音延迟，**第 2 句起放宽至 30–70 字整句**保证自然韵律。
+
+---
+
+## 4. 视觉呈现（L0 / L1 / L2）与 NSH 0.10.0 跨平台红线
+
+### 4.1 窗口三分（L0 / L1 / L2 映射到原生 NSH 窗口）
+
+| 层级与窗口 | NSH 窗口类型 | 交互职责与默认行为 |
+|---|---|---|
+| **L0 托盘 + 可选微浮标** | 系统托盘 + 可开关小浮标槽位（`CompanionBadge`） | 首版默认仅托盘常驻零遮挡，微浮标设为内置可开关选项；后续悬浮球/桌宠皮肤直接挂载同一状态契约 |
+| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 语音状态、声纹波、同步字幕与简短回复，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位）**、**Windows 右下角托盘上方**（按鼠标/活动窗口所在屏定位）；播完自动倒计时收起（悬停/固定保活） |
+| **L1.5 `QuickAsk`（快输弹窗）** | `<Window kind="popup" />` | 全局快捷键唤起的 Spotlight 式文字/图片快输入口，获得焦点但不激活整个应用，失焦自动收起（解决非抢焦点窗口无法打字的问题） |
+| **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、长流式 Markdown/代码块/折叠思考与工具卡、历史会话、设置 |
+
+- **形变动画原则**：`Capsule` 使用固定尺寸透明大窗 + 内部布局动画 + `pointerEvents: "box-none"`，避免每帧调整 OS 窗口外框造成卡顿。
+- **Win10 降级**：Windows 11 用 Mica/Acrylic 与原生圆角，Windows 10 自动降级为纯色圆角描边皮肤。
+
+### 4.2 NSH 0.10.0 源码级配置红线（不可违背）
+
+1. **`capabilities` 全量白名单反转**：一旦 `nsh.json` 出现 `"capabilities"` 字段（如启用 `overlay` / `box-none`），NSH 会从默认全放行切换为严格白名单，必须显式列出 `network`、`application`、`clipboard`、`picker`、`audio`、`windows.overlay` 等全部所需能力。
+2. **Windows 无窗不退出**：`nsh.json` 必须设置 `"application": { "quitMode": "explicit", "singleInstance": true }`，防止关闭最后一个窗口直接杀死常驻进程；macOS 按需使用 `accessory`（并在 L2 打开时提供清晰唤回入口）。
+3. **macOS 纯托盘 DisplayLink 停摆**：当 L1/L2 均隐藏时 UI 帧回调停止触发，**所有后台超时状态机（Follow-up 倒计时、心跳、连接超时）必须 100% 跑在 Rust 后台 Timer**。
+4. **内置能力边界**：NSH 内置 `GlobalShortcut` 仅回调 `Pressed`（无 `Released`，不可做 PTT）；内置 `Sound` 限 ≤5s 静态音效（仅用于 PTT 轻提示音）。PTT 热键与实时音频 I/O 统一通过 `nshm` Rust 扩展实现。
+
+---
+
+## 5. 语音链路与本地音频前端
+
+### 5.1 本地音频前端（Rust `nshm`）
+
+1. **按需开麦原则**：**`Idle` 态严禁打开麦克风采集流**（避免 macOS 常亮橙色隐私灯与蓝牙 HFP 常驻降质）；仅在 PTT 按下或 `FollowUp` 期间开流，配合按下提示音与环形预缓冲零丢字。
+2. **进程内软件 WebRTC AEC3（禁用系统 `VoiceProcessingIO`）**：
+   - **禁止使用 macOS `kAudioUnitSubType_VoiceProcessingIO`**（会强制将后台音乐/视频音量压低 80%，并迫使 AirPods 切入 16kHz HFP 电话音质）；Windows 同样通过 `SetDuckingPreference` 退出通信流压音。
+   - 采用普通非 VoIP 音频流 + **进程内 WebRTC AEC3**，参考信号直接取自本进程 `VoiceSink` 播放缓冲，兼顾外放 Barge-in 与零系统音量干扰。
+3. **采集、播放与热切换**：采集重采样至 `16kHz mono PCM`，播放使用 `24kHz/48kHz` 环形缓冲（10ms 内可清空实现瞬时打断）；自建默认设备变更监听（macOS `kAudioHardwarePropertyDefault*Device` / Windows `IMMNotificationClient`）在设备热切换时无缝重建 `cpal` 流。
+4. **跨平台 PTT 与防“卡麦”看门狗**：
+   - **macOS**：组合键走零 TCC 权限的 Carbon `RegisterEventHotKey`（同时注册 `kEventHotKeyPressed` + `kEventHotKeyReleased`）；单修饰键走 `NSEvent.flagsChanged` 全局+本地 Monitor。
+   - **Windows**：组合键用 `RegisterHotKey(MOD_NOREPEAT)` + 轮询释放；修饰键用独立原生消息泵线程的 `WH_KEYBOARD_LL`。
+   - **双平台 50ms 物理按键态看门狗 + 60s 硬超时**：只要处于 `PttListening`，每 50ms 核验物理键态（macOS `CGEventSourceKeyState`/`modifierFlags`，Windows `GetAsyncKeyState`），一旦发现松开立即补发合成 `keyUp`，彻底解决 Secure Input / Windows UIPI 丢键卡麦。
+   - **交互双模**：同键支持长按 Hold（>300ms 松手发送）与短按 Tap-to-Latch（<250ms 锁定免提连说、再按发送）；默认快捷键必须可配置并在注册冲突时提示用户。
+5. **追问窗口（Follow-up 5–8s）防误触**：
+   - 仅在语音轮次后开启，且显示明确可视倒计时与一键关闭；
+   - **蓝牙耳机自适应**：检测到输入输出同为蓝牙耳机时，默认关闭播后免按键驻留，播完即刻释放麦克风秒回 A2DP 立体声；
+   - **视频/远场人声过滤**：叠加近场 RMS 能量基线（对照本轮 PTT 音量）与系统媒体播放态感知，外放看视频时自动收敛为仅 PTT 追问。
+   - **VAD 选型**：PTT 静音裁剪先复用 APM 自带 VAD，追问窗口再按需引入 Silero VAD，避免初期打包 10–20MB ONNX 运行库。
+
+### 5.2 混合链路延迟预算（目标：PTT 松手 < 1.0–1.2s 出声）
+
+- **连接预热**：PTT `keyDown` 瞬间即预热 STT/TTS/LLM 的 WebSocket/TLS 连接并启用 Prompt Caching；
+- **真流式 STT**：边说边推 16kHz PCM，松手定稿 ~150–250ms；
+- **LLM 首字 + 渐进短切**：闲聊快模型 TTFT ~300–500ms（重推理/工具任务先以 600ms 轻状态语垫场）+ 首句 6–12 字即送 TTS；
+- **流式 TTS 首包**：~200–350ms 写入播放缓冲。
+
+---
+
+## 6. Provider 抽象与开发期默认栈
+
+底座定义 3 个核心 Rust Trait（内置 HTTP/WebSocket 代理配置支持）并预留 **Talker / Thinker 接缝**（不提前写死 `RealtimeSessionProvider`，未来 Gemini Live / OpenAI Realtime 作为快响应 Talker 挂载，重任务委派给 General Agent）：
+
+- `trait SttProvider`：支持真流式推流 + `hotwords: Vec<String>` 动态热词注入（提取会话高频代码标识符与窗口标题，提升中英混说准确率）。
+  - 真流式候选：`gemini-transcribe-live-1`、Deepgram、火山豆包流式 ASR、FunASR paraformer-streaming、OpenAI Realtime Transcription。（注：Groq Whisper / `whisper.cpp` / SenseVoice 属批处理/整句识别，仅作非流式备选）
+- `trait AgentLlmProvider`：统一多模态（文本+图片）流式输出、Tool Calling 与 Prompt Caching（支持 Gemini / Anthropic / OpenAI-compatible）。
+- `trait TtsStreamSession`：会话级文本推流接口（`push_text_delta` + `flush` + `cancel`），对双向 WebSocket TTS（火山/CosyVoice/MiniMax/ElevenLabs）原生透传，对单次流式 HTTP TTS（Gemini TTS）在 Adapter 内封装渐进切句与并发预取。
+
+### 开发期默认栈（已确认）
+
+| 层级 | 组合 | 用途与说明 |
+|---|---|---|
+| **云端主联调栈** | **Gemini API 一把 Key 全家桶**（吃 Google AI Ultra 订阅每月附带的 Google Cloud / Gemini API Credits，绑定 Paid Tier 避免训练数据条款）：<br>• STT：`gemini-transcribe-live-1`<br>• 主 LLM / 提炼器：Gemini 4（高配主模型 + 轻量快模型）<br>• TTS：`gemini-3.8-flash-lite-tts`（日常优先）/ `gemini-3.8-flash-tts`（高表现力可选）<br>• 未来 Talker 预留：`gemini-live-1` / `gemini-4-live` | 单把 Key 零额外开户成本打通全链路；开发期优先验证底座与交互闭环 |
+| **本地零费用兜底** | `MockSttProvider` / `MockLlmProvider` + 黄金样本回放 + OS 原生 TTS（macOS `AVSpeechSynthesizer` / Windows WinRT TTS） | 离线开发、无网 UI 调试与 CI 自动化回归测试，0 API 消耗 |
+
+---
+
+## 7. 安全、隐私与离线验证基准
+
+- **密钥存储**：所有 API Key 存入 macOS Keychain / Windows Credential Manager，严禁明文写入配置文件或日志。
+- **隐私与权限透明**：首次启动提供清晰权限引导（麦克风、按需屏幕录制）；截屏、剪贴板读取、长期记忆均提供显式总开关与可视化状态提示。
+- **离线回放测试（M1 起内置）**：将 `AgentEvent` 序列存为黄金样本（Golden Traces），离线回归测试正交状态派生、Barge-in 合成 `tool_result`、`spoken_until` 截断与 `Progressive` 语音分流。
+
+---
+
+## 8. Phase 1 演进切片与 M0 Spike 清单
+
+- **M0（技术边界验证 Spike）**：初始化 `nsh --template mixed` 骨架，在 macOS（及 Windows）实测以下 7 项高风险边界，全部有实证结果后再铺开业务代码：
+  1. `Capsule`（`kind="panel"`, `activate:false`）在无父窗口/点击不激活/固定大窗 `pointerEvents:"box-none"` 下的表现；
+  2. `QuickAsk`（`kind="popup"`）关闭后焦点是否可靠归还给原活动应用（重点测 Windows `SetForegroundWindow`）；
+  3. `nshm` 跨平台 PTT（macOS Carbon Pressed+Released / `NSEvent.flagsChanged`、Windows 独立线程钩子 + `GetAsyncKeyState`）与 50ms 防卡麦看门狗；
+  4. 普通音频流 + 进程内 WebRTC AEC3（确认不压低系统背景音乐、不触发蓝牙 HFP 常驻降质）及 `cpal` 设备热切换；
+  5. `nsh.json` 的 `capabilities` 白名单全集 + `quitMode: "explicit"` + macOS `accessory` 模式；
+  6. Rust → QuickJS 按 30Hz 合并补丁的吞吐量，以及 Windows Direct2D 下 5,000 行流式 Markdown 渲染性能；
+  7. `onPaste` 图片附件 + `onFileDrop` 在 macOS/Windows 的实际行为与输入法候选框位置。
+- **M1（Rust Core 底座 + 多模态图文 Agent 闭环）**：完成 `TurnInput` / 正交状态轴 / `SessionProjection` / `ConversationStore` / Gemini LLM 流式 + 黄金样本回放单测 + L0/QuickAsk/L2 视图。
+- **M2（音频前端 + Progressive 语音闭环）**：接入 `cpal` + AEC3 + `DraftTurn` + `gemini-transcribe-live-1` + `Progressive` 语音路由（含 `Tail Handoff` & `SpeakableSanitizer`）+ `gemini-3.8-flash-lite-tts` + Barge-in + Follow-up 窗口。
+- **M3（陪伴打磨与上下文增强）**：单帧截屏上下文附带、人设与轻量长期记忆、用量与延迟看板（TTFT/TTFA/成本）、多供应商扩展（国内火山/MiniMax/CosyVoice 与本地兜底）。
