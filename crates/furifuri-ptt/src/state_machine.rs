@@ -164,12 +164,16 @@ pub enum PttEvent {
     Warning {
         seq: u64,
         timestamp_ms: u64,
+        state: PttState,
+        mode: Option<PttSessionMode>,
         code: String,
         message: String,
     },
     Error {
         seq: u64,
         timestamp_ms: u64,
+        state: PttState,
+        mode: Option<PttSessionMode>,
         code: String,
         message: String,
     },
@@ -187,6 +191,23 @@ impl PttEvent {
             | Self::Cancelled { seq, .. }
             | Self::Warning { seq, .. }
             | Self::Error { seq, .. } => *seq,
+        }
+    }
+
+    /// Returns the lightweight `(state, mode)` snapshot associated with this event so
+    /// downstream subscribers (e.g. `bridge_ptt`) do not need to re-lock `PttRuntime::snapshot()`.
+    pub fn state_and_mode(&self) -> (PttState, Option<PttSessionMode>) {
+        match self {
+            Self::Started { .. } => (PttState::Pressing, Some(PttSessionMode::Pending)),
+            Self::HoldEngaged { .. } => (PttState::Holding, Some(PttSessionMode::Hold)),
+            Self::Latched { .. } => (PttState::Latched, Some(PttSessionMode::TapToLatch)),
+            Self::LatchReleaseArmed { .. } => {
+                (PttState::LatchReleasing, Some(PttSessionMode::TapToLatch))
+            }
+            Self::WatchdogSyntheticKeyUp { .. } => (PttState::Idle, None),
+            Self::Ended { mode, .. } => (PttState::Idle, Some(*mode)),
+            Self::Cancelled { .. } => (PttState::Idle, None),
+            Self::Warning { state, mode, .. } | Self::Error { state, mode, .. } => (*state, *mode),
         }
     }
 }
@@ -275,6 +296,8 @@ impl PttStateMachine {
         PttEvent::Warning {
             seq,
             timestamp_ms,
+            state: self.state,
+            mode: self.active_mode(),
             code: code.into(),
             message: message.into(),
         }
@@ -287,6 +310,8 @@ impl PttStateMachine {
         PttEvent::Error {
             seq,
             timestamp_ms,
+            state: self.state,
+            mode: self.active_mode(),
             code: code.into(),
             message: message.into(),
         }

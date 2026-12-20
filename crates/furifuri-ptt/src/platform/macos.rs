@@ -71,17 +71,17 @@ unsafe extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrusted() -> u8;
 }
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    fn IsSecureEventInputEnabled() -> bool;
+    fn IsSecureEventInputEnabled() -> u8;
     fn GetApplicationEventTarget() -> EventTargetRef;
     fn InstallEventHandler(
         in_target: EventTargetRef,
         in_handler: EventHandlerProcPtr,
-        in_num_types: u32,
+        in_num_types: usize,
         in_list: *const EventTypeSpec,
         in_user_data: *mut c_void,
         out_ref: *mut EventHandlerRef,
@@ -124,7 +124,7 @@ pub(crate) fn is_main_thread() -> bool {
 }
 
 pub(crate) fn accessibility_trusted() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 pub(crate) fn input_monitoring_granted() -> bool {
@@ -132,7 +132,7 @@ pub(crate) fn input_monitoring_granted() -> bool {
 }
 
 pub(crate) fn secure_input_enabled() -> bool {
-    unsafe { IsSecureEventInputEnabled() }
+    unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 /// Physical key-state probe backed by CoreGraphics `CGEventSourceKeyState`.
@@ -365,24 +365,30 @@ fn start_single_modifier(
     let global_cb = on_event.clone();
     let global_pressed = was_pressed.clone();
     let global_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
-        let event = unsafe { event_ptr.as_ref() };
-        handle_flags_changed_event(event, modifier, &global_pressed, &global_cb);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let event = unsafe { event_ptr.as_ref() };
+            handle_flags_changed_event(event, modifier, &global_pressed, &global_cb);
+        }));
     });
 
     let local_cb = on_event.clone();
     let local_pressed = was_pressed.clone();
     let local_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-        let event = unsafe { event_ptr.as_ref() };
-        handle_flags_changed_event(event, modifier, &local_pressed, &local_cb);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let event = unsafe { event_ptr.as_ref() };
+            handle_flags_changed_event(event, modifier, &local_pressed, &local_cb);
+        }));
         event_ptr.as_ptr()
     });
 
     let escape_cb = on_event.clone();
     let local_escape_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-        let event = unsafe { event_ptr.as_ref() };
-        if event.keyCode() == K_VK_ESCAPE {
-            escape_cb(RawBackendEvent::Cancel(CancelReason::UserEscape));
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let event = unsafe { event_ptr.as_ref() };
+            if event.keyCode() == K_VK_ESCAPE {
+                escape_cb(RawBackendEvent::Cancel(CancelReason::UserEscape));
+            }
+        }));
         event_ptr.as_ptr()
     });
 
@@ -482,11 +488,15 @@ unsafe extern "C" fn carbon_hotkey_handler(
     let kind = unsafe { GetEventKind(event) };
     match kind {
         K_EVENT_HOT_KEY_PRESSED => {
-            (ctx.on_event)(RawBackendEvent::KeyDown);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (ctx.on_event)(RawBackendEvent::KeyDown);
+            }));
             NO_ERR
         }
         K_EVENT_HOT_KEY_RELEASED => {
-            (ctx.on_event)(RawBackendEvent::KeyUp);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (ctx.on_event)(RawBackendEvent::KeyUp);
+            }));
             NO_ERR
         }
         _ => EVENT_NOT_HANDLED_ERR,
@@ -626,7 +636,7 @@ fn start_carbon_combo(
         InstallEventHandler(
             target,
             carbon_hotkey_handler,
-            specs.len() as u32,
+            specs.len(),
             specs.as_ptr(),
             ctx_ptr as *mut c_void,
             &mut handler_ref,
@@ -683,10 +693,12 @@ fn start_carbon_combo(
 
     let escape_cb = on_event;
     let local_escape_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-        let event = unsafe { event_ptr.as_ref() };
-        if event.keyCode() == K_VK_ESCAPE {
-            escape_cb(RawBackendEvent::Cancel(CancelReason::UserEscape));
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let event = unsafe { event_ptr.as_ref() };
+            if event.keyCode() == K_VK_ESCAPE {
+                escape_cb(RawBackendEvent::Cancel(CancelReason::UserEscape));
+            }
+        }));
         event_ptr.as_ptr()
     });
     let local_escape_monitor = unsafe {

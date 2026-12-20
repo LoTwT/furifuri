@@ -8,7 +8,7 @@
 
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -19,17 +19,17 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOD_NOREPEAT, RegisterHotKey, SendInput, UnregisterHotKey, VK_ESCAPE,
-    VK_LCONTROL, VK_RMENU, VkKeyScanExW,
+    KEYEVENTF_KEYUP, MOD_NOREPEAT, RegisterHotKey, SendInput, UnregisterHotKey, VkKeyScanExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::binding::{ComboModifiers, KeyCode, PttBinding, SingleModifier};
 use crate::error::PttError;
+use crate::platform::win_logic::{ComboPressTracker, LlHookAction, LlHookClassifier};
 use crate::platform::{BackendHandle, PlatformDiagnostics, RawBackendEvent, RawEventCallback};
 use crate::probe::KeyStateProbe;
 use crate::state_machine::CancelReason;
@@ -198,15 +198,13 @@ pub(crate) fn start(
 // ---------------------------------------------------------------------------
 
 struct ActiveHookState {
-    target_vk: u32,
+    classifier: LlHookClassifier,
     is_alt: bool,
     pump_thread_id: u32,
     tx: mpsc::Sender<RawBackendEvent>,
     target_pressed: AtomicBool,
     mask_sent_for_press: AtomicBool,
     suppression_count: Arc<AtomicU64>,
-    last_lctrl_down_ms: AtomicU32,
-    altgr_runtime_warned: AtomicBool,
 }
 
 fn global_hook_slot() -> &'static Mutex<Option<Arc<ActiveHookState>>> {
@@ -238,28 +236,21 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            if is_down && kb.vkCode == VK_ESCAPE as u32 {
-                let _ = state.tx.send(RawBackendEvent::Cancel(CancelReason::UserEscape));
-            } else if is_down
-                && kb.vkCode == VK_LCONTROL as u32
-                && (kb.flags & LLKHF_EXTENDED) == 0
+            match state
+                .classifier
+                .classify(kb.vkCode, kb.flags, kb.time, is_down, is_up)
             {
-                // Track synthetic non-extended Left Control timestamp for runtime AltGr detection.
-                state.last_lctrl_down_ms.store(kb.time, Ordering::Release);
-            } else if kb.vkCode == state.target_vk {
-                if is_down {
-                    // Runtime AltGr detection: Windows synthesizes VK_LCONTROL right before VK_RMENU.
-                    if state.target_vk == VK_RMENU as u32 {
-                        let lctrl_ts = state.last_lctrl_down_ms.load(Ordering::Acquire);
-                        if lctrl_ts != 0 && kb.time.wrapping_sub(lctrl_ts) <= 5 {
-                            if !state.altgr_runtime_warned.swap(true, Ordering::AcqRel) {
-                                let _ = state.tx.send(RawBackendEvent::Warning {
-                                    code: "WINDOWS_ALTGR_DETECTED".to_owned(),
-                                    message: "Detected AltGr synthetic Left Ctrl + Right Alt sequence; recommend switching binding to Right Ctrl or Combo."
-                                        .to_owned(),
-                                });
-                            }
-                        }
+                LlHookAction::Ignore => {}
+                LlHookAction::EscapeCancel => {
+                    let _ = state.tx.send(RawBackendEvent::Cancel(CancelReason::UserEscape));
+                }
+                LlHookAction::TargetDown { altgr_warning } => {
+                    if altgr_warning {
+                        let _ = state.tx.send(RawBackendEvent::Warning {
+                            code: "WINDOWS_ALTGR_DETECTED".to_owned(),
+                            message: "Detected AltGr synthetic Left Ctrl + Right Alt sequence; recommend switching binding to Right Ctrl or Combo."
+                                .to_owned(),
+                        });
                     }
 
                     let was_down = state.target_pressed.swap(true, Ordering::AcqRel);
@@ -279,7 +270,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             }
                         }
                     }
-                } else if is_up {
+                }
+                LlHookAction::TargetUp => {
                     let was_down = state.target_pressed.swap(false, Ordering::AcqRel);
                     if was_down {
                         // Ultra-fast tap fallback: if the async mask has not fired yet before Alt Up,
@@ -388,15 +380,13 @@ fn start_single_modifier_hook(
             }
 
             let state = Arc::new(ActiveHookState {
-                target_vk: modifier.windows_vk(),
+                classifier: LlHookClassifier::new(modifier.windows_vk()),
                 is_alt: modifier.is_alt(),
                 pump_thread_id: tid,
                 tx: raw_tx,
                 target_pressed: AtomicBool::new(false),
                 mask_sent_for_press: AtomicBool::new(false),
                 suppression_count: pump_suppression,
-                last_lctrl_down_ms: AtomicU32::new(0),
-                altgr_runtime_warned: AtomicBool::new(false),
             });
 
             {
@@ -526,11 +516,11 @@ fn start_combo_hotkey(
     let win_mods = modifiers.windows_mod_mask() | MOD_NOREPEAT;
     let win_vk = key.windows_vk();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let combo_pressed = Arc::new(AtomicBool::new(false));
+    let combo_tracker = Arc::new(ComboPressTracker::new());
 
     let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, PttError>>();
     let pump_cb = on_event.clone();
-    let pump_pressed = combo_pressed.clone();
+    let pump_tracker = combo_tracker.clone();
     let pump_label = binding_label.clone();
 
     let pump_thread = thread::Builder::new()
@@ -572,9 +562,7 @@ fn start_combo_hotkey(
                     break;
                 }
                 if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
-                    if !pump_pressed.swap(true, Ordering::AcqRel) {
-                        pump_cb(RawBackendEvent::KeyDown);
-                    }
+                    pump_tracker.on_wm_hotkey(pump_cb.as_ref());
                 }
             }
 
@@ -604,19 +592,15 @@ fn start_combo_hotkey(
     };
 
     // Win32 RegisterHotKey delivers only WM_HOTKEY on press, never key-up.
-    // Poll GetAsyncKeyState at 20ms cadence while pressed to synthesize timely KeyUp.
+    // Poll GetAsyncKeyState at 20ms cadence while serialized with WM_HOTKEY via ComboPressTracker.
     let poller_stop = stop_flag.clone();
-    let poller_pressed = combo_pressed;
+    let poller_tracker = combo_tracker;
     let poller_cb = on_event;
     let release_poller = match thread::Builder::new()
         .name("furifuri-ptt-win32-release-poll".to_owned())
         .spawn(move || {
             while !poller_stop.load(Ordering::Acquire) {
-                if poller_pressed.load(Ordering::Acquire) && !is_vk_physically_down(win_vk) {
-                    if poller_pressed.swap(false, Ordering::AcqRel) {
-                        poller_cb(RawBackendEvent::KeyUp);
-                    }
-                }
+                poller_tracker.on_poll(is_vk_physically_down(win_vk), poller_cb.as_ref());
                 thread::sleep(Duration::from_millis(20));
             }
         }) {

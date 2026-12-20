@@ -271,14 +271,18 @@ fn pump_macos_runloop(duration: Duration) {
     // Pump CoreFoundation main run loop so NSEvent monitors & Carbon hotkeys receive events.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRunLoopRunInMode(mode: *const std::ffi::c_void, seconds: f64, return_after_source_handled: bool) -> i32;
+        fn CFRunLoopRunInMode(
+            mode: *const std::ffi::c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
         static kCFRunLoopDefaultMode: *const std::ffi::c_void;
     }
 
     let deadline = std::time::Instant::now() + duration;
     while std::time::Instant::now() < deadline {
         unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
         }
     }
 }

@@ -119,3 +119,120 @@ pub fn is_on_main_thread() -> bool {
 pub fn send_input_vk(vk: u16, key_up: bool) -> Result<(), PttError> {
     windows::send_input_vk(vk, key_up)
 }
+
+/// Pure, OS-independent helpers implementing Windows hook classification and combo
+/// press/release serialization so they are unit-tested on both macOS and Windows.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_logic {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use crate::platform::RawBackendEvent;
+
+    pub(crate) const VK_ESCAPE_CODE: u32 = 0x1B;
+    pub(crate) const VK_LCONTROL_CODE: u32 = 0xA2;
+    pub(crate) const VK_RMENU_CODE: u32 = 0xA5;
+    pub(crate) const LLKHF_EXTENDED_BIT: u32 = 0x01;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum LlHookAction {
+        Ignore,
+        EscapeCancel,
+        TargetDown { altgr_warning: bool },
+        TargetUp,
+    }
+
+    pub(crate) struct LlHookClassifier {
+        target_vk: u32,
+        last_lctrl_down_ms: AtomicU32,
+        altgr_runtime_warned: AtomicBool,
+    }
+
+    impl LlHookClassifier {
+        pub(crate) fn new(target_vk: u32) -> Self {
+            Self {
+                target_vk,
+                last_lctrl_down_ms: AtomicU32::new(0),
+                altgr_runtime_warned: AtomicBool::new(false),
+            }
+        }
+
+        pub(crate) fn classify(
+            &self,
+            vk_code: u32,
+            flags: u32,
+            time_ms: u32,
+            is_down: bool,
+            is_up: bool,
+        ) -> LlHookAction {
+            // Only track synthetic non-extended VK_LCONTROL timestamps when targeting Right Alt
+            // (VK_RMENU) so SingleModifier::LeftControl is never swallowed.
+            if is_down
+                && self.target_vk == VK_RMENU_CODE
+                && vk_code == VK_LCONTROL_CODE
+                && (flags & LLKHF_EXTENDED_BIT) == 0
+            {
+                self.last_lctrl_down_ms.store(time_ms, Ordering::Release);
+                return LlHookAction::Ignore;
+            }
+
+            if is_down && vk_code == VK_ESCAPE_CODE {
+                return LlHookAction::EscapeCancel;
+            }
+
+            if vk_code == self.target_vk {
+                if is_down {
+                    let mut altgr_warning = false;
+                    if self.target_vk == VK_RMENU_CODE {
+                        let lctrl_ts = self.last_lctrl_down_ms.load(Ordering::Acquire);
+                        if lctrl_ts != 0
+                            && time_ms.wrapping_sub(lctrl_ts) <= 5
+                            && !self.altgr_runtime_warned.swap(true, Ordering::AcqRel)
+                        {
+                            altgr_warning = true;
+                        }
+                    }
+                    return LlHookAction::TargetDown { altgr_warning };
+                } else if is_up {
+                    return LlHookAction::TargetUp;
+                }
+            }
+
+            LlHookAction::Ignore
+        }
+    }
+
+    /// Serializes Win32 `RegisterHotKey(MOD_NOREPEAT)` `WM_HOTKEY` press events with the 20ms
+    /// `GetAsyncKeyState` release poller so:
+    /// 1. `KeyDown` always enters the state machine before the poller can observe `pressed == true`.
+    /// 2. A fast release+re-press inside the 20ms poll sleep window emits the missed `KeyUp`
+    ///    followed by `KeyDown` instead of dropping the second `WM_HOTKEY`.
+    pub(crate) struct ComboPressTracker {
+        pressed: Mutex<bool>,
+    }
+
+    impl ComboPressTracker {
+        pub(crate) fn new() -> Self {
+            Self {
+                pressed: Mutex::new(false),
+            }
+        }
+
+        pub(crate) fn on_wm_hotkey(&self, emit: &dyn Fn(RawBackendEvent)) {
+            let mut pressed = self.pressed.lock().unwrap_or_else(|e| e.into_inner());
+            if *pressed {
+                emit(RawBackendEvent::KeyUp);
+            }
+            emit(RawBackendEvent::KeyDown);
+            *pressed = true;
+        }
+
+        pub(crate) fn on_poll(&self, physically_down: bool, emit: &dyn Fn(RawBackendEvent)) {
+            let mut pressed = self.pressed.lock().unwrap_or_else(|e| e.into_inner());
+            if *pressed && !physically_down {
+                emit(RawBackendEvent::KeyUp);
+                *pressed = false;
+            }
+        }
+    }
+}

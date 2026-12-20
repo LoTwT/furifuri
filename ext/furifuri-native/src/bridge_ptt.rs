@@ -136,8 +136,7 @@ fn ensure_engine_pump_started(cx: CallCx<'_>) {
         let queue = Arc::new(NotifyQueue::<PttEventPayload>::new());
         let queue_for_rt = queue.clone();
         let sub_id = shared_runtime().subscribe(Arc::new(move |event| {
-            let snapshot = shared_runtime().snapshot();
-            queue_for_rt.push(event_to_payload(&event, &snapshot));
+            queue_for_rt.push(event_to_payload(&event));
         }));
         state.queue = Some(queue.clone());
         state.runtime_sub_id = Some(sub_id);
@@ -386,10 +385,10 @@ fn snapshot_to_js(snap: &PttSnapshot) -> PttStatusSnapshot {
     }
 }
 
-fn event_to_payload(event: &PttEvent, snap: &PttSnapshot) -> PttEventPayload {
-    let state = snap.state.as_str().to_owned();
-    let mode = snap
-        .mode
+fn event_to_payload(event: &PttEvent) -> PttEventPayload {
+    let (ev_state, ev_mode) = event.state_and_mode();
+    let state = ev_state.as_str().to_owned();
+    let mode = ev_mode
         .map(|m| m.as_str().to_owned())
         .unwrap_or_else(|| "none".to_owned());
 
@@ -531,6 +530,7 @@ fn event_to_payload(event: &PttEvent, snap: &PttSnapshot) -> PttEventPayload {
             timestamp_ms,
             code,
             message,
+            ..
         } => PttEventPayload {
             seq: clamp_u32(*seq),
             kind: "warning".to_owned(),
@@ -548,6 +548,7 @@ fn event_to_payload(event: &PttEvent, snap: &PttSnapshot) -> PttEventPayload {
             timestamp_ms,
             code,
             message,
+            ..
         } => PttEventPayload {
             seq: clamp_u32(*seq),
             kind: "error".to_owned(),
@@ -634,5 +635,23 @@ mod tests {
         queue.close();
         let mut fut2 = queue.recv();
         assert!(matches!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn event_to_payload_uses_event_lightweight_state_without_runtime_snapshot() {
+        let ev = PttEvent::Error {
+            seq: 7,
+            timestamp_ms: 123,
+            state: furifuri_ptt::PttState::Idle,
+            mode: None,
+            code: "PTT_HOTKEY_CONFLICT".to_owned(),
+            message: "conflict".to_owned(),
+        };
+        let payload = event_to_payload(&ev);
+        assert_eq!(payload.seq, 7);
+        assert_eq!(payload.kind, "error");
+        assert_eq!(payload.state, "idle");
+        assert_eq!(payload.mode, "none");
+        assert_eq!(payload.code.as_deref(), Some("PTT_HOTKEY_CONFLICT"));
     }
 }

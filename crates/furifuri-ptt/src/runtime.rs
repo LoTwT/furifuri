@@ -67,6 +67,15 @@ pub struct PttRuntime {
     running: Mutex<Option<RunningSession>>,
     last_error: Mutex<Option<PttError>>,
     running_flag: AtomicBool,
+    starting: AtomicBool,
+}
+
+struct StartingGuard<'a>(&'a AtomicBool);
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl PttRuntime {
@@ -93,6 +102,7 @@ impl PttRuntime {
             running: Mutex::new(None),
             last_error: Mutex::new(None),
             running_flag: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
         }
     }
 
@@ -187,11 +197,27 @@ impl PttRuntime {
     }
 
     /// Starts the native OS PTT backend and its 50ms watchdog loop.
+    ///
+    /// Invariant: no internal `Mutex` (`running`, `machine`, `last_error`, `listeners`) is held
+    /// while invoking `backend_factory` or dispatching any event (including synchronous startup
+    /// warnings or registration errors), so listeners may safely inspect `snapshot()`.
     pub fn start(&self) -> Result<PttSnapshot, PttError> {
-        let mut running_guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running_guard.is_some() {
-            return Ok(self.snapshot_with_running_locked(true, running_guard.as_ref()));
+        {
+            let running_guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if running_guard.is_some() {
+                drop(running_guard);
+                return Ok(self.snapshot());
+            }
         }
+
+        if self
+            .starting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(PttError::AlreadyRunning);
+        }
+        let _starting_guard = StartingGuard(&self.starting);
 
         let (binding, watchdog_interval) = {
             let machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
@@ -229,6 +255,7 @@ impl PttRuntime {
                     let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
                     machine.emit_error(err.code(), err.to_string())
                 };
+                // No locks are held here: listeners can safely call `runtime.snapshot()`.
                 dispatch_events(&self.listeners, vec![error_event]);
                 return Err(err);
             }
@@ -271,13 +298,25 @@ impl PttRuntime {
             })
             .ok();
 
-        *running_guard = Some(RunningSession {
+        let new_session = RunningSession {
             backend,
             watchdog_stop,
             watchdog_thread,
-        });
-        self.running_flag.store(true, Ordering::Release);
-        Ok(self.snapshot_with_running_locked(true, running_guard.as_ref()))
+        };
+        let redundant = {
+            let mut running_guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if running_guard.is_some() {
+                Some(new_session)
+            } else {
+                *running_guard = Some(new_session);
+                self.running_flag.store(true, Ordering::Release);
+                None
+            }
+        };
+        if let Some(extra) = redundant {
+            extra.stop();
+        }
+        Ok(self.snapshot())
     }
 
     /// Stops the native OS backend and watchdog thread, safely ending any active session.
@@ -327,50 +366,6 @@ impl PttRuntime {
         dispatch_events(&self.listeners, events.clone());
         events
     }
-
-    fn snapshot_with_running_locked(
-        &self,
-        running: bool,
-        session: Option<&RunningSession>,
-    ) -> PttSnapshot {
-        let (state, mode, active_session_id, config) = {
-            let machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                machine.state(),
-                machine.active_mode(),
-                machine.active_session_id(),
-                machine.config().clone(),
-            )
-        };
-        let suppression_count = session
-            .map(|s| s.backend.alt_menu_suppression_count())
-            .unwrap_or(0);
-        let (conflict_error, last_error) = {
-            let guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
-                Some(err) if err.is_conflict() => (Some(err.to_string()), Some(err.to_string())),
-                Some(err) => (None, Some(err.to_string())),
-                None => (None, None),
-            }
-        };
-        let diagnostics = platform::diagnostics(&config.binding, suppression_count);
-        let binding_label = config.binding.label();
-
-        PttSnapshot {
-            running,
-            state,
-            mode,
-            active_session_id,
-            binding: config.binding,
-            binding_label,
-            latch_threshold_ms: u64::try_from(config.latch_threshold.as_millis()).unwrap_or(250),
-            watchdog_interval_ms: u64::try_from(config.watchdog_interval.as_millis()).unwrap_or(50),
-            hard_timeout_ms: u64::try_from(config.hard_timeout.as_millis()).unwrap_or(60_000),
-            conflict_error,
-            last_error,
-            diagnostics,
-        }
-    }
 }
 
 impl Drop for PttRuntime {
@@ -389,7 +384,9 @@ fn dispatch_events(listeners: &Arc<Mutex<Vec<(u64, EventListener)>>>, events: Ve
     };
     for event in events {
         for cb in &snapshot {
-            cb(event.clone());
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cb(event.clone());
+            }));
         }
     }
 }

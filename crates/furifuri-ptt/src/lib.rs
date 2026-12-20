@@ -526,4 +526,193 @@ mod tests {
         let err = invalid.validate().expect_err("modifierless combo invalid");
         assert_eq!(err.code(), "PTT_INVALID_BINDING");
     }
+
+    #[test]
+    fn listener_calling_snapshot_during_startup_warning_and_conflict_does_not_deadlock() {
+        struct DummyHandle;
+        impl BackendHandle for DummyHandle {
+            fn backend_name(&self) -> &'static str {
+                "mock-warning"
+            }
+            fn stop(self: Box<Self>) {}
+        }
+
+        // Case 1: synchronous startup Warning emitted inside backend_factory while listener calls snapshot().
+        {
+            let clock = Arc::new(MockClock::new());
+            let probe = Arc::new(MockKeyStateProbe::new(false));
+            let factory: BackendFactory = Arc::new(|_binding, on_raw| {
+                on_raw(RawBackendEvent::Warning {
+                    code: "MOCK_STARTUP_WARN".to_owned(),
+                    message: "synchronous startup warning".to_owned(),
+                });
+                Ok(Box::new(DummyHandle))
+            });
+            let runtime = Arc::new(PttRuntime::with_dependencies(
+                PttConfig::default(),
+                clock,
+                probe,
+                factory,
+            ));
+
+            let observed: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+            let rt_weak = Arc::downgrade(&runtime);
+            let obs_cb = observed.clone();
+            let _sub = runtime.subscribe(Arc::new(move |ev| {
+                let rt = rt_weak.upgrade().expect("runtime alive");
+                let snap = rt.snapshot();
+                if let PttEvent::Warning { code, .. } = ev {
+                    obs_cb.lock().unwrap().push((code, snap.running));
+                }
+            }));
+
+            let snap = runtime.start().expect("startup warning still succeeds");
+            assert!(snap.running);
+            let _ = runtime.stop();
+
+            let list = observed.lock().unwrap();
+            assert_eq!(list.as_slice(), &[("MOCK_STARTUP_WARN".to_owned(), false)]);
+        }
+
+        // Case 2: synchronous HotkeyConflict Err returned by backend_factory while listener calls snapshot().
+        {
+            let clock = Arc::new(MockClock::new());
+            let probe = Arc::new(MockKeyStateProbe::new(false));
+            let factory: BackendFactory = Arc::new(|binding, _on_raw| {
+                Err(PttError::HotkeyConflict {
+                    binding: binding.label(),
+                    detail: "simulated conflict".to_owned(),
+                })
+            });
+            let runtime = Arc::new(PttRuntime::with_dependencies(
+                PttConfig::with_binding(PttBinding::default_combo()),
+                clock,
+                probe,
+                factory,
+            ));
+
+            let observed: Arc<Mutex<Vec<(String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+            let rt_weak = Arc::downgrade(&runtime);
+            let obs_cb = observed.clone();
+            let _sub = runtime.subscribe(Arc::new(move |ev| {
+                let rt = rt_weak.upgrade().expect("runtime alive");
+                let snap = rt.snapshot();
+                if let PttEvent::Error { code, .. } = ev {
+                    obs_cb
+                        .lock()
+                        .unwrap()
+                        .push((code, snap.running, snap.conflict_error.is_some()));
+                }
+            }));
+
+            let err = runtime.start().expect_err("conflict must fail");
+            assert!(err.is_conflict());
+
+            let list = observed.lock().unwrap();
+            assert_eq!(
+                list.as_slice(),
+                &[("PTT_HOTKEY_CONFLICT".to_owned(), false, true)]
+            );
+        }
+    }
+
+    #[test]
+    fn panicking_listener_is_contained_without_unwinding_past_dispatch() {
+        let clock = Arc::new(MockClock::new());
+        let probe = Arc::new(MockKeyStateProbe::new(false));
+        let factory: BackendFactory = Arc::new(|_, _| Err(PttError::UnsupportedPlatform));
+        let runtime = PttRuntime::with_dependencies(PttConfig::default(), clock, probe, factory);
+
+        let _bad = runtime.subscribe(Arc::new(|_| {
+            panic!("intentional test panic inside listener");
+        }));
+        let received = Arc::new(Mutex::new(0usize));
+        let received_cb = received.clone();
+        let _good = runtime.subscribe(Arc::new(move |_| {
+            *received_cb.lock().unwrap() += 1;
+        }));
+
+        let events = runtime.simulate_key_down();
+        assert_eq!(events.len(), 1);
+        assert_eq!(*received.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn windows_ll_hook_classifier_preserves_left_control_and_detects_altgr_on_right_alt() {
+        use crate::platform::win_logic::{
+            LLKHF_EXTENDED_BIT, LlHookAction, LlHookClassifier, VK_LCONTROL_CODE, VK_RMENU_CODE,
+        };
+
+        // Binding LeftControl must NOT be swallowed by AltGr VK_LCONTROL tracking.
+        let lctrl = LlHookClassifier::new(SingleModifier::LeftControl.windows_vk());
+        assert_eq!(
+            lctrl.classify(VK_LCONTROL_CODE, 0, 1000, true, false),
+            LlHookAction::TargetDown {
+                altgr_warning: false
+            }
+        );
+        assert_eq!(
+            lctrl.classify(VK_LCONTROL_CODE, 0, 1120, false, true),
+            LlHookAction::TargetUp
+        );
+
+        // Binding RightAltOption tracks synthetic non-extended VK_LCONTROL followed by VK_RMENU <= 5ms.
+        let ralt = LlHookClassifier::new(SingleModifier::RightAltOption.windows_vk());
+        assert_eq!(
+            ralt.classify(VK_LCONTROL_CODE, 0, 2000, true, false),
+            LlHookAction::Ignore
+        );
+        assert_eq!(
+            ralt.classify(VK_RMENU_CODE, LLKHF_EXTENDED_BIT, 2002, true, false),
+            LlHookAction::TargetDown {
+                altgr_warning: true
+            }
+        );
+        assert_eq!(
+            ralt.classify(VK_RMENU_CODE, LLKHF_EXTENDED_BIT, 2100, false, true),
+            LlHookAction::TargetUp
+        );
+    }
+
+    #[test]
+    fn windows_combo_press_tracker_serializes_down_and_recovers_fast_repress() {
+        use crate::platform::win_logic::ComboPressTracker;
+
+        let tracker = ComboPressTracker::new();
+        let (mut sm, clock, _probe) = make_machine();
+        let sm_cell = Mutex::new(&mut sm);
+
+        let emit = |raw: RawBackendEvent| {
+            let mut guard = sm_cell.lock().unwrap();
+            match raw {
+                RawBackendEvent::KeyDown => {
+                    let _ = guard.on_key_down();
+                }
+                RawBackendEvent::KeyUp => {
+                    let _ = guard.on_key_up();
+                }
+                RawBackendEvent::Cancel(r) => {
+                    let _ = guard.cancel(r);
+                }
+                RawBackendEvent::Warning { .. } => {}
+            }
+        };
+
+        // First WM_HOTKEY enters Pressing cleanly; poll while still physically down is a no-op.
+        tracker.on_wm_hotkey(&emit);
+        assert_eq!(sm_cell.lock().unwrap().state(), PttState::Pressing);
+        tracker.on_poll(true, &emit);
+        assert_eq!(sm_cell.lock().unwrap().state(), PttState::Pressing);
+
+        // User releases and re-presses within 20ms sleep window (100ms total < 250ms):
+        // Second WM_HOTKEY synthesizes the missed KeyUp (Pressing -> Latched) then KeyDown (Latched -> LatchReleasing).
+        clock.advance(Duration::from_millis(100));
+        tracker.on_wm_hotkey(&emit);
+        assert_eq!(sm_cell.lock().unwrap().state(), PttState::LatchReleasing);
+
+        // Subsequent poll observes physical release => KeyUp finishes the latched session cleanly.
+        clock.advance(Duration::from_millis(60));
+        tracker.on_poll(false, &emit);
+        assert_eq!(sm_cell.lock().unwrap().state(), PttState::Idle);
+    }
 }
