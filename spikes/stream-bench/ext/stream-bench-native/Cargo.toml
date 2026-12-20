@@ -1,0 +1,13 @@
+[package]
+name = "stream-bench-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "=0.10.0"
+# Pin `nsh-dev` to 0.10.0 so `nsh 0.10.0`'s generated dev-host (`nsh-testing 0.10.0`)
+# does not resolve upstream `nsh-dev 0.10.1` and fail on non-exhaustive `TestStep`.
+nsh-dev = { version = "=0.10.0", default-features = false }
