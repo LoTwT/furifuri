@@ -6,10 +6,10 @@
 
 - [architecture.md](architecture.md)：全局架构、可扩展多模态底座、场景化语音流水线、NSH 0.10.0 跨平台约束与 Phase 1 / M0 演进计划。开展架构设计与 M0/M1 开发前查阅。
 - [development.md](development.md)：本机依赖、目录与并行隔离边界、根 Cargo Workspace 实测结论、日常检查/测试命令与 lockfile 冲突处理规则。首次配置环境、运行检查或提交 PR 前查阅。
-- [references/m0-window-ui.md](references/m0-window-ui.md)：M0 窗口体系与桌面 UI 边界调研报告（草案占位，M0-PR1 填充）。
-- [references/m0-stream-bench.md](references/m0-stream-bench.md)：M0 Rust → QuickJS 流式吞吐与 Markdown 渲染压测报告（草案占位，M0-PR2 填充）。
-- [references/m0-ptt.md](references/m0-ptt.md)：M0 跨平台 PTT 热键与防卡麦看门狗调研报告（草案占位，M0-PR3 填充）。
-- [references/m0-audio.md](references/m0-audio.md)：M0 本地音频前端、WebRTC AEC3 与设备热切换调研报告（草案占位，M0-PR4 填充）。
+- [references/m0-window-ui.md](references/m0-window-ui.md)：M0 窗口体系（`Capsule` / `QuickAsk` / `Main`）、托盘生命周期与粘贴/拖拽/IME 跨平台实测结论及回退方案。调整桌面窗口属性、输入交互或评估 UI 边界前查阅。
+- [references/m0-stream-bench.md](references/m0-stream-bench.md)：M0 Rust → QuickJS 30Hz 批处理补丁吞吐与长流式 Markdown 渲染性能实测结论及回退方案。设计会话投影同步或优化流式渲染前查阅。
+- [references/m0-ptt.md](references/m0-ptt.md)：M0 跨平台 PTT 热键、防卡麦看门狗与 Hold/Tap-to-Latch 双模实测结论及回退方案。实现或修改全局热键与语音触发逻辑前查阅。
+- [references/m0-audio.md](references/m0-audio.md)：M0 按需开麦、进程内 WebRTC AEC3、蓝牙 HFP 行为与设备热切换实测结论及回退方案。实现或调整本地音频链路前查阅。
 
 ## 目录约定
 

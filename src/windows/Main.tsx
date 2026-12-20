@@ -28,6 +28,13 @@ export function MainWindow(props: MainWindowProps) {
           <Text class="text-foreground text-xl font-semibold">Furifuri</Text>
           <View class="flex-row gap-2">
             <View
+              testID="main-minimize-button"
+              class="px-3 py-1.5 rounded-md bg-secondary"
+              onPress={() => Window.get("main")?.minimize()}
+            >
+              <Text class="text-secondary-foreground text-sm">Minimize</Text>
+            </View>
+            <View
               testID="main-hide-button"
               class="px-3 py-1.5 rounded-md bg-secondary"
               onPress={props.onRequestHide}
