@@ -1,5 +1,9 @@
 import { type Accessor, Image, Text, View } from "nsh";
-import { UiBridge, type JsBlobRecord } from "furifuri-native";
+import {
+  UiBridge,
+  type JsBlobRecord,
+  type JsFileUriStoreResult,
+} from "furifuri-native";
 
 export interface AttachmentChipItem {
   id: string;
@@ -24,17 +28,6 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fileNameFromUri(uri: string): string {
-  const cleaned = uri.replace(/^file:\/\//i, "");
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  const raw = parts[parts.length - 1] ?? uri;
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
 }
 
 function isImageMimeOrName(mime: string, name: string): boolean {
@@ -81,8 +74,12 @@ async function storeFileInBlobStore(
   source: "paste" | "drop",
 ): Promise<AttachmentChipItem> {
   const bytes = await readFileBytes(file);
-  const mime = file.type || (isImageMimeOrName("", file.name) ? "image/png" : "application/octet-stream");
-  const record: JsBlobRecord = await resolveMaybePromise(UiBridge.storeBlob(bytes, mime));
+  const mime =
+    file.type ||
+    (isImageMimeOrName("", file.name) ? "image/png" : "application/octet-stream");
+  const record: JsBlobRecord = await resolveMaybePromise(
+    UiBridge.storeBlob(bytes, mime),
+  );
   const isImage = isImageMimeOrName(record.mime, file.name);
   return {
     id: `${source}-${record.blobId.slice(0, 12)}-${Date.now().toString(36)}`,
@@ -99,9 +96,63 @@ async function storeFileInBlobStore(
   };
 }
 
+async function ingestLocalFileUri(
+  uri: string,
+  mimeHint: string | null,
+  source: "paste" | "drop",
+  index: number,
+  added: AttachmentChipItem[],
+  warnings: string[],
+): Promise<void> {
+  const res: JsFileUriStoreResult = await resolveMaybePromise(
+    UiBridge.storeBlobFromFileUri(uri, mimeHint),
+  );
+
+  if (res.record) {
+    const isImage = isImageMimeOrName(res.record.mime, res.fileName);
+    added.push({
+      id: `${source}-uri-${index}-${res.record.blobId.slice(0, 12)}-${Date.now().toString(36)}`,
+      kind: isImage ? "image" : "file",
+      name: res.fileName,
+      mime: res.record.mime,
+      byteLen: res.record.byteLen,
+      blobId: res.record.blobId,
+      path: res.record.path,
+      width: res.record.width ?? null,
+      height: res.record.height ?? null,
+      source,
+    });
+    return;
+  }
+
+  if (res.tooLarge) {
+    warnings.push(
+      `Skipped oversized ${source} file "${res.fileName}" (${formatBytes(res.byteLen)}): ${res.decodedPath}`,
+    );
+    const mime =
+      mimeHint ||
+      (isImageMimeOrName("", res.fileName) ? "image/*" : "application/octet-stream");
+    added.push({
+      id: `${source}-oversize-${index}-${Date.now().toString(36)}`,
+      kind: isImageMimeOrName(mime, res.fileName) ? "image" : "file",
+      name: res.fileName,
+      mime,
+      byteLen: res.byteLen,
+      path: res.decodedPath,
+      source,
+    });
+    return;
+  }
+
+  const label = res.decodedPath || uri;
+  warnings.push(
+    `Could not store ${source} file "${res.fileName}" (${label}): ${res.error ?? "unknown error"}`,
+  );
+}
+
 /**
  * Ingests pasted files/URIs from `<Input onPaste>`, persisting image/binary bytes
- * directly into Rust `BlobStore` without Base64-encoding into JS state.
+ * and local `file://` URIs into Rust `BlobStore` without Base64-encoding into JS state.
  */
 export async function ingestPastedAttachments(event: {
   files: File[];
@@ -110,37 +161,46 @@ export async function ingestPastedAttachments(event: {
 }): Promise<AttachmentIngestionNotice> {
   const added: AttachmentChipItem[] = [];
   const warnings: string[] = [];
+  const handledNames = new Set<string>();
 
   for (const file of event.files) {
     try {
-      added.push(await storeFileInBlobStore(file, "paste"));
+      const chip = await storeFileInBlobStore(file, "paste");
+      added.push(chip);
+      if (file.name) handledNames.add(file.name);
     } catch (err) {
-      warnings.push(`Failed to store pasted file ${file.name || "image"}: ${String(err)}`);
+      warnings.push(
+        `Failed to store pasted file ${file.name || "image"}: ${String(err)}`,
+      );
     }
   }
 
   for (const item of event.tooLarge) {
-    warnings.push(`Skipped oversized paste "${item.name}" (${formatBytes(item.size)}).`);
+    warnings.push(
+      `Skipped oversized paste "${item.name}" (${formatBytes(item.size)}).`,
+    );
   }
 
-  for (const uri of event.uris) {
-    const name = fileNameFromUri(uri);
-    added.push({
-      id: `paste-uri-${name}-${Date.now().toString(36)}`,
-      kind: isImageMimeOrName("", name) ? "image" : "file",
-      name,
-      mime: isImageMimeOrName("", name) ? "image/*" : "application/octet-stream",
-      byteLen: 0,
-      path: uri.replace(/^file:\/\//i, ""),
-      source: "paste",
-    });
+  for (let i = 0; i < event.uris.length; i += 1) {
+    const uri = event.uris[i];
+    try {
+      const preLen = added.length;
+      await ingestLocalFileUri(uri, null, "paste", i, added, warnings);
+      // Avoid duplicate chip if the same file was already delivered in event.files.
+      if (added.length > preLen && handledNames.has(added[added.length - 1].name)) {
+        added.pop();
+      }
+    } catch (err) {
+      warnings.push(`Failed to store pasted URI ${uri}: ${String(err)}`);
+    }
   }
 
   return { added, warnings };
 }
 
 /**
- * Ingests dropped files/URIs/links from `<View onFileDrop>`.
+ * Ingests dropped files/URIs/links from `<View onFileDrop>`, storing local `file://`
+ * URIs in Rust `BlobStore` with cross-platform path decoding and size validation.
  */
 export async function ingestDroppedAttachments(event: {
   uris: string[];
@@ -160,7 +220,9 @@ export async function ingestDroppedAttachments(event: {
 
   for (const entry of event.files) {
     if (entry.status === "tooLarge" || !entry.file) {
-      warnings.push(`Dropped file "${entry.name}" was too large (${formatBytes(entry.size)}).`);
+      warnings.push(
+        `Dropped file "${entry.name}" was too large (${formatBytes(entry.size)}).`,
+      );
       continue;
     }
     try {
@@ -172,21 +234,19 @@ export async function ingestDroppedAttachments(event: {
     }
   }
 
-  // Headless dropFiles delivers `uris` even when native bytes aren't attached in `files`.
+  // Native macOS/Windows file drops deliver `uris` (often with empty `files`); ingest via Rust BlobStore.
   for (let i = 0; i < event.uris.length; i += 1) {
     const uri = event.uris[i];
-    const name = fileNameFromUri(uri);
-    if (handledNames.has(name)) continue;
-    const mime = event.mimeTypes[i] || (isImageMimeOrName("", name) ? "image/*" : "application/octet-stream");
-    added.push({
-      id: `drop-uri-${i}-${name}-${Date.now().toString(36)}`,
-      kind: isImageMimeOrName(mime, name) ? "image" : "file",
-      name,
-      mime,
-      byteLen: 0,
-      path: uri.replace(/^file:\/\//i, ""),
-      source: "drop",
-    });
+    const mimeHint = event.mimeTypes[i] || null;
+    try {
+      const preLen = added.length;
+      await ingestLocalFileUri(uri, mimeHint, "drop", i, added, warnings);
+      if (added.length > preLen && handledNames.has(added[added.length - 1].name)) {
+        added.pop();
+      }
+    } catch (err) {
+      warnings.push(`Failed to store dropped URI ${uri}: ${String(err)}`);
+    }
   }
 
   for (let i = 0; i < event.links.length; i += 1) {

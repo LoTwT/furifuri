@@ -5,8 +5,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    BlobRecord, BlobStore, BlockKind, BlockSnapshot, DraftSnapshot, ForegroundContext,
-    IngestResult, SessionProjection, StreamEvent, UiPatchBatch, UiPatchCoalescer, UiPatchOp,
+    BlobRecord, BlobStore, BlobStoreError, BlockKind, BlockSnapshot, DraftSnapshot,
+    ForegroundContext, IngestResult, SessionProjection, StreamEvent, UiPatchBatch,
+    UiPatchCoalescer, UiPatchOp, decode_file_uri,
 };
 use nsh_core::prelude::{JsError, JsObject, Registry, module};
 
@@ -80,6 +81,17 @@ impl From<BlobRecord> for JsBlobRecord {
     }
 }
 
+/// Result of controlled `file://` URI decoding and `BlobStore` ingestion.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsFileUriStoreResult {
+    pub decoded_path: String,
+    pub file_name: String,
+    pub record: Option<JsBlobRecord>,
+    pub byte_len: u64,
+    pub too_large: bool,
+    pub error: Option<String>,
+}
+
 /// A display block inside the authoritative session projection.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsBlockSnapshot {
@@ -129,6 +141,7 @@ pub struct JsSessionProjection {
     pub active_turn_id: Option<String>,
     pub blocks: Vec<JsBlockSnapshot>,
     pub draft: Option<JsDraftSnapshot>,
+    pub max_blocks: u64,
     pub total_accepted_events: u64,
     pub dropped_stale_events: u64,
 }
@@ -140,6 +153,7 @@ impl From<SessionProjection> for JsSessionProjection {
             active_turn_id: value.active_turn_id,
             blocks: value.blocks.into_iter().map(Into::into).collect(),
             draft: value.draft.map(Into::into),
+            max_blocks: value.max_blocks as u64,
             total_accepted_events: value.total_accepted_events,
             dropped_stale_events: value.dropped_stale_events,
         }
@@ -261,23 +275,23 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 provisional_text: None,
                 last_seq: None,
             },
-            UiPatchOp::TurnCompleted { turn_id } => Self {
+            UiPatchOp::TurnCompleted { turn_id, last_seq } => Self {
                 op: "turn_completed".into(),
                 turn_id,
                 block_id: None,
                 kind: None,
                 text: None,
                 provisional_text: None,
-                last_seq: None,
+                last_seq: Some(last_seq),
             },
-            UiPatchOp::TurnInterrupted { turn_id } => Self {
+            UiPatchOp::TurnInterrupted { turn_id, last_seq } => Self {
                 op: "turn_interrupted".into(),
                 turn_id,
                 block_id: None,
                 kind: None,
                 text: None,
                 provisional_text: None,
-                last_seq: None,
+                last_seq: Some(last_seq),
             },
             UiPatchOp::BlockStarted {
                 turn_id,
@@ -353,9 +367,11 @@ pub struct JsUiPatchBatch {
     pub base_revision: u64,
     pub target_revision: u64,
     pub window_ms: u64,
+    pub max_blocks: u64,
     pub emitted_at_ms: u64,
     pub coalesced_delta_count: u64,
     pub dropped_stale_count: u64,
+    pub total_dropped_stale_events: u64,
     pub ops: Vec<JsUiPatchOp>,
 }
 
@@ -365,9 +381,11 @@ impl From<UiPatchBatch> for JsUiPatchBatch {
             base_revision: value.base_revision,
             target_revision: value.target_revision,
             window_ms: value.window_ms,
+            max_blocks: value.max_blocks as u64,
             emitted_at_ms: value.emitted_at_ms,
             coalesced_delta_count: value.coalesced_delta_count,
             dropped_stale_count: value.dropped_stale_count,
+            total_dropped_stale_events: value.total_dropped_stale_events,
             ops: value.ops.into_iter().map(Into::into).collect(),
         }
     }
@@ -389,6 +407,11 @@ impl UiBridge {
     /// Best-effort restoration of foreground focus to the app/window identified by `token`.
     pub(crate) fn restore_foreground(token: String) -> bool {
         platform_foreground::restore_foreground(&token)
+    }
+
+    /// Returns `true` when `token` belongs to the current Furifuri process.
+    pub(crate) fn is_current_process_token(token: String) -> bool {
+        platform_foreground::is_current_process_token(&token)
     }
 
     /// Sets the `UiPatchCoalescer` window (clamped to 16–33ms) and returns the effective window.
@@ -462,6 +485,63 @@ impl UiBridge {
             .put(&bytes, &mime)
             .map(Into::into)
             .map_err(|err| JsError::Error(err.to_string()))
+    }
+
+    /// Decodes a `file://` URI (handling UTF-8 percent-encoding, Windows drive letters and UNC paths),
+    /// validates it is a regular file within `DEFAULT_MAX_BLOB_BYTES`, and persists it to `BlobStore`.
+    pub(crate) fn store_blob_from_file_uri(
+        uri: String,
+        mime_hint: Option<String>,
+    ) -> JsFileUriStoreResult {
+        let path = match decode_file_uri(&uri) {
+            Ok(path) => path,
+            Err(err) => {
+                return JsFileUriStoreResult {
+                    decoded_path: String::new(),
+                    file_name: uri,
+                    record: None,
+                    byte_len: 0,
+                    too_large: false,
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+
+        let decoded_path = path.to_string_lossy().into_owned();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&decoded_path)
+            .to_owned();
+
+        match blob_store().put_from_path(&path, mime_hint.as_deref()) {
+            Ok(record) => JsFileUriStoreResult {
+                decoded_path,
+                file_name,
+                byte_len: record.byte_len,
+                record: Some(record.into()),
+                too_large: false,
+                error: None,
+            },
+            Err(BlobStoreError::TooLarge { size, limit }) => JsFileUriStoreResult {
+                decoded_path,
+                file_name,
+                record: None,
+                byte_len: size as u64,
+                too_large: true,
+                error: Some(format!(
+                    "file exceeds BlobStore limit ({size} bytes > {limit} bytes)"
+                )),
+            },
+            Err(err) => JsFileUriStoreResult {
+                decoded_path,
+                file_name,
+                record: None,
+                byte_len: 0,
+                too_large: false,
+                error: Some(err.to_string()),
+            },
+        }
     }
 
     /// Looks up cached metadata for a stored `blobId`.
@@ -760,6 +840,13 @@ mod platform_foreground {
         let sel_activate = unsafe { sel_registerName(c"activateWithOptions:".as_ptr()) };
         msg_send_bool_usize(app, sel_activate, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS)
     }
+
+    pub fn is_current_process_token(token: &str) -> bool {
+        matches!(
+            ForegroundToken::parse(token),
+            Some(ForegroundToken::MacOsPid(pid)) if pid > 0 && pid as u32 == std::process::id()
+        )
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -881,6 +968,21 @@ mod platform_foreground {
         }
         unsafe { SetForegroundWindow(hwnd) != 0 }
     }
+
+    pub fn is_current_process_token(token: &str) -> bool {
+        let Some(ForegroundToken::Win32Hwnd(raw_hwnd)) = ForegroundToken::parse(token) else {
+            return false;
+        };
+        let hwnd = raw_hwnd as Hwnd;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        pid != 0 && pid == std::process::id()
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -892,6 +994,10 @@ mod platform_foreground {
     }
 
     pub fn restore_foreground(_token: &str) -> bool {
+        false
+    }
+
+    pub fn is_current_process_token(_token: &str) -> bool {
         false
     }
 }
@@ -979,5 +1085,47 @@ mod tests {
             );
         }
         assert!(!UiBridge::restore_foreground("invalid-token".into()));
+        #[cfg(target_os = "macos")]
+        {
+            let self_token =
+                furifuri_core::ForegroundToken::MacOsPid(std::process::id() as i32).encode();
+            assert!(UiBridge::is_current_process_token(self_token));
+            assert!(!UiBridge::is_current_process_token("macos:pid:999999".into()));
+        }
+    }
+
+    #[test]
+    fn store_blob_from_file_uri_decodes_and_persists_local_file() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "furifuri-bridge-uri-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("hello world.png");
+        let png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 4, 0, 0, 0, 6, 8, 6, 0, 0, 0,
+        ];
+        std::fs::write(&file_path, &png).unwrap();
+
+        let raw_path = file_path.to_string_lossy().replace('\\', "/");
+        let uri = if raw_path.starts_with('/') {
+            format!("file://{}", raw_path.replace(' ', "%20"))
+        } else {
+            format!("file:///{}", raw_path.replace(' ', "%20"))
+        };
+
+        let result = UiBridge::store_blob_from_file_uri(uri, None);
+        assert!(result.error.is_none(), "unexpected error: {:?}", result.error);
+        assert!(!result.too_large);
+        assert_eq!(result.file_name, "hello world.png");
+        let record = result.record.expect("expected stored blob record");
+        assert_eq!(record.mime, "image/png");
+        assert_eq!(record.width, Some(4));
+        assert_eq!(record.height, Some(6));
+        assert_eq!(record.byte_len, png.len() as u64);
+
+        let _ = UiBridge::remove_blob(record.blob_id);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

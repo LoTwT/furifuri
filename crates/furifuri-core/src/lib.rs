@@ -4,7 +4,10 @@ pub mod blob_store;
 pub mod foreground;
 pub mod patch_coalescer;
 
-pub use blob_store::{BlobRecord, BlobStore, BlobStoreError, DEFAULT_MAX_BLOB_BYTES};
+pub use blob_store::{
+    BlobRecord, BlobStore, BlobStoreError, DEFAULT_MAX_BLOB_BYTES, decode_file_uri,
+    decode_file_uri_for_target, infer_mime_from_path,
+};
 pub use foreground::{ForegroundContext, ForegroundToken};
 pub use patch_coalescer::{
     BlockKind, BlockSnapshot, CoalescerConfig, DEFAULT_COALESCE_WINDOW_MS, DraftSnapshot,

@@ -35,6 +35,8 @@ pub enum BlobStoreError {
     EmptyPayload,
     TooLarge { size: usize, limit: usize },
     InvalidBlobId(String),
+    InvalidFileUri(String),
+    NotAFile(PathBuf),
     NotFound(String),
     Io(io::Error),
 }
@@ -47,6 +49,8 @@ impl fmt::Display for BlobStoreError {
                 write!(f, "blob payload ({size} bytes) exceeds limit ({limit} bytes)")
             }
             Self::InvalidBlobId(id) => write!(f, "invalid blob_id: {id}"),
+            Self::InvalidFileUri(uri) => write!(f, "invalid file URI: {uri}"),
+            Self::NotAFile(path) => write!(f, "path is not a regular file: {}", path.display()),
             Self::NotFound(id) => write!(f, "blob not found: {id}"),
             Self::Io(err) => write!(f, "blob store I/O error: {err}"),
         }
@@ -94,6 +98,48 @@ impl BlobStore {
     /// Returns the root directory where blobs are persisted.
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    /// Returns the configured maximum blob payload size in bytes.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Decodes a `file://` URI, validates it is a regular file within `max_bytes`,
+    /// and stores its bytes in this content-addressed store.
+    pub fn put_from_file_uri(
+        &self,
+        uri: &str,
+        mime_hint: Option<&str>,
+    ) -> Result<(PathBuf, BlobRecord), BlobStoreError> {
+        let path = decode_file_uri(uri)?;
+        let record = self.put_from_path(&path, mime_hint)?;
+        Ok((path, record))
+    }
+
+    /// Validates that `path` is a regular file within `max_bytes` and stores its bytes.
+    pub fn put_from_path(
+        &self,
+        path: &Path,
+        mime_hint: Option<&str>,
+    ) -> Result<BlobRecord, BlobStoreError> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(BlobStoreError::NotAFile(path.to_path_buf()));
+        }
+        let len = meta.len();
+        if len == 0 {
+            return Err(BlobStoreError::EmptyPayload);
+        }
+        if len > self.max_bytes as u64 {
+            return Err(BlobStoreError::TooLarge {
+                size: usize::try_from(len).unwrap_or(usize::MAX),
+                limit: self.max_bytes,
+            });
+        }
+        let bytes = fs::read(path)?;
+        let mime = resolve_file_mime(path, mime_hint);
+        self.put(&bytes, &mime)
     }
 
     /// Stores `bytes` under its SHA-256 content digest and returns its metadata record.
@@ -254,6 +300,142 @@ fn extension_for_mime(mime: &str) -> &'static str {
         "text/plain" => "txt",
         _ => "bin",
     }
+}
+
+/// Infers a MIME type from a file extension when the platform did not supply a specific type.
+pub fn infer_mime_from_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("tif" | "tiff") => "image/tiff",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "markdown") => "text/plain",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+fn resolve_file_mime(path: &Path, mime_hint: Option<&str>) -> String {
+    if let Some(hint) = mime_hint {
+        let normalized = normalize_mime(hint);
+        if !normalized.is_empty()
+            && normalized != "application/octet-stream"
+            && !normalized.ends_with("/*")
+        {
+            return normalized;
+        }
+    }
+    infer_mime_from_path(path).to_owned()
+}
+
+fn percent_decode_utf8(input: &str, original_uri: &str) -> Result<String, BlobStoreError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(BlobStoreError::InvalidFileUri(original_uri.to_owned()));
+            }
+            let hi = hex_nibble(bytes[i + 1])
+                .ok_or_else(|| BlobStoreError::InvalidFileUri(original_uri.to_owned()))?;
+            let lo = hex_nibble(bytes[i + 2])
+                .ok_or_else(|| BlobStoreError::InvalidFileUri(original_uri.to_owned()))?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err(BlobStoreError::InvalidFileUri(original_uri.to_owned()));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err(BlobStoreError::InvalidFileUri(original_uri.to_owned()));
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| BlobStoreError::InvalidFileUri(original_uri.to_owned()))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a `file://` URI into a local filesystem path string for either Windows or POSIX rules.
+///
+/// Supports:
+/// - UTF-8 percent decoding (e.g. `%20`, `%E4%B8%AD%E6%96%87`)
+/// - `file:///path` and `file://localhost/path`
+/// - Windows drive paths (`file:///C:/Users/Alice%20Smith/a.png` -> `C:\Users\Alice Smith\a.png`)
+/// - Windows UNC paths (`file://server/share/dir/a.png` -> `\\server\share\dir\a.png`)
+pub fn decode_file_uri_for_target(uri: &str, is_windows: bool) -> Result<String, BlobStoreError> {
+    let trimmed = uri.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+        return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
+    }
+    let rest = &trimmed[7..];
+    // Strip optional query/fragment if a caller passed one.
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+
+    let (authority, raw_path) = if rest.starts_with('/') {
+        ("", rest)
+    } else if let Some(slash_idx) = rest.find('/') {
+        (&rest[..slash_idx], &rest[slash_idx..])
+    } else {
+        return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
+    };
+
+    let decoded_path = percent_decode_utf8(raw_path, uri)?;
+
+    if is_windows {
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            let decoded_host = percent_decode_utf8(authority, uri)?;
+            if decoded_host.is_empty() || decoded_host.contains(['/', '\\']) {
+                return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
+            }
+            let win_rest = decoded_path.replace('/', "\\");
+            return Ok(format!("\\\\{decoded_host}{win_rest}"));
+        }
+
+        // Expect `/C:/...` (or `/C:` / `/C|/...`).
+        let bytes = decoded_path.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && matches!(bytes[2], b':' | b'|') {
+            let mut normalized = String::with_capacity(decoded_path.len() - 1);
+            normalized.push(bytes[1] as char);
+            normalized.push(':');
+            normalized.push_str(&decoded_path[3..].replace('/', "\\"));
+            return Ok(normalized);
+        }
+        return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
+    }
+
+    // POSIX: only empty authority or `localhost` is a local file path.
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
+    }
+    if !decoded_path.starts_with('/') {
+        return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
+    }
+    Ok(decoded_path)
+}
+
+/// Decodes a `file://` URI into a native [`PathBuf`] for the current host OS.
+pub fn decode_file_uri(uri: &str) -> Result<PathBuf, BlobStoreError> {
+    decode_file_uri_for_target(uri, cfg!(target_os = "windows")).map(PathBuf::from)
 }
 
 fn path_to_file_url(path: &Path) -> String {
@@ -512,6 +694,84 @@ mod tests {
         assert!(matches!(
             store.remove("../etc/passwd"),
             Err(BlobStoreError::InvalidBlobId(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_posix_windows_drive_unc_and_utf8_file_uris() {
+        assert_eq!(
+            decode_file_uri_for_target("file:///tmp/Alice%20Smith/%E6%B5%8B%E8%AF%95.png", false)
+                .unwrap(),
+            "/tmp/Alice Smith/测试.png"
+        );
+        assert_eq!(
+            decode_file_uri_for_target("file://localhost/Users/a/shot.png", false).unwrap(),
+            "/Users/a/shot.png"
+        );
+        assert!(decode_file_uri_for_target("file://remote-host/tmp/a.png", false).is_err());
+
+        assert_eq!(
+            decode_file_uri_for_target(
+                "file:///C:/Users/Alice%20Smith/%E6%88%AA%E5%9B%BE.png",
+                true
+            )
+            .unwrap(),
+            r"C:\Users\Alice Smith\截图.png"
+        );
+        assert_eq!(
+            decode_file_uri_for_target("file://localhost/D:/work/spec.pdf", true).unwrap(),
+            r"D:\work\spec.pdf"
+        );
+        assert_eq!(
+            decode_file_uri_for_target("file://fileserver/share/My%20Docs/a.png", true).unwrap(),
+            r"\\fileserver\share\My Docs\a.png"
+        );
+        assert!(decode_file_uri_for_target("file:///tmp/no-drive.png", true).is_err());
+        assert!(decode_file_uri_for_target("https://example.com/a.png", false).is_err());
+        assert!(decode_file_uri_for_target("file:///tmp/%ZZ.png", false).is_err());
+    }
+
+    #[test]
+    fn ingests_local_file_uri_and_enforces_regular_file_and_size_limit() {
+        let dir = unique_test_dir("file-uri");
+        let src_dir = dir.join("drop source");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let png_path = src_dir.join("测试 photo.png");
+        let png_bytes = minimal_png(128, 64);
+        fs::write(&png_path, &png_bytes).unwrap();
+
+        let store = BlobStore::new(dir.join("store"), 64);
+        let raw_url = path_to_file_url(&png_path)
+            .replace(' ', "%20")
+            .replace("测试", "%E6%B5%8B%E8%AF%95");
+        let (decoded, record) = store.put_from_file_uri(&raw_url, None).unwrap();
+        assert_eq!(decoded, png_path);
+        assert_eq!(record.mime, "image/png");
+        assert_eq!(record.width, Some(128));
+        assert_eq!(record.height, Some(64));
+        assert_eq!(record.byte_len, png_bytes.len() as u64);
+        assert_eq!(store.read_bytes(&record.blob_id).unwrap(), png_bytes);
+
+        // Directory URI must be rejected as NotAFile.
+        let dir_url = path_to_file_url(&src_dir).replace(' ', "%20");
+        assert!(matches!(
+            store.put_from_file_uri(&dir_url, None),
+            Err(BlobStoreError::NotAFile(_))
+        ));
+
+        // Oversized file must be rejected as TooLarge without reading into BlobStore.
+        let big_path = src_dir.join("too-big.bin");
+        fs::write(&big_path, vec![7u8; 128]).unwrap();
+        let big_url = path_to_file_url(&big_path).replace(' ', "%20");
+        assert!(matches!(
+            store.put_from_file_uri(&big_url, None),
+            Err(BlobStoreError::TooLarge {
+                size: 128,
+                limit: 64
+            })
         ));
 
         let _ = fs::remove_dir_all(&dir);

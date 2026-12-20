@@ -1,4 +1,4 @@
-import { type Accessor, computed, Scroll, Text, View } from "nsh";
+import { type Accessor, type JSX, Scroll, Text, View } from "nsh";
 import type { JsBlockSnapshot } from "furifuri-native";
 
 export type MarkdownSegment =
@@ -9,11 +9,18 @@ export type MarkdownSegment =
   | { type: "paragraph"; text: string };
 
 export interface FrozenBlockEntry {
+  key: string;
+  turnId: string;
   blockId: string;
   content: string;
   lastSeq: number;
   segments: MarkdownSegment[];
   parseCount: number;
+}
+
+/** Composite block cache key preventing cross-turn collisions when `blockId` repeats. */
+export function blockCacheKey(turnId: string, blockId: string): string {
+  return `${turnId}:${blockId}`;
 }
 
 /**
@@ -103,18 +110,26 @@ export function parseMarkdownSegments(markdown: string): MarkdownSegment[] {
 }
 
 /**
- * Per-block freeze cache: once a block is marked `completed`, its parsed
- * segments are frozen and never re-parsed while active blocks stream deltas.
+ * Per-block freeze cache keyed by `${turnId}:${blockId}`: once a block is marked
+ * `completed`, its parsed segments are frozen and never re-parsed while active blocks
+ * stream deltas.
  */
 export class FrozenBlockCache {
   private readonly frozen = new Map<string, FrozenBlockEntry>();
 
   getOrFreeze(block: JsBlockSnapshot): FrozenBlockEntry {
-    const existing = this.frozen.get(block.blockId);
-    if (existing && existing.content === block.content && existing.lastSeq === block.lastSeq) {
+    const key = blockCacheKey(block.turnId, block.blockId);
+    const existing = this.frozen.get(key);
+    if (
+      existing &&
+      existing.content === block.content &&
+      existing.lastSeq === block.lastSeq
+    ) {
       return existing;
     }
     const entry: FrozenBlockEntry = {
+      key,
+      turnId: block.turnId,
       blockId: block.blockId,
       content: block.content,
       lastSeq: block.lastSeq,
@@ -122,16 +137,16 @@ export class FrozenBlockCache {
       parseCount: (existing?.parseCount ?? 0) + 1,
     };
     if (block.completed) {
-      this.frozen.set(block.blockId, entry);
+      this.frozen.set(key, entry);
     }
     return entry;
   }
 
-  parseCountOf(blockId: string): number {
-    return this.frozen.get(blockId)?.parseCount ?? 0;
+  parseCountOf(turnId: string, blockId: string): number {
+    return this.frozen.get(blockCacheKey(turnId, blockId))?.parseCount ?? 0;
   }
 
-  frozenIds(): string[] {
+  frozenKeys(): string[] {
     return Array.from(this.frozen.keys());
   }
 
@@ -220,96 +235,106 @@ export interface FrozenMarkdownStreamProps {
 }
 
 /**
- * Block-level frozen streaming Markdown view:
- * - Completed blocks are frozen inside `FrozenBlockCache` and only re-evaluated when the
- *   list of completed block IDs changes.
- * - Only the active (incomplete) blocks update on 30Hz `UiPatchBatch` deltas.
+ * Chronological block-level frozen streaming Markdown view:
+ * - Renders all blocks in strict `props.blocks()` chronological order inside a single
+ *   container so an unfinished earlier block never inverts order against later turns.
+ * - Completed blocks are frozen in `FrozenBlockCache` (keyed by `${turnId}:${blockId}`)
+ *   and reuse their parsed segments and rendered node across subsequent streaming deltas.
  */
 export function FrozenMarkdownStream(props: FrozenMarkdownStreamProps) {
   const cache = props.cache ?? new FrozenBlockCache();
+  const frozenNodeCache = new Map<
+    string,
+    { content: string; lastSeq: number; node: JSX.Element }
+  >();
 
-  const completedBlocks = computed<JsBlockSnapshot[]>(
-    () => props.blocks().filter((b) => b.completed),
-    {
-      equals: (prev, next) =>
-        prev.length === next.length &&
-        prev.every(
-          (item, idx) =>
-            item.blockId === next[idx].blockId && item.lastSeq === next[idx].lastSeq,
-        ),
-    },
-  );
+  const renderFrozenBlock = (block: JsBlockSnapshot): JSX.Element => {
+    const key = blockCacheKey(block.turnId, block.blockId);
+    const cached = frozenNodeCache.get(key);
+    if (
+      cached &&
+      cached.content === block.content &&
+      cached.lastSeq === block.lastSeq
+    ) {
+      return cached.node;
+    }
 
-  const activeBlocks = computed<JsBlockSnapshot[]>(() =>
-    props.blocks().filter((b) => !b.completed),
-  );
+    const entry = cache.getOrFreeze(block);
+    const node = (
+      <View
+        testID={`frozen-block-${block.turnId}-${block.blockId}`}
+        class="p-2.5 rounded-md bg-background border border-border/70 gap-1"
+      >
+        <View class="flex-row items-center justify-between">
+          <Text class="text-muted-foreground text-[11px]">
+            {block.kind} · frozen
+          </Text>
+          <Text class="text-muted-foreground text-[11px]">
+            seq {block.lastSeq}
+          </Text>
+        </View>
+        {renderSegments(entry.segments, block.kind, block.content)}
+      </View>
+    );
+    frozenNodeCache.set(key, {
+      content: block.content,
+      lastSeq: block.lastSeq,
+      node,
+    });
+    return node;
+  };
+
+  const renderActiveBlock = (block: JsBlockSnapshot): JSX.Element => {
+    const segments = parseMarkdownSegments(block.content);
+    return (
+      <View
+        testID={`active-block-${block.turnId}-${block.blockId}`}
+        class="p-2.5 rounded-md bg-secondary/40 border border-primary/40 gap-1"
+      >
+        <View class="flex-row items-center justify-between">
+          <Text class="text-primary text-[11px] font-medium">
+            {block.kind} · streaming
+          </Text>
+          <Text class="text-muted-foreground text-[11px]">
+            seq {block.lastSeq}
+          </Text>
+        </View>
+        {renderSegments(segments, block.kind, block.content)}
+      </View>
+    );
+  };
 
   return (
     <Scroll
       testID={props.testID ?? "frozen-markdown-stream"}
       class="flex-1 rounded-lg border border-border bg-card p-3"
     >
-      <View class="gap-3">
+      <View testID="stream-blocks-container" class="gap-2.5">
         {() => {
-          const done = completedBlocks();
-          const active = activeBlocks();
-          if (done.length === 0 && active.length === 0) {
+          const allBlocks = props.blocks();
+          if (allBlocks.length === 0) {
             return (
               <Text testID="stream-empty-state" class="text-muted-foreground text-xs">
-                {props.emptyText ?? "No streaming blocks yet. Send a prompt or run the 30Hz stream probe."}
+                {props.emptyText ??
+                  "No streaming blocks yet. Send a prompt or run the 30Hz stream probe."}
               </Text>
             );
           }
-          return null;
+
+          // Prune cached nodes for evicted blocks (e.g. after maxBlocks trimming or reset).
+          const liveKeys = new Set(
+            allBlocks.map((b) => blockCacheKey(b.turnId, b.blockId)),
+          );
+          for (const key of frozenNodeCache.keys()) {
+            if (!liveKeys.has(key)) {
+              frozenNodeCache.delete(key);
+            }
+          }
+
+          return allBlocks.map((block) =>
+            block.completed ? renderFrozenBlock(block) : renderActiveBlock(block),
+          );
         }}
-
-        <View testID="frozen-blocks-container" class="gap-2.5">
-          {() =>
-            completedBlocks().map((block) => {
-              const entry = cache.getOrFreeze(block);
-              return (
-                <View
-                  testID={`frozen-block-${block.blockId}`}
-                  class="p-2.5 rounded-md bg-background border border-border/70 gap-1"
-                >
-                  <View class="flex-row items-center justify-between">
-                    <Text class="text-muted-foreground text-[11px]">
-                      {block.kind} · frozen
-                    </Text>
-                    <Text class="text-muted-foreground text-[11px]">
-                      seq {block.lastSeq}
-                    </Text>
-                  </View>
-                  {renderSegments(entry.segments, block.kind, block.content)}
-                </View>
-              );
-            })
-          }
-        </View>
-
-        <View testID="active-blocks-container" class="gap-2.5">
-          {() =>
-            activeBlocks().map((block) => {
-              const segments = parseMarkdownSegments(block.content);
-              return (
-                <View
-                  testID={`active-block-${block.blockId}`}
-                  class="p-2.5 rounded-md bg-secondary/40 border border-primary/40 gap-1"
-                >
-                  <View class="flex-row items-center justify-between">
-                    <Text class="text-primary text-[11px] font-medium">
-                      {block.kind} · streaming
-                    </Text>
-                    <Text class="text-muted-foreground text-[11px]">
-                      seq {block.lastSeq}
-                    </Text>
-                  </View>
-                  {renderSegments(segments, block.kind, block.content)}
-                </View>
-              );
-            })
-          }
-        </View>
       </View>
     </Scroll>
   );

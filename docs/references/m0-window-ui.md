@@ -16,22 +16,22 @@
 | 观测项 | macOS（AppKit / NSH 0.10.0） | Windows（Win32 / Direct2D） | 备注 / 证据 |
 |---|---|---|---|
 | `Capsule`（`kind="panel"` + `activate={false}` + `focusable={false}` + `workspaces="all"` + `backdrop="hud"` + 固定透明大窗 `420×168` + `pointerEvents="box-none"`） | **通过（自动化验证）**：打开及点击内部展开/收起按钮后 `capsule.focused === false` 且 `main.focused === true`；顶部居中（支持刘海 `cutouts` 避让）定位公式单测通过 | **待真机验证**（Headless `windows` 驱动聚焦/点击不抢焦点与右下角托盘上方坐标计算通过；MSVC 交叉检查通过） | `src/windows/Capsule.tsx`、`src/windows/window-ui.test.tsx`；真机透明区点击穿透待人工复核 |
-| `QuickAsk`（`kind="popup"` + 非 `Alt+Space` 可配置快捷键 + 冲突提示 + 唤起前 `capture_foreground_context` + 失焦/`Esc`/关闭 `restore_foreground`） | **通过（自动化 + 本机 AppKit 探针）**：默认 `mod+shift+k`（绝不强占 `Alt+Space`），冲突时展示提示并支持切换候选键；本机 `NSWorkspace` 无辅助功能权限安全采集 `app_name` + `macos:pid:<pid>` | **待真机验证**（Win32 `GetForegroundWindow` / `GetWindowTextW` / `QueryFullProcessImageNameW` / `SetForegroundWindow` 已过 `x86_64-pc-windows-msvc` 交叉检查） | 重点在 `LO-WINDOWS` Session 1 验证跨进程 `SetForegroundWindow` 与管理员窗口（UIPI）边界 |
+| `QuickAsk`（`kind="popup"` + 非 `Alt+Space` 可配置快捷键 + 冲突提示 + 唤起前 `capture_foreground_context` + 失焦/`Esc`/关闭 `restore_foreground`） | **通过（自动化 + 本机 AppKit 探针）**：默认 `mod+shift+k`（绝不强占 `Alt+Space`），冲突时展示提示并支持切换候选键；仅由 `<Window closeOnBlur closeOnEscape onOpenChange />` 驱动（不绕过 NSH `PendingBlur`）；显式关闭必归还焦点，`blur` 关闭前确认未切至本应用其他窗口或新外部前台窗口；本机 `NSWorkspace` 无辅助功能权限安全采集 `app_name` + `macos:pid:<pid>` | **待真机验证**（Win32 `GetForegroundWindow` / `GetWindowTextW` / `QueryFullProcessImageNameW` / `SetForegroundWindow` 已过 `x86_64-pc-windows-msvc` 交叉检查） | 重点在 `LO-WINDOWS` Session 1 验证跨进程 `SetForegroundWindow` 与管理员窗口（UIPI）边界 |
 | `Main` 托盘显隐、无窗不退出、显式退出与快照恢复 | **通过**：`App.test.tsx`（`macos` + `windows`）全绿；关闭隐藏后重开自动通过 `UiBridge.getSnapshot()` 恢复权威 `SessionProjection` | **通过（Headless） / 待真机确认** | `App.test.tsx`、`src/windows/window-ui.test.tsx` |
-| 30Hz `UiPatchCoalescer` + `FrozenMarkdownStream` 块级冻结 | **通过**：16–33ms 窗口合并多条 `BlockDelta`、丢弃过期/乱序 `seq` 与已中断轮次增量；已完成块在 `FrozenBlockCache` 中仅解析 1 次，活跃块独立更新 | **待真机性能复核**（纯 Rust 核心跨平台一致，Direct2D 5,000 行压测由 M0-PR2 执行） | `crates/furifuri-core/src/patch_coalescer.rs`、`src/components/FrozenMarkdownStream.tsx` |
-| `onPaste` 图片附件（`BlobStore` 落盘，无 Base64）、`onFileDrop` 与 IME 组合态 | **通过（自动化验证）**：真实 PNG 粘贴直接经 `file.bytes()` → `UiBridge.storeBlob` 落盘并显示 `blob:` + `2×2` 尺寸芯片，输入框文本无 `data:image` Base64；`app.dropFiles` 正常挂载附件；`app.compose` 触发 `onCompositionChange` 防误提交 | **待真机验证**（需实测系统剪贴板截图粘贴、资源管理器文件拖放及中文 IME 候选框跟随） | 见下方人工待签收项 |
+| 30Hz `UiPatchCoalescer` + `FrozenMarkdownStream` 块级冻结 | **通过**：16–33ms 窗口合并多条 `BlockDelta`、拒绝重复 `(turn_id, block_id)` 与过期/乱序 `seq`、`TurnCompleted`/`TurnInterrupted` 自动收口未完结块，且客户端补丁与权威快照在 `max_blocks`/`total_accepted_events`/`total_dropped_stale_events` 上严格一致；单容器按原始时序渲染，`${turnId}:${blockId}` 冻结缓存避免跨轮冲突与倒序 | **待真机性能复核**（纯 Rust 核心跨平台一致，Direct2D 5,000 行压测由 M0-PR2 执行） | `crates/furifuri-core/src/patch_coalescer.rs`、`src/components/FrozenMarkdownStream.tsx` |
+| `onPaste` 图片附件（`BlobStore` 落盘，无 Base64）、`onFileDrop` 与 IME 组合态 | **通过（自动化验证）**：真实 PNG 粘贴及原生 `file://` URI（`onPaste` 与 `onFileDrop` 均经 Rust `storeBlobFromFileUri` 做跨平台 UTF-8 百分号/Windows 盘符与 UNC 路径解码、常规文件与 32 MiB 上限校验后落盘 `BlobStore`，超限记入 `warnings` 并保留解码路径），输入框文本无 `data:image` Base64；`app.compose` 触发 `onCompositionChange` 防误提交 | **待真机验证**（需实测系统剪贴板截图粘贴、资源管理器文件拖放及中文 IME 候选框跟随） | 见下方人工待签收项 |
 
 ## macOS 本机实测验证记录
 
 运行环境：macOS (`aarch64-apple-darwin`)、`nsh 0.10.0 (138a434)`、`rustc 1.100.1`。
 
-- `cargo test -p furifuri-core`：**12 passed, 0 failed**（覆盖 `UiPatchCoalescer` 合并/窗口边界/乱序与中断丢弃/快照恢复、`BlobStore` SHA-256/去重/尺寸解析/越界与路径穿越拒绝、`ForegroundToken` 编解码）。
-- `cargo test --workspace`：**17 passed, 0 failed**（含 `furifuri-native` `bridge_coalescer_and_blob_store_roundtrip` 与 macOS 实机 `capture_foreground_context_is_safe_without_accessibility_permission`）。
+- `cargo test -p furifuri-core`：**16 passed, 0 failed**（覆盖 `UiPatchCoalescer` 合并/窗口边界/重复 `(turn_id, block_id)` 拦截/乱序与中断自动收口/客户端与快照水位一致性、`BlobStore` SHA-256/去重/尺寸解析/跨平台 `file://` 解码与落盘限制、`ForegroundToken` 编解码）。
+- `cargo test --workspace`：**22 passed, 0 failed**（含 `furifuri-native` `bridge_coalescer_and_blob_store_roundtrip`、`store_blob_from_file_uri_decodes_and_persists_local_file` 与 macOS 实机 `capture_foreground_context_is_safe_without_accessibility_permission`）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：**0 errors, 0 warnings**。
 - `cargo check --target x86_64-pc-windows-msvc --workspace`：**0 errors, 0 warnings**（仅交叉类型检查，不替代 Windows MSVC 链接与真机运行）。
 - `nsh check`：**0 errors, 0 warnings**（自动生成 `.nsh/types/furifuri-native.d.ts`）。
-- `nsh test`：**13 passed, 0 failed**（3 项 `furifuri-native` + 3 项 `App.test.tsx` + 7 项 `src/windows/window-ui.test.tsx`，零响应式 warning）。
-- `nsh build`：**通过**（`53.0 KB js, 162.1 KB bytecode`，零 capability 警告）。
+- `nsh test`：**17 passed, 0 failed**（4 项 `furifuri-native` + 3 项 `App.test.tsx` + 10 项 `src/windows/window-ui.test.tsx`，零响应式 warning）。
+- `nsh build`：**通过**（零 capability 警告）。
 
 ## Windows 待测项（Qingyi · `LO-WINDOWS` Win11 23H2 Session 1）
 

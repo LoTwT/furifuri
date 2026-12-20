@@ -142,11 +142,6 @@ export function QuickAskWindow() {
           void closeQuickAsk(reason);
         }
       }}
-      onFocusChange={({ focused }) => {
-        if (!focused && quickAskOpen()) {
-          void closeQuickAsk("blur");
-        }
-      }}
     >
       <View
         testID="quick-ask-window-root"

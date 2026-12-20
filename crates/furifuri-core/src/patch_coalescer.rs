@@ -76,14 +76,29 @@ pub struct DraftSnapshot {
 
 /// Authoritative session projection returned by `get_snapshot()` for cold start
 /// and window reopen / hot-reload recovery.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionProjection {
     pub revision: u64,
     pub active_turn_id: Option<String>,
     pub blocks: Vec<BlockSnapshot>,
     pub draft: Option<DraftSnapshot>,
+    pub max_blocks: usize,
     pub total_accepted_events: u64,
     pub dropped_stale_events: u64,
+}
+
+impl Default for SessionProjection {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            active_turn_id: None,
+            blocks: Vec::new(),
+            draft: None,
+            max_blocks: DEFAULT_MAX_BLOCKS,
+            total_accepted_events: 0,
+            dropped_stale_events: 0,
+        }
+    }
 }
 
 /// Control-plane events entering [`UiPatchCoalescer`].
@@ -165,6 +180,7 @@ pub enum StaleReason {
     InvalidSeq,
     OutOfOrderSeq,
     TurnInactive,
+    DuplicateBlockId,
     BlockNotFound,
     BlockAlreadyCompleted,
 }
@@ -175,6 +191,7 @@ impl StaleReason {
             Self::InvalidSeq => "invalid_seq",
             Self::OutOfOrderSeq => "out_of_order_seq",
             Self::TurnInactive => "turn_inactive",
+            Self::DuplicateBlockId => "duplicate_block_id",
             Self::BlockNotFound => "block_not_found",
             Self::BlockAlreadyCompleted => "block_already_completed",
         }
@@ -196,9 +213,11 @@ pub enum UiPatchOp {
     },
     TurnCompleted {
         turn_id: String,
+        last_seq: u64,
     },
     TurnInterrupted {
         turn_id: String,
+        last_seq: u64,
     },
     BlockStarted {
         turn_id: String,
@@ -234,9 +253,11 @@ pub struct UiPatchBatch {
     pub base_revision: u64,
     pub target_revision: u64,
     pub window_ms: u64,
+    pub max_blocks: usize,
     pub emitted_at_ms: u64,
     pub coalesced_delta_count: u64,
     pub dropped_stale_count: u64,
+    pub total_dropped_stale_events: u64,
     pub ops: Vec<UiPatchOp>,
 }
 
@@ -293,6 +314,7 @@ pub struct UiPatchCoalescer {
     projection: SessionProjection,
     last_seq_by_turn: HashMap<String, u64>,
     closed_turns: HashSet<String>,
+    seen_blocks: HashSet<(String, String)>,
     pending_ops: Vec<UiPatchOp>,
     batch_started_at_ms: Option<u64>,
     batch_base_revision: u64,
@@ -314,11 +336,16 @@ impl UiPatchCoalescer {
                 .clamp(MIN_COALESCE_WINDOW_MS, MAX_COALESCE_WINDOW_MS),
             max_blocks: config.max_blocks.max(1),
         };
+        let projection = SessionProjection {
+            max_blocks: clamped.max_blocks,
+            ..SessionProjection::default()
+        };
         Self {
             config: clamped,
-            projection: SessionProjection::default(),
+            projection,
             last_seq_by_turn: HashMap::new(),
             closed_turns: HashSet::new(),
+            seen_blocks: HashSet::new(),
             pending_ops: Vec::new(),
             batch_started_at_ms: None,
             batch_base_revision: 0,
@@ -339,9 +366,13 @@ impl UiPatchCoalescer {
 
     /// Clears all session state and pending ops, resetting revision to `0`.
     pub fn reset(&mut self) {
-        self.projection = SessionProjection::default();
+        self.projection = SessionProjection {
+            max_blocks: self.config.max_blocks,
+            ..SessionProjection::default()
+        };
         self.last_seq_by_turn.clear();
         self.closed_turns.clear();
+        self.seen_blocks.clear();
         self.pending_ops.clear();
         self.batch_started_at_ms = None;
         self.batch_base_revision = 0;
@@ -380,6 +411,11 @@ impl UiPatchCoalescer {
 
         // Validate block-specific preconditions before advancing revision or seq.
         match &event {
+            StreamEvent::BlockStarted { block_id, .. } => {
+                if self.seen_blocks.contains(&(turn_id.clone(), block_id.clone())) {
+                    return self.record_drop(StaleReason::DuplicateBlockId);
+                }
+            }
             StreamEvent::BlockDelta { block_id, .. }
             | StreamEvent::BlockCompleted { block_id, .. } => {
                 let Some(existing) = self
@@ -412,7 +448,7 @@ impl UiPatchCoalescer {
                 self.projection.active_turn_id = Some(turn_id.clone());
                 UiPatchOp::TurnStarted { turn_id }
             }
-            StreamEvent::TurnCompleted { turn_id, .. } => {
+            StreamEvent::TurnCompleted { turn_id, seq } => {
                 self.closed_turns.insert(turn_id.clone());
                 if self.projection.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     self.projection.active_turn_id = None;
@@ -425,9 +461,18 @@ impl UiPatchCoalescer {
                 {
                     self.projection.draft = None;
                 }
-                UiPatchOp::TurnCompleted { turn_id }
+                for block in &mut self.projection.blocks {
+                    if block.turn_id == turn_id && !block.completed {
+                        block.completed = true;
+                        block.last_seq = seq;
+                    }
+                }
+                UiPatchOp::TurnCompleted {
+                    turn_id,
+                    last_seq: seq,
+                }
             }
-            StreamEvent::TurnInterrupted { turn_id, .. } => {
+            StreamEvent::TurnInterrupted { turn_id, seq } => {
                 self.closed_turns.insert(turn_id.clone());
                 if self.projection.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     self.projection.active_turn_id = None;
@@ -440,7 +485,16 @@ impl UiPatchCoalescer {
                 {
                     self.projection.draft = None;
                 }
-                UiPatchOp::TurnInterrupted { turn_id }
+                for block in &mut self.projection.blocks {
+                    if block.turn_id == turn_id && !block.completed {
+                        block.completed = true;
+                        block.last_seq = seq;
+                    }
+                }
+                UiPatchOp::TurnInterrupted {
+                    turn_id,
+                    last_seq: seq,
+                }
             }
             StreamEvent::BlockStarted {
                 turn_id,
@@ -449,8 +503,10 @@ impl UiPatchCoalescer {
                 kind,
                 initial_text,
             } => {
+                self.seen_blocks.insert((turn_id.clone(), block_id.clone()));
                 if self.projection.blocks.len() >= self.config.max_blocks {
-                    self.projection.blocks.remove(0);
+                    let overflow = self.projection.blocks.len() + 1 - self.config.max_blocks;
+                    self.projection.blocks.drain(0..overflow);
                 }
                 self.projection.blocks.push(BlockSnapshot {
                     block_id: block_id.clone(),
@@ -564,9 +620,11 @@ impl UiPatchCoalescer {
             base_revision: self.batch_base_revision,
             target_revision: self.projection.revision,
             window_ms: self.config.window_ms,
+            max_blocks: self.config.max_blocks,
             emitted_at_ms: now_ms,
             coalesced_delta_count: self.batch_coalesced_deltas,
             dropped_stale_count: self.batch_dropped_stale,
+            total_dropped_stale_events: self.projection.dropped_stale_events,
             ops,
         };
         self.batch_started_at_ms = None;
@@ -674,12 +732,16 @@ pub fn apply_patch_batch(
         });
     }
 
+    let max_blocks = batch.max_blocks.max(1);
+    projection.max_blocks = max_blocks;
+
     for op in &batch.ops {
         match op {
             UiPatchOp::TurnStarted { turn_id } => {
                 projection.active_turn_id = Some(turn_id.clone());
             }
-            UiPatchOp::TurnCompleted { turn_id } | UiPatchOp::TurnInterrupted { turn_id } => {
+            UiPatchOp::TurnCompleted { turn_id, last_seq }
+            | UiPatchOp::TurnInterrupted { turn_id, last_seq } => {
                 if projection.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     projection.active_turn_id = None;
                 }
@@ -690,6 +752,12 @@ pub fn apply_patch_batch(
                 {
                     projection.draft = None;
                 }
+                for block in &mut projection.blocks {
+                    if block.turn_id == *turn_id && !block.completed {
+                        block.completed = true;
+                        block.last_seq = *last_seq;
+                    }
+                }
             }
             UiPatchOp::BlockStarted {
                 turn_id,
@@ -698,6 +766,10 @@ pub fn apply_patch_batch(
                 initial_text,
                 last_seq,
             } => {
+                if projection.blocks.len() >= max_blocks {
+                    let overflow = projection.blocks.len() + 1 - max_blocks;
+                    projection.blocks.drain(0..overflow);
+                }
                 projection.blocks.push(BlockSnapshot {
                     block_id: block_id.clone(),
                     turn_id: turn_id.clone(),
@@ -760,7 +832,8 @@ pub fn apply_patch_batch(
     }
 
     projection.revision = batch.target_revision;
-    projection.dropped_stale_events += batch.dropped_stale_count;
+    projection.total_accepted_events += batch.target_revision.saturating_sub(batch.base_revision);
+    projection.dropped_stale_events = batch.total_dropped_stale_events;
     Ok(())
 }
 
@@ -1093,5 +1166,180 @@ mod tests {
                 reason: StaleReason::BlockAlreadyCompleted
             }
         );
+    }
+
+    #[test]
+    fn turn_interrupted_and_completed_finalize_open_blocks_in_snapshot_and_patch() {
+        let mut coalescer = UiPatchCoalescer::default();
+        let mut client = coalescer.get_snapshot();
+
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            10,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockStarted {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "b1".into(),
+                kind: BlockKind::Markdown,
+                initial_text: "partial".into(),
+            },
+            12,
+        );
+        coalescer.ingest(
+            StreamEvent::TurnInterrupted {
+                turn_id: "t1".into(),
+                seq: 3,
+            },
+            15,
+        );
+
+        let batch1 = coalescer.flush(50).unwrap();
+        apply_patch_batch(&mut client, &batch1).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert!(client.blocks[0].completed);
+        assert_eq!(client.blocks[0].last_seq, 3);
+
+        // Second turn ends with TurnCompleted while its block was never explicitly BlockCompleted.
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t2".into(),
+                seq: 1,
+            },
+            60,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockStarted {
+                turn_id: "t2".into(),
+                seq: 2,
+                block_id: "b1".into(),
+                kind: BlockKind::Markdown,
+                initial_text: "reused block id across turns".into(),
+            },
+            62,
+        );
+        coalescer.ingest(
+            StreamEvent::TurnCompleted {
+                turn_id: "t2".into(),
+                seq: 3,
+            },
+            65,
+        );
+
+        let batch2 = coalescer.flush(100).unwrap();
+        apply_patch_batch(&mut client, &batch2).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert_eq!(client.blocks.len(), 2);
+        assert!(client.blocks[1].completed);
+        assert_eq!(client.blocks[1].last_seq, 3);
+    }
+
+    #[test]
+    fn rejects_duplicate_block_started_and_keeps_client_parity_with_max_blocks_and_drops() {
+        let mut coalescer = UiPatchCoalescer::new(CoalescerConfig {
+            window_ms: 33,
+            max_blocks: 2,
+        });
+
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            10,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockStarted {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "b1".into(),
+                kind: BlockKind::Markdown,
+                initial_text: "first".into(),
+            },
+            11,
+        );
+        // Duplicate (t1, b1) must be rejected without mutating revision or blocks.
+        assert_eq!(
+            coalescer.ingest(
+                StreamEvent::BlockStarted {
+                    turn_id: "t1".into(),
+                    seq: 3,
+                    block_id: "b1".into(),
+                    kind: BlockKind::Markdown,
+                    initial_text: "duplicate".into(),
+                },
+                12
+            ),
+            IngestResult::DroppedStale {
+                reason: StaleReason::DuplicateBlockId
+            }
+        );
+        let _ = coalescer.flush(50).unwrap();
+
+        // Drop a stale event BEFORE client takes get_snapshot(); ensure no double-counting on next batch.
+        assert_eq!(
+            coalescer.ingest(
+                StreamEvent::BlockDelta {
+                    turn_id: "t1".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    delta: "late".into(),
+                },
+                55
+            ),
+            IngestResult::DroppedStale {
+                reason: StaleReason::OutOfOrderSeq
+            }
+        );
+        let mut client = coalescer.get_snapshot();
+        assert_eq!(client.dropped_stale_events, 2);
+        assert_eq!(client.total_accepted_events, 2);
+
+        // Push 2 more blocks (exceeding max_blocks = 2) plus multiple coalesced deltas.
+        coalescer.ingest(
+            StreamEvent::BlockStarted {
+                turn_id: "t1".into(),
+                seq: 4,
+                block_id: "b2".into(),
+                kind: BlockKind::Markdown,
+                initial_text: "second".into(),
+            },
+            60,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 5,
+                block_id: "b2".into(),
+                delta: " + delta".into(),
+            },
+            65,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockStarted {
+                turn_id: "t1".into(),
+                seq: 6,
+                block_id: "b3".into(),
+                kind: BlockKind::Markdown,
+                initial_text: "third".into(),
+            },
+            70,
+        );
+
+        let batch = coalescer.flush(110).unwrap();
+        apply_patch_batch(&mut client, &batch).unwrap();
+
+        let authoritative = coalescer.get_snapshot();
+        assert_eq!(client, authoritative);
+        assert_eq!(client.blocks.len(), 2);
+        assert_eq!(client.blocks[0].block_id, "b2");
+        assert_eq!(client.blocks[0].content, "second + delta");
+        assert_eq!(client.blocks[1].block_id, "b3");
+        assert_eq!(client.total_accepted_events, 5);
+        assert_eq!(client.dropped_stale_events, 2);
     }
 }

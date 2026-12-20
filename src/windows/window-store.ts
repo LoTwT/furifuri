@@ -1,5 +1,5 @@
 import { type Bounds, type Point, type Size, platform, signal } from "nsh";
-import { Window, type Display } from "nsh/desktop";
+import { focusedWindow, Window, type Display } from "nsh/desktop";
 import {
   UiBridge,
   type JsBlockSnapshot,
@@ -70,12 +70,13 @@ export function resolvePrimaryDisplay(list: Display[]): Display | null {
   return list.find((d) => d.primary) ?? list[0];
 }
 
-export function emptyProjection(): JsSessionProjection {
+export function emptyProjection(maxBlocks = 2048): JsSessionProjection {
   return {
     revision: 0,
     activeTurnId: null,
     blocks: [],
     draft: null,
+    maxBlocks,
     totalAcceptedEvents: 0,
     droppedStaleEvents: 0,
   };
@@ -95,6 +96,7 @@ export function applyClientPatchBatch(
 
   let activeTurnId = current.activeTurnId ?? null;
   let draft = current.draft ? { ...current.draft } : null;
+  const maxBlocks = Math.max(1, batch.maxBlocks || current.maxBlocks || 2048);
   const blocks: JsBlockSnapshot[] = current.blocks.map((b) => ({ ...b }));
 
   for (const op of batch.ops) {
@@ -106,8 +108,17 @@ export function applyClientPatchBatch(
       case "turn_interrupted":
         if (activeTurnId === op.turnId) activeTurnId = null;
         if (draft && draft.turnId === op.turnId) draft = null;
+        for (const block of blocks) {
+          if (block.turnId === op.turnId && !block.completed) {
+            block.completed = true;
+            if (op.lastSeq != null) block.lastSeq = op.lastSeq;
+          }
+        }
         break;
       case "block_started":
+        if (blocks.length >= maxBlocks) {
+          blocks.splice(0, blocks.length + 1 - maxBlocks);
+        }
         blocks.push({
           blockId: op.blockId ?? "",
           turnId: op.turnId,
@@ -155,8 +166,11 @@ export function applyClientPatchBatch(
     activeTurnId,
     blocks,
     draft,
-    totalAcceptedEvents: current.totalAcceptedEvents + batch.ops.length,
-    droppedStaleEvents: current.droppedStaleEvents + batch.droppedStaleCount,
+    maxBlocks,
+    totalAcceptedEvents:
+      current.totalAcceptedEvents +
+      Math.max(0, batch.targetRevision - batch.baseRevision),
+    droppedStaleEvents: batch.totalDroppedStaleEvents,
   };
 }
 
@@ -186,6 +200,58 @@ export const lastPatchStats = signal<{
 }>({ batches: 0, coalescedDeltas: 0, droppedStale: 0 });
 
 let turnCounter = 0;
+let activeProbeTurn: { turnId: string; nextSeq: number } | null = null;
+
+export interface BlurRestoreDecisionDeps {
+  isMainFocused?: () => boolean;
+  focusedAppWindow?: () => { id: string } | null;
+  captureCurrent?: () => JsForegroundContext | PromiseLike<JsForegroundContext>;
+  isSelfToken?: (token: string) => boolean | PromiseLike<boolean>;
+}
+
+/**
+ * Decides whether closing `QuickAsk` due to `"blur"` should restore `capturedToken`.
+ *
+ * Returns `false` when focus has already moved to another Furifuri window (e.g. `Main`)
+ * or to a new external application window (`handleToken !== capturedToken` and not self),
+ * avoiding stealing focus away from the user's explicit click target.
+ */
+export async function shouldRestoreForegroundOnBlur(
+  capturedToken: string,
+  deps?: BlurRestoreDecisionDeps,
+): Promise<boolean> {
+  if (!capturedToken) return false;
+
+  const mainFocused = deps?.isMainFocused
+    ? deps.isMainFocused()
+    : Boolean(Window.get("main")?.state()?.focused);
+  if (mainFocused) return false;
+
+  const focusedWin = deps?.focusedAppWindow
+    ? deps.focusedAppWindow()
+    : focusedWindow();
+  if (focusedWin && focusedWin.id !== "quick-ask") return false;
+
+  try {
+    const current = await resolveSyncOrAsync(
+      deps?.captureCurrent
+        ? deps.captureCurrent()
+        : UiBridge.captureForegroundContext(),
+    );
+    const currentToken = current?.handleToken ?? "";
+    if (!currentToken || currentToken === capturedToken) {
+      return true;
+    }
+    const isSelf = await resolveSyncOrAsync(
+      deps?.isSelfToken
+        ? deps.isSelfToken(currentToken)
+        : UiBridge.isCurrentProcessToken(currentToken),
+    );
+    return Boolean(isSelf);
+  } catch {
+    return true;
+  }
+}
 
 function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
   return (
@@ -245,6 +311,10 @@ export async function openQuickAsk(): Promise<void> {
 
 /**
  * Closes `QuickAsk` and restores focus to the previously captured foreground app/window.
+ *
+ * - Explicit dismissals (`"escape"`, `"cancel"`, `"submit"`, `"shortcut"`, `"close"`) always restore.
+ * - `"blur"` first verifies focus did not intentionally move to another Furifuri window or
+ *   to a different external foreground window before restoring `capturedForeground`.
  */
 export async function closeQuickAsk(reason: string): Promise<void> {
   if (!quickAskOpen()) return;
@@ -255,6 +325,15 @@ export async function closeQuickAsk(reason: string): Promise<void> {
     lastForegroundRestore.set({ token: "", restored: false, reason });
     return;
   }
+
+  if (reason === "blur") {
+    const shouldRestore = await shouldRestoreForegroundOnBlur(token);
+    if (!shouldRestore) {
+      lastForegroundRestore.set({ token, restored: false, reason });
+      return;
+    }
+  }
+
   try {
     const restored = await resolveSyncOrAsync(UiBridge.restoreForeground(token));
     lastForegroundRestore.set({ token, restored: Boolean(restored), reason });
@@ -305,6 +384,18 @@ export async function drainCoalescedPatches(force = false, nowMs?: number): Prom
   return batch;
 }
 
+async function finalizeOpenProbeTurn(nowMs: number): Promise<void> {
+  if (!activeProbeTurn) return;
+  const { turnId, nextSeq } = activeProbeTurn;
+  activeProbeTurn = null;
+  await resolveSyncOrAsync(
+    UiBridge.ingestEvent(
+      { eventType: "turn_completed", turnId, seq: nextSeq },
+      nowMs,
+    ),
+  );
+}
+
 /**
  * Commits a user message (plus optional attachment chips) through the Rust `UiPatchCoalescer`
  * and updates both Main's frozen stream and Capsule's subtitle preview.
@@ -317,9 +408,11 @@ export async function commitPromptTurn(
   const trimmed = promptText.trim();
   if (!trimmed && attachments.length === 0) return;
 
+  const baseMs = Date.now();
+  await finalizeOpenProbeTurn(baseMs);
+
   turnCounter += 1;
   const turnId = `${source}-turn-${turnCounter}`;
-  const baseMs = Date.now();
   let seq = 1;
 
   const attachmentLines = attachments.map((item) =>
@@ -378,9 +471,11 @@ export async function commitPromptTurn(
  * (completed frozen block + active streaming block) through the real Rust `UiPatchCoalescer`.
  */
 export async function runCoalescedStreamProbe(): Promise<void> {
+  const t0 = Date.now();
+  await finalizeOpenProbeTurn(t0);
+
   turnCounter += 1;
   const turnId = `probe-turn-${turnCounter}`;
-  const t0 = Date.now();
   let seq = 1;
 
   await resolveSyncOrAsync(UiBridge.configureCoalescer(33));
@@ -454,6 +549,8 @@ export async function runCoalescedStreamProbe(): Promise<void> {
       t0 + 29,
     ),
   );
+
+  activeProbeTurn = { turnId, nextSeq: seq };
 
   await drainCoalescedPatches(false, t0 + 35);
   capsuleSubtitle.set(`Streaming probe rev ${sessionProjection().revision}`);

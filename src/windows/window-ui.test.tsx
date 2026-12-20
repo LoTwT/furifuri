@@ -1,14 +1,25 @@
 import { expect, open, test } from "nsh/test";
 import { UiBridge, type JsBlockSnapshot } from "furifuri-native";
-import { FrozenBlockCache, parseMarkdownSegments } from "../components/FrozenMarkdownStream";
+import {
+  ingestDroppedAttachments,
+  ingestPastedAttachments,
+} from "../components/AttachmentChips";
+import {
+  FrozenBlockCache,
+  blockCacheKey,
+  parseMarkdownSegments,
+} from "../components/FrozenMarkdownStream";
 import {
   CAPSULE_WINDOW_SIZE,
   DEFAULT_QUICK_ASK_SHORTCUT,
   QUICK_ASK_SHORTCUT_CANDIDATES,
+  applyClientPatchBatch,
   computeCapsulePlacement,
+  emptyProjection,
+  shouldRestoreForegroundOnBlur,
 } from "./window-store";
 
-// Valid 2x2 PNG bytes (8-byte signature + IHDR chunk) for BlobStore paste verification.
+// Valid 2x2 PNG bytes (8-byte signature + IHDR chunk) for BlobStore paste/drop verification.
 function makeTinyPngBytes(): Uint8Array {
   return new Uint8Array([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -49,32 +60,43 @@ test("computeCapsulePlacement positions macOS top-center (notch-aware) and Windo
   });
 });
 
-test("FrozenBlockCache freezes completed markdown blocks while active block streams deltas", () => {
+test("FrozenBlockCache keys by turnId:blockId and freezes completed blocks across turns", () => {
   const cache = new FrozenBlockCache();
-  const completed: JsBlockSnapshot = {
-    blockId: "b-done",
+  const turn1Block: JsBlockSnapshot = {
+    blockId: "b1",
     turnId: "t1",
     kind: "markdown",
     content: "# Summary\n- item 1\n```ts\nconst x = 1;\n```",
     completed: true,
     lastSeq: 3,
   };
+  const turn2SameBlockId: JsBlockSnapshot = {
+    blockId: "b1",
+    turnId: "t2",
+    kind: "markdown",
+    content: "Second turn reusing b1",
+    completed: true,
+    lastSeq: 2,
+  };
 
-  const first = cache.getOrFreeze(completed);
+  const first = cache.getOrFreeze(turn1Block);
+  const second = cache.getOrFreeze(turn2SameBlockId);
   expect(first.parseCount).toBe(1);
+  expect(second.parseCount).toBe(1);
   expect(first.segments.map((s) => s.type)).toEqual(["heading", "bullet", "code"]);
 
-  // Simulate 20 streaming deltas arriving on another active block; completed block must not re-parse.
+  // Streaming 20 deltas into an active block must not re-parse or collide with frozen turns.
   for (let i = 1; i <= 20; i += 1) {
     const active: JsBlockSnapshot = {
       blockId: "b-active",
-      turnId: "t1",
+      turnId: "t3",
       kind: "markdown",
       content: `Streaming chunk ${i}`,
       completed: false,
-      lastSeq: 3 + i,
+      lastSeq: i,
     };
-    cache.getOrFreeze(completed);
+    cache.getOrFreeze(turn1Block);
+    cache.getOrFreeze(turn2SameBlockId);
     const activeEntry = cache.getOrFreeze(active);
     expect(activeEntry.segments[0]).toEqual({
       type: "paragraph",
@@ -82,12 +104,145 @@ test("FrozenBlockCache freezes completed markdown blocks while active block stre
     });
   }
 
-  expect(cache.parseCountOf("b-done")).toBe(1);
-  expect(cache.frozenIds()).toEqual(["b-done"]);
+  expect(cache.parseCountOf("t1", "b1")).toBe(1);
+  expect(cache.parseCountOf("t2", "b1")).toBe(1);
+  expect(cache.frozenKeys()).toEqual([
+    blockCacheKey("t1", "b1"),
+    blockCacheKey("t2", "b1"),
+  ]);
   expect(parseMarkdownSegments("> quote\nparagraph").map((s) => s.type)).toEqual([
     "quote",
     "paragraph",
   ]);
+});
+
+test("applyClientPatchBatch finalizes open blocks on TurnInterrupted, trims maxBlocks, and avoids double-counting drops", () => {
+  let state = emptyProjection(2);
+  state.droppedStaleEvents = 2;
+
+  const next = applyClientPatchBatch(state, {
+    baseRevision: 0,
+    targetRevision: 6,
+    windowMs: 33,
+    maxBlocks: 2,
+    emittedAtMs: 100,
+    coalescedDeltaCount: 2,
+    droppedStaleCount: 1,
+    totalDroppedStaleEvents: 2,
+    ops: [
+      { op: "turn_started", turnId: "t1" },
+      { op: "block_started", turnId: "t1", blockId: "b1", kind: "markdown", text: "old", lastSeq: 2 },
+      { op: "turn_interrupted", turnId: "t1", lastSeq: 3 },
+      { op: "turn_started", turnId: "t2" },
+      { op: "block_started", turnId: "t2", blockId: "b1", kind: "markdown", text: "mid", lastSeq: 2 },
+      { op: "block_started", turnId: "t2", blockId: "b2", kind: "markdown", text: "new", lastSeq: 3 },
+    ],
+  });
+
+  expect(next).not.toBeNull();
+  expect(next!.blocks.map((b) => `${b.turnId}:${b.blockId}`)).toEqual(["t2:b1", "t2:b2"]);
+  expect(next!.totalAcceptedEvents).toBe(6);
+  expect(next!.droppedStaleEvents).toBe(2);
+
+  // Verify TurnInterrupted finalizes an in-flight block when not evicted.
+  const interrupted = applyClientPatchBatch(emptyProjection(4), {
+    baseRevision: 0,
+    targetRevision: 3,
+    windowMs: 33,
+    maxBlocks: 4,
+    emittedAtMs: 200,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [
+      { op: "turn_started", turnId: "t1" },
+      { op: "block_started", turnId: "t1", blockId: "b1", kind: "markdown", text: "partial", lastSeq: 2 },
+      { op: "turn_interrupted", turnId: "t1", lastSeq: 3 },
+    ],
+  });
+  expect(interrupted!.blocks[0]).toMatchObject({
+    turnId: "t1",
+    blockId: "b1",
+    completed: true,
+    lastSeq: 3,
+  });
+});
+
+test("shouldRestoreForegroundOnBlur respects clicks on Main or another external app", async () => {
+  const tokenA = "macos:pid:1111";
+
+  // Clicked Main window -> do not steal focus back to app A.
+  expect(
+    await shouldRestoreForegroundOnBlur(tokenA, {
+      isMainFocused: () => true,
+      focusedAppWindow: () => ({ id: "main" }),
+    }),
+  ).toBe(false);
+
+  // Clicked another external app B -> do not steal focus back to app A.
+  expect(
+    await shouldRestoreForegroundOnBlur(tokenA, {
+      isMainFocused: () => false,
+      focusedAppWindow: () => null,
+      captureCurrent: () => ({
+        appName: "Safari",
+        windowTitle: "Docs",
+        handleToken: "macos:pid:9999",
+      }),
+      isSelfToken: () => false,
+    }),
+  ).toBe(false);
+
+  // Focus stayed on our own process with no other app window focused -> restore to app A.
+  expect(
+    await shouldRestoreForegroundOnBlur(tokenA, {
+      isMainFocused: () => false,
+      focusedAppWindow: () => null,
+      captureCurrent: () => ({
+        appName: "Furifuri",
+        windowTitle: "",
+        handleToken: "macos:pid:2222",
+      }),
+      isSelfToken: () => true,
+    }),
+  ).toBe(true);
+});
+
+test("local file:// URI paste and drop ingest real files into BlobStore", async () => {
+  const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
+
+  const dropped = await ingestDroppedAttachments({
+    uris: [fixtureBlob.fileUrl],
+    mimeTypes: ["image/png"],
+    files: [],
+    links: [],
+  });
+  expect(dropped.warnings).toEqual([]);
+  expect(dropped.added).toHaveLength(1);
+  expect(dropped.added[0]).toMatchObject({
+    kind: "image",
+    mime: "image/png",
+    blobId: fixtureBlob.blobId,
+    byteLen: fixtureBlob.byteLen,
+    width: 2,
+    height: 2,
+    source: "drop",
+  });
+
+  const pasted = await ingestPastedAttachments({
+    files: [],
+    tooLarge: [],
+    uris: [fixtureBlob.fileUrl],
+  });
+  expect(pasted.warnings).toEqual([]);
+  expect(pasted.added).toHaveLength(1);
+  expect(pasted.added[0]).toMatchObject({
+    blobId: fixtureBlob.blobId,
+    byteLen: fixtureBlob.byteLen,
+    source: "paste",
+  });
+
+  UiBridge.removeBlob(fixtureBlob.blobId);
 });
 
 test("QuickAsk shortcut defaults never hijack Alt+Space", () => {
@@ -142,7 +297,7 @@ for (const platform of ["macos", "windows"] as const) {
   });
 }
 
-test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores pasted images in BlobStore, and restores focus on close", async () => {
+test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores pasted images in BlobStore, and restores focus on explicit close", async () => {
   const registeredShortcuts: string[] = [];
   const captureCalls: number[] = [];
   const restoreCalls: string[] = [];
@@ -200,7 +355,7 @@ test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores 
   expect(app.value("id:quick-ask-input")?.includes("data:image")).toBe(false);
   expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
 
-  // Closing QuickAsk restores the captured foreground token.
+  // Closing QuickAsk explicitly restores the captured foreground token.
   await app.press("id:quick-ask-close-button");
   await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
   await app.waitUntil(() => restoreCalls.length === 1);
@@ -209,7 +364,7 @@ test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores 
   UiBridge.removeBlob(fixtureBlob.blobId);
 });
 
-test("Main handles pasted image chips, file drops, 30Hz coalesced stream probe, and snapshot recovery after hide/reopen", async () => {
+test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stream ordering, and snapshot recovery after hide/reopen", async () => {
   UiBridge.resetSession();
   const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
 
@@ -231,23 +386,40 @@ test("Main handles pasted image chips, file drops, 30Hz coalesced stream probe, 
   await app.waitFor("id:main-attachment-chip-0");
   expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
 
-  // Drop a local file onto Main drop zone -> second attachment chip appears.
-  await app.dropFiles("id:main-drop-zone", ["file:///tmp/furifuri-spec.pdf"]);
+  // Drop a real local file URI onto Main drop zone -> ingested into BlobStore via storeBlobFromFileUri.
+  await app.dropFiles("id:main-drop-zone", [fixtureBlob.fileUrl]);
   await app.waitFor("id:main-attachment-chip-1");
-  expect(app.texts().some((t) => t.includes("furifuri-spec.pdf"))).toBe(true);
+  expect(app.texts().filter((t) => t.includes("blob:") && t.includes("2×2")).length).toBe(2);
 
   // IME composition updates composing status without corrupting composer text.
   await app.compose("id:main-composer-input", "nihao");
   expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
   await app.compose("id:main-composer-input", "");
 
-  // Trigger 30Hz coalesced stream probe -> completed block freezes, active block receives coalesced tokens, stale seq dropped.
+  // Trigger 30Hz coalesced stream probe, then send a new message:
+  // prior streaming block must finalize/freeze and remain ABOVE the new turn in chronological order.
   await app.press("id:main-run-stream-probe");
   await app.waitUntil(() =>
     app.texts().some((t) => t.includes("Coalesced tokens: [1] [2] [3] [4] [5]")),
   );
   expect(app.texts().some((t) => t.includes("[STALE-IGNORED]"))).toBe(false);
   expect(app.texts().some((t) => t.includes("dropped 1"))).toBe(true);
+
+  await app.type("id:main-composer-input", "Follow-up after probe");
+  await app.press("id:main-send-button");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("Follow-up after probe")),
+  );
+
+  const renderedTexts = app.texts();
+  const probeIdx = renderedTexts.findIndex((t) =>
+    t.includes("Coalesced tokens: [1] [2] [3] [4] [5]"),
+  );
+  const followUpIdx = renderedTexts.findIndex((t) =>
+    t.includes("Follow-up after probe"),
+  );
+  expect(probeIdx).toBeGreaterThan(-1);
+  expect(followUpIdx).toBeGreaterThan(probeIdx);
 
   // Hide Main without quitting, then reopen -> Main recovers projection from Rust getSnapshot().
   await app.window("main").pressClose();
@@ -256,7 +428,7 @@ test("Main handles pasted image chips, file drops, 30Hz coalesced stream probe, 
 
   await app.reopen();
   await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Coalesced tokens: [1] [2] [3] [4] [5]")),
+    app.texts().some((t) => t.includes("Follow-up after probe")),
   );
 
   UiBridge.removeBlob(fixtureBlob.blobId);
