@@ -1,0 +1,436 @@
+import { expect, open, test } from "nsh/test";
+import { UiBridge, type JsBlockSnapshot } from "furifuri-native";
+import {
+  ingestDroppedAttachments,
+  ingestPastedAttachments,
+} from "../components/AttachmentChips";
+import {
+  FrozenBlockCache,
+  blockCacheKey,
+  parseMarkdownSegments,
+} from "../components/FrozenMarkdownStream";
+import {
+  CAPSULE_WINDOW_SIZE,
+  DEFAULT_QUICK_ASK_SHORTCUT,
+  QUICK_ASK_SHORTCUT_CANDIDATES,
+  applyClientPatchBatch,
+  computeCapsulePlacement,
+  emptyProjection,
+  shouldRestoreForegroundOnBlur,
+} from "./window-store";
+
+// Valid 2x2 PNG bytes (8-byte signature + IHDR chunk) for BlobStore paste/drop verification.
+function makeTinyPngBytes(): Uint8Array {
+  return new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d,
+    0x24,
+  ]);
+}
+
+test("computeCapsulePlacement positions macOS top-center (notch-aware) and Windows bottom-right above tray", () => {
+  const macPlain = computeCapsulePlacement({
+    os: "macos",
+    visibleBounds: { origin: { x: 0, y: 25 }, size: { width: 1440, height: 875 } },
+  });
+  expect(macPlain).toEqual({
+    x: Math.round((1440 - CAPSULE_WINDOW_SIZE.width) / 2),
+    y: 33,
+  });
+
+  const macNotch = computeCapsulePlacement({
+    os: "macos",
+    visibleBounds: { origin: { x: 0, y: 25 }, size: { width: 1512, height: 957 } },
+    cutouts: [{ origin: { x: 660, y: 0 }, size: { width: 192, height: 38 } }],
+  });
+  expect(macNotch).toEqual({
+    x: Math.round((1512 - CAPSULE_WINDOW_SIZE.width) / 2),
+    y: 44,
+  });
+
+  const win = computeCapsulePlacement({
+    os: "windows",
+    visibleBounds: { origin: { x: 0, y: 0 }, size: { width: 1920, height: 1032 } },
+  });
+  expect(win).toEqual({
+    x: 1920 - CAPSULE_WINDOW_SIZE.width - 16,
+    y: 1032 - CAPSULE_WINDOW_SIZE.height - 16,
+  });
+});
+
+test("FrozenBlockCache keys by turnId:blockId and freezes completed blocks across turns", () => {
+  const cache = new FrozenBlockCache();
+  const turn1Block: JsBlockSnapshot = {
+    blockId: "b1",
+    turnId: "t1",
+    kind: "markdown",
+    content: "# Summary\n- item 1\n```ts\nconst x = 1;\n```",
+    completed: true,
+    lastSeq: 3,
+  };
+  const turn2SameBlockId: JsBlockSnapshot = {
+    blockId: "b1",
+    turnId: "t2",
+    kind: "markdown",
+    content: "Second turn reusing b1",
+    completed: true,
+    lastSeq: 2,
+  };
+
+  const first = cache.getOrFreeze(turn1Block);
+  const second = cache.getOrFreeze(turn2SameBlockId);
+  expect(first.parseCount).toBe(1);
+  expect(second.parseCount).toBe(1);
+  expect(first.segments.map((s) => s.type)).toEqual(["heading", "bullet", "code"]);
+
+  // Streaming 20 deltas into an active block must not re-parse or collide with frozen turns.
+  for (let i = 1; i <= 20; i += 1) {
+    const active: JsBlockSnapshot = {
+      blockId: "b-active",
+      turnId: "t3",
+      kind: "markdown",
+      content: `Streaming chunk ${i}`,
+      completed: false,
+      lastSeq: i,
+    };
+    cache.getOrFreeze(turn1Block);
+    cache.getOrFreeze(turn2SameBlockId);
+    const activeEntry = cache.getOrFreeze(active);
+    expect(activeEntry.segments[0]).toEqual({
+      type: "paragraph",
+      text: `Streaming chunk ${i}`,
+    });
+  }
+
+  expect(cache.parseCountOf("t1", "b1")).toBe(1);
+  expect(cache.parseCountOf("t2", "b1")).toBe(1);
+  expect(cache.frozenKeys()).toEqual([
+    blockCacheKey("t1", "b1"),
+    blockCacheKey("t2", "b1"),
+  ]);
+  expect(parseMarkdownSegments("> quote\nparagraph").map((s) => s.type)).toEqual([
+    "quote",
+    "paragraph",
+  ]);
+});
+
+test("applyClientPatchBatch finalizes open blocks on TurnInterrupted, trims maxBlocks, and avoids double-counting drops", () => {
+  let state = emptyProjection(2);
+  state.droppedStaleEvents = 2;
+
+  const next = applyClientPatchBatch(state, {
+    baseRevision: 0,
+    targetRevision: 6,
+    windowMs: 33,
+    maxBlocks: 2,
+    emittedAtMs: 100,
+    coalescedDeltaCount: 2,
+    droppedStaleCount: 1,
+    totalDroppedStaleEvents: 2,
+    ops: [
+      { op: "turn_started", turnId: "t1" },
+      { op: "block_started", turnId: "t1", blockId: "b1", kind: "markdown", text: "old", lastSeq: 2 },
+      { op: "turn_interrupted", turnId: "t1", lastSeq: 3 },
+      { op: "turn_started", turnId: "t2" },
+      { op: "block_started", turnId: "t2", blockId: "b1", kind: "markdown", text: "mid", lastSeq: 2 },
+      { op: "block_started", turnId: "t2", blockId: "b2", kind: "markdown", text: "new", lastSeq: 3 },
+    ],
+  });
+
+  expect(next).not.toBeNull();
+  expect(next!.blocks.map((b) => `${b.turnId}:${b.blockId}`)).toEqual(["t2:b1", "t2:b2"]);
+  expect(next!.totalAcceptedEvents).toBe(6);
+  expect(next!.droppedStaleEvents).toBe(2);
+
+  // Verify TurnInterrupted finalizes an in-flight block when not evicted.
+  const interrupted = applyClientPatchBatch(emptyProjection(4), {
+    baseRevision: 0,
+    targetRevision: 3,
+    windowMs: 33,
+    maxBlocks: 4,
+    emittedAtMs: 200,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [
+      { op: "turn_started", turnId: "t1" },
+      { op: "block_started", turnId: "t1", blockId: "b1", kind: "markdown", text: "partial", lastSeq: 2 },
+      { op: "turn_interrupted", turnId: "t1", lastSeq: 3 },
+    ],
+  });
+  expect(interrupted!.blocks[0]).toMatchObject({
+    turnId: "t1",
+    blockId: "b1",
+    completed: true,
+    lastSeq: 3,
+  });
+});
+
+test("shouldRestoreForegroundOnBlur respects clicks on Main or another external app", async () => {
+  const tokenA = "macos:pid:1111";
+
+  // Clicked Main window -> do not steal focus back to app A.
+  expect(
+    await shouldRestoreForegroundOnBlur(tokenA, {
+      isMainFocused: () => true,
+      focusedAppWindow: () => ({ id: "main" }),
+    }),
+  ).toBe(false);
+
+  // Clicked another external app B -> do not steal focus back to app A.
+  expect(
+    await shouldRestoreForegroundOnBlur(tokenA, {
+      isMainFocused: () => false,
+      focusedAppWindow: () => null,
+      captureCurrent: () => ({
+        appName: "Safari",
+        windowTitle: "Docs",
+        handleToken: "macos:pid:9999",
+      }),
+      isSelfToken: () => false,
+    }),
+  ).toBe(false);
+
+  // Focus stayed on our own process with no other app window focused -> restore to app A.
+  expect(
+    await shouldRestoreForegroundOnBlur(tokenA, {
+      isMainFocused: () => false,
+      focusedAppWindow: () => null,
+      captureCurrent: () => ({
+        appName: "Furifuri",
+        windowTitle: "",
+        handleToken: "macos:pid:2222",
+      }),
+      isSelfToken: () => true,
+    }),
+  ).toBe(true);
+});
+
+test("local file:// URI paste and drop ingest real files into BlobStore", async () => {
+  const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
+
+  const dropped = await ingestDroppedAttachments({
+    uris: [fixtureBlob.fileUrl],
+    mimeTypes: ["image/png"],
+    files: [],
+    links: [],
+  });
+  expect(dropped.warnings).toEqual([]);
+  expect(dropped.added).toHaveLength(1);
+  expect(dropped.added[0]).toMatchObject({
+    kind: "image",
+    mime: "image/png",
+    blobId: fixtureBlob.blobId,
+    byteLen: fixtureBlob.byteLen,
+    width: 2,
+    height: 2,
+    source: "drop",
+  });
+
+  const pasted = await ingestPastedAttachments({
+    files: [],
+    tooLarge: [],
+    uris: [fixtureBlob.fileUrl],
+  });
+  expect(pasted.warnings).toEqual([]);
+  expect(pasted.added).toHaveLength(1);
+  expect(pasted.added[0]).toMatchObject({
+    blobId: fixtureBlob.blobId,
+    byteLen: fixtureBlob.byteLen,
+    source: "paste",
+  });
+
+  UiBridge.removeBlob(fixtureBlob.blobId);
+});
+
+test("QuickAsk shortcut defaults never hijack Alt+Space", () => {
+  expect(DEFAULT_QUICK_ASK_SHORTCUT).toBe("mod+shift+k");
+  for (const candidate of QUICK_ASK_SHORTCUT_CANDIDATES) {
+    expect(candidate.toLowerCase()).not.toBe("alt+space");
+  }
+});
+
+for (const platform of ["macos", "windows"] as const) {
+  test(`[${platform}] Capsule opens and handles clicks without stealing focus from Main`, async () => {
+    const app = await open("../../App.tsx", {
+      platform,
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    await app.reopen();
+    expect(app.window("main").state()).toMatchObject({ visible: true, focused: true });
+
+    await app.press("id:main-toggle-capsule");
+    await app.waitUntil(() => app.windowIds().includes("capsule"));
+
+    expect(app.window("capsule").state()).toMatchObject({
+      visible: true,
+      focused: false,
+    });
+    expect(app.window("main").state()).toMatchObject({
+      visible: true,
+      focused: true,
+    });
+
+    // Clicking inside Capsule expands its internal animated container without activating Capsule.
+    await app.press("id:capsule-toggle-expand");
+    expect(app.shows("id:capsule-expanded-meta")).toBe(true);
+    expect(app.window("capsule").state()).toMatchObject({
+      visible: true,
+      focused: false,
+    });
+    expect(app.window("main").state()).toMatchObject({
+      visible: true,
+      focused: true,
+    });
+
+    await app.press("id:capsule-close-button");
+    await app.waitUntil(() => !app.windowIds().includes("capsule"));
+  });
+}
+
+test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores pasted images in BlobStore, and restores focus on explicit close", async () => {
+  const registeredShortcuts: string[] = [];
+  const captureCalls: number[] = [];
+  const restoreCalls: string[] = [];
+
+  // Create a real local PNG file via BlobStore so app.paste can read real image bytes.
+  const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
+
+  const app = await open("../../App.tsx", {
+    platform: "macos",
+    modules: {
+      "nsh/desktop": {
+        "Tray.set": () => {},
+        "GlobalShortcut.register": (shortcut: string) => {
+          registeredShortcuts.push(shortcut);
+          // Simulate conflict on first shortcut, success on alternate.
+          return shortcut !== DEFAULT_QUICK_ASK_SHORTCUT;
+        },
+        "GlobalShortcut.unregister": () => {},
+      },
+      "furifuri-native": {
+        "UiBridge.captureForegroundContext": () => {
+          captureCalls.push(Date.now());
+          return {
+            appName: "Code",
+            windowTitle: "App.tsx",
+            handleToken: "macos:pid:4321",
+          };
+        },
+        "UiBridge.restoreForeground": (token: string) => {
+          restoreCalls.push(token);
+          return true;
+        },
+      },
+    },
+  });
+
+  await app.reopen();
+  await app.waitUntil(() => registeredShortcuts.includes(DEFAULT_QUICK_ASK_SHORTCUT));
+  await app.waitFor("id:main-shortcut-conflict-banner");
+
+  // Open QuickAsk from Main: captures foreground context before showing popup.
+  await app.press("id:main-open-quick-ask");
+  await app.waitUntil(() => app.windowIds().includes("quick-ask"));
+  expect(captureCalls.length).toBe(1);
+  expect(app.shows("id:quick-ask-window-root")).toBe(true);
+  expect(app.texts().some((t) => t.includes("Code — App.tsx"))).toBe(true);
+
+  // Paste image + type text: image goes to BlobStore chip, no Base64 in text state.
+  await app.paste("id:quick-ask-input", {
+    text: "Check screenshot",
+    files: [fixtureBlob.path],
+  });
+  await app.waitFor("id:quick-ask-attachment-chip-0");
+  expect(app.value("id:quick-ask-input")).toBe("Check screenshot");
+  expect(app.value("id:quick-ask-input")?.includes("data:image")).toBe(false);
+  expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
+
+  // Closing QuickAsk explicitly restores the captured foreground token.
+  await app.press("id:quick-ask-close-button");
+  await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+  await app.waitUntil(() => restoreCalls.length === 1);
+  expect(restoreCalls).toEqual(["macos:pid:4321"]);
+
+  UiBridge.removeBlob(fixtureBlob.blobId);
+});
+
+test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stream ordering, and snapshot recovery after hide/reopen", async () => {
+  UiBridge.resetSession();
+  const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
+
+  const app = await open("../../App.tsx", {
+    platform: "macos",
+    modules: {
+      "nsh/desktop": {
+        "Tray.set": () => {},
+        "GlobalShortcut.register": () => true,
+        "GlobalShortcut.unregister": () => {},
+      },
+    },
+  });
+
+  await app.reopen();
+
+  // Paste an image into Main composer -> stored in BlobStore as an attachment chip.
+  await app.paste("id:main-composer-input", { files: [fixtureBlob.path] });
+  await app.waitFor("id:main-attachment-chip-0");
+  expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
+
+  // Drop a real local file URI onto Main drop zone -> ingested into BlobStore via storeBlobFromFileUri.
+  await app.dropFiles("id:main-drop-zone", [fixtureBlob.fileUrl]);
+  await app.waitFor("id:main-attachment-chip-1");
+  expect(app.texts().filter((t) => t.includes("blob:") && t.includes("2×2")).length).toBe(2);
+
+  // IME composition updates composing status without corrupting composer text.
+  await app.compose("id:main-composer-input", "nihao");
+  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
+  await app.compose("id:main-composer-input", "");
+
+  // Trigger 30Hz coalesced stream probe, then send a new message:
+  // prior streaming block must finalize/freeze and remain ABOVE the new turn in chronological order.
+  await app.press("id:main-run-stream-probe");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("Coalesced tokens: [1] [2] [3] [4] [5]")),
+  );
+  expect(app.texts().some((t) => t.includes("[STALE-IGNORED]"))).toBe(false);
+  expect(app.texts().some((t) => t.includes("dropped 1"))).toBe(true);
+
+  await app.type("id:main-composer-input", "Follow-up after probe");
+  await app.press("id:main-send-button");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("Follow-up after probe")),
+  );
+
+  const renderedTexts = app.texts();
+  const probeIdx = renderedTexts.findIndex((t) =>
+    t.includes("Coalesced tokens: [1] [2] [3] [4] [5]"),
+  );
+  const followUpIdx = renderedTexts.findIndex((t) =>
+    t.includes("Follow-up after probe"),
+  );
+  expect(probeIdx).toBeGreaterThan(-1);
+  expect(followUpIdx).toBeGreaterThan(probeIdx);
+
+  // Hide Main without quitting, then reopen -> Main recovers projection from Rust getSnapshot().
+  await app.window("main").pressClose();
+  expect(app.windowIds()).toEqual([]);
+  expect(app.quit()).toBe(false);
+
+  await app.reopen();
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("Follow-up after probe")),
+  );
+
+  UiBridge.removeBlob(fixtureBlob.blobId);
+  UiBridge.resetSession();
+});
