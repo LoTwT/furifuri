@@ -84,7 +84,8 @@ enum ControlCommand {
         samples: Vec<f32>,
         sample_rate_hz: u32,
         channels: u16,
-        reply: mpsc::Sender<Result<(), AudioError>>,
+        epoch: u64,
+        reply: mpsc::Sender<Result<usize, AudioError>>,
     },
     DefaultDeviceChanged(AudioDeviceKind),
     Shutdown,
@@ -93,6 +94,7 @@ enum ControlCommand {
 struct SharedState {
     capturing: AtomicBool,
     playing: AtomicBool,
+    playback_epoch: AtomicU64,
     out_rms_bits: AtomicU32,
     output_rate_hz: AtomicU32,
     hotswap_rebuilds: AtomicU64,
@@ -106,6 +108,7 @@ impl SharedState {
         Self {
             capturing: AtomicBool::new(false),
             playing: AtomicBool::new(false),
+            playback_epoch: AtomicU64::new(0),
             out_rms_bits: AtomicU32::new(0),
             output_rate_hz: AtomicU32::new(48_000),
             hotswap_rebuilds: AtomicU64::new(0),
@@ -302,26 +305,29 @@ impl AudioEngine {
         })
     }
 
-    /// Streams PCM samples (e.g. `24 kHz` or `48 kHz`) into the lock-free playback ring buffer.
+    /// Streams PCM samples (e.g. `24 kHz` or `48 kHz`) into the lock-free playback ring buffer
+    /// and returns the actual number of native-rate mono samples written.
     pub fn push_playback_pcm(
         &self,
         samples: &[f32],
         sample_rate_hz: u32,
         channels: u16,
-    ) -> Result<(), AudioError> {
+    ) -> Result<usize, AudioError> {
         if sample_rate_hz == 0 || channels == 0 {
             return Err(AudioError::InvalidConfig(
                 "sample_rate_hz and channels must be non-zero".to_owned(),
             ));
         }
         if samples.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let epoch = self.shared.playback_epoch.load(Ordering::Acquire);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(ControlCommand::PushPlayback {
             samples: samples.to_vec(),
             sample_rate_hz,
             channels,
+            epoch,
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| AudioError::EngineClosed)?
@@ -334,7 +340,7 @@ impl AudioEngine {
         duration_ms: u32,
         sample_rate_hz: u32,
         amplitude: f32,
-    ) -> Result<(), AudioError> {
+    ) -> Result<usize, AudioError> {
         let rate = if sample_rate_hz == 0 {
             24_000
         } else {
@@ -368,6 +374,9 @@ impl AudioEngine {
     /// completes well within the `<= 10 ms` budget.
     pub fn clear_playback(&self) -> PlaybackClearReport {
         let started = Instant::now();
+        // Advance epoch before clearing the ring so any `PushPlayback` already queued
+        // in the control channel is discarded rather than re-populating audio after barge-in.
+        self.shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
         let discarded = self
             .shared
             .playback_ctrl
@@ -448,6 +457,44 @@ fn handle_output_rebuild_failure(shared: &SharedState) {
     shared.playing.store(false, Ordering::Release);
     shared.set_out_rms(0.0);
     sync_terminal_playback_meter(shared);
+}
+
+/// Writes `mono_resampled` into `producer` only if `epoch` still matches `shared.playback_epoch`.
+/// Returns the actual number of samples retained in the ring buffer (`0` if superseded by a clear).
+fn push_playback_samples_for_epoch(
+    shared: &SharedState,
+    producer: &mut RingProducer,
+    mono_resampled: &[f32],
+    epoch: u64,
+) -> usize {
+    if shared.playback_epoch.load(Ordering::Acquire) != epoch {
+        return 0;
+    }
+    let written = producer.push_slice(mono_resampled);
+    // Re-check epoch in case `clear_playback()` raced with `push_slice`.
+    if shared.playback_epoch.load(Ordering::Acquire) != epoch {
+        if let Ok(guard) = shared.playback_ctrl.lock()
+            && let Some(ctrl) = guard.as_ref()
+        {
+            let _ = ctrl.clear();
+        }
+        return 0;
+    }
+    if written > 0 {
+        shared.playing.store(true, Ordering::Release);
+        let prev = shared.meter_bus.latest();
+        if !prev.playing {
+            let capturing = shared.capturing.load(Ordering::Acquire);
+            shared.meter_bus.publish(AudioMeterSnapshot {
+                in_rms: if capturing { prev.in_rms } else { 0.0 },
+                out_rms: shared.current_out_rms(),
+                vad_active: capturing && prev.vad_active,
+                capturing,
+                playing: true,
+            });
+        }
+    }
+    written
 }
 
 fn run_control_loop(
@@ -578,8 +625,15 @@ fn run_control_loop(
                 samples,
                 sample_rate_hz,
                 channels,
+                epoch,
                 reply,
             } => {
+                // Drop stale commands queued prior to a `clear_playback()` barge-in.
+                if shared.playback_epoch.load(Ordering::Acquire) != epoch {
+                    let _ = reply.send(Ok(0));
+                    continue;
+                }
+
                 if options.simulate_no_devices {
                     let _ = reply.send(Err(AudioError::NoOutputDevice));
                     continue;
@@ -621,20 +675,13 @@ fn run_control_loop(
                         );
                     }
 
-                    pb.producer.push_slice(&mono_resampled);
-                    shared.playing.store(true, Ordering::Release);
-                    let prev = shared.meter_bus.latest();
-                    if !prev.playing {
-                        let capturing = shared.capturing.load(Ordering::Acquire);
-                        shared.meter_bus.publish(AudioMeterSnapshot {
-                            in_rms: if capturing { prev.in_rms } else { 0.0 },
-                            out_rms: shared.current_out_rms(),
-                            vad_active: capturing && prev.vad_active,
-                            capturing,
-                            playing: true,
-                        });
-                    }
-                    let _ = reply.send(Ok(()));
+                    let written = push_playback_samples_for_epoch(
+                        &shared,
+                        &mut pb.producer,
+                        &mono_resampled,
+                        epoch,
+                    );
+                    let _ = reply.send(Ok(written));
                 }
             }
             ControlCommand::DefaultDeviceChanged(kind) => {
@@ -1572,6 +1619,90 @@ mod tests {
             "control loop must publish terminal playing:false before blocking"
         );
         assert_eq!(loop_shared.meter_bus.latest().out_rms, 0.0);
+
+        cmd_tx.send(ControlCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    /// Verifies that `playback_epoch` incremented by `clear_playback()` safely discards
+    /// pre-interrupt queued `ControlCommand::PushPlayback` items without writing samples or
+    /// flipping `playing` back to `true`, and returns actual written sample counts.
+    #[test]
+    fn playback_epoch_discards_stale_queued_push_after_clear() {
+        // 1. Ring-level epoch check & actual written sample count (including ring saturation).
+        let shared = Arc::new(SharedState::new());
+        let (mut prod, _cons, ctrl) = spsc_ring(16);
+        *shared.playback_ctrl.lock().unwrap() = Some(ctrl.clone());
+
+        let initial_epoch = shared.playback_epoch.load(Ordering::Acquire);
+        let written = push_playback_samples_for_epoch(&shared, &mut prod, &[0.25; 10], initial_epoch);
+        assert_eq!(written, 10);
+        assert!(shared.playing.load(Ordering::Acquire));
+        assert!(shared.meter_bus.latest().playing);
+
+        // Ring capacity is 16 (usable 15 in SPSC); pushing 10 more writes only remaining slots.
+        let partial = push_playback_samples_for_epoch(&shared, &mut prod, &[0.25; 10], initial_epoch);
+        assert!(partial < 10 && partial > 0);
+
+        // Simulate barge-in clear: bump epoch, clear ring, reset playing & meter.
+        shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = ctrl.clear();
+        shared.playing.store(false, Ordering::Release);
+        shared.meter_bus.publish(AudioMeterSnapshot::default());
+
+        // Stale push carrying `initial_epoch` must write 0 samples and leave `playing == false`.
+        let stale_written =
+            push_playback_samples_for_epoch(&shared, &mut prod, &[0.5; 8], initial_epoch);
+        assert_eq!(stale_written, 0);
+        assert!(ctrl.is_empty());
+        assert!(!shared.playing.load(Ordering::Acquire));
+        assert!(!shared.meter_bus.latest().playing);
+
+        // 2. Concurrent control-loop queue test: pre-queued stale `PushPlayback` commands
+        // arriving after `playback_epoch` advances are discarded safely with `Ok(0)`.
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let loop_shared = Arc::new(SharedState::new());
+        let epoch_before_clear = loop_shared.playback_epoch.load(Ordering::Acquire);
+
+        // Enqueue multiple PushPlayback commands BEFORE starting the control loop, then
+        // simulate `clear_playback()` advancing the epoch before the control thread drains them.
+        let mut replies = Vec::new();
+        for _ in 0..4 {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            cmd_tx
+                .send(ControlCommand::PushPlayback {
+                    samples: vec![0.3; 240],
+                    sample_rate_hz: 24_000,
+                    channels: 1,
+                    epoch: epoch_before_clear,
+                    reply: reply_tx,
+                })
+                .unwrap();
+            replies.push(reply_rx);
+        }
+
+        // Barge-in happens concurrently before the control thread consumes those queued commands.
+        loop_shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
+        loop_shared.playing.store(false, Ordering::Release);
+
+        let thread_shared = Arc::clone(&loop_shared);
+        let handle = thread::spawn(move || {
+            run_control_loop(
+                cmd_rx,
+                thread_shared,
+                AudioEngineOptions {
+                    meter_interval_ms: 40,
+                    enable_device_monitor: false,
+                    simulate_no_devices: true,
+                },
+            );
+        });
+
+        for rx in replies {
+            assert_eq!(rx.recv().unwrap().unwrap(), 0);
+        }
+        assert!(!loop_shared.playing.load(Ordering::Acquire));
+        assert!(!loop_shared.meter_bus.latest().playing);
 
         cmd_tx.send(ControlCommand::Shutdown).unwrap();
         handle.join().unwrap();

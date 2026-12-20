@@ -124,6 +124,23 @@ impl SingleModifier {
         }
     }
 
+    /// Combined left + right macOS device-dependent bitmask for this modifier's family.
+    pub fn macos_family_device_flag_mask(self) -> u64 {
+        match self {
+            Self::RightAltOption | Self::LeftAltOption => {
+                Self::LeftAltOption.macos_device_flag_mask()
+                    | Self::RightAltOption.macos_device_flag_mask()
+            }
+            Self::RightControl | Self::LeftControl => {
+                Self::LeftControl.macos_device_flag_mask()
+                    | Self::RightControl.macos_device_flag_mask()
+            }
+            Self::RightShift | Self::LeftShift => {
+                Self::LeftShift.macos_device_flag_mask() | Self::RightShift.macos_device_flag_mask()
+            }
+        }
+    }
+
     /// macOS device-independent modifier bitmask (`NSEventModifierFlags` / `CGEventFlags`).
     pub fn macos_independent_flag_mask(self) -> u64 {
         match self {

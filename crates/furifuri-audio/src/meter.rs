@@ -206,7 +206,7 @@ impl MeterSubscription {
     }
 
     /// Waits asynchronously until a newer snapshot is published, or `None` when closed.
-    pub fn next(&mut self) -> NextMeterFuture<'_> {
+    pub fn recv(&mut self) -> NextMeterFuture<'_> {
         NextMeterFuture { sub: self }
     }
 }
@@ -219,7 +219,7 @@ impl Drop for MeterSubscription {
     }
 }
 
-/// Future returned by [`MeterSubscription::next`].
+/// Future returned by [`MeterSubscription::recv`].
 pub struct NextMeterFuture<'a> {
     sub: &'a mut MeterSubscription,
 }

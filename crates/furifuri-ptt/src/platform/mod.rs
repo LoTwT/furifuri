@@ -227,9 +227,13 @@ pub(crate) mod win_logic {
             *pressed = true;
         }
 
-        pub(crate) fn on_poll(&self, physically_down: bool, emit: &dyn Fn(RawBackendEvent)) {
+        pub(crate) fn on_poll(
+            &self,
+            is_physically_down: impl FnOnce() -> bool,
+            emit: &dyn Fn(RawBackendEvent),
+        ) {
             let mut pressed = self.pressed.lock().unwrap_or_else(|e| e.into_inner());
-            if *pressed && !physically_down {
+            if *pressed && !is_physically_down() {
                 emit(RawBackendEvent::KeyUp);
                 *pressed = false;
             }

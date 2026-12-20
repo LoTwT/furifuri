@@ -58,6 +58,7 @@ export function AudioPanel() {
   refreshDevices();
 
   let unsubscribe: (() => void) | null = null;
+  let captureStartedByPanel = false;
   try {
     meter.set(Audio.getMeterSnapshot());
     unsubscribe = Audio.subscribeMeters((snapshot) => {
@@ -70,6 +71,14 @@ export function AudioPanel() {
   cleanup(() => {
     unsubscribe?.();
     unsubscribe = null;
+    if (captureStartedByPanel) {
+      captureStartedByPanel = false;
+      try {
+        Audio.stopCapture();
+      } catch {
+        // Ignore teardown errors when native engine is already stopped.
+      }
+    }
   });
 
   const handleStartCapture = () => {
@@ -80,6 +89,7 @@ export function AudioPanel() {
         noiseSuppression: true,
         agc2Enabled: true,
       });
+      captureStartedByPanel = true;
       lastError.set(null);
       statusLine.set(
         `Capturing ${report.deviceName} (${Math.round(report.nativeSampleRateHz)} Hz, ${report.nativeChannels}ch) · opened in ${report.openMs.toFixed(1)} ms`,
@@ -92,6 +102,7 @@ export function AudioPanel() {
   const handleStopCapture = () => {
     try {
       const report = Audio.stopCapture();
+      captureStartedByPanel = false;
       lastError.set(null);
       statusLine.set(`Capture stopped · released in ${report.closeMs.toFixed(1)} ms`);
     } catch (err) {

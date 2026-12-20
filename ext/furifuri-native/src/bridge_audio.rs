@@ -236,6 +236,7 @@ impl Audio {
         let amplitude = opts.amplitude.unwrap_or(0.15) as f32;
         engine()
             .play_test_tone(freq_hz, duration_ms, sample_rate_hz, amplitude)
+            .map(|_| ())
             .map_err(map_audio_error)
     }
 
@@ -277,7 +278,7 @@ impl Audio {
             let loop_cancelled = sub_cancelled.clone();
             let spawned = spawn(async move {
                 while !loop_cancelled.get() {
-                    let Some(snap) = subscription.next().await else {
+                    let Some(snap) = subscription.recv().await else {
                         break;
                     };
                     if loop_cancelled.get() {

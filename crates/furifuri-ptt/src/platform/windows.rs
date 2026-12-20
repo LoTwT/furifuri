@@ -22,9 +22,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, MOD_NOREPEAT, RegisterHotKey, SendInput, UnregisterHotKey, VkKeyScanExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::binding::{ComboModifiers, KeyCode, PttBinding, SingleModifier};
@@ -61,10 +62,30 @@ impl KeyStateProbe for WindowsKeyStateProbe {
     }
 }
 
-/// Detects whether the current Windows keyboard layout uses Right Alt as AltGr
+/// Detects whether the active Windows keyboard layout uses Right Alt as AltGr
 /// (`Ctrl+Alt` combined modifier bits `0x0600` in `VkKeyScanExW`).
+///
+/// Queries the foreground window's thread `HKL` first and falls back to the current thread's
+/// layout when unavailable.
 pub(crate) fn detect_altgr_layout() -> bool {
-    let hkl = unsafe { GetKeyboardLayout(0) };
+    let hkl = unsafe {
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid = if !fg_hwnd.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, ptr::null_mut())
+        } else {
+            0
+        };
+        let fg_hkl = if fg_tid != 0 {
+            GetKeyboardLayout(fg_tid)
+        } else {
+            ptr::null_mut()
+        };
+        if !fg_hkl.is_null() {
+            fg_hkl
+        } else {
+            GetKeyboardLayout(0)
+        }
+    };
     // Probe common symbols mapped onto AltGr on European / international layouts.
     const PROBE_CHARS: &[char] = &['@', '€', '[', ']', '{', '}', '\\', '~', '|', 'µ', 'ß'];
     for &ch in PROBE_CHARS {
@@ -600,7 +621,7 @@ fn start_combo_hotkey(
         .name("furifuri-ptt-win32-release-poll".to_owned())
         .spawn(move || {
             while !poller_stop.load(Ordering::Acquire) {
-                poller_tracker.on_poll(is_vk_physically_down(win_vk), poller_cb.as_ref());
+                poller_tracker.on_poll(|| is_vk_physically_down(win_vk), poller_cb.as_ref());
                 thread::sleep(Duration::from_millis(20));
             }
         }) {

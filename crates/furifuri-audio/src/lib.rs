@@ -132,6 +132,68 @@ mod tests {
         );
     }
 
+    /// Streaming upsampling continuity: 24 kHz mono -> 48 kHz mono fed in irregular chunks
+    /// must match single-shot output without clicks or phase discontinuities across boundaries.
+    #[test]
+    fn resampler_24khz_to_48khz_chunked_streaming_continuity() {
+        let total_24k = 24_000usize; // 1.0 second @ 24 kHz
+        let amp = 0.6f32;
+        let freq = 440.0f32;
+        let input_24k: Vec<f32> = (0..total_24k)
+            .map(|i| (TAU * freq * i as f32 / 24_000.0).sin() * amp)
+            .collect();
+
+        // Single-shot reference.
+        let mut rs_ref = MonoResampler::new(24_000, 48_000);
+        let mut ref_out = Vec::with_capacity(48_000);
+        rs_ref.process_mono(&input_24k, &mut ref_out);
+        assert!(
+            (ref_out.len() as isize - 48_000).abs() <= 4,
+            "expected ~48000 samples, got {}",
+            ref_out.len()
+        );
+
+        // Chunked streaming with irregular chunk sizes mimicking network TTS packets.
+        let mut rs_stream = MonoResampler::new(24_000, 48_000);
+        let mut stream_out = Vec::with_capacity(48_000);
+        let chunk_sizes = [240usize, 137, 480, 511, 64, 960, 333];
+        let mut cursor = 0usize;
+        let mut step = 0usize;
+        while cursor < input_24k.len() {
+            let len = chunk_sizes[step % chunk_sizes.len()].min(input_24k.len() - cursor);
+            rs_stream.process_mono(&input_24k[cursor..cursor + len], &mut stream_out);
+            cursor += len;
+            step += 1;
+        }
+
+        assert_eq!(stream_out.len(), ref_out.len());
+        let max_diff = stream_out
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "chunked 24k->48k output diverged from contiguous reference: max_diff={max_diff}"
+        );
+
+        // Verify waveform smoothness (no clicks/discontinuities) and expected RMS.
+        let max_expected_step = TAU * freq / 48_000.0 * amp * 1.15;
+        let max_step = stream_out
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step <= max_expected_step,
+            "detected discontinuity in 24k->48k stream: max_step={max_step} > {max_expected_step}"
+        );
+        let rms = compute_rms(&stream_out[100..stream_out.len() - 100]);
+        assert!(
+            (rms - amp / std::f32::consts::SQRT_2).abs() < 0.02,
+            "unexpected 24k->48k RMS: {rms}"
+        );
+    }
+
     /// Gate A: 20–30 Hz control-plane meter downsampler enforces rate cap and preserves peaks/transitions.
     #[test]
     fn meter_downsampler_caps_rate_to_20_30hz_and_tracks_peaks() {

@@ -698,10 +698,29 @@ mod tests {
             }
         };
 
+        let probe_calls = std::sync::atomic::AtomicUsize::new(0);
+
+        // Idle polls must never invoke the physical key-state probe closure.
+        tracker.on_poll(
+            || {
+                probe_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            },
+            &emit,
+        );
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
         // First WM_HOTKEY enters Pressing cleanly; poll while still physically down is a no-op.
         tracker.on_wm_hotkey(&emit);
         assert_eq!(sm_cell.lock().unwrap().state(), PttState::Pressing);
-        tracker.on_poll(true, &emit);
+        tracker.on_poll(
+            || {
+                probe_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            },
+            &emit,
+        );
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(sm_cell.lock().unwrap().state(), PttState::Pressing);
 
         // User releases and re-presses within 20ms sleep window (100ms total < 250ms):
@@ -712,7 +731,24 @@ mod tests {
 
         // Subsequent poll observes physical release => KeyUp finishes the latched session cleanly.
         clock.advance(Duration::from_millis(60));
-        tracker.on_poll(false, &emit);
+        tracker.on_poll(
+            || {
+                probe_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            },
+            &emit,
+        );
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(sm_cell.lock().unwrap().state(), PttState::Idle);
+
+        // Once back to idle, polling again skips invoking the probe closure.
+        tracker.on_poll(
+            || {
+                probe_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            },
+            &emit,
+        );
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

@@ -202,7 +202,8 @@ fn main() {
     if !args.skip_playback {
         println!("[Playback] queuing 440 Hz test tone (1200 ms @ 24 kHz)...");
         match engine.play_test_tone(440.0, 1200, 24_000, 0.15) {
-            Ok(()) => {
+            Ok(written) => {
+                println!("[Playback] queued {written} native-rate mono samples");
                 thread::sleep(Duration::from_millis(250));
                 let mid = engine.meter_snapshot();
                 println!(

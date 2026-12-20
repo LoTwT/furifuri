@@ -1,4 +1,4 @@
-import { type Accessor, cleanup, effect, signal, Text, View } from "nsh";
+import { type Accessor, cleanup, effect, linkedSignal, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import {
@@ -36,7 +36,12 @@ export function MainWindow(props: MainWindowProps) {
   const composerText = signal("");
   const attachments = signal<AttachmentChipItem[]>([]);
   const dragActive = signal(false);
-  const imeComposing = signal(false);
+  // Reset transient IME composition state whenever Main open state changes (e.g. closed/hidden)
+  // so reopening never leaves Enter submission blocked by a missed compositionend.
+  const imeComposing = linkedSignal(() => {
+    props.open();
+    return false;
+  });
   const statusNotice = signal<string | null>(null);
 
   // Pull authoritative projection snapshot whenever Main opens/reopens (recovery after hide).

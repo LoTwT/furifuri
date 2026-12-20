@@ -83,14 +83,14 @@ fn print_usage() {
 }
 
 fn parse_binding_arg(args: &[String]) -> PttBinding {
-    if let Some(idx) = args.iter().position(|a| a == "--binding") {
-        if let Some(val) = args.get(idx + 1) {
-            return match val.as_str() {
-                "combo" => PttBinding::default_combo(),
-                "rctrl" => PttBinding::SingleModifier(SingleModifier::RightControl),
-                _ => PttBinding::default_single_modifier(),
-            };
-        }
+    if let Some(idx) = args.iter().position(|a| a == "--binding")
+        && let Some(val) = args.get(idx + 1)
+    {
+        return match val.as_str() {
+            "combo" => PttBinding::default_combo(),
+            "rctrl" => PttBinding::SingleModifier(SingleModifier::RightControl),
+            _ => PttBinding::default_single_modifier(),
+        };
     }
     PttBinding::default_single_modifier()
 }

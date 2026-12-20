@@ -147,8 +147,9 @@ fn ensure_engine_pump_started(cx: CallCx<'_>) {
         // `cx.start` finishes immediately after handing the long-lived listener loop to `spawn`,
         // keeping `Core::async_calls_pending()` false so headless `nsh test` stays idle.
         cx.start(async move {
+            let queue_for_loop = queue.clone();
             let task = spawn(async move {
-                while let Some(payload) = queue.recv().await {
+                while let Some(payload) = queue_for_loop.recv().await {
                     ENGINE_LISTENERS.with(|cell| {
                         let callbacks: Vec<Callback<PttEventPayload>> = cell
                             .borrow()
@@ -164,7 +165,9 @@ fn ensure_engine_pump_started(cx: CallCx<'_>) {
             });
             ENGINE_LISTENERS.with(|cell| {
                 let mut state = cell.borrow_mut();
-                if state.callbacks.is_empty() {
+                if state.callbacks.is_empty()
+                    || !state.queue.as_ref().is_some_and(|q| Arc::ptr_eq(q, &queue))
+                {
                     task.cancel();
                 } else {
                     state.pump_task = Some(task);
