@@ -164,8 +164,8 @@ flowchart LR
 
 ### 4.2 NSH 0.10.0 源码级配置红线（不可违背）
 
-1. **`capabilities` 全量白名单反转**：一旦 `nsh.json` 出现 `"capabilities"` 字段（如启用 `overlay` / `box-none`），NSH 会从默认全放行切换为严格白名单，必须显式列出 `network`、`application`、`clipboard`、`picker`、`audio`、`windows.overlay` 等全部所需能力。
-2. **Windows 无窗不退出**：`nsh.json` 必须设置 `"application": { "quitMode": "explicit", "singleInstance": true }`，防止关闭最后一个窗口直接杀死常驻进程；macOS 按需使用 `accessory`（并在 L2 打开时提供清晰唤回入口）。
+1. **`capabilities` 全量白名单反转**：一旦 `nsh.json` 出现 `"capabilities"` 字段（如启用 `windows.overlay` / `box-none`），NSH 会从默认全放行切换为严格白名单，必须按 `nsh 0.10.0` schema 显式列出 `windows`（含 `kinds`、`levels`、`overlay`）、`application`、`clipboard`、`picker`、`audio`、`notifications`、`network`（对象形式，如 `{ "hosts": [...] }`）等全部所需能力。
+2. **单实例与无窗不退出**：`nsh.json` 顶层必须设置 `"singleInstance": true`，并在 `"application"` 下设置 `{ "quitMode": "explicit" }`，防止关闭最后一个窗口直接杀死常驻进程；macOS 侧通过 `"macos": { "activationPolicy": "accessory", "infoPlist": { "NSMicrophoneUsageDescription": "..." } }` 隐藏 Dock 图标（并在托盘菜单与 `reopen` 路径提供清晰唤回入口）。
 3. **macOS 纯托盘 DisplayLink 停摆**：当 L1/L2 均隐藏时 UI 帧回调停止触发，**所有后台超时状态机（Follow-up 倒计时、心跳、连接超时）必须 100% 跑在 Rust 后台 Timer**。
 4. **内置能力边界**：NSH 内置 `GlobalShortcut` 仅回调 `Pressed`（无 `Released`，不可做 PTT）；内置 `Sound` 限 ≤5s 静态音效（仅用于 PTT 轻提示音）。PTT 热键与实时音频 I/O 统一通过 `nshm` Rust 扩展实现。
 

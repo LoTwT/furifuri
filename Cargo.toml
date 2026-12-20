@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/furifuri-core",
+    "crates/furifuri-ptt",
+    "crates/furifuri-audio",
+    "ext/furifuri-native",
+]
+exclude = [".nsh"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

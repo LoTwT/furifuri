@@ -1,0 +1,36 @@
+{
+  "name": "Furifuri",
+  "id": "dev.eruoo.furifuri",
+  "version": "0.1.0",
+  "build": 1,
+  "singleInstance": true,
+  "application": {
+    "quitMode": "explicit"
+  },
+  "macos": {
+    "activationPolicy": "accessory",
+    "infoPlist": {
+      "NSMicrophoneUsageDescription": "Furifuri needs microphone access for push-to-talk voice input."
+    }
+  },
+  "capabilities": {
+    "windows": {
+      "kinds": ["normal", "dialog", "panel", "popup", "overlay"],
+      "levels": ["normal", "floating", "aboveDock"],
+      "overlay": true
+    },
+    "application": true,
+    "clipboard": true,
+    "picker": true,
+    "audio": true,
+    "notifications": true,
+    "network": {
+      "hosts": ["generativelanguage.googleapis.com"]
+    }
+  },
+  "dependencies": {
+    "furifuri-native": {
+      "path": "ext/furifuri-native"
+    }
+  }
+}
