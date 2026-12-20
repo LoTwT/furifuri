@@ -41,3 +41,13 @@ nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-
 | `--coalesce-ms=<ms>` | `FURIFURI_BENCH_COALESCE_MS` | `33` | Coalescing window (ms) for `coalesced-30hz` |
 | `--max-wall-ms=<ms>` | `FURIFURI_BENCH_MAX_WALL_MS` | `180000` | Per-mode wall-clock safety cap (0 disables) |
 | `--out=<path>` | `FURIFURI_BENCH_OUT` | none | Write structured JSON report to disk |
+
+## Troubleshooting (`nsh 0.10.0` dev-host drift)
+
+Only on an un-upgraded `nsh 0.10.0` machine, if `nsh run` fails to compile its generated
+dev-host (`nsh-testing 0.10.0` vs upstream `nsh-dev 0.10.1` `TestStep::PressButton`), either
+upgrade `nsh` CLI to `0.10.1` (`nsh upgrade`) or pin the generated workspace lockfile on demand:
+
+```sh
+cargo update --manifest-path .nsh/rust/Cargo.toml -p nsh-dev --precise 0.10.0
+```

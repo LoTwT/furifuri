@@ -17,9 +17,6 @@ use std::{
 };
 
 use nsh_core::prelude::*;
-// Reference pinned `nsh-dev = "=0.10.0"` so `cargo::unused_dependencies` stays clean
-// while preventing `nsh 0.10.0`'s dev-host from resolving upstream `nsh-dev 0.10.1`.
-use nsh_dev as _;
 
 use crate::{
     generator::{StreamToken, compute_document_stats},

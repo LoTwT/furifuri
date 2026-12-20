@@ -25,60 +25,78 @@ mod platform {
     use std::ffi::{c_int, c_uint, c_void};
 
     const TASK_VM_INFO: c_uint = 22;
-    const TASK_VM_INFO_COUNT: c_uint = 42;
     const RUSAGE_SELF: c_int = 0;
 
-    #[repr(C)]
-    struct TaskVmInfo {
-        virtual_size: u64,
-        region_count: i32,
-        page_size: i32,
-        resident_size: u64,
-        resident_size_peak: u64,
-        device: u64,
-        device_peak: u64,
-        internal: u64,
-        internal_peak: u64,
-        external: u64,
-        external_peak: u64,
-        reusable: u64,
-        reusable_peak: u64,
-        purgeable_volatile_pmap: u64,
-        purgeable_volatile_resident: u64,
-        purgeable_volatile_virtual: u64,
-        compressed: u64,
-        compressed_peak: u64,
-        compressed_lifetime: u64,
-        phys_footprint: u64,
-        min_address: u64,
-        max_address: u64,
-        ledger_phys_footprint_peak: i64,
-        ledger_purgeable_nonvolatile: i64,
-        ledger_purgeable_novolatile_compressed: i64,
-        ledger_purgeable_volatile: i64,
-        ledger_purgeable_volatile_compressed: i64,
-        ledger_tag_network_nonvolatile: i64,
-        ledger_tag_network_nonvolatile_compressed: i64,
-        ledger_tag_network_volatile: i64,
-        ledger_tag_network_volatile_compressed: i64,
-        ledger_tag_media_footprint: i64,
-        ledger_tag_media_footprint_compressed: i64,
-        ledger_tag_media_nofootprint: i64,
-        ledger_tag_media_nofootprint_compressed: i64,
-        ledger_tag_graphics_footprint: i64,
-        ledger_tag_graphics_footprint_compressed: i64,
-        ledger_tag_graphics_nofootprint: i64,
-        ledger_tag_graphics_nofootprint_compressed: i64,
-        ledger_tag_neural_footprint: i64,
-        ledger_tag_neural_footprint_compressed: i64,
-        ledger_tag_neural_nofootprint: i64,
-        ledger_tag_neural_nofootprint_compressed: i64,
-        limit_bytes_remaining: u64,
-        decompressions: i32,
-        ledger_swapins: i64,
-        ledger_tag_neural_nofootprint_total: i64,
-        ledger_tag_neural_nofootprint_peak: i64,
+    /// Minimum `mach_msg_type_number_t` (`u32` word count) needed to read each field.
+    const COUNT_RESIDENT_SIZE: c_uint = 6; // bytes 0..24
+    const COUNT_RESIDENT_SIZE_PEAK: c_uint = 8; // bytes 0..32
+    const COUNT_PHYS_FOOTPRINT: c_uint = 38; // bytes 0..152 (rev1)
+    const COUNT_LEDGER_PHYS_FOOTPRINT_PEAK: c_uint = 44; // bytes 0..176 (rev3 prefix)
+
+    /// Matches `<mach/task_info.h>` `struct task_vm_info` under `#pragma pack(push, 4)`
+    /// (372 bytes = 93 `natural_t` words for `TASK_VM_INFO_REV7_COUNT`).
+    #[repr(C, packed(4))]
+    pub(super) struct TaskVmInfo {
+        pub(super) virtual_size: u64,
+        pub(super) region_count: i32,
+        pub(super) page_size: i32,
+        pub(super) resident_size: u64,
+        pub(super) resident_size_peak: u64,
+        pub(super) device: u64,
+        pub(super) device_peak: u64,
+        pub(super) internal: u64,
+        pub(super) internal_peak: u64,
+        pub(super) external: u64,
+        pub(super) external_peak: u64,
+        pub(super) reusable: u64,
+        pub(super) reusable_peak: u64,
+        pub(super) purgeable_volatile_pmap: u64,
+        pub(super) purgeable_volatile_resident: u64,
+        pub(super) purgeable_volatile_virtual: u64,
+        pub(super) compressed: u64,
+        pub(super) compressed_peak: u64,
+        pub(super) compressed_lifetime: u64,
+        pub(super) phys_footprint: u64,
+        pub(super) min_address: u64,
+        pub(super) max_address: u64,
+        pub(super) ledger_phys_footprint_peak: i64,
+        pub(super) ledger_purgeable_nonvolatile: i64,
+        pub(super) ledger_purgeable_novolatile_compressed: i64,
+        pub(super) ledger_purgeable_volatile: i64,
+        pub(super) ledger_purgeable_volatile_compressed: i64,
+        pub(super) ledger_tag_network_nonvolatile: i64,
+        pub(super) ledger_tag_network_nonvolatile_compressed: i64,
+        pub(super) ledger_tag_network_volatile: i64,
+        pub(super) ledger_tag_network_volatile_compressed: i64,
+        pub(super) ledger_tag_media_footprint: i64,
+        pub(super) ledger_tag_media_footprint_compressed: i64,
+        pub(super) ledger_tag_media_nofootprint: i64,
+        pub(super) ledger_tag_media_nofootprint_compressed: i64,
+        pub(super) ledger_tag_graphics_footprint: i64,
+        pub(super) ledger_tag_graphics_footprint_compressed: i64,
+        pub(super) ledger_tag_graphics_nofootprint: i64,
+        pub(super) ledger_tag_graphics_nofootprint_compressed: i64,
+        pub(super) ledger_tag_neural_footprint: i64,
+        pub(super) ledger_tag_neural_footprint_compressed: i64,
+        pub(super) ledger_tag_neural_nofootprint: i64,
+        pub(super) ledger_tag_neural_nofootprint_compressed: i64,
+        pub(super) limit_bytes_remaining: u64,
+        pub(super) decompressions: i32,
+        pub(super) ledger_swapins: i64,
+        pub(super) ledger_tag_neural_nofootprint_total: i64,
+        pub(super) ledger_tag_neural_nofootprint_peak: i64,
     }
+
+    const _: () = {
+        assert!(std::mem::size_of::<TaskVmInfo>() == 372);
+        assert!(std::mem::align_of::<TaskVmInfo>() == 4);
+        assert!(std::mem::offset_of!(TaskVmInfo, resident_size) == 16);
+        assert!(std::mem::offset_of!(TaskVmInfo, resident_size_peak) == 24);
+        assert!(std::mem::offset_of!(TaskVmInfo, phys_footprint) == 144);
+        assert!(std::mem::offset_of!(TaskVmInfo, ledger_phys_footprint_peak) == 168);
+        assert!(std::mem::offset_of!(TaskVmInfo, decompressions) == 344);
+        assert!(std::mem::offset_of!(TaskVmInfo, ledger_swapins) == 348);
+    };
 
     #[repr(C)]
     struct Timeval {
@@ -112,9 +130,6 @@ mod platform {
 
         let mut vm: TaskVmInfo = unsafe { std::mem::zeroed() };
         let mut count = (std::mem::size_of::<TaskVmInfo>() / std::mem::size_of::<u32>()) as c_uint;
-        if count < TASK_VM_INFO_COUNT {
-            count = TASK_VM_INFO_COUNT;
-        }
         let kr = unsafe {
             task_info(
                 mach_task_self(),
@@ -124,15 +139,36 @@ mod platform {
             )
         };
         if kr == 0 {
-            current = if vm.phys_footprint > 0 {
+            let phys_footprint = if count >= COUNT_PHYS_FOOTPRINT {
                 vm.phys_footprint
             } else {
-                vm.resident_size
+                0
             };
-            if vm.ledger_phys_footprint_peak > 0 {
-                peak = vm.ledger_phys_footprint_peak as u64;
+            let resident_size = if count >= COUNT_RESIDENT_SIZE {
+                vm.resident_size
             } else {
-                peak = vm.resident_size_peak;
+                0
+            };
+            let ledger_peak = if count >= COUNT_LEDGER_PHYS_FOOTPRINT_PEAK {
+                vm.ledger_phys_footprint_peak
+            } else {
+                0
+            };
+            let resident_peak = if count >= COUNT_RESIDENT_SIZE_PEAK {
+                vm.resident_size_peak
+            } else {
+                0
+            };
+
+            current = if phys_footprint > 0 {
+                phys_footprint
+            } else {
+                resident_size
+            };
+            if ledger_peak > 0 {
+                peak = ledger_peak as u64;
+            } else {
+                peak = resident_peak;
             }
         }
 
@@ -242,5 +278,21 @@ mod tests {
             "expected nonzero current memory, got {sample:?}"
         );
         assert!(sample.os_peak_bytes >= sample.current_bytes);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_task_vm_info_matches_packed4_abi() {
+        use platform::TaskVmInfo;
+
+        assert_eq!(std::mem::size_of::<TaskVmInfo>(), 372);
+        assert_eq!(std::mem::size_of::<TaskVmInfo>() / std::mem::size_of::<u32>(), 93);
+        assert_eq!(std::mem::align_of::<TaskVmInfo>(), 4);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, resident_size), 16);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, resident_size_peak), 24);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, phys_footprint), 144);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, ledger_phys_footprint_peak), 168);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, decompressions), 344);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, ledger_swapins), 348);
     }
 }
