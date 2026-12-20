@@ -1,0 +1,20 @@
+# NSH generated build and type files
+.nsh/
+
+# Rust build artifacts
+target/
+**/target/
+
+# JS dependencies (if ever installed for tooling)
+node_modules/
+
+# Agent / local tooling directories
+.artideck/
+.lody/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

@@ -1,0 +1,11 @@
+[package]
+name = "furifuri-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nsh-core = "0.10.0"
+furifuri-core = { path = "../../crates/furifuri-core" }
+furifuri-ptt = { path = "../../crates/furifuri-ptt" }
+furifuri-audio = { path = "../../crates/furifuri-audio" }

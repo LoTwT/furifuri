@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "furifuri-native",
+      "version": "0.1.0",
+      "path": "ext/furifuri-native",
+      "module": "furifuri-native"
+    }
+  ]
+}
