@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "stream-bench-native",
+      "version": "0.1.0",
+      "path": "ext/stream-bench-native",
+      "module": "stream-bench-native"
+    }
+  ]
+}
