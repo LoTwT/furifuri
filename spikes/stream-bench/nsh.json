@@ -1,0 +1,11 @@
+{
+  "name": "Furifuri Stream Bench",
+  "id": "dev.eruoo.furifuri.streambench",
+  "version": "0.1.0",
+  "build": 1,
+  "dependencies": {
+    "stream-bench-native": {
+      "path": "ext/stream-bench-native"
+    }
+  }
+}
