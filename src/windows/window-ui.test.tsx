@@ -434,3 +434,117 @@ test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stre
   UiBridge.removeBlob(fixtureBlob.blobId);
   UiBridge.resetSession();
 });
+
+test("closing Main or QuickAsk mid-IME composition resets imeComposing so submit works on reopen", async () => {
+  UiBridge.resetSession();
+
+  const app = await open("../../App.tsx", {
+    platform: "macos",
+    modules: {
+      "nsh/desktop": {
+        "Tray.set": () => {},
+        "GlobalShortcut.register": () => true,
+        "GlobalShortcut.unregister": () => {},
+      },
+      "furifuri-native": {
+        "UiBridge.captureForegroundContext": () => ({
+          appName: "Notes",
+          windowTitle: "Draft",
+          handleToken: "macos:pid:5555",
+        }),
+        "UiBridge.restoreForeground": () => true,
+      },
+    },
+  });
+
+  await app.reopen();
+
+  // 1. MainWindow: enter IME composition, close Main without ending composition, reopen and submit.
+  await app.type("id:main-composer-input", "Main after IME close");
+  await app.compose("id:main-composer-input", "nihao");
+  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
+
+  await app.window("main").pressClose();
+  expect(app.windowIds()).toEqual([]);
+
+  await app.reopen();
+  await app.waitFor("id:main-composer-input");
+  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(false);
+
+  await app.press("id:main-send-button");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("Main after IME close")),
+  );
+
+  // 2. QuickAskWindow: enter IME composition, close QuickAsk mid-composition, reopen and submit.
+  await app.press("id:main-open-quick-ask");
+  await app.waitUntil(() => app.windowIds().includes("quick-ask"));
+  await app.type("id:quick-ask-input", "QuickAsk after IME close");
+  await app.compose("id:quick-ask-input", "zhong");
+  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
+
+  await app.press("id:quick-ask-close-button");
+  await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+
+  await app.press("id:main-open-quick-ask");
+  await app.waitUntil(() => app.windowIds().includes("quick-ask"));
+  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(false);
+
+  await app.press("id:quick-ask-submit-button");
+  await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("QuickAsk after IME close")),
+  );
+
+  UiBridge.resetSession();
+});
+
+test("AudioPanel automatically stops panel-initiated capture when MainWindow closes", async () => {
+  let stopCaptureCalls = 0;
+
+  const app = await open("../../App.tsx", {
+    platform: "macos",
+    modules: {
+      "nsh/desktop": {
+        "Tray.set": () => {},
+        "GlobalShortcut.register": () => true,
+        "GlobalShortcut.unregister": () => {},
+      },
+      "furifuri-native": {
+        "Audio.listDevices": { inputs: [], outputs: [] },
+        "Audio.getMeterSnapshot": {
+          inRms: 0,
+          outRms: 0,
+          vadActive: false,
+          capturing: false,
+          playing: false,
+        },
+        "Audio.startCapture": {
+          deviceId: "mock-mic",
+          deviceName: "Mock Mic",
+          nativeSampleRateHz: 48000,
+          nativeChannels: 1,
+          openMs: 1.2,
+        },
+        "Audio.stopCapture": () => {
+          stopCaptureCalls += 1;
+          return { wasCapturing: true, closeMs: 0.5 };
+        },
+      },
+    },
+  });
+
+  // Closing while idle must NOT call stopCapture.
+  await app.reopen();
+  await app.waitFor("id:audio-start-capture");
+  await app.window("main").pressClose();
+  expect(stopCaptureCalls).toBe(0);
+
+  // Starting capture from AudioPanel and closing MainWindow must call stopCapture once.
+  await app.reopen();
+  await app.waitFor("id:audio-start-capture");
+  await app.press("id:audio-start-capture");
+  await app.window("main").pressClose();
+  await app.waitUntil(() => stopCaptureCalls === 1);
+  expect(stopCaptureCalls).toBe(1);
+});

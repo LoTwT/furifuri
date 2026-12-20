@@ -327,12 +327,18 @@ impl BackendHandle for MacOsModifierHandle {
 }
 
 fn modifier_is_pressed_in_flags(modifier: SingleModifier, raw_flags: u64) -> bool {
-    let device_mask = modifier.macos_device_flag_mask();
-    // Device-dependent bits live in the lower 16 bits. If present, use exact left/right mask.
-    if (raw_flags & 0xFFFF) != 0 {
-        (raw_flags & device_mask) != 0
+    // Require the device-independent modifier bit first.
+    if (raw_flags & modifier.macos_independent_flag_mask()) == 0 {
+        return false;
+    }
+    // Check only this modifier family's left/right device bits (never `0xFFFF`, which includes
+    // unrelated flags like `NX_NONCOALSESCEDMASK = 0x0100`). When present, disambiguate left
+    // vs right; when absent (e.g. synthetic `CGEvent`), fall back to the independent bit above.
+    let family_device_mask = modifier.macos_family_device_flag_mask();
+    if (raw_flags & family_device_mask) != 0 {
+        (raw_flags & modifier.macos_device_flag_mask()) != 0
     } else {
-        (raw_flags & modifier.macos_independent_flag_mask()) != 0
+        true
     }
 }
 
@@ -716,4 +722,62 @@ fn start_carbon_combo(
         _local_escape_block: local_escape_block,
         stopped: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NX_NONCOALSESCEDMASK: u64 = 0x0100;
+
+    #[test]
+    fn modifier_flags_disambiguate_sides_and_handle_synthetic_noncoalesced_events() {
+        let opt_ind = SingleModifier::RightAltOption.macos_independent_flag_mask();
+        let r_opt_dev = SingleModifier::RightAltOption.macos_device_flag_mask();
+        let l_opt_dev = SingleModifier::LeftAltOption.macos_device_flag_mask();
+        let l_shift_dev = SingleModifier::LeftShift.macos_device_flag_mask();
+        let shift_ind = SingleModifier::LeftShift.macos_independent_flag_mask();
+
+        // Hardware Right Option down with NX_NONCOALSESCEDMASK.
+        assert!(modifier_is_pressed_in_flags(
+            SingleModifier::RightAltOption,
+            opt_ind | NX_NONCOALSESCEDMASK | r_opt_dev
+        ));
+        assert!(!modifier_is_pressed_in_flags(
+            SingleModifier::LeftAltOption,
+            opt_ind | NX_NONCOALSESCEDMASK | r_opt_dev
+        ));
+
+        // Hardware Left Option only (or Right Option released while Left Option stays held).
+        assert!(!modifier_is_pressed_in_flags(
+            SingleModifier::RightAltOption,
+            opt_ind | NX_NONCOALSESCEDMASK | l_opt_dev
+        ));
+        assert!(modifier_is_pressed_in_flags(
+            SingleModifier::LeftAltOption,
+            opt_ind | NX_NONCOALSESCEDMASK | l_opt_dev
+        ));
+
+        // Synthetic CGEvent with device-independent bit + NX_NONCOALSESCEDMASK and no Option
+        // device bits must still fall back to pressed.
+        assert!(modifier_is_pressed_in_flags(
+            SingleModifier::RightAltOption,
+            opt_ind | NX_NONCOALSESCEDMASK
+        ));
+        // Unrelated family device bits (e.g. Left Shift) must not suppress the Option fallback.
+        assert!(modifier_is_pressed_in_flags(
+            SingleModifier::RightAltOption,
+            opt_ind | shift_ind | NX_NONCOALSESCEDMASK | l_shift_dev
+        ));
+
+        // Released (independent bit cleared) is always false even if lower bits are set.
+        assert!(!modifier_is_pressed_in_flags(
+            SingleModifier::RightAltOption,
+            NX_NONCOALSESCEDMASK
+        ));
+        assert!(!modifier_is_pressed_in_flags(
+            SingleModifier::RightAltOption,
+            0
+        ));
+    }
 }

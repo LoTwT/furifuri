@@ -1,4 +1,4 @@
-import { cleanup, effect, signal, Text, View } from "nsh";
+import { cleanup, effect, linkedSignal, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { GlobalShortcut, Window } from "nsh/desktop";
 import {
@@ -32,7 +32,12 @@ export function QuickAskWindow() {
   const inputText = signal("");
   const attachments = signal<AttachmentChipItem[]>([]);
   const notice = signal<string | null>(null);
-  const imeComposing = signal(false);
+  // Reset transient IME composition state whenever QuickAsk open state changes (e.g. closed/hidden)
+  // so reopening never leaves Enter submission permanently blocked by a missed compositionend.
+  const imeComposing = linkedSignal(() => {
+    quickAskOpen();
+    return false;
+  });
 
   // Register configurable global shortcut with explicit conflict detection.
   effect(() => {

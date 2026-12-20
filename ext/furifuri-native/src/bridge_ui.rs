@@ -559,7 +559,7 @@ impl UiBridge {
 
 #[cfg(target_os = "macos")]
 mod platform_foreground {
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
     use std::mem::transmute;
 
     use furifuri_core::{ForegroundContext, ForegroundToken};
@@ -567,6 +567,7 @@ mod platform_foreground {
     type ObjcId = *mut c_void;
     type ObjcSel = *mut c_void;
     type CFTypeRef = *const c_void;
+    type CFTypeID = c_ulong;
     type CFArrayRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFStringRef = *const c_void;
@@ -583,6 +584,24 @@ mod platform_foreground {
         fn objc_getClass(name: *const c_char) -> ObjcId;
         fn sel_registerName(name: *const c_char) -> ObjcSel;
         fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct AutoreleasePoolGuard(*mut c_void);
+
+    impl AutoreleasePoolGuard {
+        fn new() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { objc_autoreleasePoolPop(self.0) };
+            }
+        }
     }
 
     #[link(name = "AppKit", kind = "framework")]
@@ -596,6 +615,9 @@ mod platform_foreground {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFNumberGetTypeID() -> CFTypeID;
         fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
         fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
@@ -664,8 +686,8 @@ mod platform_foreground {
             .into_owned()
     }
 
-    fn cfstring_to_rust(cf_str: CFStringRef) -> String {
-        if cf_str.is_null() {
+    pub(super) fn cfstring_to_rust(cf_str: CFStringRef) -> String {
+        if cf_str.is_null() || unsafe { CFGetTypeID(cf_str) != CFStringGetTypeID() } {
             return String::new();
         }
         let fast = unsafe { CFStringGetCStringPtr(cf_str, K_CF_STRING_ENCODING_UTF8) };
@@ -695,9 +717,8 @@ mod platform_foreground {
         String::from_utf8_lossy(&buf[..nul_pos]).into_owned()
     }
 
-    fn cf_dict_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
-        let raw = unsafe { CFDictionaryGetValue(dict, key) };
-        if raw.is_null() {
+    pub(super) fn cf_number_i32(raw: CFTypeRef) -> Option<i32> {
+        if raw.is_null() || unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
             return None;
         }
         let mut value: i32 = 0;
@@ -709,6 +730,11 @@ mod platform_foreground {
             )
         };
         (ok != 0).then_some(value)
+    }
+
+    fn cf_dict_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
+        let raw = unsafe { CFDictionaryGetValue(dict, key) };
+        cf_number_i32(raw)
     }
 
     /// Best-effort lookup of the frontmost standard window's title for `target_pid`.
@@ -787,6 +813,7 @@ mod platform_foreground {
     }
 
     pub fn capture_foreground_context() -> ForegroundContext {
+        let _pool = AutoreleasePoolGuard::new();
         let workspace_cls = unsafe { objc_getClass(c"NSWorkspace".as_ptr()) };
         if workspace_cls.is_null() {
             return ForegroundContext::default();
@@ -827,6 +854,7 @@ mod platform_foreground {
         let Some(ForegroundToken::MacOsPid(pid)) = ForegroundToken::parse(token) else {
             return false;
         };
+        let _pool = AutoreleasePoolGuard::new();
         let cls = unsafe { objc_getClass(c"NSRunningApplication".as_ptr()) };
         if cls.is_null() {
             return false;
@@ -1127,5 +1155,51 @@ mod tests {
 
         let _ = UiBridge::remove_blob(record.blob_id);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cf_type_id_guards_reject_mismatched_cf_objects() {
+        use std::ffi::{c_char, c_void};
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFRelease(cf: *const c_void);
+            fn CFStringCreateWithCString(
+                alloc: *const c_void,
+                c_str: *const c_char,
+                encoding: u32,
+            ) -> *const c_void;
+            fn CFNumberCreate(
+                alloc: *const c_void,
+                the_type: isize,
+                value_ptr: *const c_void,
+            ) -> *const c_void;
+        }
+
+        let cf_str = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c"furifuri".as_ptr(), 0x0800_0100)
+        };
+        assert!(!cf_str.is_null());
+        let num_val: i32 = 42;
+        let cf_num = unsafe {
+            CFNumberCreate(
+                std::ptr::null(),
+                3,
+                (&num_val as *const i32).cast::<c_void>(),
+            )
+        };
+        assert!(!cf_num.is_null());
+
+        // Matching types succeed; mismatched types are rejected safely without UB.
+        assert_eq!(platform_foreground::cfstring_to_rust(cf_str), "furifuri");
+        assert_eq!(platform_foreground::cfstring_to_rust(cf_num), "");
+        assert_eq!(platform_foreground::cf_number_i32(cf_num), Some(42));
+        assert_eq!(platform_foreground::cf_number_i32(cf_str), None);
+
+        unsafe {
+            CFRelease(cf_num);
+            CFRelease(cf_str);
+        }
     }
 }

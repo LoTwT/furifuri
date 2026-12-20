@@ -7,7 +7,7 @@
 | 工具 / 平台 | 要求 | 说明 |
 |---|---|---|
 | `nsh` CLI | `0.10.0` | 提供 `nsh check`、`nsh test`、`nsh build`、`nsh dev`、`nsh run` |
-| Rust / Cargo | 支持 Edition 2024（本地实测 `rustc 1.100.1`） | 推荐使用 [huacnlee/cargo](https://github.com/huacnlee/cargo) 共享跨 worktree 构建缓存 |
+| Rust / Cargo | 支持 Edition 2024（本地实测 `rustc 1.100.1`） | 推荐使用 [huacnlee/cargo](https://github.com/huacnlee/cargo) 共享跨 worktree 构建缓存；首次配置 Windows 交叉检查环境请执行 `rustup target add x86_64-pc-windows-msvc` |
 | macOS | macOS 14+（AppKit 宿主） | 本地主开发与验证平台 |
 | Windows | Windows 10 1809+ / Windows 11（Win32 / Direct2D 宿主） | Windows 侧构建与交互验收需在 Windows 主机执行 |
 

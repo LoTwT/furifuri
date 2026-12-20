@@ -272,7 +272,7 @@ impl PttRuntime {
         let wd_listeners = self.listeners.clone();
         let interval = watchdog_interval.max(Duration::from_millis(10));
 
-        let watchdog_thread = thread::Builder::new()
+        let watchdog_thread = match thread::Builder::new()
             .name("furifuri-ptt-watchdog".to_owned())
             .spawn(move || {
                 let (lock, cvar) = &*wd_stop_clone;
@@ -295,8 +295,26 @@ impl PttRuntime {
 
                     stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                backend.stop();
+                let err = PttError::PlatformError {
+                    code: -1,
+                    detail: format!("failed to spawn PTT watchdog thread: {e}"),
+                };
+                {
+                    let mut err_slot = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+                    *err_slot = Some(err.clone());
+                }
+                let error_event = {
+                    let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+                    machine.emit_error(err.code(), err.to_string())
+                };
+                dispatch_events(&self.listeners, vec![error_event]);
+                return Err(err);
+            }
+        };
 
         let new_session = RunningSession {
             backend,

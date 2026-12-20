@@ -384,7 +384,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// - Windows UNC paths (`file://server/share/dir/a.png` -> `\\server\share\dir\a.png`)
 pub fn decode_file_uri_for_target(uri: &str, is_windows: bool) -> Result<String, BlobStoreError> {
     let trimmed = uri.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
     }
     let rest = &trimmed[7..];
@@ -404,7 +408,7 @@ pub fn decode_file_uri_for_target(uri: &str, is_windows: bool) -> Result<String,
     if is_windows {
         if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
             let decoded_host = percent_decode_utf8(authority, uri)?;
-            if decoded_host.is_empty() || decoded_host.contains(['/', '\\']) {
+            if decoded_host.is_empty() || decoded_host.contains(['/', '\\', ':']) {
                 return Err(BlobStoreError::InvalidFileUri(uri.to_owned()));
             }
             let win_rest = decoded_path.replace('/', "\\");
@@ -438,12 +442,40 @@ pub fn decode_file_uri(uri: &str) -> Result<PathBuf, BlobStoreError> {
     decode_file_uri_for_target(uri, cfg!(target_os = "windows")).map(PathBuf::from)
 }
 
+fn percent_encode_file_path(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        let is_safe = matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'/'
+                | b':'
+        );
+        if is_safe {
+            encoded.push(b as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(b >> 4) as usize] as char);
+            encoded.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
 fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
+    let encoded = percent_encode_file_path(&raw);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{raw}")
+        format!("file:///{encoded}")
     }
 }
 
@@ -775,5 +807,59 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_ascii_malformed_uris_and_colon_in_windows_unc_host() {
+        // Multi-byte UTF-8 where byte index 7 falls inside a multibyte character must not panic.
+        for malformed in ["你好啊", "测试file://a", "file:/中文路径", "日本語テスト"] {
+            assert!(matches!(
+                decode_file_uri_for_target(malformed, false),
+                Err(BlobStoreError::InvalidFileUri(_))
+            ));
+            assert!(matches!(
+                decode_file_uri_for_target(malformed, true),
+                Err(BlobStoreError::InvalidFileUri(_))
+            ));
+        }
+
+        // Windows UNC branch must reject hosts containing ':' (e.g. missing 3rd slash before drive).
+        for bad_unc in [
+            "file://C:/Users/Alice/a.png",
+            "file://fileserver:445/share/a.png",
+            "file://fileserver%3A445/share/a.png",
+        ] {
+            assert!(
+                matches!(
+                    decode_file_uri_for_target(bad_unc, true),
+                    Err(BlobStoreError::InvalidFileUri(_))
+                ),
+                "expected InvalidFileUri for `{bad_unc}`"
+            );
+        }
+    }
+
+    #[test]
+    fn path_to_file_url_percent_encodes_special_chars_and_roundtrips() {
+        let posix_path = Path::new("/tmp/My Folder/100% #1?draft 测试.png");
+        let posix_url = path_to_file_url(posix_path);
+        assert_eq!(
+            posix_url,
+            "file:///tmp/My%20Folder/100%25%20%231%3Fdraft%20%E6%B5%8B%E8%AF%95.png"
+        );
+        assert_eq!(
+            decode_file_uri_for_target(&posix_url, false).unwrap(),
+            "/tmp/My Folder/100% #1?draft 测试.png"
+        );
+
+        let win_url = path_to_file_url(Path::new(r"C:\Users\Alice Smith\50% #tag.png"));
+        assert_eq!(
+            win_url,
+            "file:///C:/Users/Alice%20Smith/50%25%20%23tag.png"
+        );
+        assert_eq!(
+            decode_file_uri_for_target(&win_url, true).unwrap(),
+            r"C:\Users\Alice Smith\50% #tag.png"
+        );
     }
 }

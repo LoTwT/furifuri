@@ -99,8 +99,6 @@ pub enum CancelReason {
     UserEscape,
     /// Caller invoked explicit `cancel()`.
     ExplicitCancel,
-    /// Backend stopped or reconfigured while active.
-    BackendStopped,
 }
 
 impl CancelReason {
@@ -108,7 +106,6 @@ impl CancelReason {
         match self {
             Self::UserEscape => "user_escape",
             Self::ExplicitCancel => "explicit_cancel",
-            Self::BackendStopped => "backend_stopped",
         }
     }
 }

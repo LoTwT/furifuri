@@ -58,7 +58,7 @@ impl AecProcessor {
         let apm_config = Config {
             high_pass_filter: Some(HighPassFilter::default()),
             echo_canceller: cfg.aec_enabled.then(EchoCanceller::default),
-            noise_suppression: cfg.noise_suppression.then(|| NoiseSuppression {
+            noise_suppression: cfg.noise_suppression.then_some(NoiseSuppression {
                 level: NoiseSuppressionLevel::Moderate,
                 analyze_linear_aec_output_when_available: cfg.aec_enabled,
             }),
