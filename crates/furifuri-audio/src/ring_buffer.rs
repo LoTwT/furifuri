@@ -164,6 +164,12 @@ impl RingProducer {
         to_write
     }
 
+    /// Returns the monotonic count of samples written by the producer.
+    #[inline]
+    pub fn write_cursor(&self) -> u64 {
+        self.storage.write_pos.load(Ordering::Acquire)
+    }
+
     /// Immediately discards all queued samples.
     #[inline]
     pub fn clear(&self) -> usize {
@@ -244,5 +250,22 @@ impl RingControl {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.occupied_len() == 0
+    }
+
+    /// Monotonic count of samples written by the producer.
+    #[inline]
+    pub fn write_cursor(&self) -> u64 {
+        self.storage.write_pos.load(Ordering::Acquire)
+    }
+
+    /// Monotonic consumer-side effective read cursor (`max(read_pos, discard_before)`).
+    ///
+    /// Advances strictly as the audio output callback consumes samples or when
+    /// `clear()` discards queued audio, never ahead of actual playback.
+    #[inline]
+    pub fn effective_read_cursor(&self) -> u64 {
+        let d = self.storage.discard_before.load(Ordering::Acquire);
+        let r = self.storage.read_pos.load(Ordering::Acquire);
+        r.max(d)
     }
 }

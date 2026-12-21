@@ -1,5 +1,6 @@
 //! Production local audio engine owning `cpal` I/O, lock-free playback buffering,
-//! pure-Rust `sonora` AEC3 processing, 25 Hz metering, and default-device hot-swap.
+//! pure-Rust `sonora` AEC3 processing, 25 Hz metering, consumer-side playback cursor
+//! tracking, automatic idle output release, external media probing, and device hot-swap.
 //!
 //! Key invariants:
 //! 1. Idle zero-capture: constructing [`AudioEngine`] never opens a microphone stream.
@@ -9,29 +10,37 @@
 //!    only 20–30 Hz [`AudioMeterSnapshot`] updates cross into UI subscribers.
 //! 4. Instant playback interrupt: `clear_playback()` discards queued samples in O(1)
 //!    via an atomic watermark (`<= 10 ms` target including hardware buffer period).
+//! 5. Consumer-side progress: `playback_cursor()` derives `played_ms` strictly from
+//!    `RingControl::effective_read_cursor()`, never from producer enqueue timing.
 
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Host, SampleFormat, Stream, StreamConfig as CpalStreamConfig};
+use furifuri_core::{AudioTransport, FollowUpEnvironment, MediaActivity};
 
 use crate::aec::{AecConfig, AecProcessor, compute_rms};
-use crate::device_monitor::DefaultDeviceMonitor;
+use crate::device_monitor::{DefaultDeviceMonitor, DeviceMonitorEvent};
 use crate::error::AudioError;
+use crate::media_probe;
 use crate::meter::{MeterBus, MeterDownsampler, MeterSubscription};
+use crate::playback_tracker::{
+    EarconKind, PlaybackCursor, PlaybackTag, SegmentPlaybackTracker, synthesize_earcon_pcm,
+};
 use crate::resampler::MonoResampler;
 use crate::ring_buffer::{RingConsumer, RingControl, RingProducer, spsc_ring};
+use crate::transport::{detect_device_transport, is_bluetooth_transport};
 use crate::types::{
     AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioMeterSnapshot, CAPTURE_FRAME_SAMPLES,
     CAPTURE_SAMPLE_RATE_HZ, CaptureConfig, CaptureFrame, CaptureStartReport, CaptureStopReport,
-    DEFAULT_METER_INTERVAL_MS, PlaybackClearReport, f32_to_i16,
+    DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS, PlaybackClearReport, f32_to_i16,
 };
 
-/// Playback ring capacity in mono samples (~4 seconds at 48 kHz, rounded to 262,144).
+/// Playback ring capacity in mono samples (~5.46 seconds at 48 kHz, rounded to 262,144).
 const PLAYBACK_RING_SAMPLES: usize = 262_144;
 
 /// Raw capture ring capacity (~1 second at 48 kHz mono, rounded to 65,536).
@@ -47,6 +56,15 @@ const MAX_REF_16K_SAMPLES: usize = CAPTURE_FRAME_SAMPLES * 20;
 /// Stack-allocated chunk size used inside real-time `cpal` callbacks (zero heap alloc).
 const RT_STACK_CHUNK: usize = 256;
 
+/// Sleep interval used between backpressure retries in blocking segment writes.
+const BACKPRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+
+/// Maximum wait budget for atomic whole-earcon writes after a full-ring `clear_playback()`.
+const EARCON_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(80);
+
+/// Poll interval while waiting for the next audio callback to free ring space for an earcon.
+const EARCON_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
 /// Internal Rust-only callback receiving cleaned 10 ms 16 kHz mono PCM frames.
 pub type CaptureFrameSink = Arc<dyn Fn(&CaptureFrame) + Send + Sync + 'static>;
 
@@ -55,10 +73,35 @@ pub type CaptureFrameSink = Arc<dyn Fn(&CaptureFrame) + Send + Sync + 'static>;
 pub struct AudioEngineOptions {
     /// Meter emission cadence in ms (clamped to 33–50 ms -> 20–30 Hz).
     pub meter_interval_ms: u64,
-    /// Enable OS default-device hot-swap listener.
+    /// Enable OS default-device hot-swap and removal listener.
     pub enable_device_monitor: bool,
+    /// Idle duration in milliseconds before automatically releasing an open output stream
+    /// once playback has drained (`0` disables automatic idle release; default `3_000` ms).
+    pub idle_output_release_ms: u64,
     /// Internal test mode: simulate a host with zero audio input/output devices.
     pub(crate) simulate_no_devices: bool,
+    /// Internal test hook: provide a deterministic virtual output ring without OS audio I/O.
+    #[cfg(test)]
+    pub(crate) virtual_output: Option<VirtualOutputConfig>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct VirtualOutputConfig {
+    pub(crate) sample_rate_hz: u32,
+    pub(crate) ring_capacity: usize,
+    pub(crate) consumer_slot: Arc<Mutex<Option<RingConsumer>>>,
+    pub(crate) rebuilds: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for VirtualOutputConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualOutputConfig")
+            .field("sample_rate_hz", &self.sample_rate_hz)
+            .field("ring_capacity", &self.ring_capacity)
+            .finish()
+    }
 }
 
 impl Default for AudioEngineOptions {
@@ -66,9 +109,28 @@ impl Default for AudioEngineOptions {
         Self {
             meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
             enable_device_monitor: true,
+            idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
             simulate_no_devices: false,
+            #[cfg(test)]
+            virtual_output: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushMode {
+    /// Non-blocking single attempt (writes as much as currently fits).
+    BestEffort,
+    /// Atomic chunk check: verifies `producer.free_len()` BEFORE resampling so
+    /// no samples are dropped or double-resampled on backpressure.
+    AllOrBackpressure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    Written(usize),
+    Backpressure,
+    Cancelled,
 }
 
 enum ControlCommand {
@@ -85,35 +147,89 @@ enum ControlCommand {
         sample_rate_hz: u32,
         channels: u16,
         epoch: u64,
-        reply: mpsc::Sender<Result<usize, AudioError>>,
+        tag: PlaybackTag,
+        mode: PushMode,
+        reply: mpsc::Sender<Result<PushOutcome, AudioError>>,
     },
     DefaultDeviceChanged(AudioDeviceKind),
+    DevicesChanged(Option<AudioDeviceKind>),
     Shutdown,
+}
+
+#[inline]
+fn encode_transport(t: AudioTransport) -> u8 {
+    match t {
+        AudioTransport::Unknown => 0,
+        AudioTransport::BuiltIn => 1,
+        AudioTransport::Usb => 2,
+        AudioTransport::Bluetooth => 3,
+        AudioTransport::Other => 4,
+    }
+}
+
+#[inline]
+fn decode_transport(v: u8) -> AudioTransport {
+    match v {
+        1 => AudioTransport::BuiltIn,
+        2 => AudioTransport::Usb,
+        3 => AudioTransport::Bluetooth,
+        4 => AudioTransport::Other,
+        _ => AudioTransport::Unknown,
+    }
+}
+
+/// Authoritative control-plane playback state guarded by a single lock.
+///
+/// Real-time `cpal` output callbacks never acquire this lock; unifying `epoch`,
+/// `RingControl`, and `SegmentPlaybackTracker` ensures `clear_playback()`,
+/// `playback_cursor()`, `release_active_playback()`, `push_playback_samples_for_epoch()`,
+/// and new-stream attachment are mutually atomic.
+struct PlaybackControlState {
+    epoch: u64,
+    ctrl: Option<RingControl>,
+    tracker: SegmentPlaybackTracker,
+}
+
+impl PlaybackControlState {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            ctrl: None,
+            tracker: SegmentPlaybackTracker::new(),
+        }
+    }
 }
 
 struct SharedState {
     capturing: AtomicBool,
     playing: AtomicBool,
+    output_stream_open: AtomicBool,
+    /// Lock-free mirror of `playback.epoch` for fast pre-checks; always updated under `playback`.
     playback_epoch: AtomicU64,
     out_rms_bits: AtomicU32,
     output_rate_hz: AtomicU32,
     hotswap_rebuilds: AtomicU64,
-    playback_ctrl: Mutex<Option<RingControl>>,
+    active_capture_transport: AtomicU8,
+    playback: Mutex<PlaybackControlState>,
     capture_sink: Mutex<Option<CaptureFrameSink>>,
+    mock_media_activity: Mutex<Option<MediaActivity>>,
     meter_bus: MeterBus,
 }
 
 impl SharedState {
-    fn new() -> Self {
+    fn new(default_mock_media: Option<MediaActivity>) -> Self {
         Self {
             capturing: AtomicBool::new(false),
             playing: AtomicBool::new(false),
+            output_stream_open: AtomicBool::new(false),
             playback_epoch: AtomicU64::new(0),
             out_rms_bits: AtomicU32::new(0),
             output_rate_hz: AtomicU32::new(48_000),
             hotswap_rebuilds: AtomicU64::new(0),
-            playback_ctrl: Mutex::new(None),
+            active_capture_transport: AtomicU8::new(encode_transport(AudioTransport::Unknown)),
+            playback: Mutex::new(PlaybackControlState::new()),
             capture_sink: Mutex::new(None),
+            mock_media_activity: Mutex::new(default_mock_media),
             meter_bus: MeterBus::new(),
         }
     }
@@ -126,10 +242,20 @@ impl SharedState {
         self.out_rms_bits
             .store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+
+    fn active_capture_transport(&self) -> AudioTransport {
+        decode_transport(self.active_capture_transport.load(Ordering::Acquire))
+    }
+
+    fn set_active_capture_transport(&self, transport: AudioTransport) {
+        self.active_capture_transport
+            .store(encode_transport(transport), Ordering::Release);
+    }
 }
 
 struct ActiveCapture {
     config: CaptureConfig,
+    active_device_id: String,
     _stream: Stream,
     stop_flag: Arc<AtomicBool>,
     dsp_thread: Option<JoinHandle<()>>,
@@ -153,10 +279,12 @@ impl ActiveCapture {
 }
 
 struct ActivePlayback {
-    _stream: Stream,
+    _stream: Option<Stream>,
+    active_device_id: String,
     producer: RingProducer,
     resampler: Option<MonoResampler>,
     native_rate_hz: u32,
+    last_epoch: u64,
 }
 
 /// Thread-safe handle to Furifuri's local audio graph.
@@ -184,13 +312,25 @@ impl AudioEngine {
     /// Creates a new audio engine with explicit options.
     pub fn with_options(options: AudioEngineOptions) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let shared = Arc::new(SharedState::new());
+        let default_mock_media = if options.simulate_no_devices {
+            Some(MediaActivity::Inactive)
+        } else {
+            None
+        };
+        let shared = Arc::new(SharedState::new(default_mock_media));
 
         let monitor = if options.enable_device_monitor && !options.simulate_no_devices {
             let tx = cmd_tx.clone();
-            Some(DefaultDeviceMonitor::start(Box::new(move |kind| {
-                let _ = tx.send(ControlCommand::DefaultDeviceChanged(kind));
-            })))
+            Some(DefaultDeviceMonitor::start_with_events(Box::new(
+                move |event| match event {
+                    DeviceMonitorEvent::DefaultChanged(kind) => {
+                        let _ = tx.send(ControlCommand::DefaultDeviceChanged(kind));
+                    }
+                    DeviceMonitorEvent::DevicesChanged(kind) => {
+                        let _ = tx.send(ControlCommand::DevicesChanged(kind));
+                    }
+                },
+            )))
         } else {
             None
         };
@@ -229,7 +369,10 @@ impl AudioEngine {
         Self::with_options(AudioEngineOptions {
             meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
             enable_device_monitor: false,
+            idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
             simulate_no_devices: true,
+            #[cfg(test)]
+            virtual_output: None,
         })
     }
 
@@ -246,6 +389,16 @@ impl AudioEngine {
     /// Returns whether audio playback is currently active.
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Acquire)
+    }
+
+    /// Returns whether an OS output stream is currently open (becomes `false` after idle release).
+    pub fn is_output_stream_open(&self) -> bool {
+        self.shared.output_stream_open.load(Ordering::Acquire)
+    }
+
+    /// Returns the current monotonic playback epoch (incremented on every `clear_playback()`).
+    pub fn playback_epoch(&self) -> u64 {
+        self.shared.playback_epoch.load(Ordering::Acquire)
     }
 
     /// Number of successful default-device hot-swap stream rebuilds observed.
@@ -270,11 +423,135 @@ impl AudioEngine {
         self.shared.meter_bus.subscribe()
     }
 
-    /// Enumerates all available host input and output devices.
+    /// Enumerates all available host input and output devices (including physical transport type).
     pub fn list_devices(&self) -> Result<AudioDeviceList, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(ControlCommand::ListDevices(reply_tx))?;
         reply_rx.recv().map_err(|_| AudioError::EngineClosed)?
+    }
+
+    /// Returns the physical [`AudioTransport`] of the current system default input device.
+    pub fn default_input_transport(&self) -> AudioTransport {
+        self.list_devices()
+            .ok()
+            .and_then(|list| list.inputs.into_iter().find(|d| d.is_default))
+            .map_or(AudioTransport::Unknown, |d| d.transport)
+    }
+
+    /// Returns the physical [`AudioTransport`] of the current system default output device.
+    pub fn default_output_transport(&self) -> AudioTransport {
+        self.list_devices()
+            .ok()
+            .and_then(|list| list.outputs.into_iter().find(|d| d.is_default))
+            .map_or(AudioTransport::Unknown, |d| d.transport)
+    }
+
+    /// Returns the [`AudioTransport`] of the effective capture endpoint:
+    /// - If capture is currently running, returns the active capture device's transport;
+    /// - Otherwise, if `configured_device_id` is non-empty, resolves that input device;
+    /// - Otherwise, resolves the current system default input device.
+    pub fn active_or_default_input_transport(
+        &self,
+        configured_device_id: Option<&str>,
+    ) -> AudioTransport {
+        if self.is_capturing() {
+            let active = self.shared.active_capture_transport();
+            if active != AudioTransport::Unknown {
+                return active;
+            }
+        }
+        let Ok(list) = self.list_devices() else {
+            return AudioTransport::Unknown;
+        };
+        if let Some(target) = configured_device_id.filter(|s| !s.trim().is_empty()) {
+            return list
+                .inputs
+                .into_iter()
+                .find(|d| d.id == target || d.name == target)
+                .map_or(AudioTransport::Unknown, |d| d.transport);
+        }
+        list.inputs
+            .into_iter()
+            .find(|d| d.is_default)
+            .map_or(AudioTransport::Unknown, |d| d.transport)
+    }
+
+    /// Returns `true` only when the effective **capture (microphone)** endpoint is Bluetooth.
+    ///
+    /// A Bluetooth output paired with a built-in/USB microphone returns `false` so
+    /// post-speech follow-up listening remains available without triggering HFP.
+    pub fn is_effective_input_bluetooth(&self, configured_device_id: Option<&str>) -> bool {
+        is_bluetooth_transport(self.active_or_default_input_transport(configured_device_id))
+    }
+
+    /// Probes whether another process is currently playing system media (best-effort).
+    pub fn probe_external_media(&self) -> MediaActivity {
+        if let Ok(guard) = self.shared.mock_media_activity.lock()
+            && let Some(mock) = *guard
+        {
+            return mock;
+        }
+        media_probe::probe_external_media(self.is_output_stream_open())
+    }
+
+    /// Configures a deterministic [`MediaActivity`] override for tests (`None` restores live probe).
+    pub fn set_mock_media_activity(&self, activity: Option<MediaActivity>) {
+        if let Ok(mut guard) = self.shared.mock_media_activity.lock() {
+            *guard = activity;
+        }
+    }
+
+    /// Captures a full [`FollowUpEnvironment`] snapshot (input/output transports, external
+    /// media activity, and optional `last_ptt_rms`) for post-speech follow-up gating.
+    pub fn follow_up_environment(
+        &self,
+        configured_input_device_id: Option<&str>,
+        last_ptt_rms: Option<f32>,
+    ) -> FollowUpEnvironment {
+        let list = self.list_devices().ok();
+        let input_transport = if self.is_capturing() {
+            let active = self.shared.active_capture_transport();
+            if active != AudioTransport::Unknown {
+                active
+            } else {
+                resolve_input_transport_from_list(list.as_ref(), configured_input_device_id)
+            }
+        } else {
+            resolve_input_transport_from_list(list.as_ref(), configured_input_device_id)
+        };
+        let output_transport = list
+            .as_ref()
+            .and_then(|l| l.outputs.iter().find(|d| d.is_default))
+            .map_or(AudioTransport::Unknown, |d| d.transport);
+
+        FollowUpEnvironment {
+            input_transport,
+            output_transport,
+            media_activity: self.probe_external_media(),
+            last_ptt_rms,
+        }
+    }
+
+    /// Returns the consumer-aligned [`PlaybackCursor`] resolved atomically from
+    /// `(epoch, RingControl::effective_read_cursor(), SegmentPlaybackTracker)`.
+    pub fn playback_cursor(&self) -> PlaybackCursor {
+        let Ok(mut state) = self.shared.playback.lock() else {
+            let epoch = self.shared.playback_epoch.load(Ordering::Acquire);
+            return PlaybackCursor {
+                epoch,
+                segment_id: None,
+                played_ms: 0,
+                is_playing: self.shared.playing.load(Ordering::Acquire),
+                completed_segment_ids: Vec::new(),
+            };
+        };
+        let epoch = state.epoch;
+        let (effective_read, ring_has_audio) = state
+            .ctrl
+            .as_ref()
+            .map_or((0, false), |ctrl| (ctrl.effective_read_cursor(), !ctrl.is_empty()));
+        let is_playing = self.shared.playing.load(Ordering::Acquire) || ring_has_audio;
+        state.tracker.resolve(epoch, effective_read, is_playing)
     }
 
     /// Explicitly opens a non-VoIP `cpal` microphone stream and starts the 16 kHz AEC3 capture loop.
@@ -305,13 +582,42 @@ impl AudioEngine {
         })
     }
 
-    /// Streams PCM samples (e.g. `24 kHz` or `48 kHz`) into the lock-free playback ring buffer
-    /// and returns the actual number of native-rate mono samples written.
+    /// Streams untagged/diagnostic PCM samples (e.g. `24 kHz` or `48 kHz`) into the lock-free
+    /// playback ring buffer and returns the actual number of native-rate mono samples written.
+    ///
+    /// Samples written via this method are tagged as [`PlaybackTag::Earcon`] so diagnostic
+    /// tones never pollute [`SegmentPlaybackTracker`].
     pub fn push_playback_pcm(
         &self,
         samples: &[f32],
         sample_rate_hz: u32,
         channels: u16,
+    ) -> Result<usize, AudioError> {
+        let epoch = self.shared.playback_epoch.load(Ordering::Acquire);
+        match self.push_playback_pcm_tagged(
+            samples,
+            sample_rate_hz,
+            channels,
+            epoch,
+            PlaybackTag::Earcon,
+        ) {
+            Ok(written) => Ok(written),
+            Err(AudioError::PlaybackCancelled) => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Non-blocking single push of PCM samples tagged with `epoch` and [`PlaybackTag`].
+    ///
+    /// Returns `Err(AudioError::PlaybackCancelled)` if `epoch` has already been superseded
+    /// by [`Self::clear_playback`].
+    pub fn push_playback_pcm_tagged(
+        &self,
+        samples: &[f32],
+        sample_rate_hz: u32,
+        channels: u16,
+        epoch: u64,
+        tag: PlaybackTag,
     ) -> Result<usize, AudioError> {
         if sample_rate_hz == 0 || channels == 0 {
             return Err(AudioError::InvalidConfig(
@@ -321,16 +627,178 @@ impl AudioEngine {
         if samples.is_empty() {
             return Ok(0);
         }
-        let epoch = self.shared.playback_epoch.load(Ordering::Acquire);
+        if self.shared.playback_epoch.load(Ordering::Acquire) != epoch {
+            return Err(AudioError::PlaybackCancelled);
+        }
+
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(ControlCommand::PushPlayback {
             samples: samples.to_vec(),
             sample_rate_hz,
             channels,
             epoch,
+            tag,
+            mode: PushMode::BestEffort,
             reply: reply_tx,
         })?;
-        reply_rx.recv().map_err(|_| AudioError::EngineClosed)?
+        match reply_rx.recv().map_err(|_| AudioError::EngineClosed)?? {
+            PushOutcome::Written(n) => Ok(n),
+            PushOutcome::Backpressure => Ok(0),
+            PushOutcome::Cancelled => Err(AudioError::PlaybackCancelled),
+        }
+    }
+
+    /// Backpressure-friendly blocking write for arbitrarily long PCM buffers (including
+    /// buffers exceeding the 5.46 s ring capacity).
+    ///
+    /// Writes in small chunks (~50 ms) without blocking the audio control thread and without
+    /// truncating or double-resampling on backpressure. Aborts promptly with
+    /// `Err(AudioError::PlaybackCancelled)` whenever `cancel` fires or `epoch` becomes stale.
+    pub fn push_playback_pcm_blocking(
+        &self,
+        samples: &[f32],
+        sample_rate_hz: u32,
+        channels: u16,
+        epoch: u64,
+        tag: PlaybackTag,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize, AudioError> {
+        if sample_rate_hz == 0 || channels == 0 {
+            return Err(AudioError::InvalidConfig(
+                "sample_rate_hz and channels must be non-zero".to_owned(),
+            ));
+        }
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || self.shared.playback_epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(AudioError::PlaybackCancelled);
+        }
+
+        let ch = channels as usize;
+        // Align input to complete frames.
+        let aligned_len = (samples.len() / ch) * ch;
+        if aligned_len == 0 {
+            return Ok(0);
+        }
+        // ~50 ms per chunk keeps control-thread commands responsive and avoids truncation even
+        // when the ring is nearly full.
+        let chunk_frames = ((sample_rate_hz as usize) / 20).clamp(128, 2_400);
+        let chunk_samples = chunk_frames * ch;
+
+        let mut total_written = 0usize;
+        for chunk in samples[..aligned_len].chunks(chunk_samples) {
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                    || self.shared.playback_epoch.load(Ordering::Acquire) != epoch
+                {
+                    return Err(AudioError::PlaybackCancelled);
+                }
+
+                let (reply_tx, reply_rx) = mpsc::channel();
+                self.send_command(ControlCommand::PushPlayback {
+                    samples: chunk.to_vec(),
+                    sample_rate_hz,
+                    channels,
+                    epoch,
+                    tag: tag.clone(),
+                    mode: PushMode::AllOrBackpressure,
+                    reply: reply_tx,
+                })?;
+
+                match reply_rx.recv().map_err(|_| AudioError::EngineClosed)?? {
+                    PushOutcome::Written(n) => {
+                        total_written = total_written.saturating_add(n);
+                        break;
+                    }
+                    PushOutcome::Backpressure => {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                            || self.shared.playback_epoch.load(Ordering::Acquire) != epoch
+                        {
+                            return Err(AudioError::PlaybackCancelled);
+                        }
+                        thread::sleep(BACKPRESSURE_POLL_INTERVAL);
+                    }
+                    PushOutcome::Cancelled => {
+                        return Err(AudioError::PlaybackCancelled);
+                    }
+                }
+            }
+        }
+
+        Ok(total_written)
+    }
+
+    /// Convenience wrapper around [`Self::push_playback_pcm_blocking`] for [`PlaybackTag::Speech`].
+    pub fn push_segment_pcm_blocking(
+        &self,
+        segment_id: impl Into<String>,
+        epoch: u64,
+        samples: &[f32],
+        sample_rate_hz: u32,
+        channels: u16,
+        cancel: &AtomicBool,
+    ) -> Result<usize, AudioError> {
+        self.push_playback_pcm_blocking(
+            samples,
+            sample_rate_hz,
+            channels,
+            epoch,
+            PlaybackTag::Speech {
+                segment_id: segment_id.into(),
+            },
+            Some(cancel),
+        )
+    }
+
+    /// Plays a built-in dual-frequency enveloped PTT earcon tagged as [`PlaybackTag::Earcon`].
+    ///
+    /// Uses atomic whole-earcon space checking with a short bounded backpressure wait
+    /// (`<= 80 ms`) so an earcon triggered immediately after a full-ring `clear_playback()`
+    /// waits one output callback period for `read_pos` to reclaim space instead of writing
+    /// a truncated half-envelope click/pop. If the device remains stalled past the timeout,
+    /// cleanly skips playback (`Ok(0)`) without writing partial audio.
+    ///
+    /// Flows through the playback ring and AEC3 render reference stream, while never
+    /// entering [`SegmentPlaybackTracker`] or polluting [`Self::playback_cursor`].
+    pub fn play_earcon(&self, kind: EarconKind) -> Result<usize, AudioError> {
+        let rate = 24_000u32;
+        let pcm = synthesize_earcon_pcm(kind, rate);
+        let epoch = self.shared.playback_epoch.load(Ordering::Acquire);
+        let deadline = Instant::now() + EARCON_BACKPRESSURE_TIMEOUT;
+
+        loop {
+            if self.shared.playback_epoch.load(Ordering::Acquire) != epoch {
+                return Err(AudioError::PlaybackCancelled);
+            }
+
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.send_command(ControlCommand::PushPlayback {
+                samples: pcm.clone(),
+                sample_rate_hz: rate,
+                channels: 1,
+                epoch,
+                tag: PlaybackTag::Earcon,
+                mode: PushMode::AllOrBackpressure,
+                reply: reply_tx,
+            })?;
+
+            match reply_rx.recv().map_err(|_| AudioError::EngineClosed)?? {
+                PushOutcome::Written(n) => return Ok(n),
+                PushOutcome::Cancelled => return Err(AudioError::PlaybackCancelled),
+                PushOutcome::Backpressure => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        // Cleanly drop rather than emitting a truncated half-envelope click.
+                        return Ok(0);
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(EARCON_POLL_INTERVAL.min(remaining));
+                }
+            }
+        }
     }
 
     /// Generates and queues a clean diagnostic sine wave (defaulting to 24 kHz mono) for playback testing.
@@ -370,20 +838,27 @@ impl AudioEngine {
 
     /// Immediately clears all queued playback audio without waiting on the control thread.
     ///
-    /// Executes in O(1) via an atomic discard watermark so barge-in interruption
-    /// completes well within the `<= 10 ms` budget.
+    /// Executes in O(1) via an atomic discard watermark under the unified control-plane
+    /// playback lock so barge-in interruption completes well within the `<= 10 ms` budget
+    /// and concurrent `playback_cursor()` readers never observe discarded samples as completed.
     pub fn clear_playback(&self) -> PlaybackClearReport {
         let started = Instant::now();
-        // Advance epoch before clearing the ring so any `PushPlayback` already queued
-        // in the control channel is discarded rather than re-populating audio after barge-in.
-        self.shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
-        let discarded = self
-            .shared
-            .playback_ctrl
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(RingControl::clear))
-            .unwrap_or(0);
+        // Atomically advance epoch, clear ring discard watermark, and reset tracker under
+        // the single playback control lock so no concurrent `playback_cursor()` can observe
+        // the raised `discard_before` watermark against the prior epoch's spans.
+        let discarded = if let Ok(mut state) = self.shared.playback.lock() {
+            let new_epoch = state.epoch.saturating_add(1);
+            state.epoch = new_epoch;
+            self.shared
+                .playback_epoch
+                .store(new_epoch, Ordering::Release);
+            let discarded = state.ctrl.as_ref().map_or(0, RingControl::clear);
+            state.tracker.reset_for_epoch(new_epoch);
+            discarded
+        } else {
+            self.shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
+            0
+        };
 
         self.shared.playing.store(false, Ordering::Release);
         self.shared.set_out_rms(0.0);
@@ -411,6 +886,11 @@ impl AudioEngine {
     pub fn notify_default_device_changed(&self, kind: AudioDeviceKind) {
         let _ = self.send_command(ControlCommand::DefaultDeviceChanged(kind));
     }
+
+    /// Triggers a simulated device removal / availability change event (primarily for testing).
+    pub fn notify_devices_changed(&self, kind: Option<AudioDeviceKind>) {
+        let _ = self.send_command(ControlCommand::DevicesChanged(kind));
+    }
 }
 
 impl Default for AudioEngine {
@@ -434,6 +914,26 @@ impl Drop for AudioEngine {
     }
 }
 
+fn resolve_input_transport_from_list(
+    list: Option<&AudioDeviceList>,
+    configured_device_id: Option<&str>,
+) -> AudioTransport {
+    let Some(list) = list else {
+        return AudioTransport::Unknown;
+    };
+    if let Some(target) = configured_device_id.filter(|s| !s.trim().is_empty()) {
+        return list
+            .inputs
+            .iter()
+            .find(|d| d.id == target || d.name == target)
+            .map_or(AudioTransport::Unknown, |d| d.transport);
+    }
+    list.inputs
+        .iter()
+        .find(|d| d.is_default)
+        .map_or(AudioTransport::Unknown, |d| d.transport)
+}
+
 /// Publishes a terminal `playing: false` meter snapshot whenever playback has drained
 /// or stopped while `MeterBus` still reports `playing: true`.
 fn sync_terminal_playback_meter(shared: &SharedState) -> bool {
@@ -454,34 +954,79 @@ fn sync_terminal_playback_meter(shared: &SharedState) -> bool {
 }
 
 fn handle_output_rebuild_failure(shared: &SharedState) {
+    shared.output_stream_open.store(false, Ordering::Release);
     shared.playing.store(false, Ordering::Release);
     shared.set_out_rms(0.0);
     sync_terminal_playback_meter(shared);
 }
 
-/// Writes `mono_resampled` into `producer` only if `epoch` still matches `shared.playback_epoch`.
-/// Returns the actual number of samples retained in the ring buffer (`0` if superseded by a clear).
+fn release_active_playback(active_playback: &mut Option<ActivePlayback>, shared: &SharedState) {
+    let Some(pb) = active_playback.take() else {
+        return;
+    };
+    if let Ok(mut state) = shared.playback.lock() {
+        let epoch = state.epoch;
+        let final_read_cursor = state
+            .ctrl
+            .take()
+            .map_or(0, |ctrl| ctrl.effective_read_cursor());
+        state.tracker.sync_and_reset_ring(epoch, final_read_cursor);
+    }
+    drop(pb);
+    shared.output_stream_open.store(false, Ordering::Release);
+    shared.playing.store(false, Ordering::Release);
+    shared.set_out_rms(0.0);
+    sync_terminal_playback_meter(shared);
+}
+
+/// Atomically attaches a newly started ring's [`RingControl`] under the unified playback lock.
+fn attach_playback_ring_control(shared: &SharedState, ctrl: RingControl) {
+    if let Ok(mut state) = shared.playback.lock() {
+        if let Some(old_ctrl) = state.ctrl.take() {
+            let epoch = state.epoch;
+            let final_read = old_ctrl.effective_read_cursor();
+            state.tracker.sync_and_reset_ring(epoch, final_read);
+        }
+        state.ctrl = Some(ctrl);
+    }
+}
+
+/// Writes `mono_resampled` into `producer` atomically under the unified playback control
+/// lock only if `epoch` still matches the authoritative `state.epoch`.
+///
+/// Records [`PlaybackTag::Speech`] spans in [`SegmentPlaybackTracker`] and never records
+/// [`PlaybackTag::Earcon`]. Because `clear_playback()` acquires the same lock to advance
+/// `epoch` and clear `ctrl`, a write and span registration can never interleave with clear.
 fn push_playback_samples_for_epoch(
     shared: &SharedState,
     producer: &mut RingProducer,
     mono_resampled: &[f32],
     epoch: u64,
-) -> usize {
-    if shared.playback_epoch.load(Ordering::Acquire) != epoch {
-        return 0;
-    }
-    let written = producer.push_slice(mono_resampled);
-    // Re-check epoch in case `clear_playback()` raced with `push_slice`.
-    if shared.playback_epoch.load(Ordering::Acquire) != epoch {
-        if let Ok(guard) = shared.playback_ctrl.lock()
-            && let Some(ctrl) = guard.as_ref()
-        {
-            let _ = ctrl.clear();
+    tag: &PlaybackTag,
+    native_rate_hz: u32,
+) -> PushOutcome {
+    let written = {
+        let Ok(mut state) = shared.playback.lock() else {
+            return PushOutcome::Cancelled;
+        };
+        if state.epoch != epoch {
+            return PushOutcome::Cancelled;
         }
-        return 0;
-    }
+        let start_sample = producer.write_cursor();
+        let written = producer.push_slice(mono_resampled);
+        if written > 0 {
+            let end_sample = start_sample.saturating_add(written as u64);
+            if matches!(tag, PlaybackTag::Speech { .. }) {
+                state
+                    .tracker
+                    .record_span(tag, epoch, start_sample, end_sample, native_rate_hz);
+            }
+            shared.playing.store(true, Ordering::Release);
+        }
+        written
+    };
+
     if written > 0 {
-        shared.playing.store(true, Ordering::Release);
         let prev = shared.meter_bus.latest();
         if !prev.playing {
             let capturing = shared.capturing.load(Ordering::Acquire);
@@ -494,7 +1039,109 @@ fn push_playback_samples_for_epoch(
             });
         }
     }
-    written
+    PushOutcome::Written(written)
+}
+
+fn open_playback_stream(
+    shared: &Arc<SharedState>,
+    render_ref_prod_slot: &Arc<Mutex<Option<RingProducer>>>,
+    options: &AudioEngineOptions,
+    initial_epoch: u64,
+) -> Result<ActivePlayback, AudioError> {
+    #[cfg(test)]
+    if let Some(ref virt) = options.virtual_output {
+        return Ok(start_virtual_playback(
+            Arc::clone(shared),
+            virt,
+            initial_epoch,
+        ));
+    }
+    if options.simulate_no_devices {
+        return Err(AudioError::NoOutputDevice);
+    }
+    start_cpal_playback(
+        Arc::clone(shared),
+        Arc::clone(render_ref_prod_slot),
+        initial_epoch,
+    )
+}
+
+#[cfg(test)]
+fn start_virtual_playback(
+    shared: Arc<SharedState>,
+    virt: &VirtualOutputConfig,
+    initial_epoch: u64,
+) -> ActivePlayback {
+    let rate = virt.sample_rate_hz.max(8_000);
+    shared.output_rate_hz.store(rate, Ordering::Release);
+    let (prod, cons, ctrl) = spsc_ring(virt.ring_capacity.max(256));
+    if let Ok(mut slot) = virt.consumer_slot.lock() {
+        *slot = Some(cons);
+    }
+    attach_playback_ring_control(&shared, ctrl);
+    virt.rebuilds.fetch_add(1, Ordering::AcqRel);
+    shared.output_stream_open.store(true, Ordering::Release);
+    ActivePlayback {
+        _stream: None,
+        active_device_id: "virtual:output".to_owned(),
+        producer: prod,
+        resampler: None,
+        native_rate_hz: rate,
+        last_epoch: initial_epoch,
+    }
+}
+
+fn maybe_release_idle_playback(
+    active_playback: &mut Option<ActivePlayback>,
+    output_idle_since: &mut Option<Instant>,
+    shared: &SharedState,
+    idle_release_timeout: Duration,
+) {
+    let Some(pb) = active_playback.as_ref() else {
+        *output_idle_since = None;
+        return;
+    };
+    let is_idle = !shared.playing.load(Ordering::Acquire) && pb.producer.occupied_len() == 0;
+    if !is_idle {
+        *output_idle_since = None;
+        return;
+    }
+    let since = *output_idle_since.get_or_insert_with(Instant::now);
+    if !idle_release_timeout.is_zero() && since.elapsed() >= idle_release_timeout {
+        release_active_playback(active_playback, shared);
+        *output_idle_since = None;
+    }
+}
+
+fn input_device_still_present(host: &Host, active_device_id: &str) -> bool {
+    host.input_devices()
+        .ok()
+        .is_some_and(|mut iter| iter.any(|d| device_id_string(&d) == active_device_id))
+}
+
+fn output_device_still_present(host: &Host, active_device_id: &str) -> bool {
+    host.output_devices()
+        .ok()
+        .is_some_and(|mut iter| iter.any(|d| device_id_string(&d) == active_device_id))
+}
+
+fn stop_dead_capture(active_capture: &mut Option<ActiveCapture>, shared: &SharedState) {
+    if let Some(cap) = active_capture.take() {
+        cap.stop();
+    }
+    shared.capturing.store(false, Ordering::Release);
+    shared.set_active_capture_transport(AudioTransport::Unknown);
+    shared.meter_bus.publish(AudioMeterSnapshot {
+        in_rms: 0.0,
+        out_rms: if shared.playing.load(Ordering::Acquire) {
+            shared.current_out_rms()
+        } else {
+            0.0
+        },
+        vad_active: false,
+        capturing: false,
+        playing: shared.playing.load(Ordering::Acquire),
+    });
 }
 
 fn run_control_loop(
@@ -504,47 +1151,82 @@ fn run_control_loop(
 ) {
     let mut active_capture: Option<ActiveCapture> = None;
     let mut active_playback: Option<ActivePlayback> = None;
+    let mut output_idle_since: Option<Instant> = None;
     let render_ref_prod_slot: Arc<Mutex<Option<RingProducer>>> = Arc::new(Mutex::new(None));
     let mut playback_downsampler = MeterDownsampler::new(options.meter_interval_ms);
     let tick = Duration::from_millis(options.meter_interval_ms.clamp(33, 50));
+    let idle_release_timeout = Duration::from_millis(options.idle_output_release_ms);
 
     loop {
         // Never enter blocking `cmd_rx.recv()` while `MeterBus` still reports `playing: true`
         // after the output callback has already drained `shared.playing` to `false`.
         sync_terminal_playback_meter(&shared);
 
+        // Release idle output stream once its queue is empty for `idle_release_timeout`.
+        maybe_release_idle_playback(
+            &mut active_playback,
+            &mut output_idle_since,
+            &shared,
+            idle_release_timeout,
+        );
+
         let should_poll_playback = active_capture.is_none()
             && (shared.playing.load(Ordering::Acquire) || shared.meter_bus.latest().playing);
 
-        let recv_result = if should_poll_playback {
-            match cmd_rx.recv_timeout(tick) {
+        let wait_timeout = if should_poll_playback {
+            Some(tick)
+        } else if active_playback.is_some() && !idle_release_timeout.is_zero() {
+            match output_idle_since {
+                Some(since) => {
+                    let remaining = idle_release_timeout.saturating_sub(since.elapsed());
+                    Some(
+                        remaining
+                            .max(Duration::from_millis(1))
+                            .min(Duration::from_millis(200)),
+                    )
+                }
+                None => Some(tick),
+            }
+        } else {
+            None
+        };
+
+        let recv_result = match wait_timeout {
+            Some(timeout) => match cmd_rx.recv_timeout(timeout) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let still_playing = shared.playing.load(Ordering::Acquire);
                     if !still_playing {
                         sync_terminal_playback_meter(&shared);
+                        maybe_release_idle_playback(
+                            &mut active_playback,
+                            &mut output_idle_since,
+                            &shared,
+                            idle_release_timeout,
+                        );
                         continue;
                     }
-                    // Publish playback-only 25 Hz meter updates while tone/TTS is playing.
-                    let out_rms = shared.current_out_rms();
-                    if let Some(snap) = playback_downsampler.push(
-                        Instant::now(),
-                        AudioMeterSnapshot {
-                            in_rms: 0.0,
-                            out_rms,
-                            vad_active: false,
-                            capturing: false,
-                            playing: true,
-                        },
-                    ) {
-                        shared.meter_bus.publish(snap);
+                    if should_poll_playback {
+                        // Publish playback-only 25 Hz meter updates while tone/TTS is playing.
+                        let out_rms = shared.current_out_rms();
+                        if let Some(snap) = playback_downsampler.push(
+                            Instant::now(),
+                            AudioMeterSnapshot {
+                                in_rms: 0.0,
+                                out_rms,
+                                vad_active: false,
+                                capturing: false,
+                                playing: true,
+                            },
+                        ) {
+                            shared.meter_bus.publish(snap);
+                        }
                     }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            cmd_rx.recv().ok()
+            },
+            None => cmd_rx.recv().ok(),
         };
 
         let Some(cmd) = recv_result else {
@@ -576,9 +1258,10 @@ fn run_control_loop(
                 };
 
                 match result {
-                    Ok((capture, report)) => {
+                    Ok((capture, report, transport)) => {
                         active_capture = Some(capture);
                         shared.capturing.store(true, Ordering::Release);
+                        shared.set_active_capture_transport(transport);
                         shared.meter_bus.publish(AudioMeterSnapshot {
                             in_rms: 0.0,
                             out_rms: if shared.playing.load(Ordering::Acquire) {
@@ -594,6 +1277,7 @@ fn run_control_loop(
                     }
                     Err(err) => {
                         shared.capturing.store(false, Ordering::Release);
+                        shared.set_active_capture_transport(AudioTransport::Unknown);
                         let _ = reply.send(Err(err));
                     }
                 }
@@ -601,21 +1285,7 @@ fn run_control_loop(
             ControlCommand::StopCapture { reply } => {
                 let started = Instant::now();
                 let was_capturing = active_capture.is_some();
-                if let Some(cap) = active_capture.take() {
-                    cap.stop();
-                }
-                shared.capturing.store(false, Ordering::Release);
-                shared.meter_bus.publish(AudioMeterSnapshot {
-                    in_rms: 0.0,
-                    out_rms: if shared.playing.load(Ordering::Acquire) {
-                        shared.current_out_rms()
-                    } else {
-                        0.0
-                    },
-                    vad_active: false,
-                    capturing: false,
-                    playing: shared.playing.load(Ordering::Acquire),
-                });
+                stop_dead_capture(&mut active_capture, &shared);
                 let _ = reply.send(CaptureStopReport {
                     was_capturing,
                     close_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -626,25 +1296,22 @@ fn run_control_loop(
                 sample_rate_hz,
                 channels,
                 epoch,
+                tag,
+                mode,
                 reply,
             } => {
                 // Drop stale commands queued prior to a `clear_playback()` barge-in.
                 if shared.playback_epoch.load(Ordering::Acquire) != epoch {
-                    let _ = reply.send(Ok(0));
-                    continue;
-                }
-
-                if options.simulate_no_devices {
-                    let _ = reply.send(Err(AudioError::NoOutputDevice));
+                    let _ = reply.send(Ok(PushOutcome::Cancelled));
                     continue;
                 }
 
                 if active_playback.is_none() {
-                    match start_cpal_playback(
-                        Arc::clone(&shared),
-                        Arc::clone(&render_ref_prod_slot),
-                    ) {
-                        Ok(pb) => active_playback = Some(pb),
+                    match open_playback_stream(&shared, &render_ref_prod_slot, &options, epoch) {
+                        Ok(pb) => {
+                            active_playback = Some(pb);
+                            output_idle_since = None;
+                        }
                         Err(err) => {
                             let _ = reply.send(Err(err));
                             continue;
@@ -654,34 +1321,61 @@ fn run_control_loop(
 
                 if let Some(pb) = active_playback.as_mut() {
                     let native_rate = pb.native_rate_hz;
+                    let ch = channels.max(1) as usize;
+                    let in_frames = samples.len() / ch;
+
+                    if mode == PushMode::AllOrBackpressure {
+                        // Estimate worst-case resampled output length BEFORE advancing
+                        // `MonoResampler` state so backpressure retries never drop or
+                        // double-resample samples. Require the full chunk (or whole earcon)
+                        // to fit atomically without truncation.
+                        let est_out = ((in_frames as u64).saturating_mul(u64::from(native_rate)))
+                            .div_ceil(u64::from(sample_rate_hz.max(1)))
+                            as usize
+                            + 8;
+                        if est_out > pb.producer.capacity() || pb.producer.free_len() < est_out {
+                            let _ = reply.send(Ok(PushOutcome::Backpressure));
+                            continue;
+                        }
+                    }
+
+                    // Reset resampler filter/interpolation state whenever playback epoch changes
+                    // so stale samples from an interrupted turn never bleed into the new turn.
+                    if pb.last_epoch != epoch {
+                        if let Some(resampler) = pb.resampler.as_mut() {
+                            resampler.reset();
+                        }
+                        pb.last_epoch = epoch;
+                    }
+
                     let mut mono_resampled = Vec::with_capacity(
-                        ((samples.len() / channels.max(1) as usize) as u64 * native_rate as u64
-                            / sample_rate_hz.max(1) as u64) as usize
+                        ((in_frames as u64 * u64::from(native_rate))
+                            / u64::from(sample_rate_hz.max(1))) as usize
                             + 16,
                     );
 
-                    let needs_new_resampler = pb
-                        .resampler
-                        .as_ref()
-                        .is_none_or(|r| r.in_rate() != sample_rate_hz || r.out_rate() != native_rate);
+                    let needs_new_resampler = pb.resampler.as_ref().is_none_or(|r| {
+                        r.in_rate() != sample_rate_hz || r.out_rate() != native_rate
+                    });
                     if needs_new_resampler {
                         pb.resampler = Some(MonoResampler::new(sample_rate_hz, native_rate));
                     }
                     if let Some(resampler) = pb.resampler.as_mut() {
-                        resampler.process_interleaved(
-                            &samples,
-                            channels as usize,
-                            &mut mono_resampled,
-                        );
+                        resampler.process_interleaved(&samples, ch, &mut mono_resampled);
                     }
 
-                    let written = push_playback_samples_for_epoch(
+                    let outcome = push_playback_samples_for_epoch(
                         &shared,
                         &mut pb.producer,
                         &mono_resampled,
                         epoch,
+                        &tag,
+                        native_rate,
                     );
-                    let _ = reply.send(Ok(written));
+                    if matches!(outcome, PushOutcome::Written(n) if n > 0) {
+                        output_idle_since = None;
+                    }
+                    let _ = reply.send(Ok(outcome));
                 }
             }
             ControlCommand::DefaultDeviceChanged(kind) => {
@@ -703,29 +1397,28 @@ fn run_control_loop(
                                 Arc::clone(&render_ref_prod_slot),
                                 options.meter_interval_ms,
                             ) {
-                                Ok((rebuilt, _)) => {
+                                Ok((rebuilt, _, transport)) => {
                                     active_capture = Some(rebuilt);
                                     shared.capturing.store(true, Ordering::Release);
+                                    shared.set_active_capture_transport(transport);
                                     shared.hotswap_rebuilds.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(_) => {
-                                    shared.capturing.store(false, Ordering::Release);
-                                    shared.meter_bus.publish(AudioMeterSnapshot {
-                                        in_rms: 0.0,
-                                        out_rms: shared.current_out_rms(),
-                                        vad_active: false,
-                                        capturing: false,
-                                        playing: shared.playing.load(Ordering::Acquire),
-                                    });
+                                    stop_dead_capture(&mut active_capture, &shared);
                                 }
                             }
                         }
                     }
                     AudioDeviceKind::Output => {
-                        if active_playback.take().is_some() {
-                            match start_cpal_playback(
-                                Arc::clone(&shared),
-                                Arc::clone(&render_ref_prod_slot),
+                        if active_playback.is_some() {
+                            release_active_playback(&mut active_playback, &shared);
+                            output_idle_since = None;
+                            let current_epoch = shared.playback_epoch.load(Ordering::Acquire);
+                            match open_playback_stream(
+                                &shared,
+                                &render_ref_prod_slot,
+                                &options,
+                                current_epoch,
                             ) {
                                 Ok(rebuilt) => {
                                     active_playback = Some(rebuilt);
@@ -739,16 +1432,65 @@ fn run_control_loop(
                     }
                 }
             }
+            ControlCommand::DevicesChanged(kind) => {
+                if options.simulate_no_devices {
+                    continue;
+                }
+                let host = cpal::default_host();
+
+                let check_input = matches!(kind, None | Some(AudioDeviceKind::Input));
+                if check_input
+                    && let Some(cap) = active_capture.as_ref()
+                    && !input_device_still_present(&host, &cap.active_device_id)
+                {
+                    let follow_default = cap.config.device_id.is_none();
+                    let cfg = cap.config.clone();
+                    stop_dead_capture(&mut active_capture, &shared);
+                    if follow_default
+                        && let Ok((rebuilt, _, transport)) = start_cpal_capture(
+                            cfg,
+                            Arc::clone(&shared),
+                            Arc::clone(&render_ref_prod_slot),
+                            options.meter_interval_ms,
+                        )
+                    {
+                        active_capture = Some(rebuilt);
+                        shared.capturing.store(true, Ordering::Release);
+                        shared.set_active_capture_transport(transport);
+                        shared.hotswap_rebuilds.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+
+                let check_output = matches!(kind, None | Some(AudioDeviceKind::Output));
+                if check_output
+                    && let Some(pb) = active_playback.as_ref()
+                    && !output_device_still_present(&host, &pb.active_device_id)
+                {
+                    release_active_playback(&mut active_playback, &shared);
+                    output_idle_since = None;
+                    let current_epoch = shared.playback_epoch.load(Ordering::Acquire);
+                    match open_playback_stream(
+                        &shared,
+                        &render_ref_prod_slot,
+                        &options,
+                        current_epoch,
+                    ) {
+                        Ok(rebuilt) => {
+                            active_playback = Some(rebuilt);
+                            shared.hotswap_rebuilds.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            handle_output_rebuild_failure(&shared);
+                        }
+                    }
+                }
+            }
             ControlCommand::Shutdown => break,
         }
     }
 
-    if let Some(cap) = active_capture.take() {
-        cap.stop();
-    }
-    drop(active_playback);
-    shared.capturing.store(false, Ordering::Release);
-    shared.playing.store(false, Ordering::Release);
+    stop_dead_capture(&mut active_capture, &shared);
+    release_active_playback(&mut active_playback, &shared);
 }
 
 fn device_id_string(device: &Device) -> String {
@@ -779,6 +1521,7 @@ fn enumerate_cpal_devices() -> Result<AudioDeviceList, AudioError> {
             let id = device_id_string(&dev);
             let name = device_name_string(&dev);
             let cfg = dev.default_input_config().ok();
+            let transport = detect_device_transport(&id);
             inputs.push(AudioDeviceInfo {
                 is_default: default_in_id.as_deref() == Some(id.as_str()),
                 id,
@@ -786,6 +1529,7 @@ fn enumerate_cpal_devices() -> Result<AudioDeviceList, AudioError> {
                 kind: AudioDeviceKind::Input,
                 sample_rate_hz: cfg.as_ref().map(|c| c.sample_rate()),
                 channels: cfg.as_ref().map(|c| c.channels()),
+                transport,
             });
         }
     }
@@ -796,6 +1540,7 @@ fn enumerate_cpal_devices() -> Result<AudioDeviceList, AudioError> {
             let id = device_id_string(&dev);
             let name = device_name_string(&dev);
             let cfg = dev.default_output_config().ok();
+            let transport = detect_device_transport(&id);
             outputs.push(AudioDeviceInfo {
                 is_default: default_out_id.as_deref() == Some(id.as_str()),
                 id,
@@ -803,6 +1548,7 @@ fn enumerate_cpal_devices() -> Result<AudioDeviceList, AudioError> {
                 kind: AudioDeviceKind::Output,
                 sample_rate_hz: cfg.as_ref().map(|c| c.sample_rate()),
                 channels: cfg.as_ref().map(|c| c.channels()),
+                transport,
             });
         }
     }
@@ -833,12 +1579,13 @@ fn start_cpal_capture(
     shared: Arc<SharedState>,
     render_ref_prod_slot: Arc<Mutex<Option<RingProducer>>>,
     meter_interval_ms: u64,
-) -> Result<(ActiveCapture, CaptureStartReport), AudioError> {
+) -> Result<(ActiveCapture, CaptureStartReport, AudioTransport), AudioError> {
     let started = Instant::now();
     let host = cpal::default_host();
     let device = resolve_input_device(&host, config.device_id.as_deref())?;
     let device_id = device_id_string(&device);
     let device_name = device_name_string(&device);
+    let transport = detect_device_transport(&device_id);
 
     let supported = device
         .default_input_config()
@@ -941,7 +1688,7 @@ fn start_cpal_capture(
     };
 
     let report = CaptureStartReport {
-        device_id,
+        device_id: device_id.clone(),
         device_name,
         native_sample_rate_hz: native_rate,
         native_channels,
@@ -951,23 +1698,27 @@ fn start_cpal_capture(
     Ok((
         ActiveCapture {
             config,
+            active_device_id: device_id,
             _stream: stream,
             stop_flag,
             dsp_thread: Some(dsp_thread),
             render_ref_prod_slot,
         },
         report,
+        transport,
     ))
 }
 
 fn start_cpal_playback(
     shared: Arc<SharedState>,
     render_ref_prod_slot: Arc<Mutex<Option<RingProducer>>>,
+    initial_epoch: u64,
 ) -> Result<ActivePlayback, AudioError> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or(AudioError::NoOutputDevice)?;
+    let device_id = device_id_string(&device);
     let supported = device
         .default_output_config()
         .map_err(|e| AudioError::StreamBuild(e.to_string()))?;
@@ -979,9 +1730,6 @@ fn start_cpal_playback(
     shared.output_rate_hz.store(native_rate, Ordering::Release);
 
     let (prod, mut cons, ctrl) = spsc_ring(PLAYBACK_RING_SAMPLES);
-    if let Ok(mut guard) = shared.playback_ctrl.lock() {
-        *guard = Some(ctrl);
-    }
 
     let cb_shared = Arc::clone(&shared);
     let ref_slot = Arc::clone(&render_ref_prod_slot);
@@ -1030,11 +1778,18 @@ fn start_cpal_playback(
         .play()
         .map_err(|e| AudioError::StreamPlay(e.to_string()))?;
 
+    // Attach `RingControl` ONLY after both `build_output_stream` and `stream.play()`
+    // succeed so a failed stream startup never leaves an orphaned `RingControl`.
+    attach_playback_ring_control(&shared, ctrl);
+    shared.output_stream_open.store(true, Ordering::Release);
+
     Ok(ActivePlayback {
-        _stream: stream,
+        _stream: Some(stream),
+        active_device_id: device_id,
         producer: prod,
         resampler: None,
         native_rate_hz: native_rate,
+        last_epoch: initial_epoch,
     })
 }
 
@@ -1331,7 +2086,11 @@ impl CaptureAecPipeline {
         mut on_frame: F,
     ) -> usize
     where
-        F: FnMut(&[f32; CAPTURE_FRAME_SAMPLES], &[f32; CAPTURE_FRAME_SAMPLES], crate::aec::AecFrameMetrics),
+        F: FnMut(
+            &[f32; CAPTURE_FRAME_SAMPLES],
+            &[f32; CAPTURE_FRAME_SAMPLES],
+            crate::aec::AecFrameMetrics,
+        ),
     {
         loop {
             let popped = cap_cons.pop_slice(&mut self.raw_cap_buf);
@@ -1434,6 +2193,32 @@ fn run_capture_dsp_loop(
 mod tests {
     use super::*;
 
+    fn make_virtual_engine(
+        sample_rate_hz: u32,
+        ring_capacity: usize,
+        idle_output_release_ms: u64,
+    ) -> (
+        AudioEngine,
+        Arc<Mutex<Option<RingConsumer>>>,
+        Arc<AtomicU64>,
+    ) {
+        let consumer_slot = Arc::new(Mutex::new(None));
+        let rebuilds = Arc::new(AtomicU64::new(0));
+        let engine = AudioEngine::with_options(AudioEngineOptions {
+            meter_interval_ms: 40,
+            enable_device_monitor: false,
+            idle_output_release_ms,
+            simulate_no_devices: true,
+            virtual_output: Some(VirtualOutputConfig {
+                sample_rate_hz,
+                ring_capacity,
+                consumer_slot: Arc::clone(&consumer_slot),
+                rebuilds: Arc::clone(&rebuilds),
+            }),
+        });
+        (engine, consumer_slot, rebuilds)
+    }
+
     /// Verifies Fix 1: discarding cold-start `open_ms` render pre-backlog and aligning
     /// mismatched render/capture callback chunk sizes without injecting zero render frames.
     #[test]
@@ -1496,14 +2281,12 @@ mod tests {
         let mut steady_out_energy = 0.0f64;
 
         while cap_cursor < total_samples {
-            // Output callback burst (30 ms) whenever render lags behind capture cursor.
             if ref_cursor <= cap_cursor && ref_cursor < total_samples {
                 let ref_end = (ref_cursor + 1440).min(total_samples);
                 let _ = ref_prod.push_slice(&far_48k[ref_cursor..ref_end]);
                 ref_cursor = ref_end;
             }
 
-            // Input callback small chunk (~5.33 ms).
             let cap_end = (cap_cursor + 256).min(total_samples);
             let _ = cap_prod.push_slice(&mic_48k[cap_cursor..cap_end]);
             cap_cursor = cap_end;
@@ -1538,7 +2321,7 @@ mod tests {
     /// before the control loop blocks or when default output hot-swap rebuild fails.
     #[test]
     fn meter_bus_emits_terminal_playing_false_on_drain_and_output_rebuild_failure() {
-        let shared = Arc::new(SharedState::new());
+        let shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
         shared.playing.store(true, Ordering::Release);
         shared.set_out_rms(0.25);
         shared.meter_bus.publish(AudioMeterSnapshot {
@@ -1550,17 +2333,13 @@ mod tests {
         });
         assert!(shared.meter_bus.latest().playing);
 
-        // Case A: Audio output callback drains buffer (`shared.playing -> false`) right before
-        // `run_control_loop` decides whether to block in `cmd_rx.recv()`.
         shared.playing.store(false, Ordering::Release);
         assert!(sync_terminal_playback_meter(&shared));
         let after_drain = shared.meter_bus.latest();
         assert!(!after_drain.playing);
         assert_eq!(after_drain.out_rms, 0.0);
-        // Repeated sync is a clean no-op.
         assert!(!sync_terminal_playback_meter(&shared));
 
-        // Case B: `DefaultDeviceChanged(Output)` rebuild fails while `playing: true` was published.
         shared.playing.store(true, Ordering::Release);
         shared.set_out_rms(0.30);
         shared.meter_bus.publish(AudioMeterSnapshot {
@@ -1578,10 +2357,8 @@ mod tests {
         assert!(after_fail.capturing);
         assert!(after_fail.vad_active);
 
-        // Case C: Real `run_control_loop` woken by a command right after drain must emit
-        // terminal `playing: false` before parking in blocking `cmd_rx.recv()`.
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let loop_shared = Arc::new(SharedState::new());
+        let loop_shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
         loop_shared.playing.store(true, Ordering::Release);
         loop_shared.meter_bus.publish(AudioMeterSnapshot {
             in_rms: 0.0,
@@ -1598,18 +2375,18 @@ mod tests {
                 AudioEngineOptions {
                     meter_interval_ms: 40,
                     enable_device_monitor: false,
+                    idle_output_release_ms: 0,
                     simulate_no_devices: true,
+                    virtual_output: None,
                 },
             );
         });
 
-        // Simulate output callback finishing immediately, then send an unrelated command.
         loop_shared.playing.store(false, Ordering::Release);
         let (reply_tx, reply_rx) = mpsc::channel();
         cmd_tx.send(ControlCommand::ListDevices(reply_tx)).unwrap();
         let _ = reply_rx.recv().unwrap();
 
-        // Wait briefly for the loop top to run `sync_terminal_playback_meter` before blocking.
         let deadline = Instant::now() + Duration::from_millis(200);
         while loop_shared.meter_bus.latest().playing && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -1625,47 +2402,69 @@ mod tests {
     }
 
     /// Verifies that `playback_epoch` incremented by `clear_playback()` safely discards
-    /// pre-interrupt queued `ControlCommand::PushPlayback` items without writing samples or
-    /// flipping `playing` back to `true`, and returns actual written sample counts.
+    /// pre-interrupt queued `ControlCommand::PushPlayback` items and resets `playing`/`out_rms`.
     #[test]
     fn playback_epoch_discards_stale_queued_push_after_clear() {
-        // 1. Ring-level epoch check & actual written sample count (including ring saturation).
-        let shared = Arc::new(SharedState::new());
+        let shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
         let (mut prod, _cons, ctrl) = spsc_ring(16);
-        *shared.playback_ctrl.lock().unwrap() = Some(ctrl.clone());
+        attach_playback_ring_control(&shared, ctrl.clone());
 
         let initial_epoch = shared.playback_epoch.load(Ordering::Acquire);
-        let written = push_playback_samples_for_epoch(&shared, &mut prod, &[0.25; 10], initial_epoch);
-        assert_eq!(written, 10);
+        let written = push_playback_samples_for_epoch(
+            &shared,
+            &mut prod,
+            &[0.25; 10],
+            initial_epoch,
+            &PlaybackTag::Earcon,
+            48_000,
+        );
+        assert_eq!(written, PushOutcome::Written(10));
         assert!(shared.playing.load(Ordering::Acquire));
         assert!(shared.meter_bus.latest().playing);
 
-        // Ring capacity is 16 (usable 15 in SPSC); pushing 10 more writes only remaining slots.
-        let partial = push_playback_samples_for_epoch(&shared, &mut prod, &[0.25; 10], initial_epoch);
-        assert!(partial < 10 && partial > 0);
+        let partial = push_playback_samples_for_epoch(
+            &shared,
+            &mut prod,
+            &[0.25; 10],
+            initial_epoch,
+            &PlaybackTag::Earcon,
+            48_000,
+        );
+        assert!(matches!(partial, PushOutcome::Written(n) if n > 0 && n < 10));
 
-        // Simulate barge-in clear: bump epoch, clear ring, reset playing & meter.
-        shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
-        let _ = ctrl.clear();
+        // Simulate barge-in clear under the unified lock: bump epoch, clear ring, reset tracker & meter.
+        {
+            let mut state = shared.playback.lock().unwrap();
+            let next_epoch = state.epoch.saturating_add(1);
+            state.epoch = next_epoch;
+            shared.playback_epoch.store(next_epoch, Ordering::Release);
+            let _ = state.ctrl.as_ref().map(RingControl::clear);
+            state.tracker.reset_for_epoch(next_epoch);
+        }
         shared.playing.store(false, Ordering::Release);
+        shared.set_out_rms(0.0);
         shared.meter_bus.publish(AudioMeterSnapshot::default());
 
-        // Stale push carrying `initial_epoch` must write 0 samples and leave `playing == false`.
-        let stale_written =
-            push_playback_samples_for_epoch(&shared, &mut prod, &[0.5; 8], initial_epoch);
-        assert_eq!(stale_written, 0);
+        let stale_written = push_playback_samples_for_epoch(
+            &shared,
+            &mut prod,
+            &[0.5; 8],
+            initial_epoch,
+            &PlaybackTag::Earcon,
+            48_000,
+        );
+        assert_eq!(stale_written, PushOutcome::Cancelled);
         assert!(ctrl.is_empty());
         assert!(!shared.playing.load(Ordering::Acquire));
+        assert_eq!(shared.current_out_rms(), 0.0);
         assert!(!shared.meter_bus.latest().playing);
 
-        // 2. Concurrent control-loop queue test: pre-queued stale `PushPlayback` commands
-        // arriving after `playback_epoch` advances are discarded safely with `Ok(0)`.
+        // Concurrent control-loop queue test: pre-queued stale `PushPlayback` commands
+        // arriving after `playback_epoch` advances are discarded safely with `Cancelled`.
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let loop_shared = Arc::new(SharedState::new());
+        let loop_shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
         let epoch_before_clear = loop_shared.playback_epoch.load(Ordering::Acquire);
 
-        // Enqueue multiple PushPlayback commands BEFORE starting the control loop, then
-        // simulate `clear_playback()` advancing the epoch before the control thread drains them.
         let mut replies = Vec::new();
         for _ in 0..4 {
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -1675,14 +2474,25 @@ mod tests {
                     sample_rate_hz: 24_000,
                     channels: 1,
                     epoch: epoch_before_clear,
+                    tag: PlaybackTag::Speech {
+                        segment_id: "stale-seg".to_owned(),
+                    },
+                    mode: PushMode::BestEffort,
                     reply: reply_tx,
                 })
                 .unwrap();
             replies.push(reply_rx);
         }
 
-        // Barge-in happens concurrently before the control thread consumes those queued commands.
-        loop_shared.playback_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut state = loop_shared.playback.lock().unwrap();
+            let next_epoch = state.epoch.saturating_add(1);
+            state.epoch = next_epoch;
+            loop_shared
+                .playback_epoch
+                .store(next_epoch, Ordering::Release);
+            state.tracker.reset_for_epoch(next_epoch);
+        }
         loop_shared.playing.store(false, Ordering::Release);
 
         let thread_shared = Arc::clone(&loop_shared);
@@ -1693,18 +2503,577 @@ mod tests {
                 AudioEngineOptions {
                     meter_interval_ms: 40,
                     enable_device_monitor: false,
+                    idle_output_release_ms: 0,
                     simulate_no_devices: true,
+                    virtual_output: None,
                 },
             );
         });
 
         for rx in replies {
-            assert_eq!(rx.recv().unwrap().unwrap(), 0);
+            assert_eq!(rx.recv().unwrap().unwrap(), PushOutcome::Cancelled);
         }
         assert!(!loop_shared.playing.load(Ordering::Acquire));
         assert!(!loop_shared.meter_bus.latest().playing);
 
         cmd_tx.send(ControlCommand::Shutdown).unwrap();
         handle.join().unwrap();
+    }
+
+    /// Verifies >5.46 s long audio backpressure writing completes without truncation and
+    /// `AudioEngine::playback_cursor()` tracks consumer progress accurately.
+    #[test]
+    fn engine_long_segment_over_5_46s_backpressure_writes_without_truncation() {
+        let (engine, consumer_slot, _rebuilds) =
+            make_virtual_engine(48_000, PLAYBACK_RING_SAMPLES, 0);
+        let engine = Arc::new(engine);
+        let epoch = engine.playback_epoch();
+
+        // 6.0 s @ 24 kHz mono -> ~288,000 samples @ 48 kHz (> 262,144 ring capacity = 5.46 s!).
+        let total_24k = 24_000 * 6;
+        let pcm_24k: Vec<f32> = (0..total_24k)
+            .map(|i| (TAU * 440.0 * i as f32 / 24_000.0).sin() * 0.3)
+            .collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop_drain = Arc::new(AtomicBool::new(false));
+        let consumed_total = Arc::new(AtomicU64::new(0));
+
+        // Background consumer thread draining the virtual output ring in 2,400-sample chunks.
+        let drain_slot = Arc::clone(&consumer_slot);
+        let drain_stop = Arc::clone(&stop_drain);
+        let drain_count = Arc::clone(&consumed_total);
+        let drainer = thread::spawn(move || {
+            let mut buf = [0.0f32; 2_400];
+            while !drain_stop.load(Ordering::Acquire) {
+                let mut popped_any = false;
+                if let Ok(mut guard) = drain_slot.lock()
+                    && let Some(cons) = guard.as_mut()
+                {
+                    let n = cons.pop_slice(&mut buf);
+                    if n > 0 {
+                        drain_count.fetch_add(n as u64, Ordering::AcqRel);
+                        popped_any = true;
+                    }
+                }
+                if !popped_any {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // Final drain after writer finishes.
+            if let Ok(mut guard) = drain_slot.lock()
+                && let Some(cons) = guard.as_mut()
+            {
+                loop {
+                    let n = cons.pop_slice(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    drain_count.fetch_add(n as u64, Ordering::AcqRel);
+                }
+            }
+        });
+
+        let written = engine
+            .push_segment_pcm_blocking("long-seg", epoch, &pcm_24k, 24_000, 1, &cancel)
+            .expect("6s backpressure write must succeed without truncation");
+
+        assert!(
+            (287_990..=288_010).contains(&written),
+            "expected ~288,000 native 48 kHz samples written (> 262,144 ring), got {written}"
+        );
+
+        stop_drain.store(true, Ordering::Release);
+        drainer.join().unwrap();
+        assert_eq!(consumed_total.load(Ordering::Acquire), written as u64);
+
+        let cursor = engine.playback_cursor();
+        assert_eq!(cursor.epoch, epoch);
+        assert_eq!(cursor.segment_id, None);
+        assert_eq!(cursor.completed_segment_ids, vec!["long-seg".to_owned()]);
+    }
+
+    /// Verifies mid-write epoch bump (barge-in) and `cancel` flag abort blocking writes promptly.
+    #[test]
+    fn engine_backpressure_write_aborts_immediately_on_epoch_clear_and_cancel() {
+        // Small 4,096-sample ring so a 2 s write hits backpressure right away.
+        let (engine, _consumer_slot, _rebuilds) = make_virtual_engine(48_000, 4_096, 0);
+        let engine = Arc::new(engine);
+        let pcm = vec![0.2f32; 48_000]; // 2 s @ 24 kHz -> 96,000 @ 48 kHz
+
+        // Case 1: Abort via `clear_playback()` bumping epoch while blocked on backpressure.
+        let epoch1 = engine.playback_epoch();
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let eng1 = Arc::clone(&engine);
+        let c1 = Arc::clone(&cancel1);
+        let pcm1 = pcm.clone();
+        let writer1 = thread::spawn(move || {
+            eng1.push_segment_pcm_blocking("seg-cancel-epoch", epoch1, &pcm1, 24_000, 1, &c1)
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        let t0 = Instant::now();
+        let _ = engine.clear_playback();
+        let res1 = writer1.join().unwrap();
+        assert_eq!(res1, Err(AudioError::PlaybackCancelled));
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "epoch clear abort took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // Case 2: Abort via explicit `cancel` flag while blocked on backpressure.
+        let epoch2 = engine.playback_epoch();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let eng2 = Arc::clone(&engine);
+        let c2 = Arc::clone(&cancel2);
+        let writer2 = thread::spawn(move || {
+            eng2.push_segment_pcm_blocking("seg-cancel-flag", epoch2, &pcm, 24_000, 1, &c2)
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        let t1 = Instant::now();
+        cancel2.store(true, Ordering::Release);
+        let res2 = writer2.join().unwrap();
+        assert_eq!(res2, Err(AudioError::PlaybackCancelled));
+        assert!(
+            t1.elapsed() < Duration::from_millis(150),
+            "cancel flag abort took too long: {:?}",
+            t1.elapsed()
+        );
+    }
+
+    /// Verifies `play_earcon` outputs audio into the ring buffer without polluting
+    /// `SegmentPlaybackTracker` or `playback_cursor()`.
+    #[test]
+    fn engine_play_earcon_does_not_pollute_playback_cursor() {
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(48_000, 65_536, 0);
+        let epoch = engine.playback_epoch();
+
+        // Play earcon first (~75 ms -> ~3,600 samples @ 48 kHz).
+        let earcon_written = engine
+            .play_earcon(EarconKind::PttStart)
+            .expect("earcon must write to virtual ring");
+        assert!(earcon_written > 3_000);
+
+        // Immediately queue speech segment right after the earcon (200 ms @ 48 kHz = 9,600 samples).
+        let speech_written = engine
+            .push_playback_pcm_tagged(
+                &vec![0.25f32; 9_600],
+                48_000,
+                1,
+                epoch,
+                PlaybackTag::Speech {
+                    segment_id: "seg-after-earcon".to_owned(),
+                },
+            )
+            .expect("speech push must succeed");
+        assert_eq!(speech_written, 9_600);
+
+        // While consumer is mid-earcon, `playback_cursor()` MUST NOT claim speech is playing!
+        {
+            let mut guard = consumer_slot.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            let mut half_earcon = vec![0.0f32; earcon_written / 2];
+            assert_eq!(cons.pop_slice(&mut half_earcon), earcon_written / 2);
+            // Verify earcon actually has non-zero audio energy (flows to speaker & AEC3 ref).
+            assert!(compute_rms(&half_earcon) > 0.01);
+        }
+        let during_earcon = engine.playback_cursor();
+        assert_eq!(during_earcon.segment_id, None);
+        assert_eq!(during_earcon.played_ms, 0);
+        assert!(during_earcon.completed_segment_ids.is_empty());
+
+        // Drain remainder of earcon + 100 ms (4,800 samples) of speech -> played_ms == 100 ms!
+        {
+            let mut guard = consumer_slot.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            let remaining_earcon = earcon_written - (earcon_written / 2);
+            let mut skip = vec![0.0f32; remaining_earcon + 4_800];
+            assert_eq!(cons.pop_slice(&mut skip), remaining_earcon + 4_800);
+        }
+        let mid_speech = engine.playback_cursor();
+        assert_eq!(mid_speech.segment_id.as_deref(), Some("seg-after-earcon"));
+        assert_eq!(mid_speech.played_ms, 100);
+    }
+
+    /// Verifies `ActivePlayback` resets `MonoResampler` state when `playback_epoch` advances
+    /// (closing M0-Cleanup Follow-up #1) so prior epoch samples never bleed across barge-in.
+    #[test]
+    fn engine_active_playback_resets_resampler_on_epoch_change() {
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(48_000, 65_536, 0);
+
+        // Epoch 0: push a non-zero constant DC chunk at 24 kHz -> 48 kHz so the resampler's
+        // `prev_sample` is primed to `0.8` and `has_prev == true`.
+        let epoch0 = engine.playback_epoch();
+        let written0 = engine
+            .push_playback_pcm_tagged(
+                &[0.8f32; 64],
+                24_000,
+                1,
+                epoch0,
+                PlaybackTag::Speech {
+                    segment_id: "seg-old".to_owned(),
+                },
+            )
+            .unwrap();
+        assert!(written0 > 100);
+
+        // Barge-in clear bumps epoch to 1.
+        let _ = engine.clear_playback();
+        let epoch1 = engine.playback_epoch();
+        assert_eq!(epoch1, epoch0 + 1);
+
+        // Epoch 1: push silence / 0.0 followed by -0.5. If resampler were NOT reset,
+        // interpolation from old `prev_sample = 0.8` to `0.0` would emit `~0.4` as sample 0!
+        let written1 = engine
+            .push_playback_pcm_tagged(
+                &[0.0f32, -0.5, -0.5, -0.5],
+                24_000,
+                1,
+                epoch1,
+                PlaybackTag::Speech {
+                    segment_id: "seg-new".to_owned(),
+                },
+            )
+            .unwrap();
+        assert!(written1 >= 4);
+
+        let mut out = vec![0.0f32; written1];
+        {
+            let mut guard = consumer_slot.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            assert_eq!(cons.pop_slice(&mut out), written1);
+        }
+        assert!(
+            out[0].abs() < 1e-6,
+            "resampler must reset on epoch change; first sample bled from previous epoch: {}",
+            out[0]
+        );
+    }
+
+    /// Verifies automatic idle output stream release after queue drains and seamless rebuild
+    /// on the next `push_playback_pcm`.
+    #[test]
+    fn engine_idle_output_stream_releases_and_rebuilds_seamlessly() {
+        let (engine, consumer_slot, rebuilds) = make_virtual_engine(48_000, 16_384, 80);
+        assert!(!engine.is_output_stream_open());
+
+        let epoch = engine.playback_epoch();
+        let written = engine
+            .push_playback_pcm_tagged(
+                &vec![0.2f32; 960],
+                48_000,
+                1,
+                epoch,
+                PlaybackTag::Speech {
+                    segment_id: "seg-idle".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(written, 960);
+        assert!(engine.is_output_stream_open());
+        assert_eq!(rebuilds.load(Ordering::Acquire), 1);
+
+        // Simulate output callback draining all samples and setting `playing = false`.
+        {
+            let mut guard = consumer_slot.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            let mut drain = vec![0.0f32; 960];
+            assert_eq!(cons.pop_slice(&mut drain), 960);
+        }
+        engine.shared.playing.store(false, Ordering::Release);
+
+        // Wait for idle output release (> 80 ms).
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while engine.is_output_stream_open() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !engine.is_output_stream_open(),
+            "idle output stream must be automatically released after timeout"
+        );
+
+        // Completed segment state must survive idle output release cleanly!
+        let cursor_after_release = engine.playback_cursor();
+        assert_eq!(cursor_after_release.segment_id, None);
+        assert!(!cursor_after_release.is_playing);
+        assert_eq!(
+            cursor_after_release.completed_segment_ids,
+            vec!["seg-idle".to_owned()]
+        );
+
+        // Next push must seamlessly rebuild the output stream with fresh ring cursor `0`.
+        let written2 = engine
+            .push_playback_pcm_tagged(
+                &vec![0.3f32; 2_400],
+                48_000,
+                1,
+                epoch,
+                PlaybackTag::Speech {
+                    segment_id: "seg-rebuilt".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(written2, 2_400);
+        assert!(engine.is_output_stream_open());
+        assert_eq!(rebuilds.load(Ordering::Acquire), 2);
+
+        // Regression [R-1](c): old ring's `960` cursor must NOT leak into the rebuilt ring's
+        // fresh `0`-based span; consumer has popped 0 samples on the new ring -> `played_ms == 0`.
+        let cursor_rebuilt = engine.playback_cursor();
+        assert_eq!(cursor_rebuilt.segment_id.as_deref(), Some("seg-rebuilt"));
+        assert_eq!(cursor_rebuilt.played_ms, 0);
+        assert_eq!(
+            cursor_rebuilt.completed_segment_ids,
+            vec!["seg-idle".to_owned()]
+        );
+
+        // Pop 480 samples (10 ms @ 48 kHz) from the rebuilt ring -> `played_ms == 10`.
+        {
+            let mut guard = consumer_slot.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            let mut head = vec![0.0f32; 480];
+            assert_eq!(cons.pop_slice(&mut head), 480);
+        }
+        let cursor_after_10ms = engine.playback_cursor();
+        assert_eq!(cursor_after_10ms.segment_id.as_deref(), Some("seg-rebuilt"));
+        assert_eq!(cursor_after_10ms.played_ms, 10);
+        assert_eq!(
+            cursor_after_10ms.completed_segment_ids,
+            vec!["seg-idle".to_owned()]
+        );
+    }
+
+    /// Regression [R-1](b): concurrent `clear_playback()` and `playback_cursor()` polling
+    /// must NEVER falsely mark unplayed discarded segments as completed (`completed_segment_ids`).
+    #[test]
+    fn engine_concurrent_clear_playback_never_false_completes_discarded_segments() {
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(48_000, 65_536, 0);
+        let engine = Arc::new(engine);
+        let stop = Arc::new(AtomicBool::new(false));
+        let false_completions = Arc::new(AtomicU64::new(0));
+
+        // Spawn 2 reader threads hammering `playback_cursor()` concurrently with push + clear.
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let eng = Arc::clone(&engine);
+            let st = Arc::clone(&stop);
+            let fc = Arc::clone(&false_completions);
+            readers.push(thread::spawn(move || {
+                while !st.load(Ordering::Acquire) {
+                    let cur = eng.playback_cursor();
+                    if !cur.completed_segment_ids.is_empty() {
+                        fc.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+
+        // Push unplayed speech segments and immediately interrupt with `clear_playback()` across
+        // 80 cycles; consumer only advances after clear so NO segment is ever actually played.
+        let payload = vec![0.2f32; 4_800];
+        for iter in 0..80u32 {
+            let epoch = engine.playback_epoch();
+            let written = engine
+                .push_playback_pcm_tagged(
+                    &payload,
+                    48_000,
+                    1,
+                    epoch,
+                    PlaybackTag::Speech {
+                        segment_id: format!("seg-unplayed-{iter}"),
+                    },
+                )
+                .unwrap();
+            assert_eq!(written, 4_800);
+            let _ = engine.clear_playback();
+
+            // Simulate next audio callback reclaiming discarded slots (never reading audio).
+            if let Ok(mut guard) = consumer_slot.lock()
+                && let Some(cons) = guard.as_mut()
+            {
+                let mut scratch = [0.0f32; 64];
+                assert_eq!(cons.pop_slice(&mut scratch), 0);
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        for h in readers {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            false_completions.load(Ordering::Acquire),
+            0,
+            "clear_playback() must never let concurrent playback_cursor() report discarded segments as completed"
+        );
+    }
+
+    /// Regression [R-2](a): after a full ring is cleared via `clear_playback()`, an immediate
+    /// `play_earcon()` waits for the next output callback (~6 ms) to advance `read_pos` and
+    /// writes the entire enveloped earcon atomically with zero truncation or click/pop.
+    #[test]
+    fn engine_play_earcon_after_full_ring_clear_waits_for_callback_without_truncation() {
+        // 8,192-sample ring @ 48 kHz; fill completely so `free_len == 0`.
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(48_000, 8_192, 0);
+        let engine = Arc::new(engine);
+        let epoch0 = engine.playback_epoch();
+
+        let filled = engine
+            .push_playback_pcm_tagged(
+                &vec![0.3f32; 8_192],
+                48_000,
+                1,
+                epoch0,
+                PlaybackTag::Speech {
+                    segment_id: "seg-full".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(filled, 8_192);
+
+        // User interrupts with PTT: `clear_playback()` sets `discard_before = 8_192`,
+        // but `free_len` stays 0 until the audio callback runs `pop_slice()`.
+        let clear = engine.clear_playback();
+        assert_eq!(clear.discarded_samples, 8_192);
+
+        // Simulate audio callback waking up 6 ms later, reclaiming discarded slots, then
+        // letting `play_earcon()` write the complete waveform.
+        let slot_clone = Arc::clone(&consumer_slot);
+        let callback_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(6));
+            let mut guard = slot_clone.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            let mut scratch = [0.0f32; 256];
+            // Discarded audio yields 0 samples while advancing `read_pos` to `8_192`.
+            assert_eq!(cons.pop_slice(&mut scratch), 0);
+        });
+
+        let expected_earcon_24k = synthesize_earcon_pcm(EarconKind::PttStart, 24_000);
+        let mut ref_rs = MonoResampler::new(24_000, 48_000);
+        let mut expected_48k = Vec::new();
+        ref_rs.process_mono(&expected_earcon_24k, &mut expected_48k);
+
+        let written = engine
+            .play_earcon(EarconKind::PttStart)
+            .expect("earcon must succeed after callback frees discarded ring slots");
+        callback_thread.join().unwrap();
+
+        assert_eq!(
+            written,
+            expected_48k.len(),
+            "earcon must be written intact without truncation"
+        );
+
+        let mut played = vec![0.0f32; written];
+        {
+            let mut guard = consumer_slot.lock().unwrap();
+            let cons = guard.as_mut().unwrap();
+            assert_eq!(cons.pop_slice(&mut played), written);
+        }
+        assert!(
+            played.first().copied().unwrap().abs() < 1e-4,
+            "earcon leading sample must start smoothly near 0, got {}",
+            played[0]
+        );
+        assert!(
+            played.last().copied().unwrap().abs() < 1e-4,
+            "earcon trailing sample must decay smoothly to 0 (no click/pop), got {}",
+            played[written - 1]
+        );
+        assert!(compute_rms(&played) > 0.01);
+        // Must still never pollute SegmentPlaybackTracker.
+        let cursor = engine.playback_cursor();
+        assert_eq!(cursor.segment_id, None);
+        assert!(cursor.completed_segment_ids.is_empty());
+    }
+
+    /// Regression [R-2](b): when the ring remains full and no output callback advances
+    /// `read_pos` (stalled device), `play_earcon()` returns cleanly within the short timeout
+    /// without deadlocking and without writing a truncated half-earcon.
+    #[test]
+    fn engine_play_earcon_stalled_full_ring_times_out_cleanly_with_zero_partial_write() {
+        let (engine, _consumer_slot, _rebuilds) = make_virtual_engine(48_000, 8_192, 0);
+        let epoch0 = engine.playback_epoch();
+        let filled = engine
+            .push_playback_pcm_tagged(
+                &vec![0.3f32; 8_192],
+                48_000,
+                1,
+                epoch0,
+                PlaybackTag::Speech {
+                    segment_id: "seg-stalled".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(filled, 8_192);
+        let _ = engine.clear_playback();
+
+        // No consumer pops from the ring -> `free_len` stays 0.
+        let started = Instant::now();
+        let written = engine
+            .play_earcon(EarconKind::PttStart)
+            .expect("stalled earcon timeout must return Ok(0) cleanly");
+        let elapsed = started.elapsed();
+
+        assert_eq!(written, 0, "must not write a truncated partial earcon");
+        assert!(
+            elapsed >= EARCON_BACKPRESSURE_TIMEOUT && elapsed < Duration::from_millis(300),
+            "unexpected earcon timeout duration: {elapsed:?}"
+        );
+        let state = engine.shared.playback.lock().unwrap();
+        assert!(
+            state.ctrl.as_ref().unwrap().is_empty(),
+            "no partial earcon samples may be queued in the ring"
+        );
+    }
+
+    /// Verifies follow-up Bluetooth mic rule: Bluetooth output + built-in mic is NOT flagged
+    /// as Bluetooth capture, while Bluetooth capture device IS flagged.
+    #[test]
+    fn resolve_input_transport_respects_configured_builtin_mic_over_bluetooth_default() {
+        let list = AudioDeviceList {
+            inputs: vec![
+                AudioDeviceInfo {
+                    id: "coreaudio:AirPodsMic".to_owned(),
+                    name: "AirPods Pro".to_owned(),
+                    is_default: true,
+                    kind: AudioDeviceKind::Input,
+                    sample_rate_hz: Some(16_000),
+                    channels: Some(1),
+                    transport: AudioTransport::Bluetooth,
+                },
+                AudioDeviceInfo {
+                    id: "coreaudio:BuiltInMicrophoneDevice".to_owned(),
+                    name: "MacBook Pro Microphone".to_owned(),
+                    is_default: false,
+                    kind: AudioDeviceKind::Input,
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(1),
+                    transport: AudioTransport::BuiltIn,
+                },
+            ],
+            outputs: vec![AudioDeviceInfo {
+                id: "coreaudio:AirPodsOut".to_owned(),
+                name: "AirPods Pro".to_owned(),
+                is_default: true,
+                kind: AudioDeviceKind::Output,
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                transport: AudioTransport::Bluetooth,
+            }],
+        };
+
+        // Default input falls on AirPods -> Bluetooth capture!
+        let default_in = resolve_input_transport_from_list(Some(&list), None);
+        assert_eq!(default_in, AudioTransport::Bluetooth);
+        assert!(is_bluetooth_transport(default_in));
+
+        // Explicit built-in mic override while output stays Bluetooth -> NOT Bluetooth capture!
+        let pinned_in = resolve_input_transport_from_list(
+            Some(&list),
+            Some("coreaudio:BuiltInMicrophoneDevice"),
+        );
+        assert_eq!(pinned_in, AudioTransport::BuiltIn);
+        assert!(!is_bluetooth_transport(pinned_in));
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //!   cargo run --release -p furifuri-audio --example audio_probe
+//!   cargo run --release -p furifuri-audio --example audio_probe -- --transports
 //!   cargo run --release -p furifuri-audio --example audio_probe -- --input "<device name or id>"
 //!   cargo run --release -p furifuri-audio --example audio_probe -- --watch-hotswap 10
 
@@ -22,6 +23,7 @@ struct ProbeArgs {
     capture_ms: u64,
     watch_hotswap_secs: u64,
     skip_playback: bool,
+    transports_only: bool,
 }
 
 fn parse_args() -> ProbeArgs {
@@ -30,6 +32,7 @@ fn parse_args() -> ProbeArgs {
         capture_ms: 400,
         watch_hotswap_secs: 0,
         skip_playback: false,
+        transports_only: false,
     };
 
     let mut iter = env::args().skip(1);
@@ -54,6 +57,9 @@ fn parse_args() -> ProbeArgs {
             }
             "--skip-playback" => {
                 args.skip_playback = true;
+            }
+            "--transports" => {
+                args.transports_only = true;
             }
             _ => {}
         }
@@ -156,9 +162,10 @@ fn main() {
 
     let engine = AudioEngine::new();
     println!(
-        "[Idle Check] capturing={}, playing={}, monitor_backend={}",
+        "[Idle Check] capturing={}, playing={}, output_stream_open={}, monitor_backend={}",
         engine.is_capturing(),
         engine.is_playing(),
+        engine.is_output_stream_open(),
         engine.device_monitor_backend()
     );
 
@@ -171,8 +178,9 @@ fn main() {
             );
             for (idx, dev) in list.inputs.iter().enumerate() {
                 println!(
-                    "  IN[{idx}] {} name={:?} id={:?} rate={:?} ch={:?}",
+                    "  IN[{idx}] {} transport={} name={:?} id={:?} rate={:?} ch={:?}",
                     if dev.is_default { "[DEFAULT]" } else { "         " },
+                    dev.transport.as_str(),
                     dev.name,
                     dev.id,
                     dev.sample_rate_hz,
@@ -181,8 +189,9 @@ fn main() {
             }
             for (idx, dev) in list.outputs.iter().enumerate() {
                 println!(
-                    "  OUT[{idx}] {} name={:?} id={:?} rate={:?} ch={:?}",
+                    "  OUT[{idx}] {} transport={} name={:?} id={:?} rate={:?} ch={:?}",
                     if dev.is_default { "[DEFAULT]" } else { "         " },
+                    dev.transport.as_str(),
                     dev.name,
                     dev.id,
                     dev.sample_rate_hz,
@@ -193,6 +202,23 @@ fn main() {
         Err(err) => {
             println!("[Devices] enumeration error: {err}");
         }
+    }
+
+    let media = engine.probe_external_media();
+    let eff_in_transport = engine.active_or_default_input_transport(args.input_device.as_deref());
+    let def_out_transport = engine.default_output_transport();
+    let eff_in_bt = engine.is_effective_input_bluetooth(args.input_device.as_deref());
+    println!(
+        "[Transports & Media] effective_input_transport={}, default_output_transport={}, effective_input_bluetooth={}, external_media={}",
+        eff_in_transport.as_str(),
+        def_out_transport.as_str(),
+        eff_in_bt,
+        media.as_str()
+    );
+
+    if args.transports_only {
+        println!("=== Transport & Media Probe Complete ===");
+        return;
     }
 
     // Synthetic sonora AEC3 verification.
@@ -285,7 +311,9 @@ fn main() {
             );
         }
         Err(AudioError::NoInputDevice) => {
-            println!("[Capture] typed error as expected on headless/no-mic host: AudioError::NoInputDevice");
+            println!(
+                "[Capture] typed error as expected on headless/no-mic host: AudioError::NoInputDevice"
+            );
         }
         Err(err) => {
             println!("[Capture] error: {err}");
