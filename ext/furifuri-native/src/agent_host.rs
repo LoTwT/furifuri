@@ -37,11 +37,9 @@ use furifuri_core::{
     SecretStore, SessionProjection, SettingsStore, StateAxesSnapshot, TurnFailureKind, TurnInput,
     UiPatchCoalescer, project_agent_event, project_items_to_blocks,
 };
-#[cfg(not(test))]
-use furifuri_storage::OsKeyringSecretStore;
-#[cfg(any(debug_assertions, test))]
-use furifuri_storage::InMemorySecretStore;
-use furifuri_storage::{JsonSettingsStore, SqliteConversationStore};
+use furifuri_storage::{
+    InMemorySecretStore, JsonSettingsStore, OsKeyringSecretStore, SqliteConversationStore,
+};
 #[cfg(any(debug_assertions, test))]
 use serde::Deserialize;
 use tokio::sync::broadcast;
@@ -107,6 +105,14 @@ impl DirtySignal {
         }
     }
 
+    /// Returns `true` once [`Self::close`] has been invoked.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closed
+    }
+
     /// Resolves to `true` when dirty patches are ready to flush, or `false` once closed.
     pub(crate) fn wait(self: &Arc<Self>) -> WaitDirtyFuture {
         WaitDirtyFuture {
@@ -137,13 +143,22 @@ impl Future for WaitDirtyFuture {
 }
 
 static ACTIVE_PATCH_SIGNAL: Mutex<Option<Arc<DirtySignal>>> = Mutex::new(None);
-static CACHED_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Cached `(data_dir, has_native_data_dir)` captured once on the NSH engine thread.
+static CACHED_DATA_DIR: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 #[cfg(any(debug_assertions, test))]
 static OVERRIDE_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SHARED_COALESCER: OnceLock<Arc<Mutex<UiPatchCoalescer>>> = OnceLock::new();
 static SHARED_BLOB_STORE: Mutex<Option<Arc<BlobStore>>> = Mutex::new(None);
 static HOST_SLOT: Mutex<Option<Arc<AgentHost>>> = Mutex::new(None);
 static GLOBAL_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Resolved data directory plus host-provenance flags captured on the NSH engine thread.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedDataDir {
+    pub(crate) path: PathBuf,
+    pub(crate) has_native_data_dir: bool,
+    pub(crate) is_override: bool,
+}
 
 /// Installs the active engine-thread [`DirtySignal`] used by the background event pump.
 pub(crate) fn install_patch_signal(signal: Arc<DirtySignal>) {
@@ -189,32 +204,71 @@ pub(crate) fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Captures `nsh_core::data_dir()` strictly on the calling (NSH engine) thread and caches it
-/// for the process lifetime. Falls back to a process-isolated temporary directory when running
-/// outside an NSH host (e.g. pure `cargo test`).
+/// Captures `nsh_core::data_dir()` strictly on the calling (NSH engine) thread and caches both
+/// the resolved directory and whether the host supplied a native `data_dir` (`true` in desktop
+/// `nsh dev` / `nsh run` / packaged builds; `false` in headless `nsh test` and `cargo test`).
 ///
 /// MUST NEVER be called from a Tokio background thread.
-pub(crate) fn capture_data_dir_on_engine_thread() -> PathBuf {
+pub(crate) fn capture_data_dir_on_engine_thread() -> ResolvedDataDir {
     #[cfg(any(debug_assertions, test))]
     if let Some(overridden) = OVERRIDE_DATA_DIR
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone()
     {
-        return overridden;
+        return ResolvedDataDir {
+            path: overridden,
+            has_native_data_dir: false,
+            is_override: true,
+        };
     }
 
     let mut cached = CACHED_DATA_DIR.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(dir) = cached.as_ref() {
-        return dir.clone();
+    if let Some((dir, has_native)) = cached.as_ref() {
+        return ResolvedDataDir {
+            path: dir.clone(),
+            has_native_data_dir: *has_native,
+            is_override: false,
+        };
     }
 
-    let resolved = nsh_core::data_dir().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("furifuri-data-{}", std::process::id()))
-    });
+    let (resolved, has_native_data_dir) = match nsh_core::data_dir() {
+        Some(dir) => (dir, true),
+        None => (
+            std::env::temp_dir().join(format!("furifuri-data-{}", std::process::id())),
+            false,
+        ),
+    };
     let _ = fs::create_dir_all(&resolved);
-    *cached = Some(resolved.clone());
-    resolved
+    *cached = Some((resolved.clone(), has_native_data_dir));
+    ResolvedDataDir {
+        path: resolved,
+        has_native_data_dir,
+        is_override: false,
+    }
+}
+
+/// Decides whether the default [`AgentHost`] must use [`InMemorySecretStore`] rather than
+/// [`OsKeyringSecretStore`] so headless `nsh test`, `cargo test`, and overridden mock runs
+/// never trigger OS Keychain prompts or touch production credentials.
+fn should_use_in_memory_secret_store(
+    is_test_cfg: bool,
+    has_native_data_dir: bool,
+    is_override: bool,
+) -> bool {
+    is_test_cfg || !has_native_data_dir || is_override
+}
+
+fn build_default_secret_store_for(
+    is_test_cfg: bool,
+    has_native_data_dir: bool,
+    is_override: bool,
+) -> Arc<dyn SecretStore> {
+    if should_use_in_memory_secret_store(is_test_cfg, has_native_data_dir, is_override) {
+        Arc::new(InMemorySecretStore::new())
+    } else {
+        Arc::new(OsKeyringSecretStore::new())
+    }
 }
 
 /// Returns the process-wide shared `UiPatchCoalescer` used by both `UiBridge` and `AgentBridge`.
@@ -232,8 +286,8 @@ pub(crate) fn shared_blob_store() -> Arc<BlobStore> {
         }
     }
 
-    let data_dir = capture_data_dir_on_engine_thread();
-    let blobs_dir = data_dir.join("blobs");
+    let resolved = capture_data_dir_on_engine_thread();
+    let blobs_dir = resolved.path.join("blobs");
     let store = Arc::new(
         BlobStore::open(blobs_dir.clone())
             .unwrap_or_else(|_| BlobStore::new(blobs_dir, DEFAULT_MAX_BLOB_BYTES)),
@@ -262,10 +316,10 @@ pub(crate) fn ensure_host() -> Result<Arc<AgentHost>, String> {
         }
     }
 
-    let data_dir = capture_data_dir_on_engine_thread();
+    let resolved = capture_data_dir_on_engine_thread();
     let blobs = shared_blob_store();
     let coalescer = shared_coalescer();
-    let created = Arc::new(AgentHost::open_default(data_dir, blobs, coalescer)?);
+    let created = Arc::new(AgentHost::open_default(resolved, blobs, coalescer)?);
 
     let mut guard = HOST_SLOT.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(existing) = guard.as_ref().map(Arc::clone) {
@@ -317,23 +371,25 @@ pub(crate) struct AgentHost {
 }
 
 impl AgentHost {
-    /// Opens the default production [`AgentHost`] backed by SQLite WAL, JSON settings,
-    /// `OsKeyringSecretStore` (or `InMemorySecretStore` in `#[cfg(test)]`), `GeminiProvider`,
-    /// and `ToolRegistry::with_builtin_tools()`.
+    /// Opens the default [`AgentHost`] backed by SQLite WAL, JSON settings, `GeminiProvider`,
+    /// `ToolRegistry::with_builtin_tools()`, and an appropriate [`SecretStore`] (`OsKeyringSecretStore`
+    /// only when running with a native host `data_dir` outside `cfg(test)` and test overrides;
+    /// otherwise `InMemorySecretStore` so headless `nsh test` / `cargo test` never touch OS Keychain).
     pub(crate) fn open_default(
-        data_dir: PathBuf,
+        resolved: ResolvedDataDir,
         blobs: Arc<BlobStore>,
         coalescer: Arc<Mutex<UiPatchCoalescer>>,
     ) -> Result<Self, String> {
         let provider: Arc<dyn AgentLlmProvider> =
             Arc::new(GeminiProvider::new().with_blob_store(Arc::clone(&blobs)));
-        #[cfg(not(test))]
-        let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringSecretStore::new());
-        #[cfg(test)]
-        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let secrets = build_default_secret_store_for(
+            cfg!(test),
+            resolved.has_native_data_dir,
+            resolved.is_override,
+        );
 
         Self::open_with_components(
-            data_dir,
+            resolved.path,
             blobs,
             coalescer,
             secrets,
@@ -1509,9 +1565,11 @@ mod tests {
         ));
 
         // Next wait is Pending until closed; close wakes immediately and returns Ready(false).
+        assert!(!signal.is_closed());
         let mut wait_fut2 = signal.wait();
         assert!(matches!(Pin::new(&mut wait_fut2).poll(&mut cx), Poll::Pending));
         signal.close();
+        assert!(signal.is_closed());
         assert_eq!(wakes.0.load(Ordering::Acquire), 2);
         assert!(matches!(
             Pin::new(&mut wait_fut2).poll(&mut cx),
@@ -1520,10 +1578,46 @@ mod tests {
 
         // Notifications after close are ignored.
         signal.notify();
+        assert!(signal.is_closed());
         let mut wait_fut3 = signal.wait();
         assert!(matches!(
             Pin::new(&mut wait_fut3).poll(&mut cx),
             Poll::Ready(false)
         ));
+    }
+
+    #[test]
+    fn default_secret_store_uses_in_memory_without_native_data_dir_or_under_override() {
+        // Production desktop host (not cfg(test), native data_dir present, no override) -> OS keyring.
+        assert!(!should_use_in_memory_secret_store(false, true, false));
+        // Headless nsh test (not cfg(test), no native data_dir) -> InMemorySecretStore.
+        assert!(should_use_in_memory_secret_store(false, false, false));
+        // Debug override data_dir active -> InMemorySecretStore.
+        assert!(should_use_in_memory_secret_store(false, true, true));
+        // cargo test (cfg(test) == true) -> InMemorySecretStore.
+        assert!(should_use_in_memory_secret_store(true, true, false));
+
+        // Verify both non-cfg(test) headless/override branches instantiate InMemorySecretStore
+        // (never returning SecretSource::EnvVar or touching OS Keychain).
+        for (has_native, is_override) in [(false, false), (true, true)] {
+            let store = build_default_secret_store_for(false, has_native, is_override);
+            let initial = store.status(SecretKey::GeminiApiKey).unwrap();
+            assert!(!initial.has_key);
+            assert_eq!(initial.source, furifuri_core::SecretSource::None);
+            assert_ne!(initial.source, furifuri_core::SecretSource::EnvVar);
+
+            let saved = store
+                .set_secret(SecretKey::GeminiApiKey, "AIzaSyD-headless-guard-1234")
+                .unwrap();
+            assert!(saved.has_key);
+            assert_eq!(saved.source, furifuri_core::SecretSource::Memory);
+        }
+
+        // Outside an NSH engine context, capture_data_dir_on_engine_thread reports has_native_data_dir == false.
+        let _lock = test_bridge_lock();
+        reset_test_runtime_state();
+        let resolved = capture_data_dir_on_engine_thread();
+        assert!(!resolved.has_native_data_dir);
+        assert!(!resolved.is_override);
     }
 }

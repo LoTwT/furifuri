@@ -680,24 +680,31 @@ thread_local! {
     static PATCH_SUBSCRIBERS: RefCell<PatchSubscribers> = RefCell::new(PatchSubscribers::default());
 }
 
+fn prepare_patch_signal_if_needed(state: &mut PatchSubscribers) -> Option<Arc<DirtySignal>> {
+    if state.signal.as_ref().is_some_and(|s| !s.is_closed()) {
+        return None;
+    }
+    if let Some(stale_task) = state.pump_task.take() {
+        stale_task.cancel();
+    }
+    let signal = Arc::new(DirtySignal::new());
+    agent_host::install_patch_signal(Arc::clone(&signal));
+    if agent_host::shared_coalescer()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending_op_count()
+        > 0
+    {
+        signal.notify();
+    }
+    state.signal = Some(Arc::clone(&signal));
+    Some(signal)
+}
+
 fn ensure_patch_pump_started(cx: CallCx<'_>) {
     let signal_to_pump = PATCH_SUBSCRIBERS.with(|cell| {
         let mut state = cell.borrow_mut();
-        if state.signal.is_some() {
-            return None;
-        }
-        let signal = Arc::new(DirtySignal::new());
-        agent_host::install_patch_signal(Arc::clone(&signal));
-        if agent_host::shared_coalescer()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending_op_count()
-            > 0
-        {
-            signal.notify();
-        }
-        state.signal = Some(Arc::clone(&signal));
-        Some(signal)
+        prepare_patch_signal_if_needed(&mut state)
     });
 
     if let Some(signal) = signal_to_pump {
@@ -728,6 +735,19 @@ fn ensure_patch_pump_started(cx: CallCx<'_>) {
                         });
                     }
                 }
+                // Clear thread-local pump state if this task exited after a cross-thread close
+                // (e.g. `shutdown()` or `resetTestRuntime()` invoked from another thread).
+                PATCH_SUBSCRIBERS.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if state
+                        .signal
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &sig_for_loop))
+                    {
+                        state.signal = None;
+                        state.pump_task = None;
+                    }
+                });
             });
 
             PATCH_SUBSCRIBERS.with(|cell| {
@@ -2174,5 +2194,40 @@ mod tests {
         agent_host::clear_patch_signal_if_matches(&signal);
         signal.close();
         assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 8. Cross-thread `shutdown()` closes the active `DirtySignal`; subsequent subscription
+    ///    detects `is_closed()` and automatically installs a fresh live signal.
+    #[test]
+    fn e2e_8_patch_subscribers_self_heal_after_cross_thread_signal_close() {
+        let _lock = test_bridge_lock();
+        let mut subs = PatchSubscribers::default();
+
+        let first = prepare_patch_signal_if_needed(&mut subs)
+            .expect("first subscribe must allocate a live DirtySignal");
+        assert!(!first.is_closed());
+        // While open, subsequent calls short-circuit.
+        assert!(prepare_patch_signal_if_needed(&mut subs).is_none());
+
+        // Simulate cross-thread shutdown/reset closing the global signal from another thread.
+        std::thread::spawn(|| {
+            if let Some(sig) = agent_host::take_active_patch_signal() {
+                sig.close();
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(first.is_closed());
+
+        // Even before the old loop finishes clearing `subs.signal`, preparing again detects
+        // `is_closed()` and installs a fresh live DirtySignal.
+        let second = prepare_patch_signal_if_needed(&mut subs)
+            .expect("closed signal must be replaced automatically");
+        assert!(!second.is_closed());
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(prepare_patch_signal_if_needed(&mut subs).is_none());
+
+        agent_host::clear_patch_signal_if_matches(&second);
+        second.close();
     }
 }
