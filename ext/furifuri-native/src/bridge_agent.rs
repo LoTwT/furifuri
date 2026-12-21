@@ -1214,6 +1214,7 @@ impl AgentBridge {
     /// patch subscribers within the `<= 150ms` exit budget. Idempotent and panic-free.
     pub(crate) fn shutdown() -> bool {
         teardown_patch_subscribers();
+        crate::bridge_ptt::teardown_engine_listeners();
         agent_host::shutdown_global_host()
     }
 
@@ -1225,7 +1226,10 @@ impl AgentBridge {
     pub(crate) fn configure_test_mock_runtime(config_json: String) -> Result<bool, JsError> {
         #[cfg(debug_assertions)]
         {
-            agent_host::configure_test_mock_runtime_from_json(&config_json).map_err(JsError::Error)
+            let res = agent_host::configure_test_mock_runtime_from_json(&config_json)
+                .map_err(JsError::Error)?;
+            crate::bridge_ptt::sync_engine_listeners_with_current_runtime();
+            Ok(res)
         }
         #[cfg(not(debug_assertions))]
         {
@@ -1243,6 +1247,7 @@ impl AgentBridge {
         #[cfg(debug_assertions)]
         {
             teardown_patch_subscribers();
+            crate::bridge_ptt::teardown_engine_listeners();
             agent_host::reset_test_runtime_state()
         }
         #[cfg(not(debug_assertions))]
@@ -2274,7 +2279,17 @@ mod tests {
     #[test]
     fn save_settings_with_omitted_voice_preserves_persisted_non_default_voice_settings() {
         let _lock = test_bridge_lock();
-        assert!(AgentBridge::reset_test_runtime());
+        let dir = TempDataDir::new("save-settings-voice");
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockLlmProvider::new()),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
 
         // First persist a non-default VoiceSettings.
         let mut initial = AgentBridge::get_settings();
