@@ -221,6 +221,92 @@ function StreamScenario() {
     ]);
   };
 
+  const loadImageTrustBoundaryCases = () => {
+    blocks.set([
+      {
+        blockId: "img-trusted",
+        turnId: "t-img",
+        role: "user",
+        kind: "image",
+        content: "",
+        completed: true,
+        lastSeq: 1,
+        meta: {
+          metaType: "image",
+          blobId: "trustedblob01",
+          mime: "image/png",
+          width: 320,
+          height: 240,
+          byteLen: 1024,
+        },
+      },
+      {
+        blockId: "img-content-file",
+        turnId: "t-img",
+        role: "user",
+        kind: "image",
+        content: "file:///tmp/furifuri-test/blobs/contentonly02.png",
+        completed: true,
+        lastSeq: 2,
+        meta: {
+          metaType: "image",
+          blobId: "contentonly02",
+          mime: "image/png",
+          width: 320,
+          height: 240,
+          byteLen: 1024,
+        },
+      },
+      {
+        blockId: "img-traversal",
+        turnId: "t-img",
+        role: "user",
+        kind: "image",
+        content: "",
+        completed: true,
+        lastSeq: 3,
+        meta: {
+          metaType: "image",
+          blobId: "travblob03",
+          mime: "image/png",
+          width: 320,
+          height: 240,
+          byteLen: 1024,
+        },
+      },
+      {
+        blockId: "img-mismatch",
+        turnId: "t-img",
+        role: "user",
+        kind: "image",
+        content: "",
+        completed: true,
+        lastSeq: 4,
+        meta: {
+          metaType: "image",
+          blobId: "expected04",
+          mime: "image/png",
+          width: 320,
+          height: 240,
+          byteLen: 1024,
+        },
+      },
+    ]);
+  };
+
+  const resolveHarnessImageUrl = (block: JsBlockSnapshot): string | null => {
+    switch (block.blockId) {
+      case "img-trusted":
+        return "file:///Users/demo/Library/Application%20Support/furifuri/blobs/trustedblob01.png";
+      case "img-traversal":
+        return "file:///tmp/furifuri/%2e%2e/secret/blobs/travblob03.png";
+      case "img-mismatch":
+        return "file:///tmp/furifuri/blobs/otherblob99.png";
+      default:
+        return null;
+    }
+  };
+
   return (
     <View testID="harness-stream-root" class="flex-1 p-3 gap-2 bg-background">
       <View class="flex-row flex-wrap gap-1.5">
@@ -236,6 +322,9 @@ function StreamScenario() {
         <View testID="btn-stream-switch-epoch" class="px-2 py-1 bg-secondary rounded" onPress={switchConversationEpoch}>
           <Text class="text-xs">SwitchEpoch</Text>
         </View>
+        <View testID="btn-stream-image-trust" class="px-2 py-1 bg-secondary rounded" onPress={loadImageTrustBoundaryCases}>
+          <Text class="text-xs">ImageTrustCases</Text>
+        </View>
       </View>
       <Text testID="stream-resolved-log" class="text-xs">{`resolved:${lastResolved()}`}</Text>
       <Text testID="stream-link-log" class="text-xs">{`link:${lastLink()}`}</Text>
@@ -248,6 +337,7 @@ function StreamScenario() {
           lastResolved.set(`${d.requestId}:${d.approved ? "approved" : "denied"}`);
         }}
         onOpenLink={(href) => lastLink.set(href)}
+        resolveImageUrl={resolveHarnessImageUrl}
       />
     </View>
   );

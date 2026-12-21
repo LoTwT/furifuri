@@ -5,8 +5,11 @@ import {
   deriveCompanionPhaseFromAxes,
 } from "./CapsuleView";
 import {
+  canRenderNativeImageSource,
+  extractImageSource,
   FrozenBlockCache,
   FrozenBlockSource,
+  isTrustedBlobFileImageUrl,
   parseInlineMarkdown,
   parseMarkdownSegments,
   partitionBlocks,
@@ -109,6 +112,109 @@ test("parseMarkdownSegments parses tables, ordered lists, headings, code fences,
     { type: "link", label: "dot", href: "./a" },
     { type: "link", label: "up", href: "../b" },
   ]);
+});
+
+test("F-08 image file:// trust boundary allows only validated authoritative resolver blob URLs", () => {
+  // Valid POSIX, macOS percent-encoded spaces, Windows drive, localhost, case-insensitive extension.
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///Users/alice/Library/Application%20Support/furifuri/blobs/abc123def.png",
+      "abc123def",
+    ),
+  ).toBe(true);
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///C:/Users/Alice%20Smith/AppData/Local/furifuri/blobs/ABC123DEF.WEBP",
+      "abc123def",
+    ),
+  ).toBe(true);
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file://localhost/tmp/furifuri-test-1/blobs/blob_42.jpg",
+      "blob_42",
+    ),
+  ).toBe(true);
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///tmp/furifuri-test-1/blobs/blob-no-ext",
+      "blob-no-ext",
+    ),
+  ).toBe(true);
+
+  // Reject encoded traversal (`%2e%2e`, `%5c..`), malformed percent encoding, raw whitespace/control chars.
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///tmp/furifuri/%2e%2e/secret/blobs/abc123.png",
+      "abc123",
+    ),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///tmp/furifuri/dir%5c..%5cblobs/abc123.png",
+      "abc123",
+    ),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl("file:///tmp/blobs/%E0%A4%A", "abc123"),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///tmp/my dir/blobs/abc123.png",
+      "abc123",
+    ),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl(
+      "file:///tmp/blobs/abc123.png%00.txt",
+      "abc123",
+    ),
+  ).toBe(false);
+
+  // Reject mismatched blobId, empty blobId, non-blobs parent, remote host, disallowed extension.
+  expect(
+    isTrustedBlobFileImageUrl("file:///tmp/blobs/other999.png", "abc123"),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl("file:///tmp/blobs/abc123.png", ""),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl("file:///tmp/blobs/abc123.png", null),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl("file:///tmp/notblobs/abc123.png", "abc123"),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl("file://evil.host/blobs/abc123.png", "abc123"),
+  ).toBe(false);
+  expect(
+    isTrustedBlobFileImageUrl("file:///tmp/blobs/abc123.sh", "abc123"),
+  ).toBe(false);
+
+  // Source-based trust boundary: block.content fallback `file://` is ALWAYS rejected even if path matches.
+  const contentFallbackBlock = makeBlock({
+    turnId: "t1",
+    blockId: "img-fallback",
+    kind: "image",
+    content: "file:///tmp/data/blobs/abc123.png",
+    meta: { metaType: "image", blobId: "abc123", mime: "image/png" },
+  });
+  const untrustedSource = extractImageSource(contentFallbackBlock);
+  expect(untrustedSource?.fromTrustedResolver).toBe(false);
+  expect(canRenderNativeImageSource(untrustedSource, "abc123")).toBe(false);
+
+  // Authoritative resolveImageUrl returning valid `/blobs/<blobId>.png` is allowed.
+  const trustedSource = extractImageSource(
+    contentFallbackBlock,
+    () => "file:///tmp/data/blobs/abc123.png",
+  );
+  expect(trustedSource?.fromTrustedResolver).toBe(true);
+  expect(canRenderNativeImageSource(trustedSource, "abc123")).toBe(true);
+
+  // Regular Markdown links MUST continue to reject `file://` even when targeting `/blobs/`.
+  const mdFileLink = parseInlineMarkdown(
+    "[blob](file:///tmp/data/blobs/abc123.png)",
+  );
+  expect(mdFileLink.every((t) => t.type === "text")).toBe(true);
 });
 
 test("partitionBlocks preserves contiguous frozen prefix and chronological multi-active tail", () => {
@@ -294,6 +400,22 @@ test("FrozenMarkdownStream avoids double empty state on first streaming block, r
   expect(app.shows("id:active-block-t2-r-active")).toBe(false);
   expect(app.shows("id:frozen-block-t-new-b-new")).toBe(true);
   expect(app.texts().some((t) => t.includes("Fresh conversation B message"))).toBe(true);
+
+  // F-08 UI trust boundary: only authoritative resolver with valid `/blobs/<blobId>.png`
+  // renders native `<Image>`; `block.content` `file://`, `%2e%2e` traversal, and mismatched
+  // blobId degrade to safe metadata placeholders.
+  await app.press("id:btn-stream-image-trust");
+  expect(app.shows("id:image-block-preview-t-img-img-trusted")).toBe(true);
+  expect(app.shows("id:image-block-placeholder-t-img-img-trusted")).toBe(false);
+
+  expect(app.shows("id:image-block-preview-t-img-img-content-file")).toBe(false);
+  expect(app.shows("id:image-block-placeholder-t-img-img-content-file")).toBe(true);
+
+  expect(app.shows("id:image-block-preview-t-img-img-traversal")).toBe(false);
+  expect(app.shows("id:image-block-placeholder-t-img-img-traversal")).toBe(true);
+
+  expect(app.shows("id:image-block-preview-t-img-img-mismatch")).toBe(false);
+  expect(app.shows("id:image-block-placeholder-t-img-img-mismatch")).toBe(true);
 });
 
 test("ReasoningBlock toggles collapsed summary and expanded body, and shows streaming indicator", async () => {

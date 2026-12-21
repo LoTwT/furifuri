@@ -18,7 +18,7 @@ import {
   emptyProjection,
   shouldRestoreForegroundOnBlur,
 } from "./window-store";
-import { makeTempDataDir, removeDirRecursive } from "./test-helpers";
+import { makeTempDataDir } from "./test-helpers";
 
 // Valid 2x2 PNG bytes (8-byte signature + IHDR chunk) for BlobStore paste/drop verification.
 function makeTinyPngBytes(): Uint8Array {
@@ -535,7 +535,6 @@ test("QuickAsk captures foreground context, surfaces shortcut conflicts, persist
     UiBridge.removeBlob(fixtureBlob.blobId);
   } finally {
     AgentBridge.resetTestRuntime();
-    await removeDirRecursive(dataDir);
   }
 });
 
@@ -635,7 +634,6 @@ test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stre
     UiBridge.removeBlob(fixtureBlob.blobId);
   } finally {
     AgentBridge.resetTestRuntime();
-    await removeDirRecursive(dataDir);
   }
 });
 
@@ -715,7 +713,6 @@ test("closing Main or QuickAsk mid-IME composition resets imeComposing so submit
     await app.waitUntil(() => app.texts().some((t) => t.includes("Reply 2")));
   } finally {
     AgentBridge.resetTestRuntime();
-    await removeDirRecursive(dataDir);
   }
 });
 

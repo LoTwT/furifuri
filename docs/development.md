@@ -132,6 +132,8 @@ cargo run -p furifuri-storage --example secret_probe --locked
 
   > **Windows 注意事项**：在 Windows（如 `LO-WINDOWS`）执行 `secret_probe` 时，**必须在活动交互式控制台会话（Session 1）中运行**；在非交互式 SSH / 服务会话中调用 Windows Credential Manager 会触发 Win32 错误 `1312`（`ERROR_NO_SUCH_LOGON_SESSION`）。
 
+> **SQLite WAL 手动备份提示**：为稳守退出 `<= 150ms` 预算，文件模式 SQLite 连接启用了 `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`（不在退出路径执行阻塞式 WAL checkpoint，改在下次启动打开时执行 `PRAGMA wal_checkpoint(TRUNCATE)` 回收）。如需在应用退出后手动复制或备份本地会话库，请连带 `furifuri.sqlite-wal` 与 `furifuri.sqlite-shm` 一并复制（或使用 SQLite `.backup` / `VACUUM INTO`），避免遗漏尚未合并的 WAL 帧。
+
 > **代理提示**：首次运行 `nsh check` 从 `registry.npmjs.org` 下载 TypeScript 7 时，若终端设置了 `all_proxy=socks5://...` 导致 `ureq` 出现 `io: unexpected end of file`，可临时使用 `env -u all_proxy nsh check` 完成一次性缓存，之后直接运行 `nsh check` 即可。
 
 ### 独立流式压测回归基准（`spikes/stream-bench/`）

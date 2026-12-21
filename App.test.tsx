@@ -7,7 +7,7 @@ import {
   toggleMainWindow,
 } from "./src/tray-state";
 import { appSettings, hydrateFromNative, setOutputSafetyMode } from "./src/windows/window-store";
-import { makeTempDataDir, removeDirRecursive } from "./src/windows/test-helpers";
+import { makeTempDataDir } from "./src/windows/test-helpers";
 
 interface CapturedMenuItem {
   label?: string;
@@ -202,7 +202,6 @@ for (const platform of ["macos", "windows"] as const) {
       expect(afterQuitInterrupt.interrupted).toBe(false);
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 }
@@ -247,7 +246,6 @@ test("tray Output Safety Mode onSelect persists via setOutputSafetyMode and sync
     expect(AgentBridge.getSettings().outputSafetyMode).toBe("silent");
   } finally {
     AgentBridge.resetTestRuntime();
-    await removeDirRecursive(dataDir);
   }
 });
 

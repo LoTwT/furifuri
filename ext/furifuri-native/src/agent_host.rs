@@ -12,8 +12,9 @@
 //!   before entering the shared `UiPatchCoalescer`, then wake the NSH engine thread via a
 //!   capacity-1 coalescing [`DirtySignal`] (`dirty + closed + waker`) throttled to ~30ms
 //!   (zero polling timers when idle).
-//! - [`AgentHost::shutdown`] enforces a strict `<= 150ms` budget (`<= 80ms` turn closure,
-//!   SQLite writer drain, `50ms` Tokio runtime shutdown) and is idempotent.
+//! - [`AgentHost::shutdown`] enforces a strict `<= 150ms` total deadline, dynamically
+//!   allocating remaining budget across turn closure, event pump drain, SQLite shutdown
+//!   (`NO_CKPT_ON_CLOSE`), and Tokio runtime teardown, and is idempotent.
 
 use std::collections::HashMap;
 use std::fs;
@@ -25,7 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use furifuri_agent::{
     AgentError, AgentLlmProvider, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
@@ -50,11 +51,28 @@ use tokio_util::sync::CancellationToken;
 /// Draft staging grace window for startup orphan blob GC (24 hours).
 pub(crate) const BLOB_GC_STAGING_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Hard budget for awaiting active turn closure inside `shutdown()` (leaving room for SQLite
-/// drain + 50ms Tokio shutdown under the 150ms total ceiling).
-const SHUTDOWN_TURN_CLOSE_BUDGET: Duration = Duration::from_millis(80);
-const SHUTDOWN_PUMP_DRAIN_BUDGET: Duration = Duration::from_millis(10);
-const SHUTDOWN_TOKIO_TIMEOUT: Duration = Duration::from_millis(50);
+/// Total wall-clock deadline enforced by [`AgentHost::shutdown`].
+const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_millis(150);
+/// Upper bound on active turn closure inside `shutdown()` (also used by `delete_conversation`).
+const SHUTDOWN_TURN_CLOSE_CAP: Duration = Duration::from_millis(80);
+/// Upper bound on event pump drain inside `shutdown()`.
+const SHUTDOWN_PUMP_DRAIN_CAP: Duration = Duration::from_millis(15);
+/// Minimum budget reserved for downstream SQLite + Tokio teardown when allocating turn/pump budgets.
+const SHUTDOWN_POST_TURN_RESERVE: Duration = Duration::from_millis(40);
+const SHUTDOWN_POST_PUMP_RESERVE: Duration = Duration::from_millis(30);
+/// Upper bound on Tokio runtime `shutdown_timeout`.
+const SHUTDOWN_TOKIO_CAP: Duration = Duration::from_millis(50);
+
+/// Per-stage timing diagnostics recorded by [`AgentHost::shutdown`].
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct ShutdownTimings {
+    pub(crate) turn_ms: f64,
+    pub(crate) pump_ms: f64,
+    pub(crate) store_ms: f64,
+    pub(crate) tokio_ms: f64,
+    pub(crate) total_ms: f64,
+}
 
 /// Capacity-1 coalescing wakeup primitive (`dirty + closed + waker`) driving the NSH engine
 /// thread's `spawn` patch-delivery task without an unbounded queue or idle polling timer.
@@ -144,14 +162,23 @@ impl Future for WaitDirtyFuture {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
+#[derive(Debug, Clone)]
+struct OverrideDataDir {
+    path: PathBuf,
+    cleanup_owned: bool,
+}
+
 static ACTIVE_PATCH_SIGNAL: Mutex<Option<Arc<DirtySignal>>> = Mutex::new(None);
 /// Cached `(data_dir, has_native_data_dir)` captured once on the NSH engine thread.
 static CACHED_DATA_DIR: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 #[cfg(any(debug_assertions, test))]
-static OVERRIDE_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static OVERRIDE_DATA_DIR: Mutex<Option<OverrideDataDir>> = Mutex::new(None);
 static SHARED_COALESCER: OnceLock<Arc<Mutex<UiPatchCoalescer>>> = OnceLock::new();
 static SHARED_BLOB_STORE: Mutex<Option<Arc<BlobStore>>> = Mutex::new(None);
 static HOST_SLOT: Mutex<Option<Arc<AgentHost>>> = Mutex::new(None);
+#[cfg(test)]
+static LAST_SHUTDOWN_TIMINGS: Mutex<Option<ShutdownTimings>> = Mutex::new(None);
 static GLOBAL_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Resolved data directory plus host-provenance flags captured on the NSH engine thread.
@@ -219,7 +246,7 @@ pub(crate) fn capture_data_dir_on_engine_thread() -> ResolvedDataDir {
         .clone()
     {
         return ResolvedDataDir {
-            path: overridden,
+            path: overridden.path,
             has_native_data_dir: false,
             is_override: true,
         };
@@ -345,9 +372,23 @@ pub(crate) fn shutdown_global_host() -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .take();
     if let Some(host) = host {
-        host.shutdown();
+        let timings = host.shutdown();
+        #[cfg(test)]
+        {
+            *LAST_SHUTDOWN_TIMINGS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(timings);
+        }
+        let _ = timings;
     }
     true
+}
+
+#[cfg(test)]
+pub(crate) fn last_shutdown_timings() -> Option<ShutdownTimings> {
+    *LAST_SHUTDOWN_TIMINGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 struct ProjectionRoutingState {
@@ -738,7 +779,7 @@ impl AgentHost {
             let cid = conversation_id.to_owned();
             let _ = self.block_on(async move {
                 let _ = tokio::time::timeout(
-                    SHUTDOWN_TURN_CLOSE_BUDGET,
+                    SHUTDOWN_TURN_CLOSE_CAP,
                     rt.interrupt_turn(&cid, InterruptReason::UserCancel),
                 )
                 .await;
@@ -938,11 +979,17 @@ impl AgentHost {
     }
 
     /// Gracefully closes active turns, drains SQLite, and shuts down the Tokio runtime
-    /// strictly within the `<= 150ms` exit budget. Idempotent and panic-free.
-    pub(crate) fn shutdown(&self) {
+    /// dynamically within a single shared `150ms` deadline. Idempotent and panic-free.
+    pub(crate) fn shutdown(&self) -> ShutdownTimings {
+        let shutdown_start = Instant::now();
+        let deadline = shutdown_start + SHUTDOWN_TOTAL_BUDGET;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+
         self.shutdown_token.cancel();
 
-        // 1. Cancel active turns & background tasks and await atomic closure within <= 80ms.
+        // 1 & 2. Cancel active turns & background tasks, then drain the event pump, dynamically
+        // capping each stage from the remaining deadline budget so SQLite and Tokio are never
+        // starved by fixed reservations.
         let runtime = self.runtime.clone();
         let pump_handle = self
             .event_pump_handle
@@ -950,24 +997,53 @@ impl AgentHost {
             .unwrap_or_else(|p| p.into_inner())
             .take();
 
-        let _ = self.block_on(async move {
-            let _ = tokio::time::timeout(SHUTDOWN_TURN_CLOSE_BUDGET, runtime.shutdown()).await;
-            if let Some(handle) = pump_handle {
-                let _ = tokio::time::timeout(SHUTDOWN_PUMP_DRAIN_BUDGET, handle).await;
-            }
-        });
+        let (turn_dur, pump_dur) = self
+            .block_on(async move {
+                let turn_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(SHUTDOWN_POST_TURN_RESERVE)
+                    .min(SHUTDOWN_TURN_CLOSE_CAP);
+                let turn_start = Instant::now();
+                let _ = tokio::time::timeout(turn_budget, runtime.shutdown()).await;
+                let turn_elapsed = turn_start.elapsed();
 
-        // 2. Drain SQLite writer thread and run passive WAL checkpoint.
+                let pump_start = Instant::now();
+                if let Some(handle) = pump_handle {
+                    let pump_budget = deadline
+                        .saturating_duration_since(Instant::now())
+                        .saturating_sub(SHUTDOWN_POST_PUMP_RESERVE)
+                        .min(SHUTDOWN_PUMP_DRAIN_CAP);
+                    let _ = tokio::time::timeout(pump_budget, handle).await;
+                }
+                let pump_elapsed = pump_start.elapsed();
+                (turn_elapsed, pump_elapsed)
+            })
+            .unwrap_or((Duration::ZERO, Duration::ZERO));
+
+        // 3. Drain SQLite writer thread and close connections (NO_CKPT_ON_CLOSE avoids exit fsync).
+        let store_start = Instant::now();
         let _ = self.store.shutdown();
+        let store_dur = store_start.elapsed();
 
-        // 3. Shut down dedicated Tokio runtime within <= 50ms.
+        // 4. Shut down dedicated Tokio runtime using only the remaining budget (capped at 50ms).
+        let tokio_start = Instant::now();
         let rt = self
             .tokio_rt
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(rt) = rt {
-            rt.shutdown_timeout(SHUTDOWN_TOKIO_TIMEOUT);
+            let tokio_budget = remaining().min(SHUTDOWN_TOKIO_CAP);
+            rt.shutdown_timeout(tokio_budget);
+        }
+        let tokio_dur = tokio_start.elapsed();
+
+        ShutdownTimings {
+            turn_ms: turn_dur.as_secs_f64() * 1000.0,
+            pump_ms: pump_dur.as_secs_f64() * 1000.0,
+            store_ms: store_dur.as_secs_f64() * 1000.0,
+            tokio_ms: tokio_dur.as_secs_f64() * 1000.0,
+            total_ms: shutdown_start.elapsed().as_secs_f64() * 1000.0,
         }
     }
 
@@ -1493,7 +1569,7 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
             .map_err(|err| redact_secrets(&err.to_string(), &[key]))?;
     }
 
-    install_test_host(
+    install_test_host_with_cleanup(
         data_dir,
         secrets,
         mock,
@@ -1501,12 +1577,13 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
         config.system_instruction,
         config.coalesce_window_ms,
         BLOB_GC_STAGING_GRACE,
+        true,
     )?;
 
     Ok(true)
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn install_test_host(
     data_dir: PathBuf,
@@ -1516,6 +1593,30 @@ pub(crate) fn install_test_host(
     system_instruction: Option<String>,
     coalesce_window_ms: Option<u64>,
     blob_gc_grace: Duration,
+) -> Result<Arc<AgentHost>, String> {
+    install_test_host_with_cleanup(
+        data_dir,
+        secrets,
+        provider,
+        tools,
+        system_instruction,
+        coalesce_window_ms,
+        blob_gc_grace,
+        false,
+    )
+}
+
+#[cfg(any(debug_assertions, test))]
+#[allow(clippy::too_many_arguments)]
+fn install_test_host_with_cleanup(
+    data_dir: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    provider: Arc<dyn AgentLlmProvider>,
+    tools: ToolRegistry,
+    system_instruction: Option<String>,
+    coalesce_window_ms: Option<u64>,
+    blob_gc_grace: Duration,
+    cleanup_owned: bool,
 ) -> Result<Arc<AgentHost>, String> {
     // Shut down any previous active host cleanly before rebinding the shared stores.
     let previous = HOST_SLOT
@@ -1528,7 +1629,10 @@ pub(crate) fn install_test_host(
 
     *OVERRIDE_DATA_DIR
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(data_dir.clone());
+        .unwrap_or_else(|p| p.into_inner()) = Some(OverrideDataDir {
+        path: data_dir.clone(),
+        cleanup_owned,
+    });
 
     let blobs = Arc::new(
         BlobStore::open(data_dir.join("blobs"))
@@ -1561,7 +1665,92 @@ pub(crate) fn install_test_host(
 }
 
 #[cfg(any(debug_assertions, test))]
+fn is_safe_whitelisted_test_dir(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("furifuri-test-") && !name.starts_with("furifuri-mock-data-") {
+        return false;
+    }
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(canon_parent) = fs::canonicalize(parent) else {
+        return false;
+    };
+
+    let mut allowed_parents = Vec::new();
+    if let Ok(temp_canon) = fs::canonicalize(std::env::temp_dir()) {
+        allowed_parents.push(temp_canon);
+    }
+    #[cfg(unix)]
+    if let Ok(tmp_canon) = fs::canonicalize("/tmp") {
+        allowed_parents.push(tmp_canon);
+    }
+
+    allowed_parents.iter().any(|allowed| allowed == &canon_parent)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn cleanup_whitelisted_test_dir(path: &Path) -> bool {
+    if !is_safe_whitelisted_test_dir(path) {
+        return false;
+    }
+
+    // Brief retry on Windows for transient antivirus/search-indexer handles, then give up silently.
+    let retry_delays_ms: &[u64] = if cfg!(target_os = "windows") {
+        &[20, 20, 20]
+    } else {
+        &[]
+    };
+
+    for attempt in 0..=retry_delays_ms.len() {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) if attempt < retry_delays_ms.len() => {
+                std::thread::sleep(Duration::from_millis(retry_delays_ms[attempt]));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn reset_test_runtime_state() -> bool {
+    // Capture `(path, cleanup_owned)` first, close the global host (releasing SQLite handles),
+    // then clear the override slot and finally reclaim only whitelisted owned test directories.
+    let override_entry = OVERRIDE_DATA_DIR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     shutdown_global_host();
     *OVERRIDE_DATA_DIR
         .lock()
@@ -1573,6 +1762,12 @@ pub(crate) fn reset_test_runtime_state() -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .reset();
+
+    if let Some(entry) = override_entry
+        && entry.cleanup_owned
+    {
+        cleanup_whitelisted_test_dir(&entry.path);
+    }
     true
 }
 
@@ -1771,5 +1966,126 @@ mod tests {
         assert_eq!(decoded, record.path);
         assert!(decoded.is_file());
         let _ = fs::remove_dir_all(&resolved_tmp);
+    }
+
+    #[test]
+    fn whitelisted_test_dir_cleanup_allows_temp_and_unix_tmp_and_rejects_unsafe_paths() {
+        let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+
+        // 1. Whitelisted directory under `std::env::temp_dir()` is accepted and deleted.
+        let allowed_temp = std::env::temp_dir().join(format!("furifuri-test-cleanup-{pid}-{nonce}"));
+        fs::create_dir_all(allowed_temp.join("blobs")).unwrap();
+        assert!(is_safe_whitelisted_test_dir(&allowed_temp));
+        assert!(cleanup_whitelisted_test_dir(&allowed_temp));
+        assert!(!allowed_temp.exists());
+
+        // 2. Whitelisted `furifuri-mock-data-*` under `std::env::temp_dir()` is accepted and deleted.
+        let allowed_mock =
+            std::env::temp_dir().join(format!("furifuri-mock-data-{pid}-{nonce}"));
+        fs::create_dir_all(&allowed_mock).unwrap();
+        assert!(is_safe_whitelisted_test_dir(&allowed_mock));
+        assert!(cleanup_whitelisted_test_dir(&allowed_mock));
+        assert!(!allowed_mock.exists());
+
+        // 3. On Unix (including macOS where temp_dir() is /var/folders/... while /tmp -> /private/tmp),
+        //    `/tmp/furifuri-test-*` is also accepted and deleted cleanly.
+        #[cfg(unix)]
+        {
+            let allowed_unix_tmp =
+                PathBuf::from(format!("/tmp/furifuri-test-unix-tmp-{pid}-{nonce}"));
+            fs::create_dir_all(allowed_unix_tmp.join("nested")).unwrap();
+            assert!(is_safe_whitelisted_test_dir(&allowed_unix_tmp));
+            assert!(cleanup_whitelisted_test_dir(&allowed_unix_tmp));
+            assert!(!allowed_unix_tmp.exists());
+        }
+
+        // 4. Reject non-whitelisted prefixes (including `furifuri-data-<pid>` fallback dir).
+        let non_whitelisted =
+            std::env::temp_dir().join(format!("furifuri-data-guard-{pid}-{nonce}"));
+        fs::create_dir_all(&non_whitelisted).unwrap();
+        assert!(!is_safe_whitelisted_test_dir(&non_whitelisted));
+        assert!(!cleanup_whitelisted_test_dir(&non_whitelisted));
+        assert!(non_whitelisted.exists());
+        let _ = fs::remove_dir_all(&non_whitelisted);
+
+        // 5. Reject nested subdirectories whose parent is NOT directly temp_dir / `/tmp`.
+        let nested_outer = std::env::temp_dir().join(format!("furifuri-outer-{pid}-{nonce}"));
+        let nested_inner = nested_outer.join("furifuri-test-nested");
+        fs::create_dir_all(&nested_inner).unwrap();
+        assert!(!is_safe_whitelisted_test_dir(&nested_inner));
+        assert!(!cleanup_whitelisted_test_dir(&nested_inner));
+        assert!(nested_inner.exists());
+        let _ = fs::remove_dir_all(&nested_outer);
+
+        // 6. Reject relative paths and `..` traversal paths.
+        assert!(!is_safe_whitelisted_test_dir(Path::new("furifuri-test-relative")));
+        let traversal = std::env::temp_dir()
+            .join("sub")
+            .join("..")
+            .join(format!("furifuri-test-trav-{pid}-{nonce}"));
+        assert!(!is_safe_whitelisted_test_dir(&traversal));
+
+        // 7. Reject symlinks even when placed in temp_dir with a whitelisted prefix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_target =
+                std::env::temp_dir().join(format!("furifuri-real-target-{pid}-{nonce}"));
+            let sym_path =
+                std::env::temp_dir().join(format!("furifuri-test-symlink-{pid}-{nonce}"));
+            fs::create_dir_all(&real_target).unwrap();
+            symlink(&real_target, &sym_path).unwrap();
+            assert!(!is_safe_whitelisted_test_dir(&sym_path));
+            assert!(!cleanup_whitelisted_test_dir(&sym_path));
+            assert!(sym_path.symlink_metadata().is_ok());
+            assert!(real_target.exists());
+            let _ = fs::remove_file(&sym_path);
+            let _ = fs::remove_dir_all(&real_target);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn reset_test_runtime_state_reclaims_owned_mock_dir_but_preserves_unowned_install_dir() {
+        let _lock = test_bridge_lock();
+        let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+
+        // Owned via `configure_test_mock_runtime_from_json` -> deleted by `reset_test_runtime_state`.
+        let owned_dir =
+            std::env::temp_dir().join(format!("furifuri-test-owned-reset-{pid}-{nonce}"));
+        let cfg = serde_json::json!({
+            "data_dir": owned_dir.to_string_lossy(),
+            "steps": []
+        });
+        configure_test_mock_runtime_from_json(&cfg.to_string()).unwrap();
+        assert!(owned_dir.join("furifuri.sqlite").exists());
+        assert!(reset_test_runtime_state());
+        assert!(
+            !owned_dir.exists(),
+            "reset_test_runtime_state must delete owned whitelisted mock data_dir after SQLite shutdown"
+        );
+
+        // Unowned via `install_test_host` (Rust RAII TempDataDir) -> preserved by `reset_test_runtime_state`.
+        let unowned_dir =
+            std::env::temp_dir().join(format!("furifuri-test-unowned-reset-{pid}-{nonce}"));
+        fs::create_dir_all(&unowned_dir).unwrap();
+        let _host = install_test_host(
+            unowned_dir.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockLlmProvider::new()),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+        assert!(reset_test_runtime_state());
+        assert!(
+            unowned_dir.exists(),
+            "install_test_host directories (cleanup_owned=false) must be left to Rust RAII"
+        );
+        let _ = fs::remove_dir_all(&unowned_dir);
     }
 }

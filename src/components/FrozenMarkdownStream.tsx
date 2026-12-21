@@ -661,32 +661,146 @@ function renderMarkdownSegments(
   );
 }
 
-function extractImageSourceUrl(
+export interface ResolvedImageSource {
+  url: string;
+  fromTrustedResolver: boolean;
+}
+
+const ALLOWED_BLOB_IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".bmp",
+  ".avif",
+  ".heic",
+  ".heif",
+  ".svg",
+]);
+
+/**
+ * Defense-in-depth validation for authoritative `resolveImageUrl` `file://` URLs:
+ * 1. Raw URL must use `file://` (empty or `localhost` authority) and contain no raw
+ *    whitespace, control characters, query, or fragment.
+ * 2. Percent-decoding (`decodeURIComponent`) must succeed and yield no control characters
+ *    or `..` traversal segments across either `/` or `\` separators.
+ * 3. Decoded path must end with `/blobs/<meta.blobId>` (optionally with an allowed image
+ *    extension, case-insensitive filename match) for a non-empty valid `meta.blobId`.
+ */
+export function isTrustedBlobFileImageUrl(
+  url: string,
+  blobId: string | null | undefined,
+): boolean {
+  const normalizedBlobId = blobId?.trim() ?? "";
+  if (!normalizedBlobId || !/^[A-Za-z0-9_-]+$/.test(normalizedBlobId)) {
+    return false;
+  }
+  if (!url || /[\s\u0000-\u001f\u007f?#]/.test(url)) {
+    return false;
+  }
+  if (!url.toLowerCase().startsWith("file://")) {
+    return false;
+  }
+
+  const rest = url.slice(7);
+  let rawPath: string;
+  if (rest.startsWith("/")) {
+    rawPath = rest;
+  } else {
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx <= 0) return false;
+    const authority = rest.slice(0, slashIdx);
+    if (authority.toLowerCase() !== "localhost") {
+      return false;
+    }
+    rawPath = rest.slice(slashIdx);
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return false;
+  }
+
+  if (/[\u0000-\u001f\u007f]/.test(decodedPath)) {
+    return false;
+  }
+
+  const segments = decodedPath.split(/[\\/]/);
+  if (segments.some((seg) => seg === "..")) {
+    return false;
+  }
+
+  const nonEmpty = segments.filter((seg) => seg.length > 0);
+  if (nonEmpty.length < 2) {
+    return false;
+  }
+  const parentDir = nonEmpty[nonEmpty.length - 2];
+  const fileName = nonEmpty[nonEmpty.length - 1];
+  if (parentDir.toLowerCase() !== "blobs") {
+    return false;
+  }
+
+  const lowerName = fileName.toLowerCase();
+  const lowerBlobId = normalizedBlobId.toLowerCase();
+  if (lowerName === lowerBlobId) {
+    return true;
+  }
+  if (lowerName.startsWith(`${lowerBlobId}.`)) {
+    const ext = lowerName.slice(lowerBlobId.length);
+    return ALLOWED_BLOB_IMAGE_EXTENSIONS.has(ext);
+  }
+  return false;
+}
+
+export function extractImageSource(
   block: JsBlockSnapshot,
   resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined,
-): string | null {
+): ResolvedImageSource | null {
   const custom = resolveImageUrl?.(block);
-  if (custom && custom.trim().length > 0) return custom.trim();
+  if (typeof custom === "string" && custom.trim().length > 0) {
+    // Preserve raw string for whitespace/control checks while ignoring empty responses.
+    return { url: custom, fromTrustedResolver: true };
+  }
   const trimmed = block.content.trim();
   if (
     trimmed.startsWith("file://") ||
     trimmed.startsWith("blob:") ||
+    trimmed.startsWith("asset:") ||
     trimmed.startsWith("https://") ||
     trimmed.startsWith("http://")
   ) {
-    return trimmed;
+    return { url: trimmed, fromTrustedResolver: false };
   }
   return null;
 }
 
-function isRenderableImagePreviewUrl(url: string): boolean {
-  const lower = url.toLowerCase();
-  return (
+export function canRenderNativeImageSource(
+  source: ResolvedImageSource | null,
+  blobId: string | null | undefined,
+): boolean {
+  if (!source) return false;
+  const lower = source.url.toLowerCase();
+  if (
     lower.startsWith("blob:") ||
     lower.startsWith("asset:") ||
     lower.startsWith("https://") ||
     lower.startsWith("http://")
-  );
+  ) {
+    return !/[\s\u0000-\u001f\u007f]/.test(source.url);
+  }
+  if (lower.startsWith("file://")) {
+    // Trust boundary: ONLY authoritative `resolveImageUrl` callbacks (e.g. `UiBridge.getBlobMeta`)
+    // passing deep `/blobs/<blobId>` validation may render a native `<Image>` from `file://`.
+    // `block.content` fallback `file://` URLs are always rejected and degrade to a metadata card.
+    return (
+      source.fromTrustedResolver &&
+      isTrustedBlobFileImageUrl(source.url, blobId)
+    );
+  }
+  return false;
 }
 
 function renderImageBlock(
@@ -694,10 +808,9 @@ function renderImageBlock(
   resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined,
 ): JSX.Element {
   const meta = block.meta;
-  const src = extractImageSourceUrl(block, resolveImageUrl);
-  // NSH blocks `file://` in `<Image>` unless `capabilities.fs.read` is granted;
-  // render `<Image>` for ObjectURL/asset/http(s) previews and a safe metadata card for `file://` paths.
-  const canRenderNativeImage = Boolean(src && isRenderableImagePreviewUrl(src));
+  const source = extractImageSource(block, resolveImageUrl);
+  const src = source?.url ?? null;
+  const canRenderNativeImage = canRenderNativeImageSource(source, meta?.blobId);
   const dims =
     meta?.width && meta?.height ? `${meta.width}×${meta.height}` : null;
   const details = [meta?.mime, dims, meta?.blobId ? `blob:${meta.blobId.slice(0, 8)}` : null]

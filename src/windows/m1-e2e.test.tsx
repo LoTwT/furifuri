@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { AgentBridge, UiBridge } from "furifuri-native";
-import { makeTempDataDir, removeDirRecursive } from "./test-helpers";
+import { makeTempDataDir } from "./test-helpers";
 
 interface CapturedMenuItem {
   label?: string;
@@ -147,7 +147,6 @@ for (const platform of ["macos", "windows"] as const) {
       );
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 
@@ -253,7 +252,6 @@ for (const platform of ["macos", "windows"] as const) {
       expect(app.texts().some((t) => t.includes("Approved by user"))).toBe(true);
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 
@@ -332,7 +330,6 @@ for (const platform of ["macos", "windows"] as const) {
       expect(app.texts().some((t) => t.includes("Denied by user"))).toBe(true);
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 
@@ -421,7 +418,6 @@ for (const platform of ["macos", "windows"] as const) {
       expect(UiBridge.getSnapshot().axes?.runState).toBe("idle");
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 
@@ -564,6 +560,22 @@ for (const platform of ["macos", "windows"] as const) {
         ),
       ).toBe(true);
 
+      // F-08: persisted image block resolved via authoritative `UiBridge.getBlobMeta` renders `<Image>`.
+      const restoredImageBlock = UiBridge.getSnapshot().blocks.find(
+        (b) => b.meta?.metaType === "image" && b.meta?.blobId === expectedBlobId,
+      );
+      expect(restoredImageBlock).toBeDefined();
+      expect(
+        app2.shows(
+          `id:image-block-preview-${restoredImageBlock!.turnId}-${restoredImageBlock!.blockId}`,
+        ),
+      ).toBe(true);
+      expect(
+        app2.shows(
+          `id:image-block-placeholder-${restoredImageBlock!.turnId}-${restoredImageBlock!.blockId}`,
+        ),
+      ).toBe(false);
+
       // Switch to Renamed Beta after restart and confirm its persisted history hydrates too.
       await app2.press(`id:conv-item-${convBId}`);
       await app2.waitUntil(() =>
@@ -578,7 +590,6 @@ for (const platform of ["macos", "windows"] as const) {
       ).toBe(false);
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 
@@ -713,7 +724,6 @@ for (const platform of ["macos", "windows"] as const) {
       );
     } finally {
       AgentBridge.resetTestRuntime();
-      await removeDirRecursive(dataDir);
     }
   });
 }
