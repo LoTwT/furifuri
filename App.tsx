@@ -1,8 +1,10 @@
 import { cleanup, effect, mount, signal, untracked } from "nsh";
 import { Application, Tray, Window } from "nsh/desktop";
 import { AgentBridge } from "furifuri-native";
+import { deriveCompanionPhaseFromAxes } from "./src/components/CapsuleView";
 import {
   buildTrayMenu,
+  formatTrayVoiceStatus,
   isMainWindowVisible,
   toggleMainWindow,
 } from "./src/tray-state";
@@ -12,9 +14,15 @@ import { QuickAskWindow } from "./src/windows/QuickAsk";
 import {
   appSettings,
   hydrateFromNative,
+  isCapsuleVisible,
+  isSpeechActiveInProjection,
   openQuickAsk,
+  sessionProjection,
   setOutputSafetyMode,
+  speakingBlockId,
+  stopSpeechOnly,
   subscribeToAgentPatches,
+  toggleCapsule,
 } from "./src/windows/window-store";
 
 function App() {
@@ -52,18 +60,42 @@ function App() {
 
   void hydrateFromNative();
 
+  let lastTraySignature: string | null = null;
+
   effect(() => {
     const visible = isMainVisible();
     const safetyMode = appSettings().outputSafetyMode;
+    const capVisible = isCapsuleVisible();
+    const proj = sessionProjection();
+    const blockSpeaking = speakingBlockId() !== null;
+    const derivedPhase = blockSpeaking
+      ? "speaking"
+      : deriveCompanionPhaseFromAxes(proj.axes);
+    const speechActive = blockSpeaking || isSpeechActiveInProjection(proj);
+    const voiceSummary = formatTrayVoiceStatus(derivedPhase);
+
+    // Deduplicate by scalar signature so 30Hz pure text block_delta patches never
+    // rebuild the native system tray when tray state is unchanged.
+    const signature = `${visible ? 1 : 0}|${safetyMode}|${capVisible ? 1 : 0}|${voiceSummary.label}|${speechActive ? 1 : 0}`;
+    if (signature === lastTraySignature) return;
+    lastTraySignature = signature;
+
     Tray.set({
-      tooltip: "Furifuri",
-      title: [{ text: "Furifuri" }],
+      tooltip: voiceSummary.tooltip,
+      title: [{ text: voiceSummary.title }],
       menu: buildTrayMenu({
         mainVisible: visible,
         outputSafetyMode: safetyMode,
+        capsuleVisible: capVisible,
+        voicePhase: derivedPhase,
+        speechActive,
         onToggleMain: toggleMain,
         onOpenQuickAsk: () => {
           void openQuickAsk();
+        },
+        onToggleCapsule: toggleCapsule,
+        onStopSpeech: () => {
+          void stopSpeechOnly();
         },
         onSelectOutputSafetyMode: (mode) => {
           void setOutputSafetyMode(mode);

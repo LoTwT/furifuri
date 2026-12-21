@@ -1,10 +1,23 @@
-import { type Accessor, cleanup, computed, linkedSignal, Scroll, signal, Text, View } from "nsh";
+import {
+  type Accessor,
+  cleanup,
+  computed,
+  linkedSignal,
+  Scroll,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import { Input } from "nsh/base";
 import type {
+  JsAudioTransportInfo,
   JsConnectivityResult,
   JsPttKeySetting,
   JsSecretStatusView,
   JsSettingsView,
+  JsVoiceSettingsView,
+  JsVoiceStatus,
+  PttStatusSnapshot,
 } from "furifuri-native";
 
 export type MaybeAccessor<T> = T | Accessor<T>;
@@ -33,6 +46,144 @@ export const SINGLE_MODIFIER_PRESETS: ReadonlyArray<{ value: string; label: stri
   { value: "right_alt_option", label: "Right Option / Alt" },
   { value: "right_control", label: "Right Control" },
 ];
+
+export const TTS_BACKEND_OPTIONS: ReadonlyArray<{
+  value: "gemini" | "os_native";
+  label: string;
+  description: string;
+}> = [
+  { value: "gemini", label: "Gemini", description: "Streaming cloud TTS" },
+  { value: "os_native", label: "OS Native", description: "Local system speech" },
+];
+
+/** Canonical default `JsVoiceSettingsView` matching Rust `VoiceSettings::default()`. */
+export function defaultVoiceSettingsView(): JsVoiceSettingsView {
+  return {
+    sttModel: "gemini-transcribe-live-1",
+    ttsModel: "gemini-3.8-flash-lite-tts",
+    ttsVoice: "Kore",
+    ttsBackend: "gemini",
+    inputDeviceId: null,
+    followUpEnabled: true,
+    followUpWindowMs: 6000,
+    disableFollowUpOnBluetooth: true,
+    nearFieldRmsRatio: 0.5,
+    pttChimeEnabled: true,
+    firstSentenceMinChars: 12,
+    speechBudgetChars: 120,
+    hotwordsEnabled: true,
+  };
+}
+
+/** Clones and normalizes an optional `JsVoiceSettingsView` with canonical defaults. */
+export function normalizeVoiceSettings(
+  voice?: JsVoiceSettingsView | null,
+): JsVoiceSettingsView {
+  const base = defaultVoiceSettingsView();
+  if (!voice) return base;
+  return {
+    sttModel: voice.sttModel ?? base.sttModel,
+    ttsModel: voice.ttsModel ?? base.ttsModel,
+    ttsVoice: voice.ttsVoice ?? base.ttsVoice,
+    ttsBackend: voice.ttsBackend ?? base.ttsBackend,
+    inputDeviceId: voice.inputDeviceId ?? null,
+    followUpEnabled: voice.followUpEnabled ?? base.followUpEnabled,
+    followUpWindowMs: voice.followUpWindowMs ?? base.followUpWindowMs,
+    disableFollowUpOnBluetooth:
+      voice.disableFollowUpOnBluetooth ?? base.disableFollowUpOnBluetooth,
+    nearFieldRmsRatio: voice.nearFieldRmsRatio ?? base.nearFieldRmsRatio,
+    pttChimeEnabled: voice.pttChimeEnabled ?? base.pttChimeEnabled,
+    firstSentenceMinChars:
+      voice.firstSentenceMinChars ?? base.firstSentenceMinChars,
+    speechBudgetChars: voice.speechBudgetChars ?? base.speechBudgetChars,
+    hotwordsEnabled: voice.hotwordsEnabled ?? base.hotwordsEnabled,
+  };
+}
+
+export const MIN_FOLLOW_UP_WINDOW_MS = 1000;
+export const MAX_FOLLOW_UP_WINDOW_MS = 30000;
+export const MIN_NEAR_FIELD_RMS_RATIO = 0.0;
+export const MAX_NEAR_FIELD_RMS_RATIO = 2.0;
+export const MIN_FIRST_SENTENCE_MIN_CHARS = 1;
+const VALID_TTS_BACKENDS = new Set(["gemini", "os_native", "mock"]);
+
+/**
+ * Validates voice settings strictly matching Rust `VoiceSettings::validate` and
+ * `bridge_voice.rs::TryFrom<JsVoiceSettingsView>`. Returns `null` when valid or a
+ * human-readable error message when invalid.
+ */
+export function validateVoiceSettings(voice: JsVoiceSettingsView): string | null {
+  if (!voice.sttModel || voice.sttModel.trim().length === 0) {
+    return "STT Model must not be empty.";
+  }
+  if (!voice.ttsModel || voice.ttsModel.trim().length === 0) {
+    return "TTS Model must not be empty.";
+  }
+  if (!voice.ttsVoice || voice.ttsVoice.trim().length === 0) {
+    return "TTS Voice must not be empty.";
+  }
+  if (!VALID_TTS_BACKENDS.has(voice.ttsBackend)) {
+    return `Unsupported TTS backend "${voice.ttsBackend}".`;
+  }
+  if (
+    !Number.isFinite(voice.followUpWindowMs) ||
+    !Number.isInteger(voice.followUpWindowMs) ||
+    voice.followUpWindowMs < MIN_FOLLOW_UP_WINDOW_MS ||
+    voice.followUpWindowMs > MAX_FOLLOW_UP_WINDOW_MS
+  ) {
+    return `Follow-up Window must be an integer between ${MIN_FOLLOW_UP_WINDOW_MS} and ${MAX_FOLLOW_UP_WINDOW_MS} ms.`;
+  }
+  if (
+    !Number.isFinite(voice.nearFieldRmsRatio) ||
+    !Number.isFinite(Math.fround(voice.nearFieldRmsRatio)) ||
+    voice.nearFieldRmsRatio < MIN_NEAR_FIELD_RMS_RATIO ||
+    voice.nearFieldRmsRatio > MAX_NEAR_FIELD_RMS_RATIO
+  ) {
+    return `Near-field RMS Ratio must be a finite number between ${MIN_NEAR_FIELD_RMS_RATIO} and ${MAX_NEAR_FIELD_RMS_RATIO}.`;
+  }
+  if (
+    !Number.isFinite(voice.firstSentenceMinChars) ||
+    !Number.isInteger(voice.firstSentenceMinChars) ||
+    voice.firstSentenceMinChars < MIN_FIRST_SENTENCE_MIN_CHARS
+  ) {
+    return `First-sentence minimum characters must be an integer >= ${MIN_FIRST_SENTENCE_MIN_CHARS}.`;
+  }
+  if (
+    !Number.isFinite(voice.speechBudgetChars) ||
+    !Number.isInteger(voice.speechBudgetChars) ||
+    voice.speechBudgetChars < voice.firstSentenceMinChars
+  ) {
+    return "Speech budget characters must be an integer >= firstSentenceMinChars.";
+  }
+  return null;
+}
+
+/** Formats audio transport kind into a compact human-readable badge label. */
+export function formatAudioTransportLabel(transport?: string | null): string {
+  switch ((transport ?? "unknown").toLowerCase()) {
+    case "built_in":
+      return "Built-in";
+    case "usb":
+      return "USB";
+    case "bluetooth":
+      return "Bluetooth";
+    case "other":
+      return "Other";
+    case "unknown":
+    default:
+      return "Unknown";
+  }
+}
+
+function formatBoolDiagnostic(
+  value: boolean | null | undefined,
+  trueLabel: string,
+  falseLabel: string,
+): string {
+  if (value === true) return trueLabel;
+  if (value === false) return falseLabel;
+  return "N/A";
+}
 
 /** Returns true when API key is overridden by an environment variable (read-only). */
 export function isEnvOverrideSource(source?: string | null): boolean {
@@ -67,6 +218,7 @@ function cloneSettings(settings: JsSettingsView): JsSettingsView {
     showL0Badge: settings.showL0Badge,
     quickAskShortcut: settings.quickAskShortcut,
     activeConversationId: settings.activeConversationId ?? null,
+    voice: normalizeVoiceSettings(settings.voice),
   };
 }
 
@@ -82,6 +234,10 @@ function formatPttSummary(binding: JsPttKeySetting): string {
 export interface SettingsPanelProps {
   settings: MaybeAccessor<JsSettingsView>;
   secretStatus: MaybeAccessor<JsSecretStatusView>;
+  voiceStatus?: MaybeAccessor<JsVoiceStatus | null | undefined>;
+  audioTransports?: MaybeAccessor<JsAudioTransportInfo[] | null | undefined>;
+  pttDiagnostics?: MaybeAccessor<PttStatusSnapshot | null | undefined>;
+  onRefreshDiagnostics?: () => void | Promise<void>;
   onSaveSettings?: (
     settings: JsSettingsView,
   ) => JsSettingsView | void | Promise<JsSettingsView | void>;
@@ -121,6 +277,28 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
   const saveBusy = signal(false);
   const saveNotice = signal<string | null>(null);
+  const diagnosticsBusy = signal(false);
+  const voiceExpanded = signal(true);
+
+  const followUpWindowText = linkedSignal<string>(() => {
+    const voice = normalizeVoiceSettings(readMaybe(props.settings).voice);
+    return String(voice.followUpWindowMs);
+  });
+  const nearFieldRatioText = linkedSignal<string>(() => {
+    const voice = normalizeVoiceSettings(readMaybe(props.settings).voice);
+    return String(voice.nearFieldRmsRatio);
+  });
+
+  const currentVoice = () => normalizeVoiceSettings(draft().voice);
+  const currentVoiceStatus = () =>
+    props.voiceStatus !== undefined ? readMaybe(props.voiceStatus) : null;
+  const currentAudioTransports = () =>
+    (props.audioTransports !== undefined ? readMaybe(props.audioTransports) : null) ?? [];
+  const currentPttDiagnostics = () =>
+    props.pttDiagnostics !== undefined ? readMaybe(props.pttDiagnostics) : null;
+  const inputAudioTransports = computed(() =>
+    currentAudioTransports().filter((item) => item.kind === "input"),
+  );
 
   // Invalidate any in-flight connectivity probe whenever parent settings or secretStatus change.
   const connectivity = linkedSignal<ConnectivityState>(() => {
@@ -222,19 +400,90 @@ export function SettingsPanel(props: SettingsPanelProps) {
     }
   };
 
+  const updateVoiceDraft = (
+    updater: (voice: JsVoiceSettingsView) => JsVoiceSettingsView,
+  ) => {
+    updateDraft((next) => {
+      next.voice = updater(normalizeVoiceSettings(next.voice));
+      return next;
+    });
+  };
+
+  const handleRefreshDiagnostics = async () => {
+    if (diagnosticsBusy() || !props.onRefreshDiagnostics) return;
+    diagnosticsBusy.set(true);
+    try {
+      await Promise.resolve(props.onRefreshDiagnostics());
+    } finally {
+      if (!disposed) {
+        diagnosticsBusy.set(false);
+      }
+    }
+  };
+
   const handleSaveSettings = async () => {
     if (saveBusy() || !props.onSaveSettings) return;
-    saveBusy.set(true);
     saveNotice.set(null);
+
+    const rawWindow = followUpWindowText().trim();
+    if (rawWindow.length === 0) {
+      saveNotice.set(
+        `Invalid voice settings: Follow-up Window must be an integer between ${MIN_FOLLOW_UP_WINDOW_MS} and ${MAX_FOLLOW_UP_WINDOW_MS} ms.`,
+      );
+      return;
+    }
+    const parsedWindow = Number(rawWindow);
+    if (!Number.isFinite(parsedWindow) || !Number.isInteger(parsedWindow)) {
+      saveNotice.set(
+        `Invalid voice settings: Follow-up Window must be an integer between ${MIN_FOLLOW_UP_WINDOW_MS} and ${MAX_FOLLOW_UP_WINDOW_MS} ms.`,
+      );
+      return;
+    }
+
+    const rawRatio = nearFieldRatioText().trim();
+    if (rawRatio.length === 0) {
+      saveNotice.set(
+        `Invalid voice settings: Near-field RMS Ratio must be a finite number between ${MIN_NEAR_FIELD_RMS_RATIO} and ${MAX_NEAR_FIELD_RMS_RATIO}.`,
+      );
+      return;
+    }
+    const parsedRatio = Number(rawRatio);
+    if (!Number.isFinite(parsedRatio)) {
+      saveNotice.set(
+        `Invalid voice settings: Near-field RMS Ratio must be a finite number between ${MIN_NEAR_FIELD_RMS_RATIO} and ${MAX_NEAR_FIELD_RMS_RATIO}.`,
+      );
+      return;
+    }
+
+    const payload = cloneSettings(draft());
+    payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
+    payload.provider.primaryModel = payload.provider.primaryModel.trim();
+    payload.provider.liteModel = payload.provider.liteModel.trim();
+
+    const voice = normalizeVoiceSettings(payload.voice);
+    voice.sttModel = voice.sttModel.trim();
+    voice.ttsModel = voice.ttsModel.trim();
+    voice.ttsVoice = voice.ttsVoice.trim();
+    voice.inputDeviceId = voice.inputDeviceId?.trim() || null;
+    voice.followUpWindowMs = parsedWindow;
+    voice.nearFieldRmsRatio = parsedRatio;
+
+    const voiceError = validateVoiceSettings(voice);
+    if (voiceError) {
+      saveNotice.set(`Invalid voice settings: ${voiceError}`);
+      return;
+    }
+    payload.voice = voice;
+
+    saveBusy.set(true);
     try {
-      const payload = cloneSettings(draft());
-      payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
-      payload.provider.primaryModel = payload.provider.primaryModel.trim();
-      payload.provider.liteModel = payload.provider.liteModel.trim();
       const saved = await Promise.resolve(props.onSaveSettings(payload));
       if (disposed) return;
       if (saved) {
-        draft.set(cloneSettings(saved));
+        const cloned = cloneSettings(saved);
+        draft.set(cloned);
+        followUpWindowText.set(String(normalizeVoiceSettings(cloned.voice).followUpWindowMs));
+        nearFieldRatioText.set(String(normalizeVoiceSettings(cloned.voice).nearFieldRmsRatio));
       }
       saveNotice.set("Settings saved.");
     } catch (err) {
@@ -668,6 +917,583 @@ export function SettingsPanel(props: SettingsPanelProps) {
               </Text>
             </View>
           </View>
+        </View>
+
+        {/* Voice & Speech Configuration Section */}
+        <View
+          testID="settings-voice-section"
+          class="p-3 rounded-md border border-border bg-background gap-3"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="gap-0.5 flex-1">
+              <Text class="text-foreground text-xs font-semibold">Voice & Speech</Text>
+              <Text class="text-muted-foreground text-[11px]">
+                STT/TTS models, input device routing, follow-up guardrails, and chimes.
+              </Text>
+            </View>
+            <View
+              testID="settings-voice-collapse-toggle"
+              class="px-2 py-1 rounded-md bg-secondary"
+              onPress={() => voiceExpanded.update((prev) => !prev)}
+            >
+              <Text class="text-secondary-foreground text-[11px]">
+                {voiceExpanded() ? "Collapse" : "Expand"}
+              </Text>
+            </View>
+          </View>
+
+          {() =>
+            voiceExpanded() ? (
+              <View class="gap-3">
+                {/* STT Model */}
+                <View class="gap-1">
+                  <Text class="text-muted-foreground text-[11px]">STT Model</Text>
+                  <Input
+                    testID="settings-voice-stt-model-input"
+                    value={currentVoice().sttModel}
+                    placeholder="gemini-transcribe-live-1"
+                    onChange={({ value }) =>
+                      updateVoiceDraft((voice) => ({ ...voice, sttModel: value }))
+                    }
+                    class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
+                  />
+                </View>
+
+                {/* TTS Backend */}
+                <View class="gap-1.5">
+                  <Text class="text-muted-foreground text-[11px]">TTS Backend</Text>
+                  <View class="flex-row gap-2">
+                    {TTS_BACKEND_OPTIONS.map((option) => (
+                      <View
+                        testID={`settings-voice-tts-backend-${option.value}`}
+                        class={
+                          currentVoice().ttsBackend === option.value
+                            ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
+                            : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
+                        }
+                        onPress={() =>
+                          updateVoiceDraft((voice) => ({
+                            ...voice,
+                            ttsBackend: option.value,
+                          }))
+                        }
+                      >
+                        <Text
+                          class={
+                            currentVoice().ttsBackend === option.value
+                              ? "text-primary-foreground text-xs font-medium"
+                              : "text-secondary-foreground text-xs font-medium"
+                          }
+                        >
+                          {option.label}
+                        </Text>
+                        <Text
+                          class={
+                            currentVoice().ttsBackend === option.value
+                              ? "text-primary-foreground/80 text-[10px]"
+                              : "text-muted-foreground text-[10px]"
+                          }
+                        >
+                          {option.description}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+
+                {/* TTS Model & Voice */}
+                <View class="flex-row gap-2">
+                  <View class="flex-1 gap-1">
+                    <Text class="text-muted-foreground text-[11px]">TTS Model</Text>
+                    <Input
+                      testID="settings-voice-tts-model-input"
+                      value={currentVoice().ttsModel}
+                      placeholder="gemini-3.8-flash-lite-tts"
+                      onChange={({ value }) =>
+                        updateVoiceDraft((voice) => ({ ...voice, ttsModel: value }))
+                      }
+                      class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
+                    />
+                  </View>
+                  <View class="flex-1 gap-1">
+                    <Text class="text-muted-foreground text-[11px]">TTS Voice</Text>
+                    <Input
+                      testID="settings-voice-tts-voice-input"
+                      value={currentVoice().ttsVoice}
+                      placeholder="Kore"
+                      onChange={({ value }) =>
+                        updateVoiceDraft((voice) => ({ ...voice, ttsVoice: value }))
+                      }
+                      class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
+                    />
+                  </View>
+                </View>
+
+                {/* Microphone Input Device Selector */}
+                <View class="gap-1.5">
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-muted-foreground text-[11px]">
+                      Microphone Input Device
+                    </Text>
+                    <Text
+                      testID="settings-voice-selected-input"
+                      class="text-foreground text-[11px] font-mono"
+                    >
+                      {currentVoice().inputDeviceId ?? "System Default"}
+                    </Text>
+                  </View>
+                  <View
+                    testID="settings-voice-input-device-list"
+                    class="flex-row flex-wrap gap-1.5"
+                  >
+                    <View
+                      testID="settings-voice-input-device-default"
+                      class={
+                        currentVoice().inputDeviceId == null
+                          ? "px-2.5 py-1 rounded-md bg-primary"
+                          : "px-2.5 py-1 rounded-md bg-secondary border border-border"
+                      }
+                      onPress={() =>
+                        updateVoiceDraft((voice) => ({ ...voice, inputDeviceId: null }))
+                      }
+                    >
+                      <Text
+                        class={
+                          currentVoice().inputDeviceId == null
+                            ? "text-primary-foreground text-[11px] font-medium"
+                            : "text-secondary-foreground text-[11px]"
+                        }
+                      >
+                        System Default
+                      </Text>
+                    </View>
+                    {() =>
+                      inputAudioTransports().map((device) => {
+                        const selected = currentVoice().inputDeviceId === device.deviceId;
+                        const badge = formatAudioTransportLabel(device.transport);
+                        return (
+                          <View
+                            testID={`settings-voice-input-device-${device.deviceId}`}
+                            class={
+                              selected
+                                ? "px-2.5 py-1 rounded-md bg-primary flex-row items-center gap-1.5"
+                                : "px-2.5 py-1 rounded-md bg-secondary border border-border flex-row items-center gap-1.5"
+                            }
+                            onPress={() =>
+                              updateVoiceDraft((voice) => ({
+                                ...voice,
+                                inputDeviceId: device.deviceId,
+                              }))
+                            }
+                          >
+                            <Text
+                              class={
+                                selected
+                                  ? "text-primary-foreground text-[11px] font-medium"
+                                  : "text-secondary-foreground text-[11px]"
+                              }
+                            >
+                              {device.name}
+                            </Text>
+                            <View
+                              class={
+                                selected
+                                  ? "px-1.5 py-0.5 rounded bg-primary-foreground/20"
+                                  : "px-1.5 py-0.5 rounded bg-background/80"
+                              }
+                            >
+                              <Text
+                                class={
+                                  selected
+                                    ? "text-primary-foreground text-[10px]"
+                                    : "text-muted-foreground text-[10px]"
+                                }
+                              >
+                                {badge}
+                              </Text>
+                            </View>
+                          </View>
+                        );
+                      })
+                    }
+                  </View>
+                </View>
+
+                {/* Follow-up Conversation Controls */}
+                <View class="gap-2 pt-1.5 border-t border-border/60">
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="gap-0.5 flex-1">
+                      <Text class="text-foreground text-xs font-medium">
+                        Follow-up Conversation
+                      </Text>
+                      <Text class="text-muted-foreground text-[11px]">
+                        Keep a short post-speech listening window for hands-free follow-ups.
+                      </Text>
+                    </View>
+                    <View
+                      testID="settings-voice-followup-toggle"
+                      class={
+                        currentVoice().followUpEnabled
+                          ? "px-3 py-1 rounded-full bg-primary"
+                          : "px-3 py-1 rounded-full bg-secondary"
+                      }
+                      onPress={() =>
+                        updateVoiceDraft((voice) => ({
+                          ...voice,
+                          followUpEnabled: !voice.followUpEnabled,
+                        }))
+                      }
+                    >
+                      <Text
+                        class={
+                          currentVoice().followUpEnabled
+                            ? "text-primary-foreground text-xs font-medium"
+                            : "text-secondary-foreground text-xs font-medium"
+                        }
+                      >
+                        {currentVoice().followUpEnabled ? "Follow-up: On" : "Follow-up: Off"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View class="flex-row gap-2">
+                    <View class="flex-1 gap-1">
+                      <Text class="text-muted-foreground text-[11px]">
+                        Follow-up Window (ms)
+                      </Text>
+                      <Input
+                        testID="settings-voice-followup-window-input"
+                        value={followUpWindowText()}
+                        placeholder="6000"
+                        onChange={({ value }) => {
+                          followUpWindowText.set(value);
+                          saveNotice.set(null);
+                          const trimmed = value.trim();
+                          if (trimmed.length === 0) return;
+                          const parsed = Number(trimmed);
+                          if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
+                            updateVoiceDraft((voice) => ({
+                              ...voice,
+                              followUpWindowMs: parsed,
+                            }));
+                          }
+                        }}
+                        class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
+                      />
+                    </View>
+                    <View class="flex-1 gap-1">
+                      <Text class="text-muted-foreground text-[11px]">
+                        Near-field RMS Ratio
+                      </Text>
+                      <Input
+                        testID="settings-voice-near-field-ratio-input"
+                        value={nearFieldRatioText()}
+                        placeholder="0.5"
+                        onChange={({ value }) => {
+                          nearFieldRatioText.set(value);
+                          saveNotice.set(null);
+                          const trimmed = value.trim();
+                          if (trimmed.length === 0) return;
+                          const parsed = Number(trimmed);
+                          if (Number.isFinite(parsed)) {
+                            updateVoiceDraft((voice) => ({
+                              ...voice,
+                              nearFieldRmsRatio: parsed,
+                            }));
+                          }
+                        }}
+                        class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
+                      />
+                    </View>
+                  </View>
+
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="gap-0.5 flex-1">
+                      <Text class="text-foreground text-xs font-medium">
+                        Disable on Bluetooth
+                      </Text>
+                      <Text class="text-muted-foreground text-[11px]">
+                        Release headset mic immediately after TTS to preserve A2DP stereo audio.
+                      </Text>
+                    </View>
+                    <View
+                      testID="settings-voice-disable-bt-followup-toggle"
+                      class={
+                        currentVoice().disableFollowUpOnBluetooth
+                          ? "px-3 py-1 rounded-full bg-primary"
+                          : "px-3 py-1 rounded-full bg-secondary"
+                      }
+                      onPress={() =>
+                        updateVoiceDraft((voice) => ({
+                          ...voice,
+                          disableFollowUpOnBluetooth: !voice.disableFollowUpOnBluetooth,
+                        }))
+                      }
+                    >
+                      <Text
+                        class={
+                          currentVoice().disableFollowUpOnBluetooth
+                            ? "text-primary-foreground text-xs font-medium"
+                            : "text-secondary-foreground text-xs font-medium"
+                        }
+                      >
+                        {currentVoice().disableFollowUpOnBluetooth
+                          ? "BT Guard: On"
+                          : "BT Guard: Off"}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+
+                {/* PTT Chime & Hotwords Bias */}
+                <View class="flex-row gap-2 pt-1.5 border-t border-border/60">
+                  <View class="flex-1 flex-row items-center justify-between gap-2 p-2 rounded-md bg-card border border-border/60">
+                    <Text class="text-foreground text-xs font-medium">PTT Chime</Text>
+                    <View
+                      testID="settings-voice-ptt-chime-toggle"
+                      class={
+                        currentVoice().pttChimeEnabled
+                          ? "px-2.5 py-0.5 rounded-full bg-primary"
+                          : "px-2.5 py-0.5 rounded-full bg-secondary"
+                      }
+                      onPress={() =>
+                        updateVoiceDraft((voice) => ({
+                          ...voice,
+                          pttChimeEnabled: !voice.pttChimeEnabled,
+                        }))
+                      }
+                    >
+                      <Text
+                        class={
+                          currentVoice().pttChimeEnabled
+                            ? "text-primary-foreground text-[11px] font-medium"
+                            : "text-secondary-foreground text-[11px] font-medium"
+                        }
+                      >
+                        {currentVoice().pttChimeEnabled ? "On" : "Off"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View class="flex-1 flex-row items-center justify-between gap-2 p-2 rounded-md bg-card border border-border/60">
+                    <Text class="text-foreground text-xs font-medium">Hotwords Bias</Text>
+                    <View
+                      testID="settings-voice-hotwords-toggle"
+                      class={
+                        currentVoice().hotwordsEnabled
+                          ? "px-2.5 py-0.5 rounded-full bg-primary"
+                          : "px-2.5 py-0.5 rounded-full bg-secondary"
+                      }
+                      onPress={() =>
+                        updateVoiceDraft((voice) => ({
+                          ...voice,
+                          hotwordsEnabled: !voice.hotwordsEnabled,
+                        }))
+                      }
+                    >
+                      <Text
+                        class={
+                          currentVoice().hotwordsEnabled
+                            ? "text-primary-foreground text-[11px] font-medium"
+                            : "text-secondary-foreground text-[11px] font-medium"
+                        }
+                      >
+                        {currentVoice().hotwordsEnabled ? "On" : "Off"}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              </View>
+            ) : null
+          }
+        </View>
+
+        {/* Read-only Voice & PTT Diagnostics Section */}
+        <View
+          testID="settings-voice-diagnostics-section"
+          class="p-3 rounded-md border border-border bg-background gap-2"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-foreground text-xs font-semibold">
+              Voice & PTT Diagnostics
+            </Text>
+            {() =>
+              props.onRefreshDiagnostics ? (
+                <View
+                  testID="settings-voice-diagnostics-refresh"
+                  class="px-2.5 py-1 rounded-md bg-secondary"
+                  onPress={() => {
+                    void handleRefreshDiagnostics();
+                  }}
+                >
+                  <Text class="text-secondary-foreground text-[11px]">
+                    {diagnosticsBusy() ? "Refreshing…" : "Refresh"}
+                  </Text>
+                </View>
+              ) : null
+            }
+          </View>
+
+          {() => {
+            const vs = currentVoiceStatus();
+            if (!vs) {
+              return (
+                <Text
+                  testID="settings-voice-pipeline-status"
+                  class="text-muted-foreground text-[11px] font-mono"
+                >
+                  Pipeline: unavailable
+                </Text>
+              );
+            }
+            return (
+              <View
+                testID="settings-voice-pipeline-status"
+                class="flex-row flex-wrap gap-2"
+              >
+                <View class="px-2 py-0.5 rounded bg-secondary">
+                  <Text class="text-secondary-foreground text-[10px] font-mono">
+                    {`TTS: ${vs.ttsBackend}`}
+                  </Text>
+                </View>
+                <View class="px-2 py-0.5 rounded bg-secondary">
+                  <Text class="text-secondary-foreground text-[10px] font-mono">
+                    {`Mode: ${vs.speechMode}`}
+                  </Text>
+                </View>
+                <View class="px-2 py-0.5 rounded bg-secondary">
+                  <Text class="text-secondary-foreground text-[10px] font-mono">
+                    {`In: ${formatAudioTransportLabel(vs.inputTransport)}`}
+                  </Text>
+                </View>
+                <View class="px-2 py-0.5 rounded bg-secondary">
+                  <Text class="text-secondary-foreground text-[10px] font-mono">
+                    {`Out: ${formatAudioTransportLabel(vs.outputTransport)}`}
+                  </Text>
+                </View>
+                <View class="px-2 py-0.5 rounded bg-secondary">
+                  <Text class="text-secondary-foreground text-[10px] font-mono">
+                    {`Media: ${vs.mediaActivity}`}
+                  </Text>
+                </View>
+              </View>
+            );
+          }}
+
+          {() => {
+            const ptt = currentPttDiagnostics();
+            if (!ptt) {
+              return (
+                <Text
+                  testID="settings-ptt-diagnostics"
+                  class="text-muted-foreground text-[11px] font-mono"
+                >
+                  PTT diagnostics: unavailable
+                </Text>
+              );
+            }
+            if (ptt.platform === "windows") {
+              return (
+                <View testID="settings-ptt-diagnostics" class="gap-1">
+                  <View class="flex-row flex-wrap gap-2">
+                    <View
+                      testID="settings-ptt-diag-hook"
+                      class="px-2 py-0.5 rounded bg-secondary"
+                    >
+                      <Text class="text-secondary-foreground text-[10px] font-mono">
+                        {`Hook: ${ptt.running ? "Running" : "Stopped"} (${ptt.backend})`}
+                      </Text>
+                    </View>
+                    <View
+                      testID="settings-ptt-diag-altgr"
+                      class={
+                        ptt.altgrLayoutDetected
+                          ? "px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                          : "px-2 py-0.5 rounded bg-secondary"
+                      }
+                    >
+                      <Text
+                        class={
+                          ptt.altgrLayoutDetected
+                            ? "text-amber-600 text-[10px] font-mono"
+                            : "text-secondary-foreground text-[10px] font-mono"
+                        }
+                      >
+                        {`AltGr: ${formatBoolDiagnostic(ptt.altgrLayoutDetected, "Detected", "None")}`}
+                      </Text>
+                    </View>
+                  </View>
+                  {ptt.conflictError ? (
+                    <Text class="text-destructive text-[11px]">{ptt.conflictError}</Text>
+                  ) : null}
+                </View>
+              );
+            }
+
+            return (
+              <View testID="settings-ptt-diagnostics" class="gap-1">
+                <View class="flex-row flex-wrap gap-2">
+                  <View
+                    testID="settings-ptt-diag-ax"
+                    class={
+                      ptt.accessibilityTrusted === false
+                        ? "px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                        : "px-2 py-0.5 rounded bg-secondary"
+                    }
+                  >
+                    <Text
+                      class={
+                        ptt.accessibilityTrusted === false
+                          ? "text-amber-600 text-[10px] font-mono"
+                          : "text-secondary-foreground text-[10px] font-mono"
+                      }
+                    >
+                      {`Accessibility: ${formatBoolDiagnostic(ptt.accessibilityTrusted, "Trusted", "Not Granted")}`}
+                    </Text>
+                  </View>
+                  <View
+                    testID="settings-ptt-diag-input-mon"
+                    class={
+                      ptt.inputMonitoringGranted === false
+                        ? "px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                        : "px-2 py-0.5 rounded bg-secondary"
+                    }
+                  >
+                    <Text
+                      class={
+                        ptt.inputMonitoringGranted === false
+                          ? "text-amber-600 text-[10px] font-mono"
+                          : "text-secondary-foreground text-[10px] font-mono"
+                      }
+                    >
+                      {`Input Monitoring: ${formatBoolDiagnostic(ptt.inputMonitoringGranted, "Granted", "Not Granted")}`}
+                    </Text>
+                  </View>
+                  <View
+                    testID="settings-ptt-diag-secure-input"
+                    class={
+                      ptt.secureInputEnabled
+                        ? "px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                        : "px-2 py-0.5 rounded bg-secondary"
+                    }
+                  >
+                    <Text
+                      class={
+                        ptt.secureInputEnabled
+                          ? "text-amber-600 text-[10px] font-mono"
+                          : "text-secondary-foreground text-[10px] font-mono"
+                      }
+                    >
+                      {`Secure Input: ${formatBoolDiagnostic(ptt.secureInputEnabled, "Active", "Off")}`}
+                    </Text>
+                  </View>
+                </View>
+                {ptt.conflictError ? (
+                  <Text class="text-destructive text-[11px]">{ptt.conflictError}</Text>
+                ) : null}
+              </View>
+            );
+          }}
         </View>
 
         {/* Actions & Async Connectivity Test */}

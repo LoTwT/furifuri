@@ -897,6 +897,9 @@ interface BlockContentProps {
   onResolveApproval?: (decision: JsApprovalDecisionInput) => void | Promise<void>;
   onOpenLink?: (href: string) => void;
   resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined;
+  speakingBlockId?: Accessor<string | null | undefined>;
+  onSpeakBlock?: (blockId: string, text: string) => void | Promise<void>;
+  onStopSpeech?: () => void | Promise<void>;
 }
 
 function StreamBlockView(props: BlockContentProps) {
@@ -1052,6 +1055,12 @@ function StreamBlockView(props: BlockContentProps) {
         const segments = block.completed
           ? props.cache.getOrFreeze(block).segments
           : parseMarkdownSegments(block.content);
+        const canSpeakBlock = Boolean(
+          props.onSpeakBlock &&
+            block.completed &&
+            (block.role ?? "assistant") === "assistant" &&
+            block.content.trim().length > 0,
+        );
 
         return (
           <View
@@ -1062,7 +1071,7 @@ function StreamBlockView(props: BlockContentProps) {
                 : "p-2.5 rounded-md bg-secondary/40 border border-primary/40 gap-1"
             }
           >
-            <View class="flex-row items-center justify-between">
+            <View class="flex-row items-center justify-between gap-2">
               <Text
                 class={
                   props.frozen
@@ -1072,9 +1081,44 @@ function StreamBlockView(props: BlockContentProps) {
               >
                 {`${block.kind} · ${props.frozen ? "frozen" : "streaming"}`}
               </Text>
-              <Text class="text-muted-foreground text-[11px]">
-                {`seq ${block.lastSeq}`}
-              </Text>
+              <View class="flex-row items-center gap-2">
+                {canSpeakBlock
+                  ? () => {
+                      const isSpeaking =
+                        props.speakingBlockId?.() === block.blockId;
+                      return (
+                        <View
+                          testID={`block-speak-button-${block.blockId}`}
+                          class={
+                            isSpeaking
+                              ? "px-2 py-0.5 rounded bg-destructive"
+                              : "px-2 py-0.5 rounded bg-secondary"
+                          }
+                          onPress={() => {
+                            if (isSpeaking) {
+                              void props.onStopSpeech?.();
+                            } else {
+                              void props.onSpeakBlock?.(block.blockId, block.content);
+                            }
+                          }}
+                        >
+                          <Text
+                            class={
+                              isSpeaking
+                                ? "text-white text-[10px] font-medium"
+                                : "text-secondary-foreground text-[10px] font-medium"
+                            }
+                          >
+                            {isSpeaking ? "Stop" : "Speak"}
+                          </Text>
+                        </View>
+                      );
+                    }
+                  : null}
+                <Text class="text-muted-foreground text-[11px]">
+                  {`seq ${block.lastSeq}`}
+                </Text>
+              </View>
             </View>
             {renderMarkdownSegments(segments, props.onOpenLink)}
           </View>
@@ -1099,6 +1143,12 @@ export interface FrozenMarkdownStreamProps {
   onOpenLink?: (href: string) => void;
   /** Optional custom resolver mapping an image block to a displayable URL (`file://` / `blob:`). */
   resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined;
+  /** Reactive block ID currently being manually read aloud (toggles Speak/Stop button state). */
+  speakingBlockId?: Accessor<string | null | undefined>;
+  /** Callback invoked when the user presses Speak on a finalized assistant text block. */
+  onSpeakBlock?: (blockId: string, text: string) => void | Promise<void>;
+  /** Callback invoked when the user presses Stop on the currently speaking assistant block. */
+  onStopSpeech?: () => void | Promise<void>;
 }
 
 /**
@@ -1202,6 +1252,9 @@ export function FrozenMarkdownStream(props: FrozenMarkdownStreamProps) {
                     onResolveApproval={props.onResolveApproval}
                     onOpenLink={props.onOpenLink}
                     resolveImageUrl={props.resolveImageUrl}
+                    speakingBlockId={props.speakingBlockId}
+                    onSpeakBlock={props.onSpeakBlock}
+                    onStopSpeech={props.onStopSpeech}
                   />
                 ))}
               </View>
@@ -1220,6 +1273,9 @@ export function FrozenMarkdownStream(props: FrozenMarkdownStreamProps) {
           onResolveApproval={props.onResolveApproval}
           onOpenLink={props.onOpenLink}
           resolveImageUrl={props.resolveImageUrl}
+          speakingBlockId={props.speakingBlockId}
+          onSpeakBlock={props.onSpeakBlock}
+          onStopSpeech={props.onStopSpeech}
         />
       )}
     </List>

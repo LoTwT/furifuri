@@ -14,9 +14,13 @@ import {
   DEFAULT_QUICK_ASK_SHORTCUT,
   QUICK_ASK_SHORTCUT_CANDIDATES,
   applyClientPatchBatch,
+  classifyEscapeAction,
   computeCapsulePlacement,
   emptyProjection,
+  handleIncomingPatchBatch,
+  sessionProjection,
   shouldRestoreForegroundOnBlur,
+  speakingBlockId,
 } from "./window-store";
 import { makeTempDataDir } from "./test-helpers";
 
@@ -310,6 +314,272 @@ test("applyClientPatchBatch supports M1 ops, epoch/conversation mismatch resync,
       ops: [{ op: "conversation_hydrated", turnId: "" }],
     }),
   ).toBeNull();
+
+  // M2 speech_caption_updated + state_axes_updated(followUpExpiresAtMs) + speech_caption_cleared
+  // MUST preserve exact `===` object reference of untouched frozen blocks.
+  const afterCaption = applyClientPatchBatch(afterDelta!, {
+    conversationId: "conv-1",
+    epoch: 2,
+    baseRevision: 7,
+    targetRevision: 9,
+    windowMs: 33,
+    maxBlocks: 16,
+    emittedAtMs: 180,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [
+      {
+        op: "speech_caption_updated",
+        turnId: "t1",
+        lastSeq: 8,
+        speechCaption: {
+          turnId: "t1",
+          segmentId: "seg-1",
+          text: "Speaking answer aloud.",
+          kind: "verbatim",
+          mode: "progressive",
+        },
+      },
+      {
+        op: "state_axes_updated",
+        turnId: "",
+        companionPhase: "follow_up",
+        lastSeq: 9,
+        axes: {
+          inputState: "follow_up",
+          followUpExpiresAtMs: 99999999,
+          runState: "idle",
+          runningToolIds: [],
+          speechState: "silent",
+          overlayState: "capsule_visible",
+          backgroundTasks: [],
+          companionPhase: "follow_up",
+        },
+      },
+    ],
+  });
+  expect(afterCaption).not.toBeNull();
+  expect(afterCaption!.blocks[0]).toBe(frozenUserBlockRef);
+  expect(afterCaption!.speechCaption).toEqual({
+    turnId: "t1",
+    segmentId: "seg-1",
+    text: "Speaking answer aloud.",
+    kind: "verbatim",
+    mode: "progressive",
+  });
+  expect(afterCaption!.axes?.followUpExpiresAtMs).toBe(99999999);
+
+  const afterClearCaption = applyClientPatchBatch(afterCaption!, {
+    conversationId: "conv-1",
+    epoch: 2,
+    baseRevision: 9,
+    targetRevision: 10,
+    windowMs: 33,
+    maxBlocks: 16,
+    emittedAtMs: 210,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [{ op: "speech_caption_cleared", turnId: "t1", lastSeq: 10 }],
+  });
+  expect(afterClearCaption).not.toBeNull();
+  expect(afterClearCaption!.blocks[0]).toBe(frozenUserBlockRef);
+  expect(afterClearCaption!.speechCaption).toBeNull();
+
+  // Escape priority classification:
+  const idleProj = emptyProjection();
+  expect(classifyEscapeAction(idleProj, "blk-1")).toBe("stop_block_speech");
+  expect(
+    classifyEscapeAction(
+      {
+        ...idleProj,
+        axes: { ...idleProj.axes!, inputState: "follow_up", followUpExpiresAtMs: 5000 },
+      },
+      null,
+    ),
+  ).toBe("cancel_follow_up");
+  expect(
+    classifyEscapeAction(
+      {
+        ...idleProj,
+        activeTurnId: "t1",
+        axes: { ...idleProj.axes!, runState: "streaming" },
+      },
+      null,
+    ),
+  ).toBe("interrupt_turn_or_speech");
+  expect(classifyEscapeAction(idleProj, null)).toBe("fallback");
+});
+
+test("R-2 handleIncomingPatchBatch resets speakingBlockId on <33ms coalesced silent/cleared batches, turn_started, capture start, and foreign captions", () => {
+  const prevProj = sessionProjection();
+  const prevSpeaking = speakingBlockId();
+
+  try {
+    // (a) <33ms coalesced completion where prevSpeechActive was false, but batch carries speech_caption_cleared
+    sessionProjection.set(emptyProjection(16));
+    speakingBlockId.set("blk-1");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 0,
+      targetRevision: 1,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 100,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [{ op: "speech_caption_cleared", turnId: "block-blk-1", lastSeq: 1 }],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (b) <33ms coalesced completion where prevSpeechActive was false, but batch carries state_axes_updated(silent)
+    speakingBlockId.set("blk-2");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 1,
+      targetRevision: 2,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 133,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        {
+          op: "state_axes_updated",
+          turnId: "",
+          lastSeq: 2,
+          companionPhase: "idle",
+          axes: {
+            inputState: "off",
+            followUpExpiresAtMs: null,
+            runState: "idle",
+            runningToolIds: [],
+            speechState: "silent",
+            overlayState: "none",
+            backgroundTasks: [],
+            companionPhase: "idle",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (c) Own block caption (`block-blk-3`) preserves speakingBlockId, whereas foreign turnId clears it
+    speakingBlockId.set("blk-3");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 2,
+      targetRevision: 3,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 166,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        {
+          op: "speech_caption_updated",
+          turnId: "block-blk-3",
+          lastSeq: 3,
+          speechCaption: {
+            turnId: "block-blk-3",
+            segmentId: "seg-1",
+            text: "Reading block 3",
+            kind: "verbatim",
+            mode: "verbatim",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBe("blk-3");
+
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 3,
+      targetRevision: 4,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 200,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        {
+          op: "speech_caption_updated",
+          turnId: "turn-other",
+          lastSeq: 4,
+          speechCaption: {
+            turnId: "turn-other",
+            segmentId: "seg-2",
+            text: "Different turn speaking",
+            kind: "verbatim",
+            mode: "progressive",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (d) turn_started resets speakingBlockId
+    speakingBlockId.set("blk-4");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 4,
+      targetRevision: 5,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 233,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [{ op: "turn_started", turnId: "t-next" }],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (e) [F-4] Cross-block switch from A -> B (with no active LLM turn): stale speech_caption_cleared
+    // for A while B is actively speaking MUST NOT clear speakingBlockId = "blk-b".
+    sessionProjection.set(emptyProjection(16));
+    speakingBlockId.set("blk-b");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 0,
+      targetRevision: 2,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 266,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        { op: "speech_caption_cleared", turnId: "blk-a", lastSeq: 1 },
+        {
+          op: "speech_caption_updated",
+          turnId: "blk-b",
+          lastSeq: 2,
+          speechCaption: {
+            turnId: "blk-b",
+            segmentId: "seg-b-1",
+            text: "Now reading block B.",
+            kind: "verbatim",
+            mode: "verbatim",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBe("blk-b");
+  } finally {
+    sessionProjection.set(prevProj);
+    speakingBlockId.set(prevSpeaking);
+  }
 });
 
 test("shouldRestoreForegroundOnBlur respects clicks on Main or another external app", async () => {
@@ -428,6 +698,9 @@ for (const platform of ["macos", "windows"] as const) {
     await app.press("id:capsule-toggle-expand");
     expect(app.shows("id:capsule-expanded-meta")).toBe(true);
     expect(app.shows("id:capsule-expanded-details")).toBe(true);
+    // M0 debug `clicks: N · no-focus` footer is replaced by read-only voice status summary.
+    expect(app.texts().some((t) => t.includes("clicks:"))).toBe(false);
+    expect(app.texts().some((t) => t.includes("tts:"))).toBe(true);
     expect(app.window("capsule").state()).toMatchObject({
       visible: true,
       focused: false,

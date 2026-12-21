@@ -1,8 +1,12 @@
 import { expect, open, test } from "nsh/test";
 import type { JsBlockSnapshot, JsStateAxesSnapshot } from "furifuri-native";
 import {
+  computeAudioMeterBars,
+  deriveCapsuleCaptionDisplay,
   deriveCapsuleVisualState,
   deriveCompanionPhaseFromAxes,
+  formatCaptionBadge,
+  formatFollowUpCountdown,
 } from "./CapsuleView";
 import {
   canRenderNativeImageSource,
@@ -19,8 +23,12 @@ import {
   summarizeReasoningText,
 } from "./ReasoningBlock";
 import {
+  defaultVoiceSettingsView,
+  formatAudioTransportLabel,
   formatSecretSourceLabel,
   isEnvOverrideSource,
+  normalizeVoiceSettings,
+  validateVoiceSettings,
 } from "./SettingsPanel";
 import {
   formatCancelPolicyLabel,
@@ -341,6 +349,115 @@ test("FrozenBlockCache, ReasoningBlock, ToolCallCard, SettingsPanel, and Capsule
     runningToolIds: ["c1"],
   };
   expect(deriveCompanionPhaseFromAxes(pttBargeIn)).toBe("listening");
+
+  // M2 voice helpers: meter bars, caption priority, countdown, transports, voice defaults
+  expect(computeAudioMeterBars(null)).toMatchObject({
+    active: false,
+    source: "idle",
+    heights: [3, 3, 3, 3],
+  });
+  const inBars = computeAudioMeterBars({
+    inRms: 0.4,
+    outRms: 0.1,
+    vadActive: true,
+    capturing: true,
+    playing: false,
+  });
+  expect(inBars.active).toBe(true);
+  expect(inBars.source).toBe("in");
+  expect(inBars.heights[1]).toBeGreaterThan(4);
+
+  const outBars = computeAudioMeterBars({
+    inRms: 0,
+    outRms: 0.5,
+    vadActive: false,
+    capturing: false,
+    playing: true,
+  });
+  expect(outBars.active).toBe(true);
+  expect(outBars.source).toBe("out");
+  expect(outBars.heights[1]).toBeGreaterThan(4);
+
+  expect(
+    formatCaptionBadge({
+      turnId: "t1",
+      segmentId: "s1",
+      text: "Tail",
+      kind: "tail_summary",
+      mode: "tail_summary",
+    }),
+  ).toBe("Tail");
+  expect(
+    formatCaptionBadge({
+      turnId: "t1",
+      segmentId: "s2",
+      text: "Bridge",
+      kind: "bridge",
+      mode: "progressive",
+    }),
+  ).toBe("Bridge");
+
+  expect(
+    deriveCapsuleCaptionDisplay({
+      axes: pttBargeIn,
+      draftText: "Live partial transcript",
+      speechCaption: {
+        turnId: "t1",
+        segmentId: "s1",
+        text: "Old caption",
+        kind: "verbatim",
+        mode: "verbatim",
+      },
+      subtitle: "Fallback",
+      fallback: "Idle",
+    }),
+  ).toEqual({ text: "Live partial transcript", badge: "Live", source: "draft" });
+
+  expect(
+    deriveCapsuleCaptionDisplay({
+      axes: speakingWhileRunIdle,
+      draftText: null,
+      speechCaption: {
+        turnId: "t1",
+        segmentId: "s1",
+        text: "Code is in the panel.",
+        kind: "bridge",
+        mode: "progressive",
+      },
+      subtitle: "Fallback",
+      fallback: "Idle",
+    }),
+  ).toEqual({ text: "Code is in the panel.", badge: "Bridge", source: "caption" });
+
+  expect(formatFollowUpCountdown(5200)).toBe("6s");
+  expect(formatFollowUpCountdown(0)).toBe("0s");
+  expect(formatFollowUpCountdown(null)).toBeNull();
+
+  expect(formatAudioTransportLabel("built_in")).toBe("Built-in");
+  expect(formatAudioTransportLabel("usb")).toBe("USB");
+  expect(formatAudioTransportLabel("bluetooth")).toBe("Bluetooth");
+  expect(normalizeVoiceSettings(null)).toEqual(defaultVoiceSettingsView());
+
+  // R-3 validateVoiceSettings mirrors Rust bridge_voice.rs / storage.rs bounds
+  const baseVoice = defaultVoiceSettingsView();
+  expect(validateVoiceSettings(baseVoice)).toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 1000, nearFieldRmsRatio: 0 })).toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 30000, nearFieldRmsRatio: 2, ttsBackend: "os_native" })).toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, sttModel: "   " })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, ttsModel: "" })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, ttsVoice: "  " })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, ttsBackend: "invalid_backend" })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 500 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 30001 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 1500.5 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: -0.1 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: 2.5 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: 1e100 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: Number.NaN })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, firstSentenceMinChars: 0 })).not.toBeNull();
+  expect(
+    validateVoiceSettings({ ...baseVoice, firstSentenceMinChars: 20, speechBudgetChars: 10 }),
+  ).not.toBeNull();
 });
 
 // -----------------------------------------------------------------------------
@@ -552,6 +669,8 @@ test("SettingsPanel saves masked API keys without echoing plaintext, handles Env
   expect(savedLog).toContain('"forceDirect":true');
   expect(savedLog).toContain('"showL0Badge":true');
   expect(savedLog).toContain('"proxyUrl":"http://127.0.0.1:7890"');
+  expect(savedLog).toContain('"ttsBackend":"gemini"');
+  expect(savedLog).toContain('"sttModel":"gemini-transcribe-live-1"');
 
   // Async testConnectivity state machine: idle -> testing (loading) -> success
   await app.press("id:settings-test-connectivity-button");
@@ -594,6 +713,52 @@ test("SettingsPanel saves masked API keys without echoing plaintext, handles Env
   await app.press("id:btn-disable-env-override");
   expect(app.shows("id:settings-api-key-input")).toBe(true);
   expect(app.value("id:settings-api-key-input")).toBe("");
+});
+
+test("R-3 SettingsPanel blocks saving empty, non-numeric, or out-of-range voice fields instead of silently writing 0 or ignoring edits", async () => {
+  const app = await open("./m1-ui.harness.tsx", {
+    platform: "macos",
+    width: 900,
+    height: 920,
+    host: { params: { scenario: "settings" } },
+  });
+
+  // 1. Clearing Near-field RMS Ratio must NOT silently write 0 or invoke onSaveSettings.
+  await app.clear("id:settings-voice-near-field-ratio-input");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 2. Non-numeric input ("abc") must block save with clear notice.
+  await app.type("id:settings-voice-near-field-ratio-input", "abc");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 3. Out-of-range Near-field RMS Ratio (2.5 > 2.0) must block save.
+  await app.clear("id:settings-voice-near-field-ratio-input");
+  await app.type("id:settings-voice-near-field-ratio-input", "2.5");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 4. Out-of-range Follow-up Window (500 < 1000) must block save even when ratio is valid.
+  await app.clear("id:settings-voice-near-field-ratio-input");
+  await app.type("id:settings-voice-near-field-ratio-input", "0.75");
+  await app.clear("id:settings-voice-followup-window-input");
+  await app.type("id:settings-voice-followup-window-input", "500");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 5. Restoring valid Follow-up Window (6000) lets save succeed with exact updated values.
+  await app.clear("id:settings-voice-followup-window-input");
+  await app.type("id:settings-voice-followup-window-input", "6000");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Settings saved."))).toBe(true);
+  const savedLog = app.texts().find((t) => t.includes('"nearFieldRmsRatio"')) ?? "";
+  expect(savedLog).toContain('"nearFieldRmsRatio":0.75');
+  expect(savedLog).toContain('"followUpWindowMs":6000');
 });
 
 test("CapsuleView derives status from orthogonal state axes, toggles expanded details, opens Main, and fires Barge-in interrupt", async () => {

@@ -32,20 +32,25 @@ import { PttPanel } from "../dev/PttPanel";
 import {
   activeConversationId,
   appSettings,
+  audioTransports,
+  classifyEscapeAction,
   clearApiKey,
   conversations,
   createConversation,
   deleteConversation,
   devPanelOpen,
+  handleWindowEscape,
   interruptActiveTurn,
   isActiveTurnRunning,
   isCapsuleVisible,
   lastForegroundRestore,
   lastPatchStats,
   openQuickAsk,
+  pttDiagnostics,
   quickAskShortcut,
   quickAskShortcutStatus,
   quickAskShortcutWarning,
+  refreshVoiceDiagnostics,
   renameConversation,
   resolveApproval,
   runCoalescedStreamProbe,
@@ -55,9 +60,13 @@ import {
   sendUserTurn,
   sessionProjection,
   settingsOpen,
+  speakMessageBlock,
+  speakingBlockId,
+  stopSpeechOnly,
   switchConversation,
   testConnectivity,
   toggleCapsule,
+  voiceStatus,
 } from "./window-store";
 
 export interface MainWindowProps {
@@ -111,6 +120,9 @@ export function MainWindow(props: MainWindowProps) {
   const renameDraft = signal("");
 
   const turnActive = () => isActiveTurnRunning(sessionProjection());
+  const escapeActive = () =>
+    classifyEscapeAction(sessionProjection(), speakingBlockId()) !== "fallback" ||
+    settingsOpen();
 
   cleanup(() => {
     for (const item of attachments()) {
@@ -234,9 +246,15 @@ export function MainWindow(props: MainWindowProps) {
       defaultSize={{ width: 1020, height: 720 }}
     >
       <WindowEscapeInterrupt
-        active={turnActive}
+        active={escapeActive}
         onInterrupt={() => {
-          void interruptActiveTurn("user_cancel");
+          void handleWindowEscape({
+            onFallback: () => {
+              if (settingsOpen()) {
+                settingsOpen.set(false);
+              }
+            },
+          });
         }}
       />
       <View testID="main-window-root" class="flex-1 flex-row bg-background">
@@ -408,7 +426,13 @@ export function MainWindow(props: MainWindowProps) {
                     ? "px-2.5 py-1.5 rounded-md bg-primary"
                     : "px-2.5 py-1.5 rounded-md bg-secondary"
                 }
-                onPress={() => settingsOpen.update((prev) => !prev)}
+                onPress={() => {
+                  const nextOpen = !settingsOpen();
+                  settingsOpen.set(nextOpen);
+                  if (nextOpen) {
+                    void refreshVoiceDiagnostics();
+                  }
+                }}
               >
                 <Text
                   class={
@@ -507,6 +531,10 @@ export function MainWindow(props: MainWindowProps) {
                 testID="main-settings-panel"
                 settings={appSettings}
                 secretStatus={secretStatus}
+                voiceStatus={voiceStatus}
+                audioTransports={audioTransports}
+                pttDiagnostics={pttDiagnostics}
+                onRefreshDiagnostics={refreshVoiceDiagnostics}
                 onSaveSettings={saveSettings}
                 onSaveApiKey={saveApiKey}
                 onClearApiKey={clearApiKey}
@@ -522,6 +550,13 @@ export function MainWindow(props: MainWindowProps) {
                   onResolveApproval={handleResolveApproval}
                   onOpenLink={handleOpenLink}
                   resolveImageUrl={resolvePersistedImageUrl}
+                  speakingBlockId={speakingBlockId}
+                  onSpeakBlock={(blockId, text) => {
+                    void speakMessageBlock(blockId, text);
+                  }}
+                  onStopSpeech={() => {
+                    void stopSpeechOnly();
+                  }}
                 />
 
                 <View

@@ -18,11 +18,23 @@ export interface MainTrayToggleDeps {
   hideMain: () => void;
 }
 
+export interface TrayVoiceStatusSummary {
+  active: boolean;
+  label: string;
+  tooltip: string;
+  title: string;
+}
+
 export interface TrayMenuDeps {
   mainVisible: boolean;
   outputSafetyMode: string;
+  capsuleVisible?: boolean;
+  voicePhase?: string | null;
+  speechActive?: boolean;
   onToggleMain: () => void;
   onOpenQuickAsk: () => void;
+  onToggleCapsule?: () => void;
+  onStopSpeech?: () => void;
   onSelectOutputSafetyMode: (mode: OutputSafetyModeValue) => void;
   onQuit: () => void;
 }
@@ -49,6 +61,49 @@ export function formatOutputSafetyModeLabel(raw?: string | null): string {
   );
 }
 
+/** Derives concise L0 tray status copy reflecting active voice/follow-up phases. */
+export function formatTrayVoiceStatus(
+  voicePhase?: string | null,
+): TrayVoiceStatusSummary {
+  switch ((voicePhase ?? "idle").toLowerCase()) {
+    case "listening":
+      return {
+        active: true,
+        label: "Listening",
+        tooltip: "Furifuri · Listening",
+        title: "Furifuri · Listening",
+      };
+    case "finalizing":
+      return {
+        active: true,
+        label: "Finalizing",
+        tooltip: "Furifuri · Finalizing",
+        title: "Furifuri · Finalizing",
+      };
+    case "speaking":
+      return {
+        active: true,
+        label: "Speaking",
+        tooltip: "Furifuri · Speaking",
+        title: "Furifuri · Speaking",
+      };
+    case "follow_up":
+      return {
+        active: true,
+        label: "Follow-up",
+        tooltip: "Furifuri · Follow-up",
+        title: "Furifuri · Follow-up",
+      };
+    default:
+      return {
+        active: false,
+        label: "Idle",
+        tooltip: "Furifuri",
+        title: "Furifuri",
+      };
+  }
+}
+
 export function isMainWindowVisible(open: boolean, minimized?: boolean): boolean {
   return open && !minimized;
 }
@@ -65,6 +120,7 @@ export function toggleMainWindow(deps: MainTrayToggleDeps): void {
  * Builds the L0 system tray menu:
  * - Item 0: Open / Hide Main Window
  * - Item 1: Open Quick Ask
+ * - Optional Capsule show/hide toggle, Stop Speech shortcut, and active Voice status summary
  * - Separator
  * - Output Safety Mode 3-mode submenu (`Auto` / `Silent` / `VoiceFirst`) with checked state
  * - Separator
@@ -73,8 +129,9 @@ export function toggleMainWindow(deps: MainTrayToggleDeps): void {
 export function buildTrayMenu(deps: TrayMenuDeps): MenuItem[] {
   const activeMode = normalizeOutputSafetyMode(deps.outputSafetyMode);
   const modeLabel = formatOutputSafetyModeLabel(activeMode);
+  const voiceSummary = formatTrayVoiceStatus(deps.voicePhase);
 
-  return [
+  const items: MenuItem[] = [
     {
       label: deps.mainVisible ? "Hide Main Window" : "Open Main Window",
       onSelect: deps.onToggleMain,
@@ -83,6 +140,30 @@ export function buildTrayMenu(deps: TrayMenuDeps): MenuItem[] {
       label: "Open Quick Ask",
       onSelect: deps.onOpenQuickAsk,
     },
+  ];
+
+  if (deps.onToggleCapsule) {
+    items.push({
+      label: deps.capsuleVisible ? "Hide Capsule" : "Show Capsule",
+      onSelect: deps.onToggleCapsule,
+    });
+  }
+
+  if (deps.speechActive && deps.onStopSpeech) {
+    items.push({
+      label: "Stop Speech",
+      onSelect: deps.onStopSpeech,
+    });
+  }
+
+  if (voiceSummary.active) {
+    items.push({
+      label: `Voice: ${voiceSummary.label}`,
+      disabled: true,
+    });
+  }
+
+  items.push(
     { type: "separator" },
     {
       label: `Output Safety Mode: ${modeLabel}`,
@@ -97,5 +178,7 @@ export function buildTrayMenu(deps: TrayMenuDeps): MenuItem[] {
       label: "Quit Furifuri",
       onSelect: deps.onQuit,
     },
-  ];
+  );
+
+  return items;
 }

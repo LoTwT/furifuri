@@ -1,26 +1,63 @@
-import { createAnimatedValue, effect, platform, Text, untracked, View } from "nsh";
+import {
+  cleanup,
+  createAnimatedValue,
+  effect,
+  host,
+  linkedSignal,
+  platform,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import { displays, Window } from "nsh/desktop";
+import { Audio, type AudioMeterSnapshot } from "furifuri-native";
 import { CapsuleView } from "../components/CapsuleView";
+import { formatAudioTransportLabel } from "../components/SettingsPanel";
 import {
   CAPSULE_WINDOW_SIZE,
+  appSettings,
+  cancelFollowUpWindow,
+  capsuleAutoHideDelayMs,
+  capsuleAutoShown,
+  capsuleAutoSuppressed,
   capsuleExpanded,
-  capsulePressCount,
+  capsuleOpen,
   capsuleStatus,
   capsuleSubtitle,
   closeCapsule,
   computeCapsulePlacement,
   currentPlatformLabel,
+  deriveAutoCapsuleStatus,
   deriveCapsuleSubtitle,
   interruptActiveTurn,
+  isActiveTurnRunning,
   isCapsuleVisible,
+  isVoiceAndRunIdle,
+  openCapsule,
   resolvePrimaryDisplay,
   sessionProjection,
+  shouldAutoShowCapsule,
+  speakingBlockId,
+  stopSpeechOnly,
   toggleCapsuleExpanded,
+  voiceStatus,
 } from "./window-store";
 
 export interface CapsuleWindowProps {
   onOpenMain?: () => void;
+  /** Optional meter subscription override for deterministic headless tests (defaults to `Audio.subscribeMeters`). */
+  subscribeMeters?: (
+    listener: (snapshot: AudioMeterSnapshot) => void,
+  ) => (() => void) | PromiseLike<() => void>;
 }
+
+const ZERO_AUDIO_METER: AudioMeterSnapshot = {
+  inRms: 0,
+  outRms: 0,
+  vadActive: false,
+  capturing: false,
+  playing: false,
+};
 
 /**
  * L1 Capsule non-activating floating panel.
@@ -29,11 +66,40 @@ export interface CapsuleWindowProps {
  *   so morphing between compact pill and expanded subtitle card never resizes the OS frame.
  * - Default placement: macOS top-center (Dynamic Island slot) / Windows bottom-right above tray.
  * - `activate={false}` & `focusable={false}` ensure showing and clicking never steal focus.
- * - Drives `CapsuleView` from authoritative orthogonal `projection.axes` (never passing a stale
- *   `"idle"` phase prop to override active axes).
+ * - Closes M1 `F-09`: subscribes to 25Hz `Audio.subscribeMeters` ONLY while `isCapsuleVisible()`
+ *   is true and immediately calls the `Stop` handle + resets meters to zero on hide or unmount.
+ * - Automatically surfaces on active voice input/playback/caption and auto-hides after
+ *   `capsuleAutoHideDelayMs` once voice + run axes return to idle (unless pinned expanded).
  */
 export function CapsuleWindow(props: CapsuleWindowProps) {
   const morphProgress = createAnimatedValue(0);
+  const audioMeter = linkedSignal<AudioMeterSnapshot>(() => {
+    isCapsuleVisible();
+    return { ...ZERO_AUDIO_METER };
+  });
+  const followUpRemainingMs = linkedSignal<number | null>(() => {
+    const visible = isCapsuleVisible();
+    const axes = sessionProjection().axes;
+    const isFollowUp = (axes?.inputState ?? "off").toLowerCase() === "follow_up";
+    const expiresAt = axes?.followUpExpiresAtMs ?? null;
+    if (!visible || !isFollowUp || expiresAt == null) {
+      return null;
+    }
+    return Math.max(0, expiresAt - Date.now());
+  });
+
+  let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearAutoHideTimer = () => {
+    if (autoHideTimer !== null) {
+      clearTimeout(autoHideTimer);
+      autoHideTimer = null;
+    }
+  };
+
+  cleanup(() => {
+    clearAutoHideTimer();
+  });
 
   const placementOrigin = () => {
     const primary = resolvePrimaryDisplay(displays());
@@ -52,6 +118,163 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
       cutouts: primary.cutouts,
     });
   };
+
+  // M1 F-09: strictly on-demand 25Hz Audio.subscribeMeters bound to Capsule visibility.
+  effect(() => {
+    if (!isCapsuleVisible()) {
+      return;
+    }
+
+    let active = true;
+    let stopMeters: (() => void) | null = null;
+    const invokeStop = (fn: () => void) => {
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors during shutdown.
+      }
+    };
+
+    try {
+      const subscriber = props.subscribeMeters ?? Audio.subscribeMeters;
+      const sub = subscriber((snapshot) => {
+        if (!active) return;
+        audioMeter.set(snapshot);
+      }) as (() => void) | PromiseLike<() => void>;
+
+      if (typeof sub === "function") {
+        stopMeters = sub;
+      } else if (
+        sub !== null &&
+        typeof sub === "object" &&
+        typeof (sub as PromiseLike<() => void>).then === "function"
+      ) {
+        void Promise.resolve(sub).then((fn) => {
+          if (typeof fn !== "function") return;
+          if (!active) {
+            invokeStop(fn);
+          } else {
+            stopMeters = fn;
+          }
+        });
+      }
+    } catch {
+      // Ignore when native Audio bridge is stubbed or unavailable.
+    }
+
+    return () => {
+      active = false;
+      if (stopMeters) {
+        const fn = stopMeters;
+        stopMeters = null;
+        invokeStop(fn);
+      }
+    };
+  });
+
+  const effectiveAutoHideDelayMs = () => {
+    const paramDelay = (host.params as Record<string, unknown> | undefined)
+      ?.capsuleAutoHideDelayMs;
+    if (
+      typeof paramDelay === "number" &&
+      Number.isFinite(paramDelay) &&
+      paramDelay >= 0
+    ) {
+      return Math.round(paramDelay);
+    }
+    return capsuleAutoHideDelayMs();
+  };
+
+  // Smart non-focus-stealing auto-show on voice activity & configurable auto-hide on idle.
+  effect(() => {
+    const proj = sessionProjection();
+    const blockSpeaking = speakingBlockId();
+    const expanded = capsuleExpanded();
+    const delayMs = effectiveAutoHideDelayMs();
+    const showL0Badge = appSettings().showL0Badge;
+    const isOpen = capsuleOpen();
+    const wasAutoShown = capsuleAutoShown();
+    const suppressed = capsuleAutoSuppressed();
+
+    if (shouldAutoShowCapsule(proj) || blockSpeaking !== null) {
+      clearAutoHideTimer();
+      if (!isOpen && !suppressed) {
+        queueMicrotask(() => {
+          const latest = untracked(sessionProjection);
+          if (
+            (shouldAutoShowCapsule(latest) || untracked(speakingBlockId) !== null) &&
+            !untracked(capsuleAutoSuppressed) &&
+            !untracked(capsuleOpen)
+          ) {
+            openCapsule(undefined, deriveAutoCapsuleStatus(latest), { auto: true });
+          }
+        });
+      }
+      return;
+    }
+
+    if (suppressed) {
+      queueMicrotask(() => {
+        if (
+          !shouldAutoShowCapsule(untracked(sessionProjection)) &&
+          untracked(speakingBlockId) === null &&
+          untracked(capsuleAutoSuppressed)
+        ) {
+          capsuleAutoSuppressed.set(false);
+        }
+      });
+    }
+
+    if (isVoiceAndRunIdle(proj)) {
+      if (isOpen && wasAutoShown && !expanded && !showL0Badge) {
+        clearAutoHideTimer();
+        autoHideTimer = setTimeout(() => {
+          autoHideTimer = null;
+          if (
+            isVoiceAndRunIdle(untracked(sessionProjection)) &&
+            untracked(capsuleAutoShown) &&
+            !untracked(capsuleExpanded)
+          ) {
+            closeCapsule();
+          }
+        }, delayMs);
+      } else {
+        clearAutoHideTimer();
+      }
+    } else {
+      clearAutoHideTimer();
+    }
+
+    return () => {
+      clearAutoHideTimer();
+    };
+  });
+
+  // Follow-up countdown display timer (active only while visible in follow_up state).
+  effect(() => {
+    const visible = isCapsuleVisible();
+    const axes = sessionProjection().axes;
+    const isFollowUp = (axes?.inputState ?? "off").toLowerCase() === "follow_up";
+    const expiresAt = axes?.followUpExpiresAtMs ?? null;
+
+    if (!visible || !isFollowUp || expiresAt == null) {
+      return;
+    }
+
+    if (expiresAt <= Date.now()) return;
+
+    const timer = setInterval(() => {
+      const rem = Math.max(0, expiresAt - Date.now());
+      followUpRemainingMs.set(rem);
+      if (rem <= 0) {
+        clearInterval(timer);
+      }
+    }, 200);
+
+    return () => {
+      clearInterval(timer);
+    };
+  });
 
   effect(() => {
     const open = isCapsuleVisible();
@@ -73,6 +296,23 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
     outputRange: [0.98, 1],
     extrapolate: "clamp",
   });
+
+  const draftText = () => {
+    const draft = sessionProjection().draft;
+    if (!draft) return null;
+    const combined = `${draft.stableText}${draft.provisionalText}`.trim();
+    return combined.length > 0 ? combined : null;
+  };
+
+  const handleCapsuleInterrupt = () => {
+    const proj = sessionProjection();
+    const turnActive = isActiveTurnRunning(proj);
+    void stopSpeechOnly().then(() => {
+      if (turnActive) {
+        void interruptActiveTurn("user_barge_in");
+      }
+    });
+  };
 
   return (
     <Window
@@ -111,34 +351,56 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
           <CapsuleView
             testID="capsule-view"
             axes={() => sessionProjection().axes ?? null}
-            companionPhase={() =>
-              sessionProjection().axes ? undefined : capsuleStatus()
-            }
+            companionPhase={() => {
+              const axes = sessionProjection().axes;
+              const blockSpeaking = speakingBlockId() !== null;
+              if (!axes) {
+                return blockSpeaking ? "speaking" : capsuleStatus();
+              }
+              if (
+                blockSpeaking &&
+                (axes.inputState || "off").toLowerCase() === "off" &&
+                (axes.runState || "idle").toLowerCase() === "idle"
+              ) {
+                return "speaking";
+              }
+              return undefined;
+            }}
             subtitle={() =>
               deriveCapsuleSubtitle(sessionProjection(), capsuleSubtitle())
             }
+            draftText={draftText}
+            speechCaption={() => sessionProjection().speechCaption ?? null}
+            audioMeter={audioMeter}
+            followUpRemainingMs={followUpRemainingMs}
             expanded={capsuleExpanded}
             platformLabel={currentPlatformLabel}
             onToggleExpand={toggleCapsuleExpanded}
             onOpenMain={props.onOpenMain}
-            onInterrupt={() => {
-              void interruptActiveTurn("user_barge_in");
+            onStopSpeech={() => {
+              void stopSpeechOnly();
             }}
+            onCancelFollowUp={() => {
+              void cancelFollowUpWindow();
+            }}
+            onInterrupt={handleCapsuleInterrupt}
             onClose={closeCapsule}
           />
 
-          {() =>
-            capsuleExpanded() ? (
+          {() => {
+            if (!capsuleExpanded()) return null;
+            const vs = voiceStatus();
+            return (
               <View
                 testID="capsule-expanded-meta"
                 class="px-3 flex-row items-center justify-between"
               >
-                <Text class="text-muted-foreground text-[10px]">
-                  {`clicks: ${capsulePressCount()} · no-focus`}
+                <Text class="text-muted-foreground text-[10px] font-mono">
+                  {`tts:${vs.ttsBackend} · mode:${vs.speechMode} · in:${formatAudioTransportLabel(vs.inputTransport)}`}
                 </Text>
               </View>
-            ) : null
-          }
+            );
+          }}
         </View>
       </View>
     </Window>
