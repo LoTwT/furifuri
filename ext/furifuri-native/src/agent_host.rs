@@ -16,14 +16,14 @@
 //!   allocating remaining budget across turn closure, event pump drain, SQLite shutdown
 //!   (`NO_CKPT_ON_CLOSE`), and Tokio runtime teardown, and is idempotent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 #[cfg(any(debug_assertions, test))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,19 +34,50 @@ use furifuri_agent::{
 };
 #[cfg(debug_assertions)]
 use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk, RecordTurnCheckpointTool};
+use furifuri_audio::{AudioDeviceKind, AudioEngine, CaptureConfig, CaptureFrame, EarconKind};
+#[cfg(debug_assertions)]
+use furifuri_core::MediaActivity;
 use furifuri_core::{
-    AgentEvent, AppSettings, BlobStore, ConversationStore, ConversationSummary,
-    DEFAULT_MAX_BLOB_BYTES, IngestResult, InterruptReason, RunAxis, SecretKey, SecretStatus,
-    SecretStore, SessionProjection, SettingsStore, StateAxesSnapshot, TurnFailureKind, TurnInput,
+    AgentEvent, AppSettings, AudioTransport, BlobStore, ConcurrencyPolicy, ContentPart,
+    ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
+    IngestResult, InputAxis, InputProvenance, InterruptReason, OutputSafetyMode, RunAxis,
+    SecretKey, SecretStatus, SecretStore, SensitivityLevel, SessionProjection, SettingsStore,
+    SpeechAxis, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput, TurnIntent,
     UiPatchCoalescer, project_agent_event, project_items_to_blocks,
 };
+use furifuri_ptt::{PttConfig, PttEvent, PttRuntime};
 use furifuri_storage::{
     InMemorySecretStore, JsonSettingsStore, OsKeyringSecretStore, SqliteConversationStore,
 };
+use furifuri_voice::gemini_stt::GeminiLiveSttProvider;
+#[cfg(debug_assertions)]
+use furifuri_voice::error::VoiceError;
+#[cfg(debug_assertions)]
+use furifuri_voice::mock::{MockSttProvider, MockSttStep, MockTtsProvider};
+use furifuri_voice::orchestrator::{
+    RuntimeNoticeLevel, SpeechInterruptionReport, TranscriptSource, VoiceActionResult,
+    VoiceEarconCue, VoiceOrchestrator, VoiceOrchestratorConfig, VoiceOrchestratorDeps,
+    VoiceOrchestratorEvent, VoiceOrchestratorStatus,
+};
+use furifuri_voice::os_tts::OsNativeTtsProvider;
+use furifuri_voice::router::TurnSpeechContext;
+use furifuri_voice::traits::{SystemVoiceClock, TtsProvider};
+#[cfg(debug_assertions)]
+use furifuri_voice::types::TranscriptEvent;
 #[cfg(debug_assertions)]
 use serde::Deserialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc as tokio_mpsc};
 use tokio_util::sync::CancellationToken;
+
+use crate::voice_adapters::{
+    AgentTailSummarizer, AudioPlaybackSink, CachedAudioMediaProbe, DynamicTtsProvider,
+    build_filtered_hotword_set,
+};
+#[cfg(debug_assertions)]
+use crate::voice_adapters::{
+    ControllablePlaybackSink, MockAudioTransportEntry, MockTailSummarizer, NamedMockTtsProvider,
+    StaticMediaProbe,
+};
 
 /// Draft staging grace window for startup orphan blob GC (24 hours).
 pub(crate) const BLOB_GC_STAGING_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -55,6 +86,10 @@ pub(crate) const BLOB_GC_STAGING_GRACE: Duration = Duration::from_secs(24 * 60 *
 const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_millis(150);
 /// Upper bound on active turn closure inside `shutdown()` (also used by `delete_conversation`).
 const SHUTDOWN_TURN_CLOSE_CAP: Duration = Duration::from_millis(80);
+/// Upper bound on `VoiceOrchestrator::shutdown` executed in parallel during `shutdown()`.
+const SHUTDOWN_VOICE_CAP: Duration = Duration::from_millis(50);
+/// Upper bound on parallel auxiliary hardware teardown (`PttRuntime::stop`, `AudioEngine::stop_capture`).
+const SHUTDOWN_AUX_CAP: Duration = Duration::from_millis(50);
 /// Upper bound on event pump drain inside `shutdown()`.
 const SHUTDOWN_PUMP_DRAIN_CAP: Duration = Duration::from_millis(15);
 /// Minimum budget reserved for downstream SQLite + Tokio teardown when allocating turn/pump budgets.
@@ -62,6 +97,8 @@ const SHUTDOWN_POST_TURN_RESERVE: Duration = Duration::from_millis(40);
 const SHUTDOWN_POST_PUMP_RESERVE: Duration = Duration::from_millis(30);
 /// Upper bound on Tokio runtime `shutdown_timeout`.
 const SHUTDOWN_TOKIO_CAP: Duration = Duration::from_millis(50);
+/// Maximum number of redacted voice runtime notices retained in memory.
+const MAX_VOICE_NOTICES: usize = 64;
 
 /// Per-stage timing diagnostics recorded by [`AgentHost::shutdown`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -176,6 +213,8 @@ static CACHED_DATA_DIR: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 static OVERRIDE_DATA_DIR: Mutex<Option<OverrideDataDir>> = Mutex::new(None);
 static SHARED_COALESCER: OnceLock<Arc<Mutex<UiPatchCoalescer>>> = OnceLock::new();
 static SHARED_BLOB_STORE: Mutex<Option<Arc<BlobStore>>> = Mutex::new(None);
+static FALLBACK_AUDIO: Mutex<Option<Arc<AudioEngine>>> = Mutex::new(None);
+static FALLBACK_PTT: Mutex<Option<Arc<PttRuntime>>> = Mutex::new(None);
 static HOST_SLOT: Mutex<Option<Arc<AgentHost>>> = Mutex::new(None);
 #[cfg(test)]
 static LAST_SHUTDOWN_TIMINGS: Mutex<Option<ShutdownTimings>> = Mutex::new(None);
@@ -361,6 +400,38 @@ pub(crate) fn ensure_host() -> Result<Arc<AgentHost>, String> {
     Ok(created)
 }
 
+/// Returns the unified host-owned `Arc<AudioEngine>` shared by `Audio`, `VoiceBridge`,
+/// and `AgentHost` (eliminating private per-bridge `OnceLock` split instances).
+pub(crate) fn shared_audio() -> Arc<AudioEngine> {
+    if let Ok(host) = ensure_host() {
+        return Arc::clone(&host.audio);
+    }
+    let mut guard = FALLBACK_AUDIO.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(AudioEngine::with_no_devices_for_test())))
+}
+
+/// Returns the unified host-owned `Arc<PttRuntime>` shared by `Ptt`, `VoiceBridge`,
+/// and `AgentHost` (eliminating private per-bridge `OnceLock` split instances).
+pub(crate) fn shared_ptt() -> Arc<PttRuntime> {
+    if let Ok(host) = ensure_host() {
+        return Arc::clone(&host.ptt);
+    }
+    let mut guard = FALLBACK_PTT.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(PttRuntime::new(PttConfig::default()))))
+}
+
+/// Refreshes detected host audio input/output transports into the active `VoiceOrchestrator`
+/// whenever devices are enumerated or capture switches endpoints.
+pub(crate) fn refresh_voice_transports() {
+    let host = HOST_SLOT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(host) = host {
+        host.refresh_voice_transports();
+    }
+}
+
 /// Shuts down and clears the active global [`AgentHost`] within the `<= 150ms` budget.
 /// Idempotent and panic-free.
 pub(crate) fn shutdown_global_host() -> bool {
@@ -381,6 +452,8 @@ pub(crate) fn shutdown_global_host() -> bool {
         }
         let _ = timings;
     }
+    *FALLBACK_AUDIO.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *FALLBACK_PTT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     true
 }
 
@@ -394,22 +467,88 @@ pub(crate) fn last_shutdown_timings() -> Option<ShutdownTimings> {
 struct ProjectionRoutingState {
     active_conversation_id: String,
     turn_to_conversation: HashMap<String, String>,
+    voice_eligible_turns: HashSet<String>,
     seq_cursor: u64,
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct VoiceRuntimeNoticeRecord {
+    pub(crate) level: RuntimeNoticeLevel,
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) timestamp_ms: u64,
+}
+
+/// Host audio transport summary returned by [`AgentHost::list_audio_transports`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostAudioTransportInfo {
+    pub(crate) device_id: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) transport: AudioTransport,
+    pub(crate) is_default: bool,
+}
+
+/// Debug-only configuration for [`AgentHost::configure_test_voice_runtime`].
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TestVoiceRuntimeOptions {
+    pub(crate) data_dir: Option<String>,
+    pub(crate) stt_partials: Vec<String>,
+    pub(crate) stt_final: Option<String>,
+    pub(crate) stt_finals: Vec<String>,
+    pub(crate) stt_language_code: Option<String>,
+    pub(crate) tts_chunk_duration_ms: Option<u32>,
+    pub(crate) primary_tts_error: Option<String>,
+    pub(crate) input_transport: Option<AudioTransport>,
+    pub(crate) output_transport: Option<AudioTransport>,
+    pub(crate) media_activity: Option<MediaActivity>,
+    pub(crate) auto_finish_playback: Option<bool>,
+}
+
+enum PttBridgeCmd {
+    Started {
+        report: Option<SpeechInterruptionReport>,
+    },
+    Ended,
+    Cancelled,
+}
+
 /// Live composition of SQLite storage, JSON settings, secret store, shared `BlobStore`,
-/// shared `UiPatchCoalescer`, dedicated Tokio runtime, and `AgentRuntime`.
+/// shared `UiPatchCoalescer`, unified `AudioEngine`, unified `PttRuntime`, `VoiceOrchestrator`,
+/// dedicated Tokio runtime, and `AgentRuntime`.
 pub(crate) struct AgentHost {
+    #[cfg(debug_assertions)]
+    data_dir: PathBuf,
     store: Arc<SqliteConversationStore>,
     settings: Arc<JsonSettingsStore>,
     secrets: Arc<dyn SecretStore>,
     blobs: Arc<BlobStore>,
     coalescer: Arc<Mutex<UiPatchCoalescer>>,
     runtime: AgentRuntime,
+    audio: Arc<AudioEngine>,
+    ptt: Arc<PttRuntime>,
+    ptt_sub_id: Mutex<Option<u64>>,
+    dynamic_tts: Arc<DynamicTtsProvider>,
+    voice_slot: Arc<Mutex<Arc<VoiceOrchestrator>>>,
+    voice_generation_cancel: Mutex<CancellationToken>,
+    #[cfg(debug_assertions)]
+    ptt_cmd_tx: Arc<Mutex<tokio_mpsc::UnboundedSender<PttBridgeCmd>>>,
+    voice_mock_mode: Arc<AtomicBool>,
+    #[cfg(debug_assertions)]
+    mock_playback: Mutex<Option<Arc<ControllablePlaybackSink>>>,
+    #[cfg(debug_assertions)]
+    mock_transports: Mutex<Option<Vec<MockAudioTransportEntry>>>,
+    #[allow(dead_code)]
+    voice_notices: Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
     shutdown_token: CancellationToken,
+    rt_handle: tokio::runtime::Handle,
     tokio_rt: Mutex<Option<tokio::runtime::Runtime>>,
     event_pump_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    voice_actor_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    voice_forwarder_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     next_nonce: AtomicU64,
 }
 
@@ -425,6 +564,11 @@ impl AgentHost {
     ) -> Result<Self, String> {
         let provider: Arc<dyn AgentLlmProvider> =
             Arc::new(GeminiProvider::new().with_blob_store(Arc::clone(&blobs)));
+        let use_headless_subsystems = should_use_in_memory_secret_store(
+            cfg!(test),
+            resolved.has_native_data_dir,
+            resolved.is_override,
+        );
         let secrets = build_default_secret_store_for(
             cfg!(test),
             resolved.has_native_data_dir,
@@ -440,6 +584,7 @@ impl AgentHost {
             ToolRegistry::with_builtin_tools(),
             None,
             BLOB_GC_STAGING_GRACE,
+            use_headless_subsystems,
         )
     }
 
@@ -453,6 +598,7 @@ impl AgentHost {
         tools: ToolRegistry,
         system_instruction: Option<String>,
         blob_gc_grace: Duration,
+        use_headless_audio: bool,
     ) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|err| {
             format!(
@@ -509,6 +655,7 @@ impl AgentHost {
             .thread_name("furifuri-agent-rt")
             .build()
             .map_err(|err| format!("failed to build Tokio runtime: {err}"))?;
+        let rt_handle = tokio_rt.handle().clone();
 
         let runtime_config = AgentRuntimeConfig {
             event_channel_capacity: 2048,
@@ -526,35 +673,229 @@ impl AgentHost {
             runtime_config,
         );
 
+        // Unified AudioEngine & PttRuntime (lazy zero-capture / zero-hook on startup).
+        let audio = if use_headless_audio {
+            Arc::new(AudioEngine::with_no_devices_for_test())
+        } else {
+            Arc::new(AudioEngine::new())
+        };
+        let ptt = Arc::new(PttRuntime::new(PttConfig::default()));
+
+        let api_key = secrets.get_secret(SecretKey::GeminiApiKey).ok().flatten();
+        let dynamic_tts = Arc::new(DynamicTtsProvider::new(settings.voice.tts_backend));
+        let (input_transport, output_transport) = if use_headless_audio {
+            (AudioTransport::Unknown, AudioTransport::Unknown)
+        } else {
+            let env = audio.follow_up_environment(settings.voice.input_device_id.as_deref(), None);
+            (env.input_transport, env.output_transport)
+        };
+
+        let voice_deps = VoiceOrchestratorDeps {
+            stt: Arc::new(GeminiLiveSttProvider::new()),
+            primary_tts: Arc::clone(&dynamic_tts) as Arc<dyn TtsProvider>,
+            fallback_tts: Some(Arc::new(OsNativeTtsProvider::new())),
+            playback: Arc::new(AudioPlaybackSink::new(Arc::clone(&audio))),
+            tail_summarizer: Arc::new(AgentTailSummarizer::new(runtime.clone())),
+            media_probe: Arc::new(CachedAudioMediaProbe::new(Arc::clone(&audio))),
+            clock: Arc::new(SystemVoiceClock::new()),
+        };
+        let voice_cfg = VoiceOrchestratorConfig {
+            safety_mode: settings.output_safety_mode,
+            voice_settings: settings.voice.clone(),
+            provider: settings.provider.clone(),
+            api_key,
+            input_transport,
+            output_transport,
+            ..VoiceOrchestratorConfig::default()
+        };
+        let voice = Arc::new(VoiceOrchestrator::new(voice_deps, voice_cfg));
+        let voice_slot = Arc::new(Mutex::new(Arc::clone(&voice)));
+
+        // Wire 100Hz CaptureFrameSink directly into VoiceOrchestrator::push_capture_frame.
+        // Enter the host's Tokio runtime handle so Follow-up onset can spawn STT workers
+        // cleanly from the non-Tokio audio DSP thread.
+        {
+            let voice_slot_for_audio = Arc::clone(&voice_slot);
+            let rt_for_audio = rt_handle.clone();
+            audio.set_capture_frame_sink(Some(Arc::new(move |frame: &CaptureFrame| {
+                let active_voice = voice_slot_for_audio
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let _enter = rt_for_audio.enter();
+                active_voice.push_capture_frame(&frame.pcm_i16, frame.vad_active, frame.rms);
+            })));
+        }
+
         let routing = Arc::new(Mutex::new(ProjectionRoutingState {
             active_conversation_id,
             turn_to_conversation: HashMap::new(),
+            voice_eligible_turns: HashSet::new(),
             seq_cursor: 0,
         }));
 
         let shutdown_token = CancellationToken::new();
-        let event_rx = runtime.subscribe_events();
+        let voice_generation_cancel = shutdown_token.child_token();
+        let voice_mock_mode = Arc::new(AtomicBool::new(false));
+        let voice_notices = Arc::new(Mutex::new(VecDeque::new()));
+
+        let (ptt_cmd_tx, ptt_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let ptt_cmd_tx_slot = Arc::new(Mutex::new(ptt_cmd_tx));
+
+        // Wire PttRuntime events synchronously (O(1) clear_playback + conservative report)
+        // and enqueue ordered async control commands for record_speech_interruption / capture.
+        let ptt_sub_id = {
+            let voice_slot_for_ptt = Arc::clone(&voice_slot);
+            let rt_for_ptt = rt_handle.clone();
+            let cmd_tx_slot = Arc::clone(&ptt_cmd_tx_slot);
+            let settings_for_ptt = Arc::clone(&settings_store);
+            let secrets_for_ptt = Arc::clone(&secrets);
+            let routing_for_ptt = Arc::clone(&routing);
+            let store_for_ptt = Arc::clone(&store);
+            ptt.subscribe(Arc::new(move |event| match event {
+                PttEvent::Started { .. } => {
+                    let active_voice = voice_slot_for_ptt
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let current_settings = settings_for_ptt.load_settings().unwrap_or_default();
+                    let secret_values = collect_host_secrets(&current_settings, secrets_for_ptt.as_ref());
+                    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+                    let active_title = {
+                        let cid = routing_for_ptt
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .active_conversation_id
+                            .clone();
+                        if cid.is_empty() {
+                            None
+                        } else {
+                            store_for_ptt
+                                .get_conversation(&cid)
+                                .ok()
+                                .flatten()
+                                .map(|c| c.title)
+                        }
+                    };
+                    let hotwords = build_filtered_hotword_set(
+                        current_settings.voice.hotwords_enabled,
+                        active_title.as_deref(),
+                        None,
+                        &[],
+                        &secret_refs,
+                    );
+                    let _enter = rt_for_ptt.enter();
+                    let report = active_voice.on_ptt_press(hotwords, None);
+                    if let Ok(tx) = cmd_tx_slot.lock() {
+                        let _ = tx.send(PttBridgeCmd::Started { report });
+                    }
+                }
+                PttEvent::Ended { .. } => {
+                    let active_voice = voice_slot_for_ptt
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let _enter = rt_for_ptt.enter();
+                    active_voice.on_ptt_release();
+                    if let Ok(tx) = cmd_tx_slot.lock() {
+                        let _ = tx.send(PttBridgeCmd::Ended);
+                    }
+                }
+                PttEvent::Cancelled { .. } => {
+                    let active_voice = voice_slot_for_ptt
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let _enter = rt_for_ptt.enter();
+                    active_voice.on_ptt_cancel();
+                    if let Ok(tx) = cmd_tx_slot.lock() {
+                        let _ = tx.send(PttBridgeCmd::Cancelled);
+                    }
+                }
+                _ => {}
+            }))
+        };
+
+        let conv_event_rx = runtime.subscribe_conversation_events();
         let pump_handle = tokio_rt.spawn(run_event_pump(
-            event_rx,
+            conv_event_rx,
             Arc::clone(&coalescer),
             Arc::clone(&routing),
-            Arc::clone(&store),
             shutdown_token.clone(),
         ));
 
+        let voice_conv_rx = runtime.subscribe_conversation_events();
+        let voice_forwarder_handle = tokio_rt.spawn(run_voice_event_forwarder(
+            voice_conv_rx,
+            Arc::clone(&voice_slot),
+            Arc::clone(&routing),
+            shutdown_token.clone(),
+        ));
+
+        let voice_actor_handle = tokio_rt.spawn(run_voice_actor(VoiceActorCtx {
+            voice: Arc::clone(&voice),
+            voice_rx: voice.subscribe(),
+            ptt_cmd_rx,
+            runtime: runtime.clone(),
+            store: Arc::clone(&store),
+            settings: Arc::clone(&settings_store),
+            secrets: Arc::clone(&secrets),
+            audio: Arc::clone(&audio),
+            routing: Arc::clone(&routing),
+            voice_mock_mode: Arc::clone(&voice_mock_mode),
+            voice_notices: Arc::clone(&voice_notices),
+            cancel: voice_generation_cancel.clone(),
+        }));
+
         Ok(Self {
+            #[cfg(debug_assertions)]
+            data_dir,
             store,
             settings: settings_store,
             secrets,
             blobs,
             coalescer,
             runtime,
+            audio,
+            ptt,
+            ptt_sub_id: Mutex::new(Some(ptt_sub_id)),
+            dynamic_tts,
+            voice_slot,
+            voice_generation_cancel: Mutex::new(voice_generation_cancel),
+            #[cfg(debug_assertions)]
+            ptt_cmd_tx: ptt_cmd_tx_slot,
+            voice_mock_mode,
+            #[cfg(debug_assertions)]
+            mock_playback: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            mock_transports: Mutex::new(None),
+            voice_notices,
             routing,
             shutdown_token,
+            rt_handle,
             tokio_rt: Mutex::new(Some(tokio_rt)),
             event_pump_handle: Mutex::new(Some(pump_handle)),
+            voice_actor_handle: Mutex::new(Some(voice_actor_handle)),
+            voice_forwarder_handle: Mutex::new(Some(voice_forwarder_handle)),
             next_nonce: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn voice(&self) -> Arc<VoiceOrchestrator> {
+        self.voice_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn recent_voice_notices(&self) -> Vec<VoiceRuntimeNoticeRecord> {
+        self.voice_notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn blobs(&self) -> &Arc<BlobStore> {
@@ -618,17 +959,36 @@ impl AgentHost {
         self.settings
             .save_settings(&settings)
             .map_err(|err| format!("failed to save settings: {err}"))?;
+        let voice = self.voice();
+        self.dynamic_tts.set_backend(settings.voice.tts_backend);
+        voice.update_settings(settings.voice.clone());
+        voice.update_safety_mode(settings.output_safety_mode);
+        let api_key = self
+            .secrets
+            .get_secret(SecretKey::GeminiApiKey)
+            .ok()
+            .flatten();
+        voice.update_provider_credentials(settings.provider.clone(), api_key);
+        self.refresh_voice_transports();
         Ok(settings)
     }
 
     pub(crate) fn set_api_key(&self, api_key: &str) -> Result<SecretStatus, String> {
-        self.secrets
+        let status = self
+            .secrets
             .set_secret(SecretKey::GeminiApiKey, api_key)
-            .map_err(|err| redact_secrets(&err.to_string(), &[api_key]))
+            .map_err(|err| redact_secrets(&err.to_string(), &[api_key]))?;
+        let settings = self.get_settings();
+        self.voice()
+            .update_provider_credentials(settings.provider, Some(api_key.to_owned()));
+        Ok(status)
     }
 
     pub(crate) fn clear_api_key(&self) -> SecretStatus {
         let _ = self.secrets.clear_secret(SecretKey::GeminiApiKey);
+        let settings = self.get_settings();
+        self.voice()
+            .update_provider_credentials(settings.provider, None);
         self.get_secret_status()
     }
 
@@ -766,6 +1126,10 @@ impl AgentHost {
             return Err(format!("conversation not found: {conversation_id}"));
         };
 
+        if let Some(report) = self.voice().stop_speech() {
+            self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
+        }
+
         let blocks = project_items_to_blocks(&record.items);
         let projection = self.hydrate_active_conversation(conversation_id, blocks);
         self.persist_active_conversation_id(Some(conversation_id.to_owned()));
@@ -773,7 +1137,10 @@ impl AgentHost {
     }
 
     pub(crate) fn delete_conversation(&self, conversation_id: &str) -> bool {
-        // Stop any active foreground turn in the target conversation before deleting it.
+        // Stop any active speech + foreground turn in the target conversation before deleting it.
+        if let Some(report) = self.voice().stop_speech() {
+            self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
+        }
         if self.runtime.active_turn_id(conversation_id).is_some() {
             let rt = self.runtime.clone();
             let cid = conversation_id.to_owned();
@@ -860,6 +1227,14 @@ impl AgentHost {
             }
         };
 
+        // Hard M2-PR4 F1 ordering: stop active TTS and record spoken truncation BEFORE
+        // superseding an active turn or starting a new turn.
+        if input.concurrency_policy == ConcurrencyPolicy::Interrupt
+            && let Some(report) = self.voice().stop_speech()
+        {
+            self.record_speech_interruption_sync(&report, InterruptReason::UserBargeIn);
+        }
+
         let turn_id = input
             .client_turn_id
             .clone()
@@ -873,6 +1248,23 @@ impl AgentHost {
             let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
             r.turn_to_conversation
                 .insert(turn_id.clone(), conv_id.clone());
+        }
+
+        // Arm VoiceOrchestrator before `TurnStarted` when input is voice or VoiceFirst mode is active.
+        // Silent text turns (`Auto`/`Silent` + non-voice) stay unregistered so they never disturb
+        // manual `speak_block` playback or consume router resources.
+        let settings = self.get_settings();
+        if input.provenance == InputProvenance::UserVoice
+            || settings.output_safety_mode == OutputSafetyMode::VoiceFirst
+        {
+            self.routing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .voice_eligible_turns
+                .insert(turn_id.clone());
+            let _enter = self.rt_handle.enter();
+            let ctx = TurnSpeechContext::new(turn_id.clone(), input.provenance);
+            self.voice().begin_turn_with_context(ctx, None);
         }
 
         let runtime = self.runtime.clone();
@@ -889,11 +1281,9 @@ impl AgentHost {
                 Ok((handle.conversation_id, handle.turn_id, epoch))
             }
             Err(err) => {
-                self.routing
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .turn_to_conversation
-                    .remove(&turn_id);
+                let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
+                r.turn_to_conversation.remove(&turn_id);
+                r.voice_eligible_turns.remove(&turn_id);
                 Err(err.to_string())
             }
         }
@@ -946,6 +1336,11 @@ impl AgentHost {
             }
             (None, Some(_)) => {}
             (None, None) => {
+                // No active foreground turn; still stop lingering post-completion TTS and record
+                // its audible interruption report if an AssistantTurn was speaking.
+                if let Some(report) = self.voice().stop_speech() {
+                    self.record_speech_interruption_sync(&report, reason);
+                }
                 return InterruptSummary {
                     interrupted: false,
                     turn_id: None,
@@ -956,7 +1351,61 @@ impl AgentHost {
             }
         }
 
+        // Hard M2-PR4 F1 ordering: stop speech FIRST to capture conservative spoken_until/text,
+        // then record it atomically into AgentRuntime BEFORE or AS PART OF turn interruption.
+        let speech_report = self.voice().stop_speech();
         let runtime = self.runtime.clone();
+
+        if let Some(report) = speech_report {
+            if active_turn.as_deref() == Some(report.turn_id.as_str()) {
+                let spoken_until = report.spoken_until;
+                let spoken_text = report.spoken_text.clone();
+                let spoken_extras = report.spoken_extras.clone();
+                let target_tid = report.turn_id.clone();
+                let cid_for_call = conv_id.clone();
+                let res = self.block_on(async move {
+                    let summary = runtime
+                        .interrupt_turn_with_spoken_until(
+                            &cid_for_call,
+                            Some(&target_tid),
+                            spoken_until,
+                            spoken_text.clone(),
+                            spoken_extras.clone(),
+                            reason,
+                        )
+                        .await;
+                    if let Ok(ref s) = summary
+                        && !s.interrupted
+                    {
+                        let _ = runtime
+                            .record_speech_interruption(
+                                &cid_for_call,
+                                &target_tid,
+                                spoken_until,
+                                spoken_text,
+                                spoken_extras,
+                                reason,
+                            )
+                            .await;
+                    }
+                    summary
+                });
+                return match res {
+                    Ok(Ok(summary)) => summary,
+                    _ => InterruptSummary {
+                        interrupted: false,
+                        turn_id: None,
+                        synthetic_tool_results: 0,
+                        closed_approvals: 0,
+                        closure: None,
+                    },
+                };
+            } else {
+                // Completed turn's speech was still playing while a newer turn is active.
+                self.record_speech_interruption_sync(&report, reason);
+            }
+        }
+
         match self.block_on(async move { runtime.interrupt_turn(&conv_id, reason).await }) {
             Ok(Ok(summary)) => summary,
             _ => InterruptSummary {
@@ -978,43 +1427,299 @@ impl AgentHost {
         self.runtime.resolve_approval(request_id, approved, reason)
     }
 
-    /// Gracefully closes active turns, drains SQLite, and shuts down the Tokio runtime
-    /// dynamically within a single shared `150ms` deadline. Idempotent and panic-free.
+    // ------------------------------------------------------------------------
+    // VoiceBridge Control-Plane Operations
+    // ------------------------------------------------------------------------
+
+    pub(crate) fn voice_status(&self) -> VoiceOrchestratorStatus {
+        self.voice().status()
+    }
+
+    pub(crate) fn speak_block(&self, block_id: String, text: String) -> VoiceActionResult {
+        let _enter = self.rt_handle.enter();
+        self.voice().speak_block(block_id, text)
+    }
+
+    pub(crate) fn stop_speech(&self) -> VoiceActionResult {
+        let report = self.voice().stop_speech();
+        if let Some(report) = report {
+            self.record_speech_interruption_sync(&report, InterruptReason::UserBargeIn);
+        }
+        VoiceActionResult::accepted()
+    }
+
+    pub(crate) fn cancel_follow_up(&self) -> VoiceActionResult {
+        let cancelled = self.voice().cancel_follow_up();
+        if cancelled {
+            let conv_id = self
+                .routing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_conversation_id
+                .clone();
+            if !self.voice().status().stt_active {
+                self.runtime.update_input_axis(&conv_id, InputAxis::Off);
+                if !self.voice_mock_mode.load(Ordering::Acquire) && self.audio.is_capturing() {
+                    let audio = Arc::clone(&self.audio);
+                    let handle_opt = self
+                        .tokio_rt
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|rt| rt.handle().clone());
+                    if let Some(handle) = handle_opt {
+                        handle.spawn_blocking(move || {
+                            let _ = audio.stop_capture();
+                        });
+                    }
+                }
+            }
+        }
+        VoiceActionResult::accepted()
+    }
+
+    pub(crate) fn list_audio_transports(&self) -> Vec<HostAudioTransportInfo> {
+        #[cfg(debug_assertions)]
+        if let Some(mock_list) = self
+            .mock_transports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return mock_list
+                .into_iter()
+                .map(|entry| HostAudioTransportInfo {
+                    device_id: entry.device_id,
+                    name: entry.name,
+                    kind: entry.kind,
+                    transport: entry.transport,
+                    is_default: entry.is_default,
+                })
+                .collect();
+        }
+
+        let Ok(list) = self.audio.list_devices() else {
+            return Vec::new();
+        };
+
+        let settings = self.get_settings();
+        let configured_input = settings.voice.input_device_id.as_deref();
+        let input_transport = if let Some(target) = configured_input.filter(|s| !s.trim().is_empty()) {
+            list.inputs
+                .iter()
+                .find(|d| d.id == target || d.name == target)
+                .map(|d| d.transport)
+                .unwrap_or(AudioTransport::Unknown)
+        } else {
+            list.inputs
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.transport)
+                .unwrap_or(AudioTransport::Unknown)
+        };
+        let output_transport = list
+            .outputs
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.transport)
+            .unwrap_or(AudioTransport::Unknown);
+        self.voice()
+            .update_transports(input_transport, output_transport);
+
+        let mut out = Vec::with_capacity(list.inputs.len() + list.outputs.len());
+        for dev in list.inputs {
+            out.push(HostAudioTransportInfo {
+                device_id: dev.id,
+                name: dev.name,
+                kind: match dev.kind {
+                    AudioDeviceKind::Input => "input".to_owned(),
+                    AudioDeviceKind::Output => "output".to_owned(),
+                },
+                transport: dev.transport,
+                is_default: dev.is_default,
+            });
+        }
+        for dev in list.outputs {
+            out.push(HostAudioTransportInfo {
+                device_id: dev.id,
+                name: dev.name,
+                kind: match dev.kind {
+                    AudioDeviceKind::Input => "input".to_owned(),
+                    AudioDeviceKind::Output => "output".to_owned(),
+                },
+                transport: dev.transport,
+                is_default: dev.is_default,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn refresh_voice_transports(&self) {
+        if self.voice_mock_mode.load(Ordering::Acquire) {
+            return;
+        }
+        let settings = self.get_settings();
+        let env = self
+            .audio
+            .follow_up_environment(settings.voice.input_device_id.as_deref(), None);
+        self.voice()
+            .update_transports(env.input_transport, env.output_transport);
+    }
+
+    fn resolve_turn_conversation(&self, turn_id: &str) -> String {
+        {
+            let r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cid) = r.turn_to_conversation.get(turn_id) {
+                return cid.clone();
+            }
+        }
+        if let Ok(Some(turn)) = self.store.get_turn(turn_id) {
+            return turn.conversation_id;
+        }
+        self.routing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_conversation_id
+            .clone()
+    }
+
+    fn record_speech_interruption_sync(
+        &self,
+        report: &SpeechInterruptionReport,
+        reason: InterruptReason,
+    ) {
+        let conv_id = self.resolve_turn_conversation(&report.turn_id);
+        if conv_id.is_empty() {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let turn_id = report.turn_id.clone();
+        let spoken_until = report.spoken_until;
+        let spoken_text = report.spoken_text.clone();
+        let spoken_extras = report.spoken_extras.clone();
+        let _ = self.block_on(async move {
+            let _ = runtime
+                .record_speech_interruption(
+                    &conv_id,
+                    &turn_id,
+                    spoken_until,
+                    spoken_text,
+                    spoken_extras,
+                    reason,
+                )
+                .await;
+        });
+    }
+
+    /// Gracefully closes active voice orchestrator, turns, audio capture/playback, PTT hook,
+    /// event pumps, SQLite writer, and Tokio runtime in parallel within a single shared
+    /// `<= 150ms` deadline. Idempotent and panic-free.
     pub(crate) fn shutdown(&self) -> ShutdownTimings {
         let shutdown_start = Instant::now();
         let deadline = shutdown_start + SHUTDOWN_TOTAL_BUDGET;
         let remaining = || deadline.saturating_duration_since(Instant::now());
 
+        // 0. Immediate O(1) disconnects: detach PTT listener & capture sink, clear playback ring,
+        //    and cancel root + voice generation tokens.
+        if let Some(sub_id) = self
+            .ptt_sub_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            self.ptt.unsubscribe(sub_id);
+        }
+        self.audio.set_capture_frame_sink(None);
+        let _ = self.audio.clear_playback();
+        self.voice_generation_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel();
         self.shutdown_token.cancel();
 
-        // 1 & 2. Cancel active turns & background tasks, then drain the event pump, dynamically
-        // capping each stage from the remaining deadline budget so SQLite and Tokio are never
-        // starved by fixed reservations.
+        // 1 & 2. Run VoiceOrchestrator::shutdown(50ms), AgentRuntime::shutdown(),
+        //    PttRuntime::stop(), and AudioEngine::stop_capture() IN PARALLEL, then drain the
+        //    event pumps dynamically within remaining budget so SQLite + Tokio are never starved.
         let runtime = self.runtime.clone();
+        let voice = self.voice();
+        let ptt = Arc::clone(&self.ptt);
+        let audio = Arc::clone(&self.audio);
         let pump_handle = self
             .event_pump_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let voice_actor_handle = self
+            .voice_actor_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let voice_forwarder_handle = self
+            .voice_forwarder_handle
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
 
         let (turn_dur, pump_dur) = self
             .block_on(async move {
-                let turn_budget = deadline
+                let stage_budget = deadline
                     .saturating_duration_since(Instant::now())
-                    .saturating_sub(SHUTDOWN_POST_TURN_RESERVE)
-                    .min(SHUTDOWN_TURN_CLOSE_CAP);
+                    .saturating_sub(SHUTDOWN_POST_TURN_RESERVE);
+                let turn_budget = stage_budget.min(SHUTDOWN_TURN_CLOSE_CAP);
+                let voice_budget = stage_budget.min(SHUTDOWN_VOICE_CAP);
+                let aux_budget = stage_budget.min(SHUTDOWN_AUX_CAP);
+
                 let turn_start = Instant::now();
-                let _ = tokio::time::timeout(turn_budget, runtime.shutdown()).await;
+                let ptt_fut = async {
+                    if ptt.is_running() {
+                        let _ = tokio::time::timeout(
+                            aux_budget,
+                            tokio::task::spawn_blocking(move || {
+                                let _ = ptt.stop();
+                            }),
+                        )
+                        .await;
+                    }
+                };
+                let audio_fut = async {
+                    if audio.is_capturing() {
+                        let _ = tokio::time::timeout(
+                            aux_budget,
+                            tokio::task::spawn_blocking(move || {
+                                let _ = audio.stop_capture();
+                            }),
+                        )
+                        .await;
+                    }
+                };
+                let runtime_fut = async {
+                    let _ = tokio::time::timeout(turn_budget, runtime.shutdown()).await;
+                };
+                tokio::join!(
+                    voice.shutdown(voice_budget),
+                    runtime_fut,
+                    ptt_fut,
+                    audio_fut,
+                );
                 let turn_elapsed = turn_start.elapsed();
 
                 let pump_start = Instant::now();
-                if let Some(handle) = pump_handle {
-                    let pump_budget = deadline
-                        .saturating_duration_since(Instant::now())
-                        .saturating_sub(SHUTDOWN_POST_PUMP_RESERVE)
-                        .min(SHUTDOWN_PUMP_DRAIN_CAP);
-                    let _ = tokio::time::timeout(pump_budget, handle).await;
-                }
+                let pump_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(SHUTDOWN_POST_PUMP_RESERVE)
+                    .min(SHUTDOWN_PUMP_DRAIN_CAP);
+                let _ = tokio::time::timeout(pump_budget, async {
+                    if let Some(handle) = pump_handle {
+                        let _ = handle.await;
+                    }
+                    if let Some(handle) = voice_actor_handle {
+                        let _ = handle.await;
+                    }
+                    if let Some(handle) = voice_forwarder_handle {
+                        let _ = handle.await;
+                    }
+                })
+                .await;
                 let pump_elapsed = pump_start.elapsed();
                 (turn_elapsed, pump_elapsed)
             })
@@ -1113,6 +1818,21 @@ fn resolve_or_create_active_conversation(
     Ok(initial_id)
 }
 
+fn collect_host_secrets(settings: &AppSettings, secrets: &dyn SecretStore) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(Some(key)) = secrets.get_secret(SecretKey::GeminiApiKey)
+        && !key.trim().is_empty()
+    {
+        out.push(key);
+    }
+    if let Some(proxy) = settings.provider.proxy_url.as_deref()
+        && !proxy.trim().is_empty()
+    {
+        out.push(proxy.to_owned());
+    }
+    out
+}
+
 fn is_immediate_flush_event(ev: &AgentEvent) -> bool {
     matches!(
         ev,
@@ -1121,6 +1841,11 @@ fn is_immediate_flush_event(ev: &AgentEvent) -> bool {
             | AgentEvent::TurnFailed { .. }
             | AgentEvent::ApprovalRequested { .. }
             | AgentEvent::ApprovalResolved { .. }
+            | AgentEvent::SpeechSegmentReady { .. }
+            | AgentEvent::SpeechStopped { .. }
+            | AgentEvent::DraftCommitted { .. }
+            | AgentEvent::DraftCancelled { .. }
+            | AgentEvent::StateAxesChanged { .. }
     )
 }
 
@@ -1133,43 +1858,22 @@ fn coalescer_has_pending(coalescer: &Arc<Mutex<UiPatchCoalescer>>) -> bool {
 }
 
 fn ingest_routed_event(
-    ev: &AgentEvent,
+    conv_ev: &ConversationAgentEvent,
     coalescer: &Arc<Mutex<UiPatchCoalescer>>,
     routing: &Arc<Mutex<ProjectionRoutingState>>,
-    store: &Arc<SqliteConversationStore>,
 ) -> (bool, u64) {
-    let turn_id = ev.turn_id();
-    let fallback_conv = if !turn_id.is_empty() {
-        let known = {
-            let r = routing.lock().unwrap_or_else(|p| p.into_inner());
-            r.turn_to_conversation.get(turn_id).cloned()
-        };
-        match known {
-            Some(c) => Some(c),
-            None => store
-                .get_turn(turn_id)
-                .ok()
-                .flatten()
-                .map(|t| t.conversation_id),
-        }
-    } else {
-        None
-    };
-
     let mut r = routing.lock().unwrap_or_else(|p| p.into_inner());
-    if !turn_id.is_empty() {
-        if let Some(conv) = fallback_conv {
-            r.turn_to_conversation
-                .entry(turn_id.to_owned())
-                .or_insert(conv);
-        }
-        let owner = r.turn_to_conversation.get(turn_id).map(String::as_str);
-        if owner != Some(r.active_conversation_id.as_str()) {
-            return (false, furifuri_core::DEFAULT_COALESCE_WINDOW_MS);
-        }
+    let turn_id = conv_ev.event.turn_id();
+    if !turn_id.is_empty() && !conv_ev.conversation_id.is_empty() {
+        r.turn_to_conversation
+            .entry(turn_id.to_owned())
+            .or_insert_with(|| conv_ev.conversation_id.clone());
+    }
+    if conv_ev.conversation_id != r.active_conversation_id {
+        return (false, furifuri_core::DEFAULT_COALESCE_WINDOW_MS);
     }
 
-    let stream_events = project_agent_event(ev, &mut r.seq_cursor);
+    let stream_events = project_agent_event(&conv_ev.event, &mut r.seq_cursor);
     if stream_events.is_empty() {
         return (false, furifuri_core::DEFAULT_COALESCE_WINDOW_MS);
     }
@@ -1186,10 +1890,9 @@ fn ingest_routed_event(
 }
 
 async fn run_event_pump(
-    mut event_rx: broadcast::Receiver<AgentEvent>,
+    mut event_rx: broadcast::Receiver<ConversationAgentEvent>,
     coalescer: Arc<Mutex<UiPatchCoalescer>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
-    store: Arc<SqliteConversationStore>,
     shutdown: CancellationToken,
 ) {
     let mut last_notified: Option<tokio::time::Instant> = None;
@@ -1198,7 +1901,7 @@ async fn run_event_pump(
     loop {
         enum Wake {
             Shutdown,
-            Event(Box<Result<AgentEvent, broadcast::error::RecvError>>),
+            Event(Box<Result<ConversationAgentEvent, broadcast::error::RecvError>>),
             FlushTimer,
         }
 
@@ -1223,7 +1926,7 @@ async fn run_event_pump(
         match wake {
             Wake::Shutdown => {
                 while let Ok(ev) = event_rx.try_recv() {
-                    ingest_routed_event(&ev, &coalescer, &routing, &store);
+                    ingest_routed_event(&ev, &coalescer, &routing);
                 }
                 if coalescer_has_pending(&coalescer) {
                     notify_patch_signal();
@@ -1239,9 +1942,9 @@ async fn run_event_pump(
             }
             Wake::Event(boxed) => match *boxed {
                 Ok(ev) => {
-                    let immediate = is_immediate_flush_event(&ev);
+                    let immediate = is_immediate_flush_event(&ev.event);
                     let (accepted_any, window_ms) =
-                        ingest_routed_event(&ev, &coalescer, &routing, &store);
+                        ingest_routed_event(&ev, &coalescer, &routing);
                     if !accepted_any {
                         continue;
                     }
@@ -1271,6 +1974,656 @@ async fn run_event_pump(
                     break;
                 }
             },
+        }
+    }
+}
+
+fn should_forward_to_voice(ev: &AgentEvent) -> bool {
+    matches!(
+        ev,
+        AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnCompleted { .. }
+            | AgentEvent::TurnInterrupted { .. }
+            | AgentEvent::TurnFailed { .. }
+            | AgentEvent::BlockStarted { .. }
+            | AgentEvent::BlockDelta { .. }
+            | AgentEvent::BlockCompleted { .. }
+            | AgentEvent::ToolCallRequested { .. }
+            | AgentEvent::ToolCallCompleted { .. }
+            | AgentEvent::ApprovalRequested { .. }
+            | AgentEvent::ApprovalResolved { .. }
+    )
+}
+
+async fn run_voice_event_forwarder(
+    mut conv_rx: broadcast::Receiver<ConversationAgentEvent>,
+    voice_slot: Arc<Mutex<Arc<VoiceOrchestrator>>>,
+    routing: Arc<Mutex<ProjectionRoutingState>>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = conv_rx.recv() => res,
+        };
+        match next {
+            Ok(conv_ev) => {
+                if !should_forward_to_voice(&conv_ev.event) {
+                    continue;
+                }
+                let turn_id = conv_ev.event.turn_id().to_owned();
+                let should_route = {
+                    let mut r = routing.lock().unwrap_or_else(|p| p.into_inner());
+                    let eligible = conv_ev.conversation_id == r.active_conversation_id
+                        && !turn_id.is_empty()
+                        && r.voice_eligible_turns.contains(&turn_id);
+                    if eligible
+                        && matches!(
+                            conv_ev.event,
+                            AgentEvent::TurnCompleted { .. }
+                                | AgentEvent::TurnInterrupted { .. }
+                                | AgentEvent::TurnFailed { .. }
+                        )
+                    {
+                        r.voice_eligible_turns.remove(&turn_id);
+                    }
+                    eligible
+                };
+                if !should_route {
+                    continue;
+                }
+                let voice = voice_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                voice.on_conversation_event(conv_ev).await;
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let voice = voice_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                voice.on_stream_lagged();
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+struct VoiceActorCtx {
+    voice: Arc<VoiceOrchestrator>,
+    voice_rx: broadcast::Receiver<VoiceOrchestratorEvent>,
+    ptt_cmd_rx: tokio_mpsc::UnboundedReceiver<PttBridgeCmd>,
+    runtime: AgentRuntime,
+    store: Arc<SqliteConversationStore>,
+    settings: Arc<JsonSettingsStore>,
+    secrets: Arc<dyn SecretStore>,
+    audio: Arc<AudioEngine>,
+    routing: Arc<Mutex<ProjectionRoutingState>>,
+    voice_mock_mode: Arc<AtomicBool>,
+    voice_notices: Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
+    cancel: CancellationToken,
+}
+
+fn resolve_turn_conv_for_actor(
+    routing: &Arc<Mutex<ProjectionRoutingState>>,
+    store: &Arc<SqliteConversationStore>,
+    turn_id: &str,
+) -> String {
+    if !turn_id.is_empty() {
+        {
+            let r = routing.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cid) = r.turn_to_conversation.get(turn_id) {
+                return cid.clone();
+            }
+        }
+        if let Ok(Some(turn)) = store.get_turn(turn_id) {
+            return turn.conversation_id;
+        }
+    }
+    routing
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_conversation_id
+        .clone()
+}
+
+fn push_redacted_voice_notice(
+    notices: &Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
+    settings: &JsonSettingsStore,
+    secrets: &dyn SecretStore,
+    level: RuntimeNoticeLevel,
+    code: String,
+    message: String,
+) {
+    let loaded = settings.load_settings().unwrap_or_default();
+    let secret_values = collect_host_secrets(&loaded, secrets);
+    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    let redacted = redact_secrets(&message, &secret_refs);
+    let mut guard = notices.lock().unwrap_or_else(|p| p.into_inner());
+    while guard.len() >= MAX_VOICE_NOTICES {
+        guard.pop_front();
+    }
+    guard.push_back(VoiceRuntimeNoticeRecord {
+        level,
+        code,
+        message: redacted,
+        timestamp_ms: now_unix_ms(),
+    });
+}
+
+fn spawn_start_capture_if_live(
+    audio: &Arc<AudioEngine>,
+    settings: &JsonSettingsStore,
+    voice_mock_mode: &Arc<AtomicBool>,
+) {
+    if voice_mock_mode.load(Ordering::Acquire) || audio.is_capturing() {
+        return;
+    }
+    let device_id = settings
+        .load_settings()
+        .ok()
+        .and_then(|s| s.voice.input_device_id);
+    let audio_clone = Arc::clone(audio);
+    tokio::task::spawn_blocking(move || {
+        let _ = audio_clone.start_capture(CaptureConfig {
+            device_id,
+            ..CaptureConfig::default()
+        });
+    });
+}
+
+fn spawn_stop_capture_if_live(audio: &Arc<AudioEngine>, voice_mock_mode: &Arc<AtomicBool>) {
+    if voice_mock_mode.load(Ordering::Acquire) || !audio.is_capturing() {
+        return;
+    }
+    let audio_clone = Arc::clone(audio);
+    tokio::task::spawn_blocking(move || {
+        let _ = audio_clone.stop_capture();
+    });
+}
+
+async fn run_voice_actor(mut ctx: VoiceActorCtx) {
+    let mut active_draft_turn_id: Option<String> = None;
+    let mut ptt_released = false;
+
+    loop {
+        enum ActorWake {
+            Cancel,
+            Ptt(Option<PttBridgeCmd>),
+            Voice(Result<VoiceOrchestratorEvent, broadcast::error::RecvError>),
+        }
+
+        // Strict `biased;` priority guarantees `PttBridgeCmd::Started` (which executes
+        // `record_speech_interruption` BEFORE `interrupt_turn`) is ALWAYS processed ahead of
+        // any subsequent `VoiceOrchestratorEvent` (such as `TranscriptCommitted`).
+        let wake = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => ActorWake::Cancel,
+            cmd = ctx.ptt_cmd_rx.recv() => ActorWake::Ptt(cmd),
+            ev = ctx.voice_rx.recv() => ActorWake::Voice(ev),
+        };
+
+        match wake {
+            ActorWake::Cancel | ActorWake::Ptt(None) => break,
+            ActorWake::Ptt(Some(PttBridgeCmd::Started { report })) => {
+                ptt_released = false;
+                let active_conv = ctx
+                    .routing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .active_conversation_id
+                    .clone();
+
+                // Hard M2-PR4 F1 ordering: record speech interruption FIRST, then interrupt any
+                // still-active LLM turn.
+                if let Some(rep) = report {
+                    let rep_conv = resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &rep.turn_id);
+                    if !rep_conv.is_empty() {
+                        let _ = ctx
+                            .runtime
+                            .record_speech_interruption(
+                                &rep_conv,
+                                &rep.turn_id,
+                                rep.spoken_until,
+                                rep.spoken_text,
+                                rep.spoken_extras,
+                                InterruptReason::UserBargeIn,
+                            )
+                            .await;
+                    }
+                }
+                if !active_conv.is_empty() && ctx.runtime.active_turn_id(&active_conv).is_some() {
+                    let _ = ctx
+                        .runtime
+                        .interrupt_turn(&active_conv, InterruptReason::UserBargeIn)
+                        .await;
+                }
+
+                if !active_conv.is_empty() {
+                    ctx.runtime
+                        .update_input_axis(&active_conv, InputAxis::PttListening);
+                }
+
+                spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+            }
+            ActorWake::Ptt(Some(PttBridgeCmd::Ended)) => {
+                ptt_released = true;
+                let status = ctx.voice.status();
+                let active_conv = ctx
+                    .routing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .active_conversation_id
+                    .clone();
+                if !active_conv.is_empty() && status.stt_active {
+                    ctx.runtime
+                        .update_input_axis(&active_conv, InputAxis::Finalizing);
+                }
+                if !status.follow_up_active {
+                    spawn_stop_capture_if_live(&ctx.audio, &ctx.voice_mock_mode);
+                }
+            }
+            ActorWake::Ptt(Some(PttBridgeCmd::Cancelled)) => {
+                ptt_released = false;
+                let active_conv = ctx
+                    .routing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .active_conversation_id
+                    .clone();
+                if !active_conv.is_empty() {
+                    if let Some(draft_id) = active_draft_turn_id.take() {
+                        ctx.runtime.emit_conversation_event(&active_conv, |seq| {
+                            AgentEvent::DraftCancelled {
+                                turn_id: draft_id,
+                                seq,
+                            }
+                        });
+                    }
+                    ctx.runtime.update_input_axis(&active_conv, InputAxis::Off);
+                }
+                spawn_stop_capture_if_live(&ctx.audio, &ctx.voice_mock_mode);
+            }
+            ActorWake::Voice(Ok(event)) => match event {
+                VoiceOrchestratorEvent::DraftUpdated {
+                    source,
+                    stable_text,
+                    provisional_text,
+                } => {
+                    let active_conv = ctx
+                        .routing
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .active_conversation_id
+                        .clone();
+                    if active_conv.is_empty() {
+                        continue;
+                    }
+                    let status = ctx.voice.status();
+                    if stable_text.is_empty() && provisional_text.is_empty() {
+                        if let Some(draft_id) = active_draft_turn_id.take() {
+                            ctx.runtime.emit_conversation_event(&active_conv, |seq| {
+                                AgentEvent::DraftCancelled {
+                                    turn_id: draft_id,
+                                    seq,
+                                }
+                            });
+                        }
+                        if !status.stt_active {
+                            let next_input = if status.follow_up_active {
+                                InputAxis::FollowUp {
+                                    expires_at_ms: status.follow_up_expires_at_ms.unwrap_or(0),
+                                }
+                            } else {
+                                InputAxis::Off
+                            };
+                            ctx.runtime.update_input_axis(&active_conv, next_input);
+                        }
+                    } else {
+                        let draft_id = active_draft_turn_id
+                            .get_or_insert_with(|| {
+                                let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+                                format!("voice-draft-{nonce}")
+                            })
+                            .clone();
+                        ctx.runtime.emit_conversation_event(&active_conv, |seq| {
+                            AgentEvent::DraftTranscriptUpdated {
+                                turn_id: draft_id,
+                                seq,
+                                stable_text,
+                                provisional_text,
+                            }
+                        });
+                        let next_input = match source {
+                            TranscriptSource::Ptt => {
+                                if ptt_released {
+                                    InputAxis::Finalizing
+                                } else {
+                                    InputAxis::PttListening
+                                }
+                            }
+                            TranscriptSource::FollowUp => InputAxis::VadListening,
+                        };
+                        ctx.runtime.update_input_axis(&active_conv, next_input);
+                    }
+                }
+                VoiceOrchestratorEvent::TranscriptCommitted {
+                    text,
+                    language_code: _,
+                    source: _,
+                } => {
+                    ptt_released = false;
+                    let conv_id = {
+                        let current = ctx
+                            .routing
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .active_conversation_id
+                            .clone();
+                        if current.is_empty()
+                            || ctx.store.get_conversation(&current).ok().flatten().is_none()
+                        {
+                            let new_id = format!(
+                                "conv-{}-{}",
+                                now_unix_ms(),
+                                GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed)
+                            );
+                            if ctx
+                                .store
+                                .create_conversation(&new_id, "New Chat", now_unix_ms())
+                                .is_ok()
+                            {
+                                let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
+                                r.active_conversation_id = new_id.clone();
+                                new_id
+                            } else {
+                                current
+                            }
+                        } else {
+                            current
+                        }
+                    };
+                    if conv_id.is_empty() {
+                        continue;
+                    }
+
+                    if let Some(draft_id) = active_draft_turn_id.take() {
+                        ctx.runtime.emit_conversation_event(&conv_id, |seq| {
+                            AgentEvent::DraftCommitted {
+                                turn_id: draft_id,
+                                seq,
+                            }
+                        });
+                    }
+                    ctx.runtime.update_input_axis(&conv_id, InputAxis::Off);
+
+                    let status = ctx.voice.status();
+                    if !status.follow_up_active && !status.stt_active {
+                        spawn_stop_capture_if_live(&ctx.audio, &ctx.voice_mock_mode);
+                    }
+
+                    // Ensure any lingering TTS is stopped & recorded before submitting the voice turn.
+                    if let Some(report) = ctx.voice.stop_speech() {
+                        let rep_conv =
+                            resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &report.turn_id);
+                        if !rep_conv.is_empty() {
+                            let _ = ctx
+                                .runtime
+                                .record_speech_interruption(
+                                    &rep_conv,
+                                    &report.turn_id,
+                                    report.spoken_until,
+                                    report.spoken_text,
+                                    report.spoken_extras,
+                                    InterruptReason::UserBargeIn,
+                                )
+                                .await;
+                        }
+                    }
+
+                    let turn_id = format!(
+                        "turn-{}-{}",
+                        now_unix_ms(),
+                        GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed)
+                    );
+                    {
+                        let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
+                        r.turn_to_conversation
+                            .insert(turn_id.clone(), conv_id.clone());
+                        r.voice_eligible_turns.insert(turn_id.clone());
+                    }
+
+                    // Arm VoiceOrchestrator for this voice turn BEFORE submitting to AgentRuntime.
+                    ctx.voice.begin_voice_turn(turn_id.clone(), None);
+
+                    let turn_input = TurnInput {
+                        intent: TurnIntent::NewTurn,
+                        concurrency_policy: ConcurrencyPolicy::Interrupt,
+                        parts: vec![ContentPart::Text { markdown: text }],
+                        provenance: InputProvenance::UserVoice,
+                        sensitivity: SensitivityLevel::Normal,
+                        foreground: None,
+                        client_turn_id: Some(turn_id.clone()),
+                    };
+
+                    if let Err(err) = ctx.runtime.send_turn(conv_id.clone(), turn_input).await {
+                        let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
+                        r.turn_to_conversation.remove(&turn_id);
+                        r.voice_eligible_turns.remove(&turn_id);
+                        push_redacted_voice_notice(
+                            &ctx.voice_notices,
+                            &ctx.settings,
+                            ctx.secrets.as_ref(),
+                            RuntimeNoticeLevel::Error,
+                            "voice_turn_submit_failed".to_owned(),
+                            err.to_string(),
+                        );
+                    }
+                }
+                VoiceOrchestratorEvent::TranscriptEmpty { .. } => {
+                    ptt_released = false;
+                    let active_conv = ctx
+                        .routing
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .active_conversation_id
+                        .clone();
+                    if !active_conv.is_empty() {
+                        if let Some(draft_id) = active_draft_turn_id.take() {
+                            ctx.runtime.emit_conversation_event(&active_conv, |seq| {
+                                AgentEvent::DraftCancelled {
+                                    turn_id: draft_id,
+                                    seq,
+                                }
+                            });
+                        }
+                        let status = ctx.voice.status();
+                        if !status.follow_up_active && !status.stt_active {
+                            ctx.runtime.update_input_axis(&active_conv, InputAxis::Off);
+                            spawn_stop_capture_if_live(&ctx.audio, &ctx.voice_mock_mode);
+                        }
+                    }
+                }
+                VoiceOrchestratorEvent::CaptionChanged { caption } => {
+                    let active_conv = ctx
+                        .routing
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .active_conversation_id
+                        .clone();
+                    if active_conv.is_empty() {
+                        continue;
+                    }
+                    match caption {
+                        Some(cap) => {
+                            let seg_id = cap.segment_id.clone();
+                            let segment = SpeechSegment {
+                                segment_id: cap.segment_id,
+                                turn_id: cap.turn_id.clone(),
+                                spoken_text: cap.text,
+                                kind: cap.kind,
+                                source: None,
+                                anchors: Vec::new(),
+                            };
+                            ctx.runtime.emit_conversation_event(&active_conv, |seq| {
+                                AgentEvent::SpeechSegmentReady {
+                                    turn_id: cap.turn_id,
+                                    seq,
+                                    segment,
+                                    mode: cap.mode,
+                                }
+                            });
+                            ctx.runtime.update_speech_axis(
+                                &active_conv,
+                                SpeechAxis::Speaking {
+                                    segment_id: seg_id,
+                                    played_ms: 0,
+                                },
+                            );
+                        }
+                        None => {
+                            ctx.runtime.emit_conversation_event(&active_conv, |seq| {
+                                AgentEvent::SpeechStopped {
+                                    turn_id: String::new(),
+                                    seq,
+                                }
+                            });
+                            let status = ctx.voice.status();
+                            let next_speech = if status.tts_active {
+                                SpeechAxis::Synthesizing
+                            } else {
+                                SpeechAxis::Silent
+                            };
+                            ctx.runtime.update_speech_axis(&active_conv, next_speech);
+                        }
+                    }
+                }
+                VoiceOrchestratorEvent::SpeechInterrupted(report) => {
+                    let rep_conv =
+                        resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &report.turn_id);
+                    if !rep_conv.is_empty() {
+                        let _ = ctx
+                            .runtime
+                            .record_speech_interruption(
+                                &rep_conv,
+                                &report.turn_id,
+                                report.spoken_until,
+                                report.spoken_text,
+                                report.spoken_extras,
+                                InterruptReason::UserBargeIn,
+                            )
+                            .await;
+                    }
+                }
+                VoiceOrchestratorEvent::FollowUpChanged {
+                    active,
+                    expires_at_ms,
+                } => {
+                    let active_conv = ctx
+                        .routing
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .active_conversation_id
+                        .clone();
+                    let status = ctx.voice.status();
+                    if active {
+                        if !active_conv.is_empty() {
+                            let next_input = if status.stt_active {
+                                InputAxis::VadListening
+                            } else {
+                                InputAxis::FollowUp {
+                                    expires_at_ms: expires_at_ms.unwrap_or(0),
+                                }
+                            };
+                            ctx.runtime.update_input_axis(&active_conv, next_input);
+                        }
+                        spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                    } else if !status.stt_active {
+                        if !active_conv.is_empty() {
+                            let cur_input = ctx.runtime.state_axes().input;
+                            if matches!(
+                                cur_input,
+                                InputAxis::FollowUp { .. } | InputAxis::VadListening
+                            ) {
+                                ctx.runtime.update_input_axis(&active_conv, InputAxis::Off);
+                            }
+                        }
+                        spawn_stop_capture_if_live(&ctx.audio, &ctx.voice_mock_mode);
+                    }
+                }
+                VoiceOrchestratorEvent::StatusChanged(status) => {
+                    let active_conv = ctx
+                        .routing
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .active_conversation_id
+                        .clone();
+                    if active_conv.is_empty() {
+                        continue;
+                    }
+                    let cur_axes = ctx.runtime.state_axes();
+                    if status.tts_active && status.caption.is_none() && cur_axes.speech == SpeechAxis::Silent {
+                        ctx.runtime
+                            .update_speech_axis(&active_conv, SpeechAxis::Synthesizing);
+                    } else if !status.tts_active
+                        && matches!(
+                            cur_axes.speech,
+                            SpeechAxis::Speaking { .. } | SpeechAxis::Synthesizing
+                        )
+                    {
+                        ctx.runtime
+                            .update_speech_axis(&active_conv, SpeechAxis::Silent);
+                    }
+
+                    if status.follow_up_active
+                        && status.stt_active
+                        && cur_axes.input != InputAxis::VadListening
+                    {
+                        ctx.runtime
+                            .update_input_axis(&active_conv, InputAxis::VadListening);
+                    }
+                }
+                VoiceOrchestratorEvent::EarconRequested(cue) => {
+                    if !ctx.voice_mock_mode.load(Ordering::Acquire) {
+                        let enabled = ctx
+                            .settings
+                            .load_settings()
+                            .map(|s| s.voice.ptt_chime_enabled)
+                            .unwrap_or(true);
+                        if enabled {
+                            let kind = match cue {
+                                VoiceEarconCue::PttStart | VoiceEarconCue::FollowUpOpen => {
+                                    EarconKind::PttStart
+                                }
+                                VoiceEarconCue::PttStop => EarconKind::PttStop,
+                                VoiceEarconCue::Cancel => EarconKind::Cancel,
+                            };
+                            let audio_clone = Arc::clone(&ctx.audio);
+                            tokio::task::spawn_blocking(move || {
+                                let _ = audio_clone.play_earcon(kind);
+                            });
+                        }
+                    }
+                }
+                VoiceOrchestratorEvent::RuntimeNotice {
+                    level,
+                    code,
+                    message,
+                } => {
+                    push_redacted_voice_notice(
+                        &ctx.voice_notices,
+                        &ctx.settings,
+                        ctx.secrets.as_ref(),
+                        level,
+                        code,
+                        message,
+                    );
+                }
+            },
+            ActorWake::Voice(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            ActorWake::Voice(Err(broadcast::error::RecvError::Closed)) => break,
         }
     }
 }
@@ -1658,10 +3011,318 @@ fn install_test_host_with_cleanup(
         tools,
         system_instruction,
         blob_gc_grace,
+        true,
     )?);
 
     *HOST_SLOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&host));
     Ok(host)
+}
+
+#[cfg(debug_assertions)]
+fn parse_mock_primary_tts_error(raw: &str) -> VoiceError {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "retryable" => VoiceError::Retryable {
+            message: "mock primary TTS 429 retryable failure".to_owned(),
+            retry_after_ms: Some(100),
+        },
+        "auth" | "auth_error" => {
+            VoiceError::AuthError("mock primary TTS auth failure".to_owned())
+        }
+        "network" | "network_error" => {
+            VoiceError::NetworkError("mock primary TTS network failure".to_owned())
+        }
+        "no_voice" => VoiceError::NoVoice("mock primary TTS no voice".to_owned()),
+        "unsupported" => VoiceError::Unsupported("mock primary TTS unsupported".to_owned()),
+        other => VoiceError::Internal(format!("mock primary TTS failure: {other}")),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn build_mock_stt_provider(options: &TestVoiceRuntimeOptions) -> MockSttProvider {
+    let lang = options
+        .stt_language_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let make_script = |partials: &[String], final_text: Option<&str>| {
+        let mut steps = Vec::new();
+        for p in partials {
+            steps.push(MockSttStep::Event(TranscriptEvent::Partial {
+                text: p.clone(),
+            }));
+        }
+        steps.push(MockSttStep::WaitForFinish);
+        if let Some(final_str) = final_text.map(str::trim).filter(|s| !s.is_empty()) {
+            steps.push(MockSttStep::Event(TranscriptEvent::Final {
+                text: final_str.to_owned(),
+                language_code: lang.clone(),
+            }));
+        }
+        steps.push(MockSttStep::Event(TranscriptEvent::EndOfTurn));
+        steps
+    };
+
+    if !options.stt_finals.is_empty() {
+        let mut scripts = Vec::with_capacity(options.stt_finals.len());
+        for (idx, final_text) in options.stt_finals.iter().enumerate() {
+            let partials: &[String] = if idx == 0 {
+                &options.stt_partials
+            } else {
+                &[]
+            };
+            scripts.push(make_script(partials, Some(final_text.as_str())));
+        }
+        let fallback_default = make_script(
+            &[],
+            options
+                .stt_final
+                .as_deref()
+                .or_else(|| options.stt_finals.last().map(String::as_str)),
+        );
+        MockSttProvider::new(fallback_default).with_session_scripts(scripts)
+    } else {
+        let default_script = make_script(&options.stt_partials, options.stt_final.as_deref());
+        MockSttProvider::new(default_script)
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn configure_test_voice_runtime(
+    options: TestVoiceRuntimeOptions,
+) -> Result<VoiceActionResult, String> {
+    let host = if let Some(raw_dir) = options
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved_dir = resolve_test_mock_data_dir(Some(raw_dir))?;
+        let existing = HOST_SLOT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match existing {
+            Some(h) if h.data_dir == resolved_dir => h,
+            _ => install_test_host_with_cleanup(
+                resolved_dir,
+                Arc::new(InMemorySecretStore::new()),
+                Arc::new(MockLlmProvider::new()),
+                ToolRegistry::with_builtin_tools(),
+                None,
+                None,
+                BLOB_GC_STAGING_GRACE,
+                true,
+            )?,
+        }
+    } else {
+        ensure_host()?
+    };
+
+    host.install_test_voice_pipeline(options)?;
+    Ok(VoiceActionResult::accepted())
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn simulate_voice_capture_frame(
+    rms: f64,
+    vad_active: bool,
+    duration_ms: u32,
+) -> Result<VoiceActionResult, String> {
+    if !rms.is_finite() {
+        return Ok(VoiceActionResult::rejected("non_finite_rms"));
+    }
+    if duration_ms == 0 {
+        return Ok(VoiceActionResult::rejected("zero_duration_ms"));
+    }
+    let host = ensure_host()?;
+    let clamped_ms = duration_ms.clamp(1, 10_000) as usize;
+    let sample_count = (clamped_ms * 16_000) / 1_000;
+    let clamped_rms = rms.clamp(0.0, 1.0) as f32;
+    let amp_i16 = if vad_active && clamped_rms > 0.0 {
+        ((clamped_rms * 16_384.0).round() as i32).clamp(1, i16::MAX as i32) as i16
+    } else {
+        0
+    };
+    let pcm: Vec<i16> = (0..sample_count)
+        .map(|i| if i % 2 == 0 { amp_i16 } else { -amp_i16 })
+        .collect();
+    let _enter = host.rt_handle.enter();
+    host.voice()
+        .push_capture_frame(&pcm, vad_active, clamped_rms);
+    Ok(VoiceActionResult::accepted())
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn finish_test_voice_playback() -> Result<VoiceActionResult, String> {
+    let host = ensure_host()?;
+    let playback = host
+        .mock_playback
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    match playback {
+        Some(sink) => {
+            sink.finish_playback();
+            Ok(VoiceActionResult::accepted())
+        }
+        None => Ok(VoiceActionResult::rejected(
+            "test_voice_runtime_not_configured",
+        )),
+    }
+}
+
+#[cfg(debug_assertions)]
+impl AgentHost {
+    fn install_test_voice_pipeline(&self, options: TestVoiceRuntimeOptions) -> Result<(), String> {
+        // Cleanly shut down the previous VoiceOrchestrator & its actor before swapping.
+        let prev_voice = self.voice();
+        let prev_cancel = {
+            let mut guard = self
+                .voice_generation_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let old = guard.clone();
+            *guard = self.shutdown_token.child_token();
+            old
+        };
+        prev_cancel.cancel();
+        let prev_actor = self
+            .voice_actor_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+
+        let _ = self.block_on(async move {
+            prev_voice.shutdown(Duration::from_millis(50)).await;
+            if let Some(handle) = prev_actor {
+                let _ = tokio::time::timeout(Duration::from_millis(25), handle).await;
+            }
+        });
+
+        let stt = Arc::new(build_mock_stt_provider(&options));
+        let duration_ms = options.tts_chunk_duration_ms.unwrap_or(200).clamp(20, 10_000) as usize;
+        let samples_per_segment = (duration_ms * 24_000) / 1_000;
+
+        let mut primary_tts = MockTtsProvider::new()
+            .with_samples_per_segment(samples_per_segment)
+            .with_chunks_per_segment(2);
+        if let Some(err_str) = options
+            .primary_tts_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            primary_tts =
+                primary_tts.with_failure_at_segment(0, parse_mock_primary_tts_error(err_str));
+        }
+
+        let fallback_tts = Arc::new(NamedMockTtsProvider::new(
+            "os-native-tts",
+            MockTtsProvider::new()
+                .with_samples_per_segment(samples_per_segment)
+                .with_chunks_per_segment(2),
+        ));
+
+        let auto_finish = options.auto_finish_playback.unwrap_or(true);
+        let playback = Arc::new(ControllablePlaybackSink::new(auto_finish));
+        let input_transport = options.input_transport.unwrap_or(AudioTransport::BuiltIn);
+        let output_transport = options.output_transport.unwrap_or(AudioTransport::BuiltIn);
+        let media_activity = options.media_activity.unwrap_or(MediaActivity::Inactive);
+
+        let settings = self.get_settings();
+        let api_key = self
+            .secrets
+            .get_secret(SecretKey::GeminiApiKey)
+            .ok()
+            .flatten();
+
+        let deps = VoiceOrchestratorDeps {
+            stt,
+            primary_tts: Arc::new(primary_tts),
+            fallback_tts: Some(fallback_tts),
+            playback: Arc::clone(&playback) as Arc<dyn furifuri_voice::traits::PlaybackSink>,
+            tail_summarizer: Arc::new(MockTailSummarizer::default()),
+            media_probe: Arc::new(StaticMediaProbe::new(media_activity)),
+            clock: Arc::new(SystemVoiceClock::new()),
+        };
+
+        let cfg = VoiceOrchestratorConfig {
+            safety_mode: settings.output_safety_mode,
+            voice_settings: settings.voice,
+            provider: settings.provider,
+            api_key,
+            input_transport,
+            output_transport,
+            cursor_poll_interval_ms: 15,
+            ..VoiceOrchestratorConfig::default()
+        };
+
+        let new_voice = Arc::new(VoiceOrchestrator::new(deps, cfg));
+        let mock_transports = vec![
+            MockAudioTransportEntry {
+                device_id: "mock-input-default".to_owned(),
+                name: format!("Mock Input ({})", input_transport.as_str()),
+                kind: "input".to_owned(),
+                transport: input_transport,
+                is_default: true,
+            },
+            MockAudioTransportEntry {
+                device_id: "mock-output-default".to_owned(),
+                name: format!("Mock Output ({})", output_transport.as_str()),
+                kind: "output".to_owned(),
+                transport: output_transport,
+                is_default: true,
+            },
+        ];
+
+        self.voice_mock_mode.store(true, Ordering::Release);
+        *self.mock_playback.lock().unwrap_or_else(|p| p.into_inner()) = Some(playback);
+        *self
+            .mock_transports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(mock_transports);
+        *self.voice_slot.lock().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_voice);
+
+        let (new_ptt_tx, new_ptt_rx) = tokio_mpsc::unbounded_channel();
+        *self.ptt_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = new_ptt_tx;
+
+        let new_cancel = self
+            .voice_generation_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let rt_handle = {
+            let guard = self.tokio_rt.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(rt) = guard.as_ref() else {
+                return Err("agent runtime has been shut down".to_owned());
+            };
+            rt.handle().clone()
+        };
+
+        let new_actor = rt_handle.spawn(run_voice_actor(VoiceActorCtx {
+            voice: Arc::clone(&new_voice),
+            voice_rx: new_voice.subscribe(),
+            ptt_cmd_rx: new_ptt_rx,
+            runtime: self.runtime.clone(),
+            store: Arc::clone(&self.store),
+            settings: Arc::clone(&self.settings),
+            secrets: Arc::clone(&self.secrets),
+            audio: Arc::clone(&self.audio),
+            routing: Arc::clone(&self.routing),
+            voice_mock_mode: Arc::clone(&self.voice_mock_mode),
+            voice_notices: Arc::clone(&self.voice_notices),
+            cancel: new_cancel,
+        }));
+        *self
+            .voice_actor_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(new_actor);
+
+        Ok(())
+    }
 }
 
 #[cfg(any(debug_assertions, test))]

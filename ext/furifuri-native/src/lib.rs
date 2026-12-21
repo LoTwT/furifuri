@@ -9,6 +9,7 @@ mod bridge_audio;
 mod bridge_ptt;
 mod bridge_ui;
 mod bridge_voice;
+mod voice_adapters;
 
 use nsh_core::prelude::*;
 

@@ -1214,6 +1214,7 @@ impl AgentBridge {
     /// patch subscribers within the `<= 150ms` exit budget. Idempotent and panic-free.
     pub(crate) fn shutdown() -> bool {
         teardown_patch_subscribers();
+        crate::bridge_ptt::teardown_engine_listeners();
         agent_host::shutdown_global_host()
     }
 
@@ -1243,6 +1244,7 @@ impl AgentBridge {
         #[cfg(debug_assertions)]
         {
             teardown_patch_subscribers();
+            crate::bridge_ptt::teardown_engine_listeners();
             agent_host::reset_test_runtime_state()
         }
         #[cfg(not(debug_assertions))]

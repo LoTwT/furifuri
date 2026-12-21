@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use furifuri_audio::{
     AudioDeviceInfo as RustDeviceInfo, AudioDeviceKind, AudioDeviceList as RustDeviceList,
@@ -21,10 +21,10 @@ use nsh_core::prelude::{
     CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn,
 };
 
-static ENGINE: OnceLock<AudioEngine> = OnceLock::new();
+use crate::agent_host;
 
-fn engine() -> &'static AudioEngine {
-    ENGINE.get_or_init(AudioEngine::new)
+fn engine() -> Arc<AudioEngine> {
+    agent_host::shared_audio()
 }
 
 fn map_audio_error(err: AudioError) -> JsError {
@@ -201,10 +201,12 @@ pub struct Audio;
 impl Audio {
     /// Lists currently available physical/virtual input and output audio endpoints.
     pub fn list_devices() -> Result<AudioDeviceList, JsError> {
-        engine()
+        let list = engine()
             .list_devices()
             .map(Into::into)
-            .map_err(map_audio_error)
+            .map_err(map_audio_error)?;
+        agent_host::refresh_voice_transports();
+        Ok(list)
     }
 
     /// Explicitly opens a non-VoIP `cpal` capture stream (16 kHz mono + `sonora` AEC3).
@@ -216,10 +218,12 @@ impl Audio {
             noise_suppression: opts.noise_suppression.unwrap_or(true),
             agc2_enabled: opts.agc2_enabled.unwrap_or(true),
         };
-        engine()
+        let report = engine()
             .start_capture(config)
             .map(Into::into)
-            .map_err(map_audio_error)
+            .map_err(map_audio_error)?;
+        agent_host::refresh_voice_transports();
+        Ok(report)
     }
 
     /// Immediately stops microphone capture and releases the input hardware.
@@ -264,8 +268,10 @@ impl Audio {
         let sub_cancelled = cancelled.clone();
         let sub_handle = handle_slot.clone();
 
+        let audio_engine = engine();
+
         // Deliver initial snapshot on the next JS turn (on the engine thread).
-        listener.post(engine().meter_snapshot().into());
+        listener.post(audio_engine.meter_snapshot().into());
 
         // Enter the engine executor once via `cx.start`, immediately spawn a detached
         // engine-thread subscription loop (`spawn` does not keep `async_calls_pending` true),
@@ -274,7 +280,7 @@ impl Audio {
             if sub_cancelled.get() {
                 return;
             }
-            let mut subscription = engine().subscribe_meters();
+            let mut subscription = audio_engine.subscribe_meters();
             let loop_cancelled = sub_cancelled.clone();
             let spawned = spawn(async move {
                 while !loop_cancelled.get() {

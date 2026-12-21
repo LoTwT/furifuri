@@ -14,11 +14,11 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use furifuri_ptt::{
-    CancelReason, ComboModifiers, KeyCode, PttBinding, PttConfig, PttError, PttEvent, PttRuntime,
+    CancelReason, ComboModifiers, KeyCode, PttBinding, PttError, PttEvent, PttRuntime,
     PttSnapshot, SingleModifier,
 };
 use nsh_core::prelude::{
@@ -26,13 +26,14 @@ use nsh_core::prelude::{
     spawn,
 };
 
+use crate::agent_host;
+
 pub(crate) fn register(registry: &mut Registry) {
     registry.module::<Ptt>();
 }
 
-fn shared_runtime() -> &'static Arc<PttRuntime> {
-    static RUNTIME: OnceLock<Arc<PttRuntime>> = OnceLock::new();
-    RUNTIME.get_or_init(|| Arc::new(PttRuntime::new(PttConfig::default())))
+fn shared_runtime() -> Arc<PttRuntime> {
+    agent_host::shared_ptt()
 }
 
 /// Thread-safe async queue bridging `Send` events from OS hook/watchdog threads onto the
@@ -119,6 +120,7 @@ struct EngineListeners {
     next_id: u64,
     callbacks: Vec<(u64, Callback<PttEventPayload>)>,
     queue: Option<Arc<NotifyQueue<PttEventPayload>>>,
+    runtime: Option<Arc<PttRuntime>>,
     runtime_sub_id: Option<u64>,
     pump_task: Option<Spawned<()>>,
 }
@@ -128,20 +130,47 @@ thread_local! {
 }
 
 fn ensure_engine_pump_started(cx: CallCx<'_>) {
-    let queue_to_pump = ENGINE_LISTENERS.with(|cell| {
+    let current_rt = shared_runtime();
+    let (stale, queue_to_pump) = ENGINE_LISTENERS.with(|cell| {
         let mut state = cell.borrow_mut();
-        if state.queue.is_some() {
-            return None;
+        if state.queue.is_some()
+            && state
+                .runtime
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &current_rt))
+        {
+            return (None, None);
         }
+
+        let stale = (
+            state.runtime.take(),
+            state.runtime_sub_id.take(),
+            state.queue.take(),
+            state.pump_task.take(),
+        );
+
         let queue = Arc::new(NotifyQueue::<PttEventPayload>::new());
         let queue_for_rt = queue.clone();
-        let sub_id = shared_runtime().subscribe(Arc::new(move |event| {
+        let sub_id = current_rt.subscribe(Arc::new(move |event| {
             queue_for_rt.push(event_to_payload(&event));
         }));
         state.queue = Some(queue.clone());
+        state.runtime = Some(Arc::clone(&current_rt));
         state.runtime_sub_id = Some(sub_id);
-        Some(queue)
+        (Some(stale), Some(queue))
     });
+
+    if let Some((old_rt, old_sub_id, old_queue, old_task)) = stale {
+        if let (Some(rt), Some(sub_id)) = (old_rt, old_sub_id) {
+            rt.unsubscribe(sub_id);
+        }
+        if let Some(q) = old_queue {
+            q.close();
+        }
+        if let Some(t) = old_task {
+            t.cancel();
+        }
+    }
 
     if let Some(queue) = queue_to_pump {
         // `cx.start` finishes immediately after handing the long-lived listener loop to `spawn`,
@@ -182,18 +211,19 @@ fn remove_engine_listener(id: u64) {
         let mut state = cell.borrow_mut();
         state.callbacks.retain(|(existing, _)| *existing != id);
         if state.callbacks.is_empty() {
+            let rt = state.runtime.take();
             let sub_id = state.runtime_sub_id.take();
             let queue = state.queue.take();
             let task = state.pump_task.take();
-            Some((sub_id, queue, task))
+            Some((rt, sub_id, queue, task))
         } else {
             None
         }
     });
 
-    if let Some((sub_id, queue, task)) = cleanup {
-        if let Some(sub_id) = sub_id {
-            shared_runtime().unsubscribe(sub_id);
+    if let Some((rt, sub_id, queue, task)) = cleanup {
+        if let (Some(rt), Some(sub_id)) = (rt, sub_id) {
+            rt.unsubscribe(sub_id);
         }
         if let Some(queue) = queue {
             queue.close();
@@ -201,6 +231,29 @@ fn remove_engine_listener(id: u64) {
         if let Some(task) = task {
             task.cancel();
         }
+    }
+}
+
+/// Tears down any thread-local PTT JS event listeners during host shutdown or test reset.
+pub(crate) fn teardown_engine_listeners() {
+    let (rt, sub_id, queue, task) = ENGINE_LISTENERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.callbacks.clear();
+        (
+            state.runtime.take(),
+            state.runtime_sub_id.take(),
+            state.queue.take(),
+            state.pump_task.take(),
+        )
+    });
+    if let (Some(rt), Some(sub_id)) = (rt, sub_id) {
+        rt.unsubscribe(sub_id);
+    }
+    if let Some(queue) = queue {
+        queue.close();
+    }
+    if let Some(task) = task {
+        task.cancel();
     }
 }
 
