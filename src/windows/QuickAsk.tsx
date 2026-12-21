@@ -21,7 +21,9 @@ import {
 import {
   QUICK_ASK_SHORTCUT_CANDIDATES,
   capturedForeground,
+  classifyEscapeAction,
   closeQuickAsk,
+  handleWindowEscape,
   interruptActiveTurn,
   isActiveTurnRunning,
   openCapsule,
@@ -32,6 +34,7 @@ import {
   sendUserTurn,
   sessionProjection,
   setQuickAskShortcut,
+  speakingBlockId,
   toggleQuickAsk,
 } from "./window-store";
 
@@ -82,6 +85,8 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
   });
 
   const turnActive = () => isActiveTurnRunning(sessionProjection());
+  const escapeInterceptActive = () =>
+    classifyEscapeAction(sessionProjection(), speakingBlockId()) !== "fallback";
 
   // Register configurable global shortcut with explicit conflict detection.
   effect(() => {
@@ -198,7 +203,7 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
       title="Furifuri QuickAsk"
       open={quickAskOpen()}
       closeOnBlur={true}
-      closeOnEscape={!turnActive()}
+      closeOnEscape={!escapeInterceptActive()}
       backdrop="popover"
       defaultSize={{ width: 560, height: 236 }}
       defaultPosition="center"
@@ -209,9 +214,9 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
       }}
     >
       <QuickAskEscapeInterrupt
-        active={turnActive}
+        active={escapeInterceptActive}
         onInterrupt={() => {
-          void interruptActiveTurn("user_cancel");
+          void handleWindowEscape();
         }}
       />
       <View

@@ -2,6 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { AgentBridge, UiBridge } from "furifuri-native";
 import {
   buildTrayMenu,
+  formatTrayVoiceStatus,
   isMainWindowVisible,
   normalizeOutputSafetyMode,
   toggleMainWindow,
@@ -298,4 +299,63 @@ test("buildTrayMenu constructs QuickAsk and 3-mode output safety valve with accu
     entries[1].onSelect?.();
     expect(selectedModes).toEqual(["silent"]);
   }
+
+  // M2 voice tray status summary, Stop Speech, and Capsule toggle items
+  expect(formatTrayVoiceStatus("listening")).toMatchObject({
+    active: true,
+    label: "Listening",
+    tooltip: "Furifuri · Listening",
+  });
+  expect(formatTrayVoiceStatus("speaking")).toMatchObject({
+    active: true,
+    label: "Speaking",
+    tooltip: "Furifuri · Speaking",
+  });
+  expect(formatTrayVoiceStatus("follow_up")).toMatchObject({
+    active: true,
+    label: "Follow-up",
+    tooltip: "Furifuri · Follow-up",
+  });
+  expect(formatTrayVoiceStatus("idle")).toMatchObject({
+    active: false,
+    label: "Idle",
+    tooltip: "Furifuri",
+  });
+
+  let capsuleToggled = 0;
+  let speechStopped = 0;
+  const voiceMenu = buildTrayMenu({
+    mainVisible: true,
+    outputSafetyMode: "auto",
+    capsuleVisible: true,
+    voicePhase: "speaking",
+    speechActive: true,
+    onToggleMain: () => {},
+    onOpenQuickAsk: () => {},
+    onToggleCapsule: () => {
+      capsuleToggled += 1;
+    },
+    onStopSpeech: () => {
+      speechStopped += 1;
+    },
+    onSelectOutputSafetyMode: () => {},
+    onQuit: () => {},
+  });
+
+  const capsuleItem = voiceMenu.find(
+    (item) => "label" in item && item.label === "Hide Capsule",
+  );
+  const stopSpeechItem = voiceMenu.find(
+    (item) => "label" in item && item.label === "Stop Speech",
+  );
+  const voiceStatusItem = voiceMenu.find(
+    (item) => "label" in item && item.label === "Voice: Speaking",
+  );
+  expect(capsuleItem).toBeDefined();
+  expect(stopSpeechItem).toBeDefined();
+  expect(voiceStatusItem).toMatchObject({ label: "Voice: Speaking", disabled: true });
+  if (capsuleItem && "onSelect" in capsuleItem) capsuleItem.onSelect?.();
+  if (stopSpeechItem && "onSelect" in stopSpeechItem) stopSpeechItem.onSelect?.();
+  expect(capsuleToggled).toBe(1);
+  expect(speechStopped).toBe(1);
 });

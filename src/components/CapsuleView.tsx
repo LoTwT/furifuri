@@ -1,5 +1,9 @@
 import { type Accessor, computed, Text, View } from "nsh";
-import type { JsStateAxesSnapshot } from "furifuri-native";
+import type {
+  AudioMeterSnapshot,
+  JsSpeechCaptionSnapshot,
+  JsStateAxesSnapshot,
+} from "furifuri-native";
 
 export type MaybeAccessor<T> = T | Accessor<T>;
 
@@ -215,36 +219,205 @@ export function deriveCapsuleVisualState(
   }
 }
 
+export interface AudioMeterBarsState {
+  active: boolean;
+  source: "in" | "out" | "idle";
+  level: number;
+  heights: readonly [number, number, number, number];
+}
+
+export interface CapsuleCaptionDisplay {
+  text: string;
+  badge: string | null;
+  source: "draft" | "caption" | "subtitle";
+}
+
+const METER_BAR_WEIGHTS = [0.55, 1.0, 0.85, 0.65] as const;
+
+/**
+ * Computes 4 compact capsule audio level bar heights (in px) from a 25Hz `AudioMeterSnapshot`.
+ * Uses `inRms` while capturing, `outRms` while playing, and converges quietly to 3px when idle.
+ */
+export function computeAudioMeterBars(
+  meter?: AudioMeterSnapshot | null,
+): AudioMeterBarsState {
+  if (!meter) {
+    return { active: false, source: "idle", level: 0, heights: [3, 3, 3, 3] };
+  }
+  if (meter.capturing) {
+    const level = Math.min(1, Math.max(0, meter.inRms * 3.0));
+    const heights = METER_BAR_WEIGHTS.map((w) =>
+      Math.max(4, Math.round(4 + level * w * 12)),
+    ) as unknown as readonly [number, number, number, number];
+    return { active: true, source: "in", level, heights };
+  }
+  if (meter.playing) {
+    const level = Math.min(1, Math.max(0, meter.outRms * 3.0));
+    const heights = METER_BAR_WEIGHTS.map((w) =>
+      Math.max(4, Math.round(4 + level * w * 12)),
+    ) as unknown as readonly [number, number, number, number];
+    return { active: true, source: "out", level, heights };
+  }
+  return { active: false, source: "idle", level: 0, heights: [3, 3, 3, 3] };
+}
+
+/** Formats speech caption `kind` / `mode` into a compact micro-badge label. */
+export function formatCaptionBadge(
+  caption?: JsSpeechCaptionSnapshot | null,
+): string | null {
+  if (!caption) return null;
+  const kind = (caption.kind || "").toLowerCase();
+  const mode = (caption.mode || "").toLowerCase();
+  if (kind === "tail_summary" || mode === "tail_summary") return "Tail";
+  if (kind === "bridge") return "Bridge";
+  if (kind === "status_hint") return "Status";
+  return "Speaking";
+}
+
+/**
+ * Prioritizes live L1 subtitle display:
+ * 1. Active voice capture (`ptt_listening` / `vad_listening` / `finalizing`) -> `draftText` (`Live`)
+ * 2. Active speech playback caption -> `speechCaption.text` (`Tail` / `Bridge` / `Status` / `Speaking`)
+ * 3. Any non-empty `draftText` -> `draftText` (`Live`)
+ * 4. Fallback `subtitle` or `detailSummary`
+ */
+export function deriveCapsuleCaptionDisplay(input: {
+  axes?: JsStateAxesSnapshot | null;
+  draftText?: string | null;
+  speechCaption?: JsSpeechCaptionSnapshot | null;
+  subtitle?: string | null;
+  fallback: string;
+}): CapsuleCaptionDisplay {
+  const inputState = (input.axes?.inputState ?? "off").toLowerCase();
+  const recording =
+    inputState === "ptt_listening" ||
+    inputState === "vad_listening" ||
+    inputState === "finalizing";
+  const trimmedDraft = (input.draftText ?? "").trim();
+  const trimmedCaption = (input.speechCaption?.text ?? "").trim();
+
+  if (recording && trimmedDraft.length > 0) {
+    return { text: trimmedDraft, badge: "Live", source: "draft" };
+  }
+  if (trimmedCaption.length > 0 && input.speechCaption) {
+    return {
+      text: trimmedCaption,
+      badge: formatCaptionBadge(input.speechCaption),
+      source: "caption",
+    };
+  }
+  if (trimmedDraft.length > 0) {
+    return { text: trimmedDraft, badge: "Live", source: "draft" };
+  }
+  const trimmedSubtitle = (input.subtitle ?? "").trim();
+  return {
+    text: trimmedSubtitle || input.fallback,
+    badge: null,
+    source: "subtitle",
+  };
+}
+
+/** Formats follow-up remaining milliseconds as a short seconds countdown (e.g. `"6s"`). */
+export function formatFollowUpCountdown(remainingMs?: number | null): string | null {
+  if (remainingMs === null || remainingMs === undefined || !Number.isFinite(remainingMs)) {
+    return null;
+  }
+  const clamped = Math.max(0, remainingMs);
+  const seconds = Math.ceil(clamped / 1000);
+  return `${seconds}s`;
+}
+
 export interface CapsuleViewProps {
   axes?: MaybeAccessor<JsStateAxesSnapshot | null | undefined>;
   companionPhase?: MaybeAccessor<string | null | undefined>;
   subtitle?: MaybeAccessor<string | null | undefined>;
   expanded?: MaybeAccessor<boolean>;
   platformLabel?: MaybeAccessor<string | null | undefined>;
+  audioMeter?: MaybeAccessor<AudioMeterSnapshot | null | undefined>;
+  draftText?: MaybeAccessor<string | null | undefined>;
+  speechCaption?: MaybeAccessor<JsSpeechCaptionSnapshot | null | undefined>;
+  followUpRemainingMs?: MaybeAccessor<number | null | undefined>;
   onToggleExpand?: () => void;
   onOpenMain?: () => void;
   onInterrupt?: () => void;
+  onStopSpeech?: () => void;
+  onCancelFollowUp?: () => void;
   onClose?: () => void;
   testID?: string;
 }
 
 /**
  * Pure presentation component for the L1 floating Capsule window.
- * Derives visual status color, label, pulsing indicator, and one-click Barge-in
- * affordance from orthogonal `JsStateAxesSnapshot` + `companionPhase`.
+ * Derives visual status color, label, pulsing indicator, dynamic 25Hz audio level bars,
+ * prioritized draft/speech captions, follow-up countdown, and one-click stop/barge-in
+ * affordances from orthogonal `JsStateAxesSnapshot` + voice state.
  */
 export function CapsuleView(props: CapsuleViewProps) {
   const currentAxes = () => (props.axes !== undefined ? readMaybe(props.axes) : null);
   const currentPhaseProp = () =>
     props.companionPhase !== undefined ? readMaybe(props.companionPhase) : null;
   const isExpanded = () => (props.expanded !== undefined ? readMaybe(props.expanded) : false);
-  const subtitleText = () =>
-    (props.subtitle !== undefined ? readMaybe(props.subtitle) : null) ||
-    visual().detailSummary;
+  const currentMeter = () =>
+    props.audioMeter !== undefined ? readMaybe(props.audioMeter) : null;
+  const currentDraft = () =>
+    props.draftText !== undefined ? readMaybe(props.draftText) : null;
+  const currentCaption = () =>
+    props.speechCaption !== undefined ? readMaybe(props.speechCaption) : null;
+  const currentFollowUpRemainingMs = () =>
+    props.followUpRemainingMs !== undefined
+      ? readMaybe(props.followUpRemainingMs)
+      : null;
 
   const visual = computed(() =>
     deriveCapsuleVisualState(currentAxes(), currentPhaseProp()),
   );
+
+  const meterBars = computed(() => computeAudioMeterBars(currentMeter()));
+
+  const captionDisplay = computed(() =>
+    deriveCapsuleCaptionDisplay({
+      axes: currentAxes(),
+      draftText: currentDraft(),
+      speechCaption: currentCaption(),
+      subtitle: props.subtitle !== undefined ? readMaybe(props.subtitle) : null,
+      fallback: visual().detailSummary,
+    }),
+  );
+
+  const isFollowUpActive = computed(
+    () => (currentAxes()?.inputState ?? "off").toLowerCase() === "follow_up",
+  );
+
+  const canStopOrInterrupt = computed(
+    () =>
+      visual().canInterrupt ||
+      currentCaption() != null ||
+      Boolean(currentMeter()?.playing),
+  );
+
+  const handleStopPress = () => {
+    const ax = currentAxes();
+    const input = (ax?.inputState ?? "off").toLowerCase();
+    const run = (ax?.runState ?? "idle").toLowerCase();
+    const speech = (ax?.speechState ?? "silent").toLowerCase();
+
+    if (input === "follow_up" && props.onCancelFollowUp) {
+      props.onCancelFollowUp();
+      return;
+    }
+    const speechOnly =
+      run === "idle" &&
+      input === "off" &&
+      (speech === "speaking" ||
+        speech === "synthesizing" ||
+        currentCaption() != null ||
+        Boolean(currentMeter()?.playing));
+    if (speechOnly && props.onStopSpeech) {
+      props.onStopSpeech();
+      return;
+    }
+    props.onInterrupt?.();
+  };
 
   return (
     <View
@@ -252,7 +425,7 @@ export function CapsuleView(props: CapsuleViewProps) {
       class={
         isExpanded()
           ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
-          : `w-[312px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
+          : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
       }
     >
       <View class="flex-row items-center justify-between gap-2">
@@ -279,15 +452,39 @@ export function CapsuleView(props: CapsuleViewProps) {
               </View>
             ) : null
           }
+          {() => {
+            if (props.audioMeter === undefined) return null;
+            const bars = meterBars();
+            const barColorClass =
+              bars.source === "in"
+                ? "bg-emerald-500"
+                : bars.source === "out"
+                  ? "bg-sky-500"
+                  : "bg-muted-foreground/40";
+            return (
+              <View
+                testID="capsule-audio-meter"
+                class="flex-row items-center gap-0.5 h-4 px-1"
+              >
+                {bars.heights.map((height, idx) => (
+                  <View
+                    testID={`capsule-audio-meter-bar-${idx}`}
+                    class={`w-1 rounded-full ${barColorClass}`}
+                    style={{ height }}
+                  />
+                ))}
+              </View>
+            );
+          }}
         </View>
 
         <View class="flex-row items-center gap-1.5">
           {() =>
-            visual().canInterrupt ? (
+            canStopOrInterrupt() ? (
               <View
                 testID="capsule-interrupt-button"
                 class="px-2 py-0.5 rounded-full bg-destructive"
-                onPress={() => props.onInterrupt?.()}
+                onPress={handleStopPress}
               >
                 <Text class="text-white text-[11px] font-medium">Stop</Text>
               </View>
@@ -323,13 +520,68 @@ export function CapsuleView(props: CapsuleViewProps) {
         </View>
       </View>
 
-      <Text
-        testID="capsule-subtitle-text"
-        class="text-muted-foreground text-xs"
-        style={{ numberOfLines: isExpanded() ? 3 : 1 }}
-      >
-        {subtitleText()}
-      </Text>
+      <View class="flex-row items-center gap-1.5">
+        {() => {
+          const display = captionDisplay();
+          if (!display.badge) return null;
+          return (
+            <View
+              testID="capsule-caption-badge"
+              class={
+                display.source === "draft"
+                  ? "px-1.5 py-0.5 rounded bg-emerald-500/15"
+                  : "px-1.5 py-0.5 rounded bg-sky-500/15"
+              }
+            >
+              <Text
+                class={
+                  display.source === "draft"
+                    ? "text-emerald-600 text-[10px] font-medium"
+                    : "text-sky-600 text-[10px] font-medium"
+                }
+              >
+                {display.badge}
+              </Text>
+            </View>
+          );
+        }}
+        <Text
+          testID="capsule-subtitle-text"
+          class="text-muted-foreground text-xs flex-1"
+          style={{ numberOfLines: isExpanded() ? 3 : 1 }}
+        >
+          {captionDisplay().text}
+        </Text>
+      </View>
+
+      {() => {
+        if (!isFollowUpActive()) return null;
+        const countdown = formatFollowUpCountdown(currentFollowUpRemainingMs());
+        return (
+          <View
+            testID="capsule-followup-bar"
+            class="flex-row items-center justify-between gap-2 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30"
+          >
+            <Text
+              testID="capsule-followup-countdown"
+              class="text-emerald-600 text-[11px] font-medium"
+            >
+              {countdown
+                ? `Follow-up · ${countdown}`
+                : "Follow-up listening…"}
+            </Text>
+            <View
+              testID="capsule-cancel-followup"
+              class="px-2 py-0.5 rounded-full bg-secondary"
+              onPress={() => props.onCancelFollowUp?.()}
+            >
+              <Text class="text-secondary-foreground text-[10px] font-medium">
+                Cancel
+              </Text>
+            </View>
+          </View>
+        );
+      }}
 
       {() =>
         isExpanded() ? (

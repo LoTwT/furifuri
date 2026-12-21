@@ -14,6 +14,7 @@ import {
   DEFAULT_QUICK_ASK_SHORTCUT,
   QUICK_ASK_SHORTCUT_CANDIDATES,
   applyClientPatchBatch,
+  classifyEscapeAction,
   computeCapsulePlacement,
   emptyProjection,
   shouldRestoreForegroundOnBlur,
@@ -310,6 +311,102 @@ test("applyClientPatchBatch supports M1 ops, epoch/conversation mismatch resync,
       ops: [{ op: "conversation_hydrated", turnId: "" }],
     }),
   ).toBeNull();
+
+  // M2 speech_caption_updated + state_axes_updated(followUpExpiresAtMs) + speech_caption_cleared
+  // MUST preserve exact `===` object reference of untouched frozen blocks.
+  const afterCaption = applyClientPatchBatch(afterDelta!, {
+    conversationId: "conv-1",
+    epoch: 2,
+    baseRevision: 7,
+    targetRevision: 9,
+    windowMs: 33,
+    maxBlocks: 16,
+    emittedAtMs: 180,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [
+      {
+        op: "speech_caption_updated",
+        turnId: "t1",
+        lastSeq: 8,
+        speechCaption: {
+          turnId: "t1",
+          segmentId: "seg-1",
+          text: "Speaking answer aloud.",
+          kind: "verbatim",
+          mode: "progressive",
+        },
+      },
+      {
+        op: "state_axes_updated",
+        turnId: "",
+        companionPhase: "follow_up",
+        lastSeq: 9,
+        axes: {
+          inputState: "follow_up",
+          followUpExpiresAtMs: 99999999,
+          runState: "idle",
+          runningToolIds: [],
+          speechState: "silent",
+          overlayState: "capsule_visible",
+          backgroundTasks: [],
+          companionPhase: "follow_up",
+        },
+      },
+    ],
+  });
+  expect(afterCaption).not.toBeNull();
+  expect(afterCaption!.blocks[0]).toBe(frozenUserBlockRef);
+  expect(afterCaption!.speechCaption).toEqual({
+    turnId: "t1",
+    segmentId: "seg-1",
+    text: "Speaking answer aloud.",
+    kind: "verbatim",
+    mode: "progressive",
+  });
+  expect(afterCaption!.axes?.followUpExpiresAtMs).toBe(99999999);
+
+  const afterClearCaption = applyClientPatchBatch(afterCaption!, {
+    conversationId: "conv-1",
+    epoch: 2,
+    baseRevision: 9,
+    targetRevision: 10,
+    windowMs: 33,
+    maxBlocks: 16,
+    emittedAtMs: 210,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [{ op: "speech_caption_cleared", turnId: "t1", lastSeq: 10 }],
+  });
+  expect(afterClearCaption).not.toBeNull();
+  expect(afterClearCaption!.blocks[0]).toBe(frozenUserBlockRef);
+  expect(afterClearCaption!.speechCaption).toBeNull();
+
+  // Escape priority classification:
+  const idleProj = emptyProjection();
+  expect(classifyEscapeAction(idleProj, "blk-1")).toBe("stop_block_speech");
+  expect(
+    classifyEscapeAction(
+      {
+        ...idleProj,
+        axes: { ...idleProj.axes!, inputState: "follow_up", followUpExpiresAtMs: 5000 },
+      },
+      null,
+    ),
+  ).toBe("cancel_follow_up");
+  expect(
+    classifyEscapeAction(
+      {
+        ...idleProj,
+        activeTurnId: "t1",
+        axes: { ...idleProj.axes!, runState: "streaming" },
+      },
+      null,
+    ),
+  ).toBe("interrupt_turn_or_speech");
+  expect(classifyEscapeAction(idleProj, null)).toBe("fallback");
 });
 
 test("shouldRestoreForegroundOnBlur respects clicks on Main or another external app", async () => {
@@ -428,6 +525,9 @@ for (const platform of ["macos", "windows"] as const) {
     await app.press("id:capsule-toggle-expand");
     expect(app.shows("id:capsule-expanded-meta")).toBe(true);
     expect(app.shows("id:capsule-expanded-details")).toBe(true);
+    // M0 debug `clicks: N · no-focus` footer is replaced by read-only voice status summary.
+    expect(app.texts().some((t) => t.includes("clicks:"))).toBe(false);
+    expect(app.texts().some((t) => t.includes("tts:"))).toBe(true);
     expect(app.window("capsule").state()).toMatchObject({
       visible: true,
       focused: false,

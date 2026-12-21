@@ -1,8 +1,12 @@
 import { expect, open, test } from "nsh/test";
 import type { JsBlockSnapshot, JsStateAxesSnapshot } from "furifuri-native";
 import {
+  computeAudioMeterBars,
+  deriveCapsuleCaptionDisplay,
   deriveCapsuleVisualState,
   deriveCompanionPhaseFromAxes,
+  formatCaptionBadge,
+  formatFollowUpCountdown,
 } from "./CapsuleView";
 import {
   canRenderNativeImageSource,
@@ -19,8 +23,11 @@ import {
   summarizeReasoningText,
 } from "./ReasoningBlock";
 import {
+  defaultVoiceSettingsView,
+  formatAudioTransportLabel,
   formatSecretSourceLabel,
   isEnvOverrideSource,
+  normalizeVoiceSettings,
 } from "./SettingsPanel";
 import {
   formatCancelPolicyLabel,
@@ -341,6 +348,94 @@ test("FrozenBlockCache, ReasoningBlock, ToolCallCard, SettingsPanel, and Capsule
     runningToolIds: ["c1"],
   };
   expect(deriveCompanionPhaseFromAxes(pttBargeIn)).toBe("listening");
+
+  // M2 voice helpers: meter bars, caption priority, countdown, transports, voice defaults
+  expect(computeAudioMeterBars(null)).toMatchObject({
+    active: false,
+    source: "idle",
+    heights: [3, 3, 3, 3],
+  });
+  const inBars = computeAudioMeterBars({
+    inRms: 0.4,
+    outRms: 0.1,
+    vadActive: true,
+    capturing: true,
+    playing: false,
+  });
+  expect(inBars.active).toBe(true);
+  expect(inBars.source).toBe("in");
+  expect(inBars.heights[1]).toBeGreaterThan(4);
+
+  const outBars = computeAudioMeterBars({
+    inRms: 0,
+    outRms: 0.5,
+    vadActive: false,
+    capturing: false,
+    playing: true,
+  });
+  expect(outBars.active).toBe(true);
+  expect(outBars.source).toBe("out");
+  expect(outBars.heights[1]).toBeGreaterThan(4);
+
+  expect(
+    formatCaptionBadge({
+      turnId: "t1",
+      segmentId: "s1",
+      text: "Tail",
+      kind: "tail_summary",
+      mode: "tail_summary",
+    }),
+  ).toBe("Tail");
+  expect(
+    formatCaptionBadge({
+      turnId: "t1",
+      segmentId: "s2",
+      text: "Bridge",
+      kind: "bridge",
+      mode: "progressive",
+    }),
+  ).toBe("Bridge");
+
+  expect(
+    deriveCapsuleCaptionDisplay({
+      axes: pttBargeIn,
+      draftText: "Live partial transcript",
+      speechCaption: {
+        turnId: "t1",
+        segmentId: "s1",
+        text: "Old caption",
+        kind: "verbatim",
+        mode: "verbatim",
+      },
+      subtitle: "Fallback",
+      fallback: "Idle",
+    }),
+  ).toEqual({ text: "Live partial transcript", badge: "Live", source: "draft" });
+
+  expect(
+    deriveCapsuleCaptionDisplay({
+      axes: speakingWhileRunIdle,
+      draftText: null,
+      speechCaption: {
+        turnId: "t1",
+        segmentId: "s1",
+        text: "Code is in the panel.",
+        kind: "bridge",
+        mode: "progressive",
+      },
+      subtitle: "Fallback",
+      fallback: "Idle",
+    }),
+  ).toEqual({ text: "Code is in the panel.", badge: "Bridge", source: "caption" });
+
+  expect(formatFollowUpCountdown(5200)).toBe("6s");
+  expect(formatFollowUpCountdown(0)).toBe("0s");
+  expect(formatFollowUpCountdown(null)).toBeNull();
+
+  expect(formatAudioTransportLabel("built_in")).toBe("Built-in");
+  expect(formatAudioTransportLabel("usb")).toBe("USB");
+  expect(formatAudioTransportLabel("bluetooth")).toBe("Bluetooth");
+  expect(normalizeVoiceSettings(null)).toEqual(defaultVoiceSettingsView());
 });
 
 // -----------------------------------------------------------------------------
@@ -552,6 +647,8 @@ test("SettingsPanel saves masked API keys without echoing plaintext, handles Env
   expect(savedLog).toContain('"forceDirect":true');
   expect(savedLog).toContain('"showL0Badge":true');
   expect(savedLog).toContain('"proxyUrl":"http://127.0.0.1:7890"');
+  expect(savedLog).toContain('"ttsBackend":"gemini"');
+  expect(savedLog).toContain('"sttModel":"gemini-transcribe-live-1"');
 
   // Async testConnectivity state machine: idle -> testing (loading) -> success
   await app.press("id:settings-test-connectivity-button");

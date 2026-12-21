@@ -1,7 +1,35 @@
+import { VoiceBridge } from "furifuri-native";
 import os from "os";
 import process from "process";
 
 let tempDirNonce = 0;
+
+/**
+ * Runtime feature-detection for the upcoming `M2-PR5b` native test voice runtime hook.
+ * Returns `true` when `VoiceBridge.configureTestVoiceRuntime` is present on the linked
+ * native module so E2E tests can seamlessly exercise either the live native voice runtime
+ * or injected headless mocks.
+ */
+export function hasNativeTestVoiceRuntimeHook(): boolean {
+  const candidate = VoiceBridge as unknown as {
+    configureTestVoiceRuntime?: unknown;
+  };
+  return typeof candidate.configureTestVoiceRuntime === "function";
+}
+
+/**
+ * Invokes `VoiceBridge.configureTestVoiceRuntime(configJson)` when available in the linked
+ * native binary, returning `false` on `M2-PR0` stub builds.
+ */
+export function tryConfigureTestVoiceRuntime(configJson: string): boolean {
+  const candidate = VoiceBridge as unknown as {
+    configureTestVoiceRuntime?: (json: string) => boolean;
+  };
+  if (typeof candidate.configureTestVoiceRuntime !== "function") {
+    return false;
+  }
+  return Boolean(candidate.configureTestVoiceRuntime(configJson));
+}
 
 function resolveEnvCaseInsensitive(keys: readonly string[]): string | undefined {
   const env = process.env;
