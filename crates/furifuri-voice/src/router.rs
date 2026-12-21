@@ -867,18 +867,20 @@ impl ProgressiveSpeechRouter {
         if self.budget_exceeded {
             return;
         }
+        let mut segments = Vec::new();
         if needs_sep && !self.chunker.pending_text().is_empty() {
             let prev_char = self.chunker.pending_text().chars().last().unwrap_or(' ');
             if !prev_char.is_whitespace()
                 && !matches!(prev_char, '，' | '。' | '！' | '？' | '；' | '、' | '：')
             {
                 let aligned_sep = floor_char_boundary(&self.generated, sep_byte);
-                let _ = self.chunker.push_sanitized(" ", &[(1, aligned_sep)]);
+                segments.extend(self.chunker.push_sanitized(" ", &[(1, aligned_sep)]));
             }
         }
-        let segments = self
-            .chunker
-            .push_sanitized(&span.spoken_text, &span.anchors);
+        segments.extend(
+            self.chunker
+                .push_sanitized(&span.spoken_text, &span.anchors),
+        );
         for seg in segments {
             let seg_chars = seg.spoken_text.chars().count();
             if self.has_emitted_verbatim

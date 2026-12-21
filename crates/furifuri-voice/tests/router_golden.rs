@@ -1804,3 +1804,177 @@ async fn r4_cancelled_no_bridge_exact_budget_snapshot_precision_and_fast_track_s
     assert_eq!(ft2[1].kind, SegmentKind::Bridge);
     assert_eq!(ft2[1].spoken_text, DEFAULT_CODE_BRIDGE_PHRASE);
 }
+
+// ============================================================================
+// 6. Round 2 Fix Regression Tests (R2-Required-1)
+// ============================================================================
+
+#[tokio::test]
+async fn r2_required_1_english_trailing_period_plus_leading_space_never_drops_first_segment() {
+    let clock = Arc::new(MockVoiceClock::new(0));
+    let mut router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock, None);
+    let cancel = CancellationToken::new();
+
+    router.begin_turn(TurnSpeechContext::new(
+        "t-r2-en-sep",
+        InputProvenance::UserVoice,
+    ));
+
+    let part1 = "The build succeeded without any errors.";
+    let part2 = " Next we can deploy to staging.";
+
+    // Delta 1 ends with `.`, deferred by R3 until next chunk confirms it is not numeric/version.
+    let segs1 = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r2-en-sep".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: part1.into(),
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    assert!(segs1.is_empty());
+
+    // Delta 2 begins with a leading space -> `needs_sep = true` injects `" "`, unlocking part1!
+    let segs2 = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::BlockDelta {
+                    turn_id: "t-r2-en-sep".into(),
+                    seq: 2,
+                    block_id: "b1".into(),
+                    delta: part2.into(),
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    let segs3 = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r2-en-sep".into(),
+                    seq: 3,
+                    usage: None,
+                },
+                cancel,
+            )
+            .await,
+    );
+
+    let mut all_segs = segs1;
+    all_segs.extend(segs2);
+    all_segs.extend(segs3);
+
+    assert_eq!(
+        all_segs.len(),
+        2,
+        "both sentences must be emitted without dropping segment 1: {all_segs:?}"
+    );
+    assert_eq!(all_segs[0].segment_id, "t-r2-en-sep-seg-1");
+    assert_eq!(all_segs[1].segment_id, "t-r2-en-sep-seg-2");
+    assert_eq!(all_segs[0].spoken_text, part1);
+    assert_eq!(all_segs[1].spoken_text, "Next we can deploy to staging.");
+
+    let full = router.generated_text();
+    assert_eq!(full, format!("{part1}{part2}"));
+    for seg in &all_segs {
+        assert_anchors_valid(full, 0, &seg.spoken_text, &seg.anchors);
+    }
+
+    // Verify `spoken_until` tracks both segments accurately after seg-1 and seg-2 complete.
+    let snap_after_1 = router.compute_spoken_snapshot(None, std::slice::from_ref(&all_segs[0].segment_id));
+    assert_eq!(snap_after_1.spoken_until, Some(part1.len()));
+    assert_eq!(snap_after_1.spoken_text.as_deref(), Some(part1));
+
+    let snap_after_2 = router.compute_spoken_snapshot(
+        None,
+        &[all_segs[0].segment_id.clone(), all_segs[1].segment_id.clone()],
+    );
+    assert_eq!(snap_after_2.spoken_until, Some(full.len()));
+}
+
+#[tokio::test]
+async fn r2_required_1_max_chars_minus_one_forced_split_on_separator_never_drops_segment() {
+    let clock = Arc::new(MockVoiceClock::new(0));
+    let config = SpeechRouterConfig::default(); // first_sentence_max_chars = 40
+    let mut router = ProgressiveSpeechRouter::new(config, clock, None);
+    let cancel = CancellationToken::new();
+
+    router.begin_turn(TurnSpeechContext::new(
+        "t-r2-max-sep",
+        InputProvenance::UserVoice,
+    ));
+
+    // Exactly 39 unpunctuated characters (`first_sentence_max_chars - 1`).
+    let part1 = "alpha beta gamma delta epsilon zeta eta";
+    assert_eq!(part1.chars().count(), 39);
+    let part2 = " theta iota kappa lambda";
+
+    let segs1 = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r2-max-sep".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: part1.into(),
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    assert!(segs1.is_empty());
+
+    // Delta 2 starts with a space -> `needs_sep = true` injects `" "`, hitting 40 chars and
+    // forcing a split that MUST be emitted (never dropped) with contiguous segment IDs.
+    let segs2 = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::BlockDelta {
+                    turn_id: "t-r2-max-sep".into(),
+                    seq: 2,
+                    block_id: "b1".into(),
+                    delta: part2.into(),
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    let segs3 = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r2-max-sep".into(),
+                    seq: 3,
+                    usage: None,
+                },
+                cancel,
+            )
+            .await,
+    );
+
+    let mut all_segs = segs1;
+    all_segs.extend(segs2);
+    all_segs.extend(segs3);
+
+    assert_eq!(
+        all_segs.len(),
+        2,
+        "forced split triggered by separator space must not be dropped: {all_segs:?}"
+    );
+    assert_eq!(all_segs[0].segment_id, "t-r2-max-sep-seg-1");
+    assert_eq!(all_segs[1].segment_id, "t-r2-max-sep-seg-2");
+    assert_eq!(all_segs[0].spoken_text, part1);
+    assert_eq!(all_segs[1].spoken_text, "theta iota kappa lambda");
+}
