@@ -239,7 +239,7 @@ pub fn parse_wav_pcm_f32(wav_bytes: &[u8]) -> Result<DecodedPcm, VoiceError> {
     let mut data_slice: Option<&[u8]> = None;
 
     let mut offset = 12usize;
-    while offset + 8 <= wav_bytes.len() {
+    while offset <= wav_bytes.len().saturating_sub(8) {
         let chunk_id = &wav_bytes[offset..offset + 4];
         let chunk_size = u32::from_le_bytes([
             wav_bytes[offset + 4],
@@ -285,7 +285,7 @@ pub fn parse_wav_pcm_f32(wav_bytes: &[u8]) -> Result<DecodedPcm, VoiceError> {
         // Advance to next chunk (RIFF chunks are 2-byte aligned).
         let padded = chunk_size.saturating_add(chunk_size & 1);
         match payload_start.checked_add(padded) {
-            Some(next) if next > offset => offset = next,
+            Some(next) if next > offset && next <= wav_bytes.len() => offset = next,
             _ => break,
         }
     }
@@ -514,19 +514,20 @@ impl TtsProvider for GeminiTtsProvider {
                 api_key,
             });
 
-            let session_cancel = cancel.child_token();
+            let caller_cancel = cancel.child_token();
             let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
             let (output_tx, output_rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
 
-            let bg_cancel = session_cancel.clone();
+            let coordinator_cancel = caller_cancel.clone();
             tokio::spawn(async move {
-                run_tts_coordinator(shared, max_in_flight, cmd_rx, output_tx, bg_cancel).await;
+                run_tts_coordinator(shared, max_in_flight, cmd_rx, output_tx, coordinator_cancel)
+                    .await;
             });
 
             Ok(Box::new(GeminiTtsSession {
                 cmd_tx: Some(cmd_tx),
                 output_rx,
-                cancel: session_cancel,
+                caller_cancel,
                 closed: false,
             }) as Box<dyn TtsStreamSession>)
         })
@@ -537,30 +538,37 @@ impl TtsProvider for GeminiTtsProvider {
 pub struct GeminiTtsSession {
     cmd_tx: Option<mpsc::Sender<TtsCommand>>,
     output_rx: mpsc::Receiver<Result<TtsAudioChunk, VoiceError>>,
-    cancel: CancellationToken,
+    caller_cancel: CancellationToken,
     closed: bool,
 }
 
 impl Drop for GeminiTtsSession {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.caller_cancel.cancel();
     }
 }
 
 impl TtsStreamSession for GeminiTtsSession {
     fn enqueue_segment(&mut self, segment: SpeechSegment) -> BoxFuture<'_, Result<(), VoiceError>> {
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
+            if self.caller_cancel.is_cancelled() {
                 return Err(VoiceError::Cancelled);
             }
             let Some(tx) = self.cmd_tx.as_ref() else {
-                return Err(VoiceError::Cancelled);
+                return Ok(());
             };
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => Err(VoiceError::Cancelled),
+                _ = self.caller_cancel.cancelled() => Err(VoiceError::Cancelled),
                 res = tx.send(TtsCommand::Enqueue(segment)) => {
-                    res.map_err(|_| VoiceError::NetworkError("TTS session background coordinator closed".into()))
+                    // If the coordinator already exited due to an upstream error (e.g. 429/401),
+                    // do NOT mask it with `Cancelled` or a generic error; let `next_chunk()`
+                    // deliver the authoritative upstream `VoiceError` queued in `output_rx`.
+                    if res.is_err() && self.caller_cancel.is_cancelled() {
+                        Err(VoiceError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
                 }
             }
         })
@@ -568,7 +576,7 @@ impl TtsStreamSession for GeminiTtsSession {
 
     fn flush(&mut self) -> BoxFuture<'_, Result<(), VoiceError>> {
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
+            if self.caller_cancel.is_cancelled() {
                 return Err(VoiceError::Cancelled);
             }
             if let Some(tx) = self.cmd_tx.take() {
@@ -582,7 +590,9 @@ impl TtsStreamSession for GeminiTtsSession {
         Box::pin(async move {
             self.closed = true;
             self.cmd_tx = None;
-            self.cancel.cancel();
+            self.caller_cancel.cancel();
+            self.output_rx.close();
+            while self.output_rx.try_recv().is_ok() {}
             Ok(())
         })
     }
@@ -635,8 +645,11 @@ async fn run_tts_coordinator(
     max_in_flight: usize,
     mut cmd_rx: mpsc::Receiver<TtsCommand>,
     output_tx: mpsc::Sender<Result<TtsAudioChunk, VoiceError>>,
-    cancel: CancellationToken,
+    caller_cancel: CancellationToken,
 ) {
+    // Separate child token for in-flight segment workers so internal error-driven abort
+    // NEVER cancels `caller_cancel` (preserving upstream Retryable/AuthError for callers).
+    let workers_cancel = caller_cancel.child_token();
     let mut pending_segments: VecDeque<SpeechSegment> = VecDeque::new();
     let mut in_flight: VecDeque<InFlightSegment> = VecDeque::new();
     let mut ready_item: Option<Result<TtsAudioChunk, VoiceError>> = None;
@@ -654,7 +667,7 @@ async fn run_tts_coordinator(
             in_flight.push_back(spawn_segment_worker(
                 Arc::clone(&shared),
                 seg,
-                cancel.child_token(),
+                workers_cancel.child_token(),
             ));
         }
 
@@ -672,7 +685,8 @@ async fn run_tts_coordinator(
         tokio::select! {
             biased;
 
-            _ = cancel.cancelled() => {
+            _ = caller_cancel.cancelled() => {
+                workers_cancel.cancel();
                 break;
             }
 
@@ -699,14 +713,15 @@ async fn run_tts_coordinator(
                             let is_err = item.is_err();
                             permit.send(item);
                             if is_err {
-                                // Abort any prefetched/in-flight requests immediately on error.
-                                cancel.cancel();
+                                // Abort any prefetched/in-flight requests immediately on error,
+                                // without cancelling `caller_cancel`.
+                                workers_cancel.cancel();
                                 break;
                             }
                         }
                     }
                     Err(_) => {
-                        cancel.cancel();
+                        workers_cancel.cancel();
                         break;
                     }
                 }
@@ -726,6 +741,8 @@ async fn run_tts_coordinator(
             }
         }
     }
+
+    workers_cancel.cancel();
 }
 
 struct SegmentDecodeState {

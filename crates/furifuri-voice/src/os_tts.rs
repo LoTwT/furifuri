@@ -67,7 +67,7 @@ impl TtsProvider for OsNativeTtsProvider {
             }
             #[cfg(target_os = "windows")]
             {
-                windows_impl::open_windows_session(config, cancel)
+                windows_impl::open_windows_session(config, cancel).await
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -152,8 +152,10 @@ mod macos_impl {
         last_sample_rate_hz: u32,
     }
 
+    type ActiveSignalSlot = Arc<Mutex<Option<(usize, Arc<UtteranceDoneSignal>)>>>;
+
     struct SynthDelegateIvars {
-        active_signal: Arc<Mutex<Option<Arc<UtteranceDoneSignal>>>>,
+        active_signal: ActiveSignalSlot,
     }
 
     define_class!(
@@ -168,14 +170,16 @@ mod macos_impl {
             fn did_finish_utterance(
                 &self,
                 _synthesizer: &AVSpeechSynthesizer,
-                _utterance: &AVSpeechUtterance,
+                utterance: &AVSpeechUtterance,
             ) {
-                if let Some(sig) = self
+                let target_addr = (utterance as *const AVSpeechUtterance) as usize;
+                if let Some((expected_addr, sig)) = self
                     .ivars()
                     .active_signal
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
+                    && *expected_addr == target_addr
                 {
                     sig.mark_done();
                 }
@@ -185,14 +189,16 @@ mod macos_impl {
             fn did_cancel_utterance(
                 &self,
                 _synthesizer: &AVSpeechSynthesizer,
-                _utterance: &AVSpeechUtterance,
+                utterance: &AVSpeechUtterance,
             ) {
-                if let Some(sig) = self
+                let target_addr = (utterance as *const AVSpeechUtterance) as usize;
+                if let Some((expected_addr, sig)) = self
                     .ivars()
                     .active_signal
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
+                    && *expected_addr == target_addr
                 {
                     sig.mark_done();
                 }
@@ -204,7 +210,7 @@ mod macos_impl {
     unsafe impl Sync for FurifuriSpeechSynthDelegate {}
 
     impl FurifuriSpeechSynthDelegate {
-        fn new(active_signal: Arc<Mutex<Option<Arc<UtteranceDoneSignal>>>>) -> Retained<Self> {
+        fn new(active_signal: ActiveSignalSlot) -> Retained<Self> {
             let this = Self::alloc().set_ivars(SynthDelegateIvars { active_signal });
             unsafe { msg_send![super(this), init] }
         }
@@ -231,28 +237,13 @@ mod macos_impl {
 
         let session_cancel = cancel.child_token();
         let cancelled_flag = Arc::new(AtomicBool::new(false));
-        let active_signal: Arc<Mutex<Option<Arc<UtteranceDoneSignal>>>> =
-            Arc::new(Mutex::new(None));
+        let active_signal: ActiveSignalSlot = Arc::new(Mutex::new(None));
 
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
         // Apple's `AVSpeechSynthesizer` delivers buffer callbacks on the main dispatch queue;
         // an unbounded channel ensures the callback NEVER blocks the macOS main thread.
         let (output_tx, output_rx) =
             mpsc::unbounded_channel::<Result<TtsAudioChunk, VoiceError>>();
-
-        // Propagate parent CancellationToken into the atomic flag + worker condvar wake.
-        {
-            let token = session_cancel.clone();
-            let flag = Arc::clone(&cancelled_flag);
-            let sig_slot = Arc::clone(&active_signal);
-            tokio::spawn(async move {
-                token.cancelled().await;
-                flag.store(true, Ordering::Release);
-                if let Some(sig) = sig_slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                    sig.notify_wake();
-                }
-            });
-        }
 
         let worker_flag = Arc::clone(&cancelled_flag);
         let worker_sig_slot = Arc::clone(&active_signal);
@@ -264,6 +255,21 @@ mod macos_impl {
             .map_err(|err| {
                 VoiceError::Internal(format!("failed to spawn macOS TTS worker thread: {err}"))
             })?;
+
+        // Propagate parent CancellationToken into the atomic flag + worker condvar wake.
+        {
+            let token = session_cancel.clone();
+            let flag = Arc::clone(&cancelled_flag);
+            let sig_slot = Arc::clone(&active_signal);
+            tokio::spawn(async move {
+                token.cancelled().await;
+                flag.store(true, Ordering::Release);
+                if let Some((_, sig)) = sig_slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+                {
+                    sig.notify_wake();
+                }
+            });
+        }
 
         Ok(Box::new(MacOsTtsSession {
             cmd_tx: Some(cmd_tx),
@@ -280,7 +286,7 @@ mod macos_impl {
         output_rx: mpsc::UnboundedReceiver<Result<TtsAudioChunk, VoiceError>>,
         cancel: CancellationToken,
         cancelled_flag: Arc<AtomicBool>,
-        active_signal: Arc<Mutex<Option<Arc<UtteranceDoneSignal>>>>,
+        active_signal: ActiveSignalSlot,
         closed: bool,
     }
 
@@ -290,7 +296,7 @@ mod macos_impl {
             self.cmd_tx = None;
             self.cancelled_flag.store(true, Ordering::Release);
             self.cancel.cancel();
-            if let Some(sig) = self
+            if let Some((_, sig)) = self
                 .active_signal
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -298,6 +304,8 @@ mod macos_impl {
             {
                 sig.notify_wake();
             }
+            self.output_rx.close();
+            while self.output_rx.try_recv().is_ok() {}
         }
     }
 
@@ -531,7 +539,7 @@ mod macos_impl {
         cmd_rx: std_mpsc::Receiver<WorkerCmd>,
         output_tx: mpsc::UnboundedSender<Result<TtsAudioChunk, VoiceError>>,
         cancelled: Arc<AtomicBool>,
-        active_signal: Arc<Mutex<Option<Arc<UtteranceDoneSignal>>>>,
+        active_signal: ActiveSignalSlot,
     ) {
         autoreleasepool(|_| {
             let synth = unsafe { AVSpeechSynthesizer::new() };
@@ -544,24 +552,30 @@ mod macos_impl {
                 match cmd_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(WorkerCmd::Flush) => break,
                     Ok(WorkerCmd::Synthesize(segment)) => {
-                        let text = segment.spoken_text.trim();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = synthesize_macos_segment(
-                            &synth,
-                            &config,
-                            &segment.segment_id,
-                            text,
-                            &output_tx,
-                            &cancelled,
-                            &active_signal,
-                        ) {
-                            if !matches!(err, VoiceError::Cancelled)
-                                && !cancelled.load(Ordering::Acquire)
-                            {
-                                let _ = output_tx.send(Err(err));
+                        let should_break = autoreleasepool(|_| {
+                            let text = segment.spoken_text.trim();
+                            if text.is_empty() {
+                                return false;
                             }
+                            if let Err(err) = synthesize_macos_segment(
+                                &synth,
+                                &config,
+                                &segment.segment_id,
+                                text,
+                                &output_tx,
+                                &cancelled,
+                                &active_signal,
+                            ) {
+                                if !matches!(err, VoiceError::Cancelled)
+                                    && !cancelled.load(Ordering::Acquire)
+                                {
+                                    let _ = output_tx.send(Err(err));
+                                }
+                                return true;
+                            }
+                            false
+                        });
+                        if should_break {
                             break;
                         }
                     }
@@ -589,7 +603,7 @@ mod macos_impl {
         text: &str,
         output_tx: &mpsc::UnboundedSender<Result<TtsAudioChunk, VoiceError>>,
         cancelled: &Arc<AtomicBool>,
-        active_signal: &Arc<Mutex<Option<Arc<UtteranceDoneSignal>>>>,
+        active_signal: &ActiveSignalSlot,
     ) -> Result<(), VoiceError> {
         let Some(voice) =
             select_macos_voice(&config.voice, config.language_hint.as_deref(), text)
@@ -605,10 +619,11 @@ mod macos_impl {
             utterance.setVoice(Some(&voice));
         }
 
+        let utterance_addr = (&*utterance as *const AVSpeechUtterance) as usize;
         let done_signal = Arc::new(UtteranceDoneSignal::new());
         {
             let mut slot = active_signal.lock().unwrap_or_else(|p| p.into_inner());
-            *slot = Some(Arc::clone(&done_signal));
+            *slot = Some((utterance_addr, Arc::clone(&done_signal)));
         }
 
         let stats = Arc::new(Mutex::new(CallbackStats {
@@ -753,8 +768,9 @@ mod macos_impl {
 mod windows_impl {
     use std::sync::Mutex;
     use std::sync::mpsc as std_mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use tokio::sync::oneshot;
     use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceInformation};
     use windows::Storage::Streams::DataReader;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -765,7 +781,6 @@ mod windows_impl {
 
     use super::*;
 
-    const OUTPUT_CHANNEL_CAPACITY: usize = 64;
     const WAV_READ_CHUNK_BYTES: usize = 64 * 1024;
     const PCM_EMIT_CHUNK_SAMPLES: usize = 4_096;
 
@@ -821,7 +836,7 @@ mod windows_impl {
         }
     }
 
-    pub(super) fn open_windows_session(
+    pub(super) async fn open_windows_session(
         config: TtsSessionConfig,
         cancel: CancellationToken,
     ) -> Result<Box<dyn TtsStreamSession>, VoiceError> {
@@ -829,25 +844,17 @@ mod windows_impl {
             return Err(VoiceError::Cancelled);
         }
 
+        let rt_handle = tokio::runtime::Handle::current();
         let session_cancel = cancel.child_token();
         let cancelled_flag = Arc::new(AtomicBool::new(false));
         let active_cancel: Arc<Mutex<Option<CancelHook>>> = Arc::new(Mutex::new(None));
 
-        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(), VoiceError>>(1);
+        let (init_tx, init_rx) = oneshot::channel::<Result<(), VoiceError>>();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
+        // Unbounded channel prevents the dedicated MTA COM thread from ever blocking
+        // indefinitely when the caller cancels or stops draining `output_rx`.
         let (output_tx, output_rx) =
-            mpsc::channel::<Result<TtsAudioChunk, VoiceError>>(OUTPUT_CHANNEL_CAPACITY);
-
-        {
-            let token = session_cancel.clone();
-            let flag = Arc::clone(&cancelled_flag);
-            let slot = Arc::clone(&active_cancel);
-            tokio::spawn(async move {
-                token.cancelled().await;
-                flag.store(true, Ordering::Release);
-                invoke_active_cancel(&slot);
-            });
-        }
+            mpsc::unbounded_channel::<Result<TtsAudioChunk, VoiceError>>();
 
         let worker_flag = Arc::clone(&cancelled_flag);
         let worker_slot = Arc::clone(&active_cancel);
@@ -856,6 +863,7 @@ mod windows_impl {
             .spawn(move || {
                 run_windows_worker(
                     config,
+                    rt_handle,
                     init_tx,
                     cmd_rx,
                     output_tx,
@@ -867,14 +875,43 @@ mod windows_impl {
                 VoiceError::Internal(format!("failed to spawn Windows TTS worker thread: {err}"))
             })?;
 
-        match init_rx.recv() {
+        let init_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled_flag.store(true, Ordering::Release);
+                invoke_active_cancel(&active_cancel);
+                return Err(VoiceError::Cancelled);
+            }
+            res = init_rx => res,
+        };
+
+        match init_result {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                cancelled_flag.store(true, Ordering::Release);
+                session_cancel.cancel();
+                return Err(err);
+            }
             Err(_) => {
+                cancelled_flag.store(true, Ordering::Release);
+                session_cancel.cancel();
                 return Err(VoiceError::Internal(
                     "Windows TTS worker terminated during initialization".into(),
                 ));
             }
+        }
+
+        // Spawn cancellation listener only after initialization succeeds so error paths
+        // never leak background tasks.
+        {
+            let token = session_cancel.clone();
+            let flag = Arc::clone(&cancelled_flag);
+            let slot = Arc::clone(&active_cancel);
+            tokio::spawn(async move {
+                token.cancelled().await;
+                flag.store(true, Ordering::Release);
+                invoke_active_cancel(&slot);
+            });
         }
 
         Ok(Box::new(WindowsTtsSession {
@@ -889,7 +926,7 @@ mod windows_impl {
 
     struct WindowsTtsSession {
         cmd_tx: Option<std_mpsc::Sender<WorkerCmd>>,
-        output_rx: mpsc::Receiver<Result<TtsAudioChunk, VoiceError>>,
+        output_rx: mpsc::UnboundedReceiver<Result<TtsAudioChunk, VoiceError>>,
         cancel: CancellationToken,
         cancelled_flag: Arc<AtomicBool>,
         active_cancel: Arc<Mutex<Option<CancelHook>>>,
@@ -903,6 +940,8 @@ mod windows_impl {
             self.cancelled_flag.store(true, Ordering::Release);
             self.cancel.cancel();
             invoke_active_cancel(&self.active_cancel);
+            self.output_rx.close();
+            while self.output_rx.try_recv().is_ok() {}
         }
     }
 
@@ -1005,13 +1044,24 @@ mod windows_impl {
 
         if let Some(lang) = language_hint.map(str::trim).filter(|s| !s.is_empty()) {
             let lang_lower = lang.to_ascii_lowercase();
+            // Pass 1: exact BCP-47 tag match.
+            for i in 0..count {
+                if let Ok(v) = voices.GetAt(i)
+                    && let Ok(v_lang) = v.Language()
+                    && v_lang.to_string_lossy().to_ascii_lowercase() == lang_lower
+                {
+                    return Ok(Some(v));
+                }
+            }
+            // Pass 2: primary language subtag boundary match (e.g. `zh` -> `zh` or `zh-*`).
             let prefix = lang_lower.split('-').next().unwrap_or(&lang_lower);
+            let prefix_dash = format!("{prefix}-");
             for i in 0..count {
                 if let Ok(v) = voices.GetAt(i)
                     && let Ok(v_lang) = v.Language()
                 {
                     let vl = v_lang.to_string_lossy().to_ascii_lowercase();
-                    if vl == lang_lower || vl.starts_with(prefix) {
+                    if vl == prefix || vl.starts_with(&prefix_dash) {
                         return Ok(Some(v));
                     }
                 }
@@ -1022,9 +1072,11 @@ mod windows_impl {
             for i in 0..count {
                 if let Ok(v) = voices.GetAt(i)
                     && let Ok(v_lang) = v.Language()
-                    && v_lang.to_string_lossy().to_ascii_lowercase().starts_with("zh")
                 {
-                    return Ok(Some(v));
+                    let vl = v_lang.to_string_lossy().to_ascii_lowercase();
+                    if vl == "zh" || vl.starts_with("zh-") {
+                        return Ok(Some(v));
+                    }
                 }
             }
         }
@@ -1034,9 +1086,10 @@ mod windows_impl {
 
     fn run_windows_worker(
         config: TtsSessionConfig,
-        init_tx: std_mpsc::SyncSender<Result<(), VoiceError>>,
+        rt_handle: tokio::runtime::Handle,
+        init_tx: oneshot::Sender<Result<(), VoiceError>>,
         cmd_rx: std_mpsc::Receiver<WorkerCmd>,
-        output_tx: mpsc::Sender<Result<TtsAudioChunk, VoiceError>>,
+        output_tx: mpsc::UnboundedSender<Result<TtsAudioChunk, VoiceError>>,
         cancelled: Arc<AtomicBool>,
         active_cancel: Arc<Mutex<Option<CancelHook>>>,
     ) {
@@ -1090,6 +1143,7 @@ mod windows_impl {
                     if let Err(err) = synthesize_windows_segment(
                         &synth,
                         &config,
+                        &rt_handle,
                         &segment.segment_id,
                         text,
                         &output_tx,
@@ -1099,7 +1153,7 @@ mod windows_impl {
                         if !matches!(err, VoiceError::Cancelled)
                             && !cancelled.load(Ordering::Acquire)
                         {
-                            let _ = output_tx.blocking_send(Err(err));
+                            let _ = output_tx.send(Err(err));
                         }
                         break;
                     }
@@ -1112,12 +1166,14 @@ mod windows_impl {
         let _ = synth.Close();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn synthesize_windows_segment(
         synth: &SpeechSynthesizer,
         config: &TtsSessionConfig,
+        rt_handle: &tokio::runtime::Handle,
         segment_id: &str,
         text: &str,
-        output_tx: &mpsc::Sender<Result<TtsAudioChunk, VoiceError>>,
+        output_tx: &mpsc::UnboundedSender<Result<TtsAudioChunk, VoiceError>>,
         cancelled: &Arc<AtomicBool>,
         active_cancel: &Arc<Mutex<Option<CancelHook>>>,
     ) -> Result<(), VoiceError> {
@@ -1130,6 +1186,8 @@ mod windows_impl {
         {
             let _ = synth.SetVoice(&voice);
         }
+
+        let deadline = Instant::now() + Duration::from_millis(config.request_timeout_ms.max(5_000));
 
         let op = synth
             .SynthesizeTextToStreamAsync(&HSTRING::from(text))
@@ -1146,11 +1204,28 @@ mod windows_impl {
         if cancelled.load(Ordering::Acquire) {
             let _ = op.Cancel();
         }
+        let synth_timed_out = Arc::new(AtomicBool::new(false));
+        let synth_timeout_guard = {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let op_timeout = op.clone();
+            let flag = Arc::clone(&synth_timed_out);
+            rt_handle.spawn(async move {
+                tokio::time::sleep(remaining).await;
+                flag.store(true, Ordering::Release);
+                let _ = op_timeout.Cancel();
+            })
+        };
         let stream_res = op.join();
+        synth_timeout_guard.abort();
         set_active_cancel(active_cancel, None);
 
         if cancelled.load(Ordering::Acquire) {
             return Err(VoiceError::Cancelled);
+        }
+        if synth_timed_out.load(Ordering::Acquire) {
+            return Err(VoiceError::Internal(format!(
+                "Windows WinRT speech synthesis timed out for segment `{segment_id}`"
+            )));
         }
         let stream = stream_res.map_err(|err| {
             VoiceError::Internal(format!("WinRT speech synthesis failed: {err}"))
@@ -1175,6 +1250,14 @@ mod windows_impl {
                 let _ = stream.Close();
                 return Err(VoiceError::Cancelled);
             }
+            let time_left = deadline.saturating_duration_since(Instant::now());
+            if time_left.is_zero() {
+                let _ = reader.Close();
+                let _ = stream.Close();
+                return Err(VoiceError::Internal(format!(
+                    "Windows WinRT stream read timed out for segment `{segment_id}`"
+                )));
+            }
             let want = remaining.min(WAV_READ_CHUNK_BYTES) as u32;
             let load_op = reader.LoadAsync(want).map_err(|err| {
                 VoiceError::Internal(format!("DataReader::LoadAsync failed: {err}"))
@@ -1189,13 +1272,31 @@ mod windows_impl {
             if cancelled.load(Ordering::Acquire) {
                 let _ = load_op.Cancel();
             }
+            let load_timed_out = Arc::new(AtomicBool::new(false));
+            let load_timeout_guard = {
+                let op_timeout = load_op.clone();
+                let flag = Arc::clone(&load_timed_out);
+                rt_handle.spawn(async move {
+                    tokio::time::sleep(time_left).await;
+                    flag.store(true, Ordering::Release);
+                    let _ = op_timeout.Cancel();
+                })
+            };
             let loaded_res = load_op.join();
+            load_timeout_guard.abort();
             set_active_cancel(active_cancel, None);
 
             if cancelled.load(Ordering::Acquire) {
                 let _ = reader.Close();
                 let _ = stream.Close();
                 return Err(VoiceError::Cancelled);
+            }
+            if load_timed_out.load(Ordering::Acquire) {
+                let _ = reader.Close();
+                let _ = stream.Close();
+                return Err(VoiceError::Internal(format!(
+                    "Windows WinRT DataReader::LoadAsync timed out for segment `{segment_id}`"
+                )));
             }
             let loaded = loaded_res.map_err(|err| {
                 VoiceError::Internal(format!("DataReader::LoadAsync join failed: {err}"))
@@ -1234,7 +1335,7 @@ mod windows_impl {
                 channels: 1,
                 is_segment_end: idx + 1 == total_chunks,
             };
-            if output_tx.blocking_send(Ok(chunk)).is_err() {
+            if output_tx.send(Ok(chunk)).is_err() {
                 return Err(VoiceError::Cancelled);
             }
         }

@@ -1087,3 +1087,177 @@ async fn gemini_tts_cancel_aborts_in_flight_request_and_stt_finalize_timeout_wit
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn r1_gemini_tts_first_segment_429_preserves_retryable_across_late_enqueue_and_flush() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let secret_key = "AIzaSyR1LateFlushKey0001";
+    let key_srv = secret_key.to_owned();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (_req_line, _hdrs, _key, _body) = read_http_request(&mut sock).await;
+        let err_body = format!(
+            r#"{{"error":{{"code":429,"message":"rate limit hit for {key_srv}"}}}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let cfg = TtsSessionConfig {
+        provider: ProviderConfig {
+            api_base_url: format!("http://{addr}"),
+            force_direct: true,
+            ..ProviderConfig::default()
+        },
+        api_key: Some(secret_key.into()),
+        ..TtsSessionConfig::default()
+    };
+
+    let mut session = GeminiTtsProvider::new()
+        .open_session(cfg, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Enqueue first segment, then wait 40ms so the coordinator observes HTTP 429 and exits
+    // before the caller enqueues segment 2 and calls flush().
+    session
+        .enqueue_segment(test_segment("seg-1", "首句触发429"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let enq2 = session
+        .enqueue_segment(test_segment("seg-2", "第二句延迟入队"))
+        .await;
+    assert!(
+        !matches!(enq2, Err(VoiceError::Cancelled)),
+        "late enqueue_segment after upstream 429 must NOT return VoiceError::Cancelled: {enq2:?}"
+    );
+    enq2.unwrap();
+
+    let flush_res = session.flush().await;
+    assert!(
+        !matches!(flush_res, Err(VoiceError::Cancelled)),
+        "late flush after upstream 429 must NOT return VoiceError::Cancelled: {flush_res:?}"
+    );
+    flush_res.unwrap();
+
+    let err = session
+        .next_chunk()
+        .await
+        .expect_err("next_chunk must still deliver authoritative 429 Retryable error");
+    match err {
+        VoiceError::Retryable {
+            message,
+            retry_after_ms,
+        } => {
+            assert_eq!(retry_after_ms, Some(3_000));
+            assert!(!message.contains(secret_key));
+            assert!(message.contains("[REDACTED]"));
+        }
+        other => panic!("expected VoiceError::Retryable with retry_after_ms=Some(3000), got {other:?}"),
+    }
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn f3_gemini_stt_emits_trailing_partial_and_end_of_turn_after_prior_final() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.next().await; // setup
+        ws.send(WsMessage::Binary(br#"{"setupComplete":{}}"#.to_vec().into()))
+            .await
+            .unwrap();
+        // First half is finalized formally (`inputTranscription` clears `last_partial`).
+        ws.send(WsMessage::Binary(
+            json!({
+                "serverContent": {
+                    "inputTranscription": {
+                        "text": "前半句已定稿",
+                        "languageCode": "zh-CN"
+                    }
+                }
+            })
+            .to_string()
+            .into_bytes()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        // Second half arrives only as `interimInputTranscription` before finalize timeout.
+        ws.send(WsMessage::Binary(
+            json!({
+                "serverContent": {
+                    "interimInputTranscription": {
+                        "text": "后半句暂未定稿"
+                    }
+                }
+            })
+            .to_string()
+            .into_bytes()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        // Hold open past finalize_timeout_ms without sending a second Final or EndOfTurn.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+
+    let cfg = SttSessionConfig {
+        finalize_timeout_ms: 90,
+        provider: ProviderConfig {
+            api_base_url: format!("http://{addr}"),
+            force_direct: true,
+            ..ProviderConfig::default()
+        },
+        api_key: Some("AIzaSyTrailingPartialKey".into()),
+        ..SttSessionConfig::default()
+    };
+
+    let mut session = GeminiLiveSttProvider::new()
+        .open(cfg, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(TranscriptEvent::Final {
+            text: "前半句已定稿".into(),
+            language_code: Some("zh-CN".into()),
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(TranscriptEvent::Partial {
+            text: "后半句暂未定稿".into(),
+        })
+    );
+
+    session.finish_input().await.unwrap();
+
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(TranscriptEvent::Final {
+            text: "后半句暂未定稿".into(),
+            language_code: None,
+        })
+    );
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(TranscriptEvent::EndOfTurn)
+    );
+    assert!(session.next_event().await.unwrap().is_none());
+
+    server.abort();
+}

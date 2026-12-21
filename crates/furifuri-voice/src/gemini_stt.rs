@@ -51,6 +51,9 @@ const AUDIO_PARTIAL_FLUSH_INTERVAL: Duration = Duration::from_millis(60);
 /// Maximum pre-buffered samples retained while awaiting `setupComplete` (10 seconds at 16kHz).
 const MAX_PREBUFFER_SAMPLES: usize = 16_000 * 10;
 
+/// Maximum time to wait for a graceful WebSocket close handshake on shutdown/cancel.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Bounded command channel capacity from caller to background WS task.
 const CMD_CHANNEL_CAPACITY: usize = 256;
 
@@ -379,6 +382,8 @@ impl SttSession for GeminiLiveSttSession {
         Box::pin(async move {
             self.closed = true;
             self.cancel.cancel();
+            self.event_rx.close();
+            while self.event_rx.try_recv().is_ok() {}
             let _ = self.cmd_tx.try_send(SttCommand::Cancel);
             Ok(())
         })
@@ -438,12 +443,16 @@ async fn flush_audio_batches(
     Ok(())
 }
 
+async fn close_ws_with_timeout(ws: &mut ProxyWebSocketStream) {
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
+}
+
 async fn emit_error_and_close(
     ws: &mut ProxyWebSocketStream,
     event_tx: &mpsc::Sender<Result<TranscriptEvent, VoiceError>>,
     err: VoiceError,
 ) {
-    let _ = ws.close(None).await;
+    close_ws_with_timeout(ws).await;
     let _ = event_tx.send(Err(err)).await;
 }
 
@@ -483,8 +492,153 @@ async fn run_stt_session_loop(
             biased;
 
             _ = cancel.cancelled() => {
-                let _ = ws.close(None).await;
+                close_ws_with_timeout(&mut ws).await;
                 break;
+            }
+
+            maybe_msg = ws.next() => {
+                match maybe_msg {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        match handle_server_json(
+                            text.as_str(),
+                            &mut ws,
+                            &config,
+                            &api_key,
+                            &mut setup_complete,
+                            &mut activity_started,
+                            &mut activity_ended,
+                            finish_requested,
+                            &mut pre_buffer,
+                            &mut pcm_accum,
+                            &mut flush_sleep,
+                            &mut finalize_sleep,
+                            &mut last_partial,
+                            &mut saw_final,
+                            &mut saw_end_of_turn,
+                            &event_tx,
+                        ).await {
+                            ServerAction::Continue => {}
+                            ServerAction::FinishClean => {
+                                close_ws_with_timeout(&mut ws).await;
+                                break;
+                            }
+                            ServerAction::Fail(err) => {
+                                emit_error_and_close(&mut ws, &event_tx, err).await;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        // Real Gemini Live production servers emit UTF-8 JSON inside Binary frames.
+                        match std::str::from_utf8(&bytes) {
+                            Ok(text) => {
+                                match handle_server_json(
+                                    text,
+                                    &mut ws,
+                                    &config,
+                                    &api_key,
+                                    &mut setup_complete,
+                                    &mut activity_started,
+                                    &mut activity_ended,
+                                    finish_requested,
+                                    &mut pre_buffer,
+                                    &mut pcm_accum,
+                                    &mut flush_sleep,
+                                    &mut finalize_sleep,
+                                    &mut last_partial,
+                                    &mut saw_final,
+                                    &mut saw_end_of_turn,
+                                    &event_tx,
+                                ).await {
+                                    ServerAction::Continue => {}
+                                    ServerAction::FinishClean => {
+                                        close_ws_with_timeout(&mut ws).await;
+                                        break;
+                                    }
+                                    ServerAction::Fail(err) => {
+                                        emit_error_and_close(&mut ws, &event_tx, err).await;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                emit_error_and_close(
+                                    &mut ws,
+                                    &event_tx,
+                                    VoiceError::Internal(format!(
+                                        "non-UTF-8 binary frame from Gemini Live STT: {err}"
+                                    )),
+                                ).await;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if let Err(err) = ws.send(WsMessage::Pong(payload)).await {
+                            emit_error_and_close(
+                                &mut ws,
+                                &event_tx,
+                                VoiceError::NetworkError(format!("WebSocket pong failed: {err}"))
+                                    .redacted(&[api_key.as_str()]),
+                            ).await;
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Frame(_))) => {}
+                    Some(Ok(WsMessage::Close(frame))) => {
+                        if saw_end_of_turn {
+                            break;
+                        }
+                        if finish_requested {
+                            if let Some(partial) = last_partial.take().filter(|s| !s.trim().is_empty()) {
+                                let _ = event_tx.send(Ok(TranscriptEvent::Final {
+                                    text: partial,
+                                    language_code: None,
+                                })).await;
+                                saw_final = true;
+                            }
+                            if saw_final {
+                                let _ = event_tx.send(Ok(TranscriptEvent::EndOfTurn)).await;
+                                break;
+                            }
+                        }
+                        let err = map_close_frame_error(frame.as_ref(), &api_key);
+                        let _ = event_tx.send(Err(err)).await;
+                        break;
+                    }
+                    Some(Err(err)) => {
+                        let voice_err = VoiceError::NetworkError(format!(
+                            "Gemini Live STT stream error: {err}"
+                        ))
+                        .redacted(&[api_key.as_str()]);
+                        let _ = event_tx.send(Err(voice_err)).await;
+                        break;
+                    }
+                    None => {
+                        if saw_end_of_turn {
+                            break;
+                        }
+                        if finish_requested {
+                            if let Some(partial) = last_partial.take().filter(|s| !s.trim().is_empty()) {
+                                let _ = event_tx.send(Ok(TranscriptEvent::Final {
+                                    text: partial,
+                                    language_code: None,
+                                })).await;
+                                saw_final = true;
+                            }
+                            if saw_final {
+                                let _ = event_tx.send(Ok(TranscriptEvent::EndOfTurn)).await;
+                                break;
+                            }
+                        }
+                        let _ = event_tx
+                            .send(Err(VoiceError::NetworkError(
+                                "Gemini Live STT stream closed unexpectedly".into(),
+                            )))
+                            .await;
+                        break;
+                    }
+                }
             }
 
             _ = &mut startup_sleep, if !setup_complete => {
@@ -503,28 +657,26 @@ async fn run_stt_session_loop(
                     timer.as_mut().await;
                 }
             }, if has_finalize_timer => {
-                if !saw_final {
-                    if let Some(partial) = last_partial.take().filter(|s| !s.trim().is_empty()) {
-                        let _ = event_tx.send(Ok(TranscriptEvent::Final {
-                            text: partial,
-                            language_code: None,
-                        })).await;
-                        let _ = event_tx.send(Ok(TranscriptEvent::EndOfTurn)).await;
-                        let _ = ws.close(None).await;
-                    } else {
-                        emit_error_and_close(
-                            &mut ws,
-                            &event_tx,
-                            VoiceError::FinalizeTimeout {
-                                timeout_ms: config.finalize_timeout_ms,
-                            },
-                        ).await;
-                    }
-                } else {
+                if let Some(partial) = last_partial.take().filter(|s| !s.trim().is_empty()) {
+                    let _ = event_tx.send(Ok(TranscriptEvent::Final {
+                        text: partial,
+                        language_code: None,
+                    })).await;
+                    saw_final = true;
+                }
+                if saw_final {
                     if !saw_end_of_turn {
                         let _ = event_tx.send(Ok(TranscriptEvent::EndOfTurn)).await;
                     }
-                    let _ = ws.close(None).await;
+                    close_ws_with_timeout(&mut ws).await;
+                } else {
+                    emit_error_and_close(
+                        &mut ws,
+                        &event_tx,
+                        VoiceError::FinalizeTimeout {
+                            timeout_ms: config.finalize_timeout_ms,
+                        },
+                    ).await;
                 }
                 break;
             }
@@ -554,7 +706,7 @@ async fn run_stt_session_loop(
             maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
                 match maybe_cmd {
                     Some(SttCommand::Cancel) => {
-                        let _ = ws.close(None).await;
+                        close_ws_with_timeout(&mut ws).await;
                         break;
                     }
                     Some(SttCommand::PushAudio(samples)) => {
@@ -618,135 +770,6 @@ async fn run_stt_session_loop(
                     }
                     None => {
                         cmd_closed = true;
-                    }
-                }
-            }
-
-            maybe_msg = ws.next() => {
-                match maybe_msg {
-                    Some(Ok(WsMessage::Text(text))) => {
-                        match handle_server_json(
-                            text.as_str(),
-                            &mut ws,
-                            &config,
-                            &api_key,
-                            &mut setup_complete,
-                            &mut activity_started,
-                            &mut activity_ended,
-                            finish_requested,
-                            &mut pre_buffer,
-                            &mut pcm_accum,
-                            &mut flush_sleep,
-                            &mut finalize_sleep,
-                            &mut last_partial,
-                            &mut saw_final,
-                            &mut saw_end_of_turn,
-                            &event_tx,
-                        ).await {
-                            ServerAction::Continue => {}
-                            ServerAction::FinishClean => {
-                                let _ = ws.close(None).await;
-                                break;
-                            }
-                            ServerAction::Fail(err) => {
-                                emit_error_and_close(&mut ws, &event_tx, err).await;
-                                break;
-                            }
-                        }
-                    }
-                    Some(Ok(WsMessage::Binary(bytes))) => {
-                        // Real Gemini Live production servers emit UTF-8 JSON inside Binary frames.
-                        match std::str::from_utf8(&bytes) {
-                            Ok(text) => {
-                                match handle_server_json(
-                                    text,
-                                    &mut ws,
-                                    &config,
-                                    &api_key,
-                                    &mut setup_complete,
-                                    &mut activity_started,
-                                    &mut activity_ended,
-                                    finish_requested,
-                                    &mut pre_buffer,
-                                    &mut pcm_accum,
-                                    &mut flush_sleep,
-                                    &mut finalize_sleep,
-                                    &mut last_partial,
-                                    &mut saw_final,
-                                    &mut saw_end_of_turn,
-                                    &event_tx,
-                                ).await {
-                                    ServerAction::Continue => {}
-                                    ServerAction::FinishClean => {
-                                        let _ = ws.close(None).await;
-                                        break;
-                                    }
-                                    ServerAction::Fail(err) => {
-                                        emit_error_and_close(&mut ws, &event_tx, err).await;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                emit_error_and_close(
-                                    &mut ws,
-                                    &event_tx,
-                                    VoiceError::Internal(format!(
-                                        "non-UTF-8 binary frame from Gemini Live STT: {err}"
-                                    )),
-                                ).await;
-                                break;
-                            }
-                        }
-                    }
-                    Some(Ok(WsMessage::Ping(payload))) => {
-                        if let Err(err) = ws.send(WsMessage::Pong(payload)).await {
-                            emit_error_and_close(
-                                &mut ws,
-                                &event_tx,
-                                VoiceError::NetworkError(format!("WebSocket pong failed: {err}"))
-                                    .redacted(&[api_key.as_str()]),
-                            ).await;
-                            break;
-                        }
-                    }
-                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Frame(_))) => {}
-                    Some(Ok(WsMessage::Close(frame))) => {
-                        if saw_end_of_turn || (finish_requested && saw_final) {
-                            break;
-                        }
-                        if finish_requested
-                            && let Some(partial) = last_partial.take().filter(|s| !s.trim().is_empty())
-                        {
-                            let _ = event_tx.send(Ok(TranscriptEvent::Final {
-                                text: partial,
-                                language_code: None,
-                            })).await;
-                            let _ = event_tx.send(Ok(TranscriptEvent::EndOfTurn)).await;
-                            break;
-                        }
-                        let err = map_close_frame_error(frame.as_ref(), &api_key);
-                        let _ = event_tx.send(Err(err)).await;
-                        break;
-                    }
-                    Some(Err(err)) => {
-                        let voice_err = VoiceError::NetworkError(format!(
-                            "Gemini Live STT stream error: {err}"
-                        ))
-                        .redacted(&[api_key.as_str()]);
-                        let _ = event_tx.send(Err(voice_err)).await;
-                        break;
-                    }
-                    None => {
-                        if saw_end_of_turn || (finish_requested && saw_final) {
-                            break;
-                        }
-                        let _ = event_tx
-                            .send(Err(VoiceError::NetworkError(
-                                "Gemini Live STT stream closed unexpectedly".into(),
-                            )))
-                            .await;
-                        break;
                     }
                 }
             }
