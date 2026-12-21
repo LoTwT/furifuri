@@ -1,7 +1,9 @@
 import { expect, open, test } from "nsh/test";
 import {
   AgentBridge,
+  Ptt,
   UiBridge,
+  VoiceBridge,
   type JsAudioTransportInfo,
   type JsInterruptTurnInput,
   type JsVoiceStatus,
@@ -1129,8 +1131,316 @@ for (const platform of ["macos", "windows"] as const) {
       AgentBridge.resetTestRuntime();
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // Voice E2E 7 (Real Native Full-Stack): PTT -> STT -> AgentRuntime -> Progressive TTS -> Capsule -> Follow-up
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] Voice E2E 7 (Real Native): PTT -> STT -> AgentRuntime -> Progressive TTS -> UiPatch -> Capsule & Follow-up`, async () => {
+    const dataDir = makeTempDataDir(`native-voice-loop-${platform}`);
+    AgentBridge.configureTestMockRuntime(
+      JSON.stringify({
+        data_dir: dataDir,
+        coalesce_window_ms: 16,
+        steps: [
+          {
+            chunks: [
+              {
+                type: "text",
+                text: "Sunny twenty-four degrees with a light breeze today.",
+              },
+            ],
+            finish_reason: "STOP",
+          },
+        ],
+      }),
+    );
+
+    try {
+      const cfg = VoiceBridge.configureTestVoiceRuntime({
+        sttPartials: ["Weather", "Weather today"],
+        sttFinal: "What is the weather today?",
+        autoFinishPlayback: false,
+        inputTransport: "built_in",
+        outputTransport: "built_in",
+        mediaActivity: "inactive",
+        ttsChunkDurationMs: 220,
+      });
+      expect(cfg.accepted).toBe(true);
+      expect(VoiceBridge.getVoiceStatus().ready).toBe(true);
+
+      // Zero `furifuri-native` mocks: exercises real Rust VoiceBridge + Ptt + AgentBridge + UiBridge.
+      const app = await open("../../App.tsx", {
+        platform,
+        width: 1120,
+        height: 760,
+        host: {
+          params: { capsuleAutoHideDelayMs: 60 },
+        },
+        modules: {
+          "nsh/desktop": {
+            "Tray.set": () => {},
+            "GlobalShortcut.register": () => true,
+            "GlobalShortcut.unregister": () => {},
+          },
+        },
+      });
+
+      await app.reopen();
+      expect(app.windowIds()).toEqual(["main"]);
+
+      // 1. Trigger real native PTT hold + synthetic speech frame -> live draft auto-opens Capsule without stealing focus.
+      const down = Ptt.simulateKeyDown();
+      expect(down.state).toBe("pressing");
+      expect(VoiceBridge.simulateVoiceCaptureFrame(0.35, true, 120).accepted).toBe(
+        true,
+      );
+
+      await app.waitUntil(
+        () =>
+          app.windowIds().includes("capsule") &&
+          app.texts().some((t) => t.includes("Weather")),
+      );
+      expect(app.window("capsule").state()).toMatchObject({
+        visible: true,
+        focused: false,
+      });
+      expect(app.window("main").state()).toMatchObject({
+        visible: true,
+        focused: true,
+      });
+      expect(app.shows("id:capsule-caption-badge")).toBe(true);
+      expect(app.texts().some((t) => t === "Live")).toBe(true);
+
+      // Wait past the 250ms Hold threshold so keyUp ends Hold cleanly and commits STT final -> AgentRuntime -> TTS.
+      await app.wait(270);
+      const up = Ptt.simulateKeyUp();
+      expect(up.state).toBe("idle");
+
+      // 2. Real AgentRuntime reply + real Progressive TTS caption stream into Capsule via 30Hz UiPatchBatch.
+      await app.waitUntil(
+        () =>
+          VoiceBridge.getVoiceStatus().ttsActive &&
+          app.texts().some((t) =>
+            t.includes("Sunny twenty-four degrees with a light breeze today."),
+          ) &&
+          app.texts().some((t) => t.includes("Furifuri · Speaking")),
+      );
+
+      // 3. Complete native playback -> real Follow-up window opens and Capsule displays countdown + Cancel button.
+      expect(VoiceBridge.finishTestVoicePlayback().accepted).toBe(true);
+      await app.waitUntil(
+        () =>
+          VoiceBridge.getVoiceStatus().followUpActive &&
+          app.shows("id:capsule-followup-bar") &&
+          app.shows("id:capsule-cancel-followup"),
+      );
+      expect(app.texts().some((t) => /Follow-up · \d+s/.test(t))).toBe(true);
+
+      // Cancel Follow-up from Capsule button -> real VoiceBridge.cancelFollowUp closes Follow-up & auto-hides Capsule.
+      await app.press("id:capsule-cancel-followup");
+      await app.waitUntil(
+        () =>
+          !VoiceBridge.getVoiceStatus().followUpActive &&
+          !app.windowIds().includes("capsule"),
+      );
+    } finally {
+      AgentBridge.resetTestRuntime();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Voice E2E 8 (Real Native Full-Stack): Real speakBlock + cross-card switch [F-4] + Esc isolation
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] Voice E2E 8 (Real Native): VoiceBridge.speakBlock, cross-card switch [F-4], and Esc stops speech without interrupting turns`, async () => {
+    const dataDir = makeTempDataDir(`native-speak-block-${platform}`);
+    AgentBridge.configureTestMockRuntime(
+      JSON.stringify({
+        data_dir: dataDir,
+        coalesce_window_ms: 16,
+        steps: [
+          {
+            chunks: [
+              { type: "text", text: "First native assistant card body." },
+            ],
+            finish_reason: "STOP",
+          },
+          {
+            chunks: [
+              { type: "text", text: "Second native assistant card body." },
+            ],
+            finish_reason: "STOP",
+          },
+        ],
+      }),
+    );
+
+    try {
+      expect(
+        VoiceBridge.configureTestVoiceRuntime({
+          autoFinishPlayback: false,
+          inputTransport: "built_in",
+          outputTransport: "built_in",
+          mediaActivity: "inactive",
+          ttsChunkDurationMs: 240,
+        }).accepted,
+      ).toBe(true);
+
+      const app = await open("../../App.tsx", {
+        platform,
+        width: 1120,
+        height: 760,
+        host: {
+          params: { capsuleAutoHideDelayMs: 60 },
+        },
+        modules: {
+          "nsh/desktop": {
+            "Tray.set": () => {},
+            "GlobalShortcut.register": () => true,
+            "GlobalShortcut.unregister": () => {},
+          },
+        },
+      });
+
+      await app.reopen();
+
+      // Generate two finalized assistant cards in the real SQLite-backed conversation.
+      await app.type("id:main-composer-input", "Card one");
+      await app.press("id:main-send-button");
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("First native assistant card body.")),
+      );
+
+      await app.type("id:main-composer-input", "Card two");
+      await app.press("id:main-send-button");
+      await app.waitUntil(() =>
+        app.texts().some((t) =>
+          t.includes("Second native assistant card body."),
+        ),
+      );
+
+      const blocks = UiBridge.getSnapshot().blocks;
+      const blockA = blocks.find(
+        (b) =>
+          b.completed &&
+          (b.role ?? "assistant") === "assistant" &&
+          b.content.includes("First native assistant card body."),
+      );
+      const blockB = blocks.find(
+        (b) =>
+          b.completed &&
+          (b.role ?? "assistant") === "assistant" &&
+          b.content.includes("Second native assistant card body."),
+      );
+      expect(blockA).toBeDefined();
+      expect(blockB).toBeDefined();
+
+      // 1. Click Speak on Block A -> real VoiceBridge.speakBlock starts playback & projects caption.
+      await app.press(`id:block-speak-button-${blockA!.blockId}`);
+      await app.waitUntil(
+        () =>
+          VoiceBridge.getVoiceStatus().ttsActive &&
+          UiBridge.getSnapshot().speechCaption?.turnId === blockA!.blockId &&
+          app.texts().some((t) => t === "Stop"),
+      );
+
+      // 2. [F-4] Cross-card switch: click Speak on Block B directly while Block A is speaking.
+      await app.press(`id:block-speak-button-${blockB!.blockId}`);
+      await app.waitUntil(
+        () =>
+          VoiceBridge.getVoiceStatus().ttsActive &&
+          UiBridge.getSnapshot().speechCaption?.turnId === blockB!.blockId &&
+          app.texts().some((t) => t === "Stop"),
+      );
+
+      // 3. Press Esc -> real VoiceBridge.stopSpeech stops playback cleanly with zero turn interruption & zero Follow-up.
+      await app.keyboard.press("escape");
+      await app.waitUntil(
+        () =>
+          !VoiceBridge.getVoiceStatus().ttsActive &&
+          UiBridge.getSnapshot().speechCaption == null &&
+          !app.texts().some((t) => t === "Stop"),
+      );
+      expect(UiBridge.getSnapshot().activeTurnId).toBeNull();
+      expect(UiBridge.getSnapshot().axes?.runState).toBe("idle");
+      expect(VoiceBridge.getVoiceStatus().followUpActive).toBe(false);
+    } finally {
+      AgentBridge.resetTestRuntime();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Voice E2E 9 (Real Native Full-Stack): SettingsPanel voice persistence synced live into VoiceBridge
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] Voice E2E 9 (Real Native): SettingsPanel voice config persists in AgentBridge and syncs live into VoiceBridge.getVoiceStatus`, async () => {
+    const dataDir = makeTempDataDir(`native-voice-settings-${platform}`);
+    AgentBridge.configureTestMockRuntime(
+      JSON.stringify({ data_dir: dataDir, steps: [] }),
+    );
+
+    try {
+      expect(
+        VoiceBridge.configureTestVoiceRuntime({
+          inputTransport: "bluetooth",
+          outputTransport: "bluetooth",
+          mediaActivity: "inactive",
+          autoFinishPlayback: true,
+        }).accepted,
+      ).toBe(true);
+
+      const app = await open("../../App.tsx", {
+        platform,
+        width: 1120,
+        height: 920,
+        modules: {
+          "nsh/desktop": {
+            "Tray.set": () => {},
+            "GlobalShortcut.register": () => true,
+            "GlobalShortcut.unregister": () => {},
+          },
+        },
+      });
+
+      await app.reopen();
+      await app.press("id:main-toggle-settings");
+      await app.waitFor("id:settings-voice-section");
+      await app.waitFor("id:settings-voice-diagnostics-section");
+
+      // Real mock Bluetooth transport from M2-PR5b native runtime renders in SettingsPanel.
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("In: Bluetooth")),
+      );
+      expect(app.texts().some((t) => t.includes("TTS: gemini"))).toBe(true);
+
+      // Update ttsBackend, followUpEnabled, and disableFollowUpOnBluetooth via UI and save.
+      await app.press("id:settings-voice-tts-backend-os_native");
+      await app.press("id:settings-voice-followup-toggle");
+      await app.press("id:settings-voice-disable-bt-followup-toggle");
+      await app.press("id:settings-save-button");
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("Settings saved.")),
+      );
+
+      // Both AgentBridge.getSettings() and live VoiceBridge.getVoiceStatus() reflect the saved settings.
+      const saved = AgentBridge.getSettings();
+      expect(saved.voice).toMatchObject({
+        ttsBackend: "os_native",
+        followUpEnabled: false,
+        disableFollowUpOnBluetooth: false,
+      });
+      await app.waitUntil(
+        () => VoiceBridge.getVoiceStatus().ttsBackend === "os_native",
+      );
+
+      await app.press("id:settings-voice-diagnostics-refresh");
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("TTS: os_native")),
+      );
+    } finally {
+      AgentBridge.resetTestRuntime();
+    }
+  });
 }
 
-test("feature-detection helper cleanly reports native test voice runtime hook availability", () => {
-  expect(typeof hasNativeTestVoiceRuntimeHook()).toBe("boolean");
+test("feature-detection helper confirms M2-PR5b native test voice runtime hook is linked", () => {
+  expect(hasNativeTestVoiceRuntimeHook()).toBe(true);
 });

@@ -990,6 +990,10 @@ export async function hydrateFromNative(): Promise<void> {
  * Applies a live 30Hz `JsUiPatchBatch` emitted by `AgentBridge.subscribePatches`,
  * falling back to `syncProjectionSnapshot()` whenever revision, epoch, or conversationId diverges.
  */
+function isCaptionForSpeakingBlock(turnId: string, blockId: string): boolean {
+  return turnId === blockId || turnId === `block-${blockId}`;
+}
+
 export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
   const prev = sessionProjection();
   const prevSpeechActive = isSpeechActiveInProjection(prev);
@@ -1012,13 +1016,18 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
         batch.ops.some(
           (op) =>
             op.op === "turn_started" ||
-            op.op === "speech_caption_cleared" ||
+            (op.op === "speech_caption_cleared" &&
+              (!nextSpeechActive ||
+                isCaptionForSpeakingBlock(op.turnId, activeSpeakingBlock))) ||
             (op.op === "state_axes_updated" && !nextSpeechActive),
         ) ||
         next.activeTurnId != null ||
         nextInputState !== "off" ||
         (next.speechCaption != null &&
-          next.speechCaption.turnId !== `block-${activeSpeakingBlock}`);
+          !isCaptionForSpeakingBlock(
+            next.speechCaption.turnId,
+            activeSpeakingBlock,
+          ));
 
       if (shouldClearSpeakingBlock) {
         speakingBlockId.set(null);

@@ -1,14 +1,17 @@
-import { VoiceBridge } from "furifuri-native";
+import {
+  VoiceBridge,
+  type JsTestVoiceRuntimeConfig,
+  type JsVoiceActionResult,
+} from "furifuri-native";
 import os from "os";
 import process from "process";
 
 let tempDirNonce = 0;
 
 /**
- * Runtime feature-detection for the upcoming `M2-PR5b` native test voice runtime hook.
+ * Runtime feature-detection for `M2-PR5b`'s native test voice runtime hook.
  * Returns `true` when `VoiceBridge.configureTestVoiceRuntime` is present on the linked
- * native module so E2E tests can seamlessly exercise either the live native voice runtime
- * or injected headless mocks.
+ * native module so E2E tests can seamlessly exercise the live native voice runtime.
  */
 export function hasNativeTestVoiceRuntimeHook(): boolean {
   const candidate = VoiceBridge as unknown as {
@@ -18,17 +21,16 @@ export function hasNativeTestVoiceRuntimeHook(): boolean {
 }
 
 /**
- * Invokes `VoiceBridge.configureTestVoiceRuntime(configJson)` when available in the linked
- * native binary, returning `false` on `M2-PR0` stub builds.
+ * Invokes `VoiceBridge.configureTestVoiceRuntime(config)` when available in the linked
+ * native binary, returning `{ accepted: false, reason: "hook_unavailable" }` otherwise.
  */
-export function tryConfigureTestVoiceRuntime(configJson: string): boolean {
-  const candidate = VoiceBridge as unknown as {
-    configureTestVoiceRuntime?: (json: string) => boolean;
-  };
-  if (typeof candidate.configureTestVoiceRuntime !== "function") {
-    return false;
+export function tryConfigureTestVoiceRuntime(
+  config: JsTestVoiceRuntimeConfig,
+): JsVoiceActionResult {
+  if (!hasNativeTestVoiceRuntimeHook()) {
+    return { accepted: false, reason: "hook_unavailable" };
   }
-  return Boolean(candidate.configureTestVoiceRuntime(configJson));
+  return VoiceBridge.configureTestVoiceRuntime(config);
 }
 
 function resolveEnvCaseInsensitive(keys: readonly string[]): string | undefined {

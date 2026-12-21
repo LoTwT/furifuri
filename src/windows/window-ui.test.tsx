@@ -543,6 +543,39 @@ test("R-2 handleIncomingPatchBatch resets speakingBlockId on <33ms coalesced sil
       ops: [{ op: "turn_started", turnId: "t-next" }],
     });
     expect(speakingBlockId()).toBeNull();
+
+    // (e) [F-4] Cross-block switch from A -> B (with no active LLM turn): stale speech_caption_cleared
+    // for A while B is actively speaking MUST NOT clear speakingBlockId = "blk-b".
+    sessionProjection.set(emptyProjection(16));
+    speakingBlockId.set("blk-b");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 0,
+      targetRevision: 2,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 266,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        { op: "speech_caption_cleared", turnId: "blk-a", lastSeq: 1 },
+        {
+          op: "speech_caption_updated",
+          turnId: "blk-b",
+          lastSeq: 2,
+          speechCaption: {
+            turnId: "blk-b",
+            segmentId: "seg-b-1",
+            text: "Now reading block B.",
+            kind: "verbatim",
+            mode: "verbatim",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBe("blk-b");
   } finally {
     sessionProjection.set(prevProj);
     speakingBlockId.set(prevSpeaking);
