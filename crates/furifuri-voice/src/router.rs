@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::chunker::{ChunkerConfig, ProgressiveChunker};
+use crate::error::VoiceError;
 use crate::sanitizer::{SanitizedSpan, SanitizerConfig, SpeakableSanitizer};
 use crate::traits::{TailSummarizer, VoiceClock};
 use crate::types::{PlaybackCursor, TailSummaryRequest};
@@ -542,15 +543,21 @@ impl ProgressiveSpeechRouter {
         let active_seg_id = cursor
             .filter(|c| c.played_ms > 0 || c.is_playing)
             .and_then(|c| c.segment_id.as_deref());
+        let active_idx = active_seg_id.and_then(|id| {
+            self.emitted_segments
+                .iter()
+                .position(|r| r.segment.segment_id == id)
+        });
 
         let mut max_verbatim_offset: Option<usize> = None;
         let mut spoken_text_parts: Vec<String> = Vec::new();
         let mut spoken_extras: Vec<String> = Vec::new();
         let mut any_spoken = false;
 
-        for rec in &self.emitted_segments {
+        for (idx, rec) in self.emitted_segments.iter().enumerate() {
             let seg = &rec.segment;
-            if completed.contains(seg.segment_id.as_str()) {
+            let implicitly_completed = active_idx.is_some_and(|ai| idx < ai);
+            if completed.contains(seg.segment_id.as_str()) || implicitly_completed {
                 any_spoken = true;
                 match seg.kind {
                     SegmentKind::Verbatim => {
@@ -587,14 +594,15 @@ impl ProgressiveSpeechRouter {
                             if !partial.is_empty() {
                                 spoken_text_parts.push(partial);
                             }
+                            if let Some(raw_byte) = offset_opt {
+                                let aligned = floor_char_boundary(&self.generated, raw_byte);
+                                max_verbatim_offset =
+                                    Some(max_verbatim_offset.unwrap_or(0).max(aligned));
+                            }
                         }
-                        if let Some(raw_byte) = offset_opt {
-                            let aligned = floor_char_boundary(&self.generated, raw_byte);
-                            max_verbatim_offset =
-                                Some(max_verbatim_offset.unwrap_or(0).max(aligned));
-                        } else if max_verbatim_offset.is_none() {
-                            max_verbatim_offset = Some(0);
-                        }
+                        // When `safe_chars == 0`, deliberately keep `max_verbatim_offset`
+                        // unchanged (previous completed segment end, or `None` -> `Some(0)`),
+                        // never advancing across stripped leading Markdown markers.
                     }
                     SegmentKind::TailSummary => {
                         let est_ms = self
@@ -639,11 +647,22 @@ impl ProgressiveSpeechRouter {
         }
     }
 
+    fn raw_context_at(&self, offset: usize) -> (bool, Option<char>) {
+        if offset == 0 {
+            (true, None)
+        } else {
+            let prev = self.generated[..offset].chars().next_back();
+            let at_line_start = prev == Some('\n');
+            (at_line_start, prev)
+        }
+    }
+
     fn process_streaming_generated(&mut self, actions: &mut Vec<RouterAction>) {
         if self.lane == SpeechLane::Silent || self.tail_handoff_triggered || self.budget_exceeded {
             return;
         }
 
+        let (at_line_start, prev_char) = self.raw_context_at(self.processed_raw_offset);
         let unprocessed = &self.generated[self.processed_raw_offset..];
         if unprocessed.is_empty() {
             return;
@@ -652,7 +671,12 @@ impl ProgressiveSpeechRouter {
         // Eagerly check whether the unprocessed tail already contains a code fence or GFM table.
         let (pre_span, block_rel_offset) = self
             .sanitizer
-            .sanitize_until_non_speakable(unprocessed, self.processed_raw_offset);
+            .sanitize_until_non_speakable_with_context(
+                unprocessed,
+                self.processed_raw_offset,
+                at_line_start,
+                prev_char,
+            );
 
         if let Some(rel_end) = block_rel_offset {
             self.processed_raw_offset += rel_end;
@@ -662,7 +686,9 @@ impl ProgressiveSpeechRouter {
 
         // Otherwise only process up to a safe streaming boundary so incomplete links/URLs/paths
         // wait for the next delta.
-        let safe_len = self.sanitizer.safe_streaming_prefix_len(unprocessed);
+        let safe_len = self
+            .sanitizer
+            .safe_streaming_prefix_len_with_context(unprocessed, at_line_start, prev_char);
         if safe_len == 0 {
             return;
         }
@@ -671,7 +697,12 @@ impl ProgressiveSpeechRouter {
         let starts_with_ws = safe_slice.starts_with(char::is_whitespace);
         let ends_with_ws = safe_slice.ends_with(char::is_whitespace);
         let slice_start = self.processed_raw_offset;
-        let span = self.sanitizer.sanitize(safe_slice, slice_start);
+        let span = self.sanitizer.sanitize_with_context(
+            safe_slice,
+            slice_start,
+            at_line_start,
+            prev_char,
+        );
         self.processed_raw_offset += safe_len;
 
         if span.hit_code_fence || span.hit_table {
@@ -724,8 +755,11 @@ impl ProgressiveSpeechRouter {
                 }
             }
         } else {
-            // Even in Guarded mode or before first sentence: flush buffered pre-fence intro if concise.
-            let mut combined_chars = self.guarded_buffered_chars + pre_span.spoken_text.chars().count();
+            // Even in Guarded mode or FastTrack before first sentence: include pending chunker
+            // lead-in chars and flush the concise pre-fence intro if it fits within budget.
+            let combined_chars = self.guarded_buffered_chars
+                + self.chunker.pending_char_count()
+                + pre_span.spoken_text.chars().count();
             if combined_chars > 0 && combined_chars <= self.config.speech_budget_chars {
                 let buffered = std::mem::take(&mut self.guarded_spans);
                 self.guarded_buffered_chars = 0;
@@ -747,12 +781,10 @@ impl ProgressiveSpeechRouter {
                     self.emit_verbatim_segment(seg, actions);
                 }
             } else {
-                combined_chars = 0;
                 self.guarded_spans.clear();
                 self.guarded_buffered_chars = 0;
                 self.chunker.clear_pending();
             }
-            let _ = combined_chars;
         }
 
         // Zero-latency Bridge handoff (never re-reads previous verbatim text).
@@ -898,18 +930,29 @@ impl ProgressiveSpeechRouter {
 
         // Process any remaining unprocessed raw bytes now that the turn is complete.
         if !self.budget_exceeded && self.processed_raw_offset < self.generated.len() {
+            let (at_line_start, prev_char) = self.raw_context_at(self.processed_raw_offset);
             let tail = &self.generated[self.processed_raw_offset..];
             let starts_with_ws = tail.starts_with(char::is_whitespace);
             let slice_start = self.processed_raw_offset;
             let (pre_span, block_rel_offset) = self
                 .sanitizer
-                .sanitize_until_non_speakable(tail, slice_start);
+                .sanitize_until_non_speakable_with_context(
+                    tail,
+                    slice_start,
+                    at_line_start,
+                    prev_char,
+                );
             if let Some(rel_end) = block_rel_offset {
                 self.processed_raw_offset += rel_end;
                 self.handle_non_speakable_hit(pre_span, actions);
                 return;
             }
-            let span = self.sanitizer.sanitize(tail, slice_start);
+            let span = self.sanitizer.sanitize_with_context(
+                tail,
+                slice_start,
+                at_line_start,
+                prev_char,
+            );
             self.processed_raw_offset = self.generated.len();
             if span.hit_code_fence || span.hit_table {
                 self.handle_non_speakable_hit(span, actions);
@@ -972,19 +1015,44 @@ impl ProgressiveSpeechRouter {
         }
 
         // Budget exceeded -> run Tail Handoff via injected TailSummarizer (never repeating
-        // `already_spoken_text`), falling back to a lightweight Bridge on failure.
+        // `already_spoken_text`), falling back to a lightweight Bridge on non-cancelled failure.
         if self.budget_exceeded && !self.tail_handoff_triggered {
             self.tail_handoff_triggered = true;
+            if cancel.is_cancelled() {
+                return;
+            }
             let tail_start = floor_char_boundary(
                 &self.generated,
                 self.deferred_tail_raw_start
                     .unwrap_or(self.last_verbatim_raw_end),
             );
-            let remaining_text = self.generated[tail_start..].trim().to_owned();
-            if remaining_text.is_empty() {
+            let raw_remaining = &self.generated[tail_start..];
+            let remaining_span = self.sanitizer.sanitize_str(raw_remaining);
+            if remaining_span.spoken_text.trim().is_empty()
+                && !remaining_span.hit_code_fence
+                && !remaining_span.hit_table
+            {
                 return;
             }
 
+            if remaining_span.spoken_text.trim().is_empty()
+                && (remaining_span.hit_code_fence || remaining_span.hit_table)
+            {
+                let phrase = if remaining_span.hit_code_fence {
+                    DEFAULT_CODE_BRIDGE_PHRASE
+                } else {
+                    DEFAULT_TABLE_BRIDGE_PHRASE
+                };
+                let bridge = self.make_aux_segment(SegmentKind::Bridge, phrase);
+                self.record_segment(&bridge);
+                actions.push(RouterAction::EmitSegment {
+                    segment: bridge,
+                    mode: SpeechMode::TailSummary,
+                });
+                return;
+            }
+
+            let remaining_text = raw_remaining.trim().to_owned();
             let already_spoken_text: String = self
                 .emitted_segments
                 .iter()
@@ -999,18 +1067,36 @@ impl ProgressiveSpeechRouter {
                     remaining_text,
                     budget_chars: self.config.tail_summary_budget_chars,
                 };
-                if let Ok(raw_summary) = summarizer.summarize_tail(req, cancel).await {
-                    let clean = self.sanitizer.sanitize_str(&raw_summary).spoken_text;
-                    if !clean.trim().is_empty() {
-                        let seg = self.make_aux_segment(SegmentKind::TailSummary, clean.trim());
-                        self.record_segment(&seg);
-                        actions.push(RouterAction::EmitSegment {
-                            segment: seg,
-                            mode: SpeechMode::TailSummary,
-                        });
+                match summarizer.summarize_tail(req, cancel.clone()).await {
+                    Ok(raw_summary) => {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let clean = self.sanitizer.sanitize_str(&raw_summary).spoken_text;
+                        if !clean.trim().is_empty() {
+                            let seg =
+                                self.make_aux_segment(SegmentKind::TailSummary, clean.trim());
+                            self.record_segment(&seg);
+                            actions.push(RouterAction::EmitSegment {
+                                segment: seg,
+                                mode: SpeechMode::TailSummary,
+                            });
+                            return;
+                        }
+                    }
+                    Err(VoiceError::Cancelled) => {
                         return;
                     }
+                    Err(_) => {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                    }
                 }
+            }
+
+            if cancel.is_cancelled() {
+                return;
             }
 
             // Fallback lightweight Bridge when summarizer is missing, returns empty, or errors.
@@ -1152,11 +1238,29 @@ fn estimate_conservative_verbatim_offset(
     (safe_chars, raw_byte)
 }
 
-fn is_clause_boundary_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '，' | '。' | '！' | '？' | '；' | '、' | '：' | ',' | '.' | '!' | '?' | ';' | ':'
-    )
+fn is_clause_boundary_at(chars: &[char], idx: usize) -> bool {
+    let ch = chars[idx];
+    let prev = idx.checked_sub(1).and_then(|i| chars.get(i)).copied();
+    let next = chars.get(idx + 1).copied();
+    match ch {
+        '，' | '。' | '！' | '？' | '；' | '、' | '：' | '!' | '?' | ';' => true,
+        '.' => {
+            // Exclude decimals (`3.14`), versions (`v0.10.0`), filenames (`router.rs`),
+            // and ellipses (`...`).
+            if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return false;
+            }
+            if prev == Some('.') || next == Some('.') {
+                return false;
+            }
+            true
+        }
+        ',' | ':' => {
+            // Exclude thousands separators (`5,000`) and ratios/timestamps (`12:30`).
+            !(prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()))
+        }
+        _ => false,
+    }
 }
 
 /// Floors `est_chars` downward to the nearest completed punctuation/clause boundary `<= est_chars`.
@@ -1171,10 +1275,10 @@ fn floor_chars_to_clause(text: &str, est_chars: usize) -> usize {
         return est;
     }
 
-    let has_any_punct = chars.iter().any(|&c| is_clause_boundary_char(c));
+    let has_any_punct = (0..total).any(|i| is_clause_boundary_at(&chars, i));
     if has_any_punct {
         for idx in (0..est).rev() {
-            if is_clause_boundary_char(chars[idx]) {
+            if is_clause_boundary_at(&chars, idx) {
                 return idx + 1;
             }
         }

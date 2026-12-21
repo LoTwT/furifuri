@@ -1275,3 +1275,532 @@ fn follow_up_golden_near_field_rms_rejection_300ms_onset_700ms_hangover_and_60s_
     );
     assert_eq!(ctrl.state(), FollowUpState::Commit);
 }
+
+// ============================================================================
+// 5. Round 1 Fix Regression Tests (R1 - R4)
+// ============================================================================
+
+#[tokio::test]
+async fn r1_streaming_backslash_before_multibyte_utf8_never_panics() {
+    let sanitizer = SpeakableSanitizer::default();
+    let samples = [r"请查看路径 C:\用户\桌面", r"\中文", r"\🎉"];
+
+    for sample in samples {
+        // Char-by-char incremental prefix scanning must never panic and must align to UTF-8.
+        let mut prefix = String::new();
+        for ch in sample.chars() {
+            prefix.push(ch);
+            let safe_len = sanitizer.safe_streaming_prefix_len(&prefix);
+            assert!(prefix.is_char_boundary(safe_len));
+            let span = sanitizer.sanitize_str(&prefix[..safe_len]);
+            assert_anchors_valid(&prefix[..safe_len], 0, &span.spoken_text, &span.anchors);
+        }
+
+        // Full streaming replay through ProgressiveSpeechRouter char-by-char.
+        let clock = Arc::new(MockVoiceClock::new(0));
+        let mut router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock, None);
+        let cancel = CancellationToken::new();
+        router.begin_turn(TurnSpeechContext::new("t-r1", InputProvenance::UserVoice));
+
+        let mut seq = 1u64;
+        for (idx, ch) in sample.chars().enumerate() {
+            let ev = if idx == 0 {
+                AgentEvent::BlockStarted {
+                    turn_id: "t-r1".into(),
+                    seq,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: ch.to_string(),
+                    meta: None,
+                }
+            } else {
+                AgentEvent::BlockDelta {
+                    turn_id: "t-r1".into(),
+                    seq,
+                    block_id: "b1".into(),
+                    delta: ch.to_string(),
+                }
+            };
+            seq += 1;
+            let _ = router.on_agent_event(&ev, cancel.clone()).await;
+        }
+        let _ = router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r1".into(),
+                    seq,
+                    usage: None,
+                },
+                cancel,
+            )
+            .await;
+        assert_eq!(router.generated_text(), sample);
+    }
+}
+
+#[tokio::test]
+async fn r2_streaming_line_start_context_token_table_intraword_underscore_and_leading_inline_code() {
+    let clock = Arc::new(MockVoiceClock::new(0));
+    let cancel = CancellationToken::new();
+
+    // 1. Token-by-token GFM table must NOT leak the header as spoken prose.
+    let mut table_router =
+        ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock.clone(), None);
+    table_router.begin_turn(TurnSpeechContext::new(
+        "t-r2-tbl",
+        InputProvenance::UserVoice,
+    ));
+    let mut emitted_tbl = Vec::new();
+    let table_chunks = [
+        "先给你看结论，性能已经全部达标。\n",
+        "| 平台 | 耗时 |\n",
+        "|",
+        " --- | --- |\n",
+        "| macOS | 0.045ms |\n",
+    ];
+    for (idx, chunk) in table_chunks.iter().enumerate() {
+        let ev = if idx == 0 {
+            AgentEvent::BlockStarted {
+                turn_id: "t-r2-tbl".into(),
+                seq: 1,
+                block_id: "b1".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Markdown,
+                initial_text: (*chunk).to_owned(),
+                meta: None,
+            }
+        } else {
+            AgentEvent::BlockDelta {
+                turn_id: "t-r2-tbl".into(),
+                seq: (idx + 1) as u64,
+                block_id: "b1".into(),
+                delta: (*chunk).to_owned(),
+            }
+        };
+        emitted_tbl.extend(collect_segments(
+            &table_router.on_agent_event(&ev, cancel.clone()).await,
+        ));
+    }
+    emitted_tbl.extend(collect_segments(
+        &table_router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r2-tbl".into(),
+                    seq: 10,
+                    usage: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    ));
+    assert!(
+        emitted_tbl
+            .iter()
+            .all(|s| !s.spoken_text.contains("平台") && !s.spoken_text.contains("耗时")),
+        "GFM table header must never leak as spoken prose: {emitted_tbl:?}"
+    );
+    assert!(
+        emitted_tbl
+            .iter()
+            .any(|s| s.kind == SegmentKind::Bridge && s.spoken_text == DEFAULT_TABLE_BRIDGE_PHRASE)
+    );
+
+    // 2. Mid-line `> 0`, `~~~ 标记`, and cross-chunk `spoken_` + `_until` must NOT be
+    //    misclassified as line-start blockquote/fence or emphasis.
+    let mut mid_router =
+        ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock.clone(), None);
+    mid_router.begin_turn(TurnSpeechContext::new(
+        "t-r2-mid",
+        InputProvenance::UserVoice,
+    ));
+    let mid_chunks = [
+        "先检查返回值 ",
+        "> 0 且包含 ",
+        "~~~ 标记以及字段 spoken_",
+        "_until 是否完整。",
+    ];
+    let mut mid_segs = Vec::new();
+    for (idx, chunk) in mid_chunks.iter().enumerate() {
+        let ev = if idx == 0 {
+            AgentEvent::BlockStarted {
+                turn_id: "t-r2-mid".into(),
+                seq: 1,
+                block_id: "b1".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Markdown,
+                initial_text: (*chunk).to_owned(),
+                meta: None,
+            }
+        } else {
+            AgentEvent::BlockDelta {
+                turn_id: "t-r2-mid".into(),
+                seq: (idx + 1) as u64,
+                block_id: "b1".into(),
+                delta: (*chunk).to_owned(),
+            }
+        };
+        mid_segs.extend(collect_segments(
+            &mid_router.on_agent_event(&ev, cancel.clone()).await,
+        ));
+    }
+    mid_segs.extend(collect_segments(
+        &mid_router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r2-mid".into(),
+                    seq: 10,
+                    usage: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    ));
+    assert!(
+        mid_segs.iter().all(|s| s.kind == SegmentKind::Verbatim),
+        "mid-line `~~~` must not trigger code fence Bridge: {mid_segs:?}"
+    );
+    let combined_mid: String = mid_segs.iter().map(|s| s.spoken_text.as_str()).collect();
+    assert!(combined_mid.contains("> 0"), "mid-line `> 0` must be preserved: {combined_mid:?}");
+    assert!(combined_mid.contains("标记"), "mid-line `~~~ 标记` must be spoken: {combined_mid:?}");
+    assert!(
+        combined_mid.contains("spoken__until"),
+        "cross-chunk intraword underscores must be preserved: {combined_mid:?}"
+    );
+
+    // 3. Leading single-backtick inline code on a line without `\n` must stream first sentence immediately.
+    let mut inline_router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock, None);
+    inline_router.begin_turn(TurnSpeechContext::new(
+        "t-r2-code",
+        InputProvenance::UserVoice,
+    ));
+    let immediate = collect_segments(
+        &inline_router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r2-code".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: "`Cargo.toml` 已经配置完毕，随时可以直接编译。".into(),
+                    meta: None,
+                },
+                cancel,
+            )
+            .await,
+    );
+    assert_eq!(immediate.len(), 1);
+    assert_eq!(immediate[0].kind, SegmentKind::Verbatim);
+    assert_eq!(immediate[0].spoken_text, "Cargo.toml 已经配置完毕，");
+}
+
+#[tokio::test]
+async fn r3_streaming_decimal_version_thousands_and_barge_in_context_aware_punctuation() {
+    // 1. Streaming chunker defers trailing `.` / digit-`,` so `3.14`, `v0.10.0`, `5,000` never split.
+    let sanitizer = SpeakableSanitizer::default();
+    let cases = [
+        ("当前实测平均延迟大约是 3.", "14 毫秒，表现非常稳定。"),
+        ("我们已升级到版本 v0.10.", "0，并且完成了全量测试。"),
+        ("本次一共处理了大约 5,", "000 条记录，没有发现异常。"),
+    ];
+    for (idx, (part1, part2)) in cases.iter().enumerate() {
+        let mut chunker = ProgressiveChunker::new(format!("t-r3-{idx}"), ChunkerConfig::default());
+        let s1 = sanitizer.sanitize(part1, 0);
+        let segs1 = chunker.push_sanitized(&s1.spoken_text, &s1.anchors);
+        assert!(
+            segs1.is_empty(),
+            "trailing numeric `.` or `,` in {part1:?} must defer splitting: {segs1:?}"
+        );
+        let s2 = sanitizer.sanitize(part2, part1.len());
+        let mut segs = chunker.push_sanitized(&s2.spoken_text, &s2.anchors);
+        if let Some(tail) = chunker.flush() {
+            segs.push(tail);
+        }
+        assert!(!segs.is_empty());
+        let first = &segs[0].spoken_text;
+        assert!(
+            first.contains("3.14") || first.contains("v0.10.0") || first.contains("5,000"),
+            "number/version should remain intact in first segment, got {first:?}"
+        );
+    }
+
+    // 2. Barge-in `floor_chars_to_clause` must NOT truncate at `3.` inside `"当前实测延迟是 3.14 毫秒左右。"`.
+    let clock = Arc::new(MockVoiceClock::new(0));
+    let mut router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock, None);
+    let cancel = CancellationToken::new();
+    router.begin_turn(TurnSpeechContext::new("t-r3-barge", InputProvenance::UserVoice));
+
+    let text = "当前实测延迟是 3.14 毫秒左右。";
+    let mut segs = collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r3-barge".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: text.into(),
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    segs.extend(collect_segments(
+        &router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r3-barge".into(),
+                    seq: 2,
+                    usage: None,
+                },
+                cancel,
+            )
+            .await,
+    ));
+    assert_eq!(segs.len(), 1);
+    router.register_segment_duration_ms(&segs[0].segment_id, 1_000);
+
+    // Interrupt at 700ms (~12 chars, right past `3.14` but before final `。`):
+    // Must floor to 0 (start of clause), NEVER truncating at `3.`!
+    let snap = router.compute_spoken_snapshot(
+        Some(&PlaybackCursor {
+            segment_id: Some(segs[0].segment_id.clone()),
+            epoch: 1,
+            played_ms: 700,
+            is_playing: true,
+        }),
+        &[],
+    );
+    assert_eq!(snap.spoken_until, Some(0));
+    assert_eq!(snap.spoken_text, None);
+}
+
+#[tokio::test]
+async fn r4_cancelled_no_bridge_exact_budget_snapshot_precision_and_fast_track_short_intro() {
+    let clock = Arc::new(MockVoiceClock::new(0));
+
+    // 1. Cancelled state (either pre-cancelled token or Err(VoiceError::Cancelled)) must NOT emit fallback Bridge.
+    let long_prose = concat!(
+        "首先你可以先检查一下本地构建缓存是否正常，",
+        "然后按顺序执行全量单元测试和静态检查确保没有回归问题出现，这一步在本地通常只需要几秒钟就能跑完。",
+        "接下来进入第三阶段的配置校验环节，需要重点核对每个平台的条件编译开关、环境变量覆盖优先级以及离线降级路径是否一致。",
+    );
+    for pre_cancel in [true, false] {
+        let summarizer = RecordingTailSummarizer::failing(VoiceError::Cancelled);
+        let mut router = ProgressiveSpeechRouter::new(
+            SpeechRouterConfig {
+                speech_budget_chars: 75,
+                ..SpeechRouterConfig::default()
+            },
+            clock.clone(),
+            Some(summarizer),
+        );
+        router.begin_turn(TurnSpeechContext::new(
+            "t-r4-cancel",
+            InputProvenance::UserVoice,
+        ));
+        let cancel = CancellationToken::new();
+        let _ = router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r4-cancel".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: long_prose.into(),
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await;
+        if pre_cancel {
+            cancel.cancel();
+        }
+        let done_segs = collect_segments(
+            &router
+                .on_agent_event(
+                    &AgentEvent::TurnCompleted {
+                        turn_id: "t-r4-cancel".into(),
+                        seq: 2,
+                        usage: None,
+                    },
+                    cancel,
+                )
+                .await,
+        );
+        assert!(
+            done_segs.is_empty(),
+            "cancelled turn must never emit fallback Bridge (pre_cancel={pre_cancel}): {done_segs:?}"
+        );
+    }
+
+    // 2. Exact budget match with trailing non-speakable markdown (e.g. `**`) must NOT trigger Tail Handoff.
+    let summarizer_exact = RecordingTailSummarizer::succeeding("unexpected tail summary");
+    let mut exact_router = ProgressiveSpeechRouter::new(
+        SpeechRouterConfig {
+            speech_budget_chars: 18,
+            ..SpeechRouterConfig::default()
+        },
+        clock.clone(),
+        Some(summarizer_exact.clone()),
+    );
+    exact_router.begin_turn(TurnSpeechContext::new(
+        "t-r4-exact",
+        InputProvenance::UserVoice,
+    ));
+    let cancel = CancellationToken::new();
+    let a1 = collect_segments(
+        &exact_router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r4-exact".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: "**一二三四五六七八九十一二三四五六七。**".into(), // exactly 18 spoken chars
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    assert_eq!(a1.len(), 1);
+    let a2 = collect_segments(
+        &exact_router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r4-exact".into(),
+                    seq: 2,
+                    usage: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    assert!(
+        a2.is_empty(),
+        "exact budget with only trailing markdown syntax must not trigger Tail Handoff: {a2:?}"
+    );
+    assert!(summarizer_exact.requests().is_empty());
+
+    // 3. `compute_spoken_snapshot`: safe_chars == 0 stays at 0 (not stripped `# ` byte 2), and
+    //    prior segments before active_seg_id are implicitly merged as completed.
+    let mut snap_router =
+        ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock.clone(), None);
+    snap_router.begin_turn(TurnSpeechContext::new(
+        "t-r4-snap",
+        InputProvenance::UserVoice,
+    ));
+    let md_text = "# 第一句已经准备就绪，\n## 第二句刚刚开始播报，还没讲完。";
+    let mut snap_segs = collect_segments(
+        &snap_router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r4-snap".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: md_text.into(),
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    snap_segs.extend(collect_segments(
+        &snap_router
+            .on_agent_event(
+                &AgentEvent::TurnCompleted {
+                    turn_id: "t-r4-snap".into(),
+                    seq: 2,
+                    usage: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    ));
+    assert!(snap_segs.len() >= 2);
+    snap_router.register_segment_duration_ms(&snap_segs[0].segment_id, 1_000);
+    snap_router.register_segment_duration_ms(&snap_segs[1].segment_id, 1_000);
+
+    // Interrupt at start of seg 0 (safe_chars == 0): must be Some(0), NOT byte 2 after `# `!
+    let snap0 = snap_router.compute_spoken_snapshot(
+        Some(&PlaybackCursor {
+            segment_id: Some(snap_segs[0].segment_id.clone()),
+            epoch: 1,
+            played_ms: 50,
+            is_playing: true,
+        }),
+        &[],
+    );
+    assert_eq!(snap0.spoken_until, Some(0));
+    assert_eq!(snap0.spoken_text, None);
+
+    // Interrupt at start of seg 1 WITHOUT passing seg 0 in `completed_segments`:
+    // Seg 0 must be implicitly merged as completed, and safe_chars == 0 on seg 1 must NOT
+    // advance past `\n## ` to seg 1's start_byte!
+    let snap1 = snap_router.compute_spoken_snapshot(
+        Some(&PlaybackCursor {
+            segment_id: Some(snap_segs[1].segment_id.clone()),
+            epoch: 1,
+            played_ms: 50,
+            is_playing: true,
+        }),
+        &[],
+    );
+    let seg0_end = snap_segs[0].anchors.last().unwrap().1;
+    assert_eq!(snap1.spoken_until, Some(seg0_end));
+    assert_eq!(
+        snap1.spoken_text.as_deref(),
+        Some(snap_segs[0].spoken_text.as_str())
+    );
+
+    // 4. FastTrack short lead-in (<12 chars buffered in chunker) hitting code fence must NOT be dropped.
+    let mut ft_router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock, None);
+    ft_router.begin_turn(TurnSpeechContext::new(
+        "t-r4-ft",
+        InputProvenance::UserVoice,
+    ));
+    let ft1 = collect_segments(
+        &ft_router
+            .on_agent_event(
+                &AgentEvent::BlockStarted {
+                    turn_id: "t-r4-ft".into(),
+                    seq: 1,
+                    block_id: "b1".into(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: "看这段代码：\n".into(), // 6 chars < 12 -> buffered in chunker
+                    meta: None,
+                },
+                cancel.clone(),
+            )
+            .await,
+    );
+    assert!(ft1.is_empty());
+
+    let ft2 = collect_segments(
+        &ft_router
+            .on_agent_event(
+                &AgentEvent::BlockDelta {
+                    turn_id: "t-r4-ft".into(),
+                    seq: 2,
+                    block_id: "b1".into(),
+                    delta: "```rust\nfn main() {}\n```\n".into(),
+                },
+                cancel,
+            )
+            .await,
+    );
+    assert_eq!(ft2.len(), 2, "short FastTrack lead-in must flush before Bridge: {ft2:?}");
+    assert_eq!(ft2[0].kind, SegmentKind::Verbatim);
+    assert_eq!(ft2[0].spoken_text, "看这段代码：");
+    assert_eq!(ft2[1].kind, SegmentKind::Bridge);
+    assert_eq!(ft2[1].spoken_text, DEFAULT_CODE_BRIDGE_PHRASE);
+}

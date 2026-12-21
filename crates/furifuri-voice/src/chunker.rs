@@ -443,20 +443,24 @@ fn is_clause_punct(chars: &[(usize, char)], idx: usize) -> bool {
     }
 }
 
-/// Distinguishes sentence-ending `.` from decimal numbers (`3.14`) and filenames (`router.rs`).
+/// Distinguishes sentence-ending `.` from decimal numbers (`3.14`), versions (`v0.10.0`),
+/// filenames (`router.rs`), and ellipses (`...`). In streaming mode (`next == None`), defers
+/// a trailing `.` until the next chunk arrives (`flush()` handles turn completion).
 fn is_delimiting_ascii_period(chars: &[(usize, char)], idx: usize) -> bool {
     let next = chars.get(idx + 1).map(|&(_, c)| c);
     match next {
-        None => true,
+        None => false,
         Some(c) if c.is_ascii_alphanumeric() => false,
         Some('.') => false, // Avoid splitting mid-ellipsis `...` until the final dot.
         _ => true,
     }
 }
 
-/// Distinguishes clause `,` from thousands separators (`1,000`).
+/// Distinguishes clause `,` from thousands separators (`1,000`). In streaming mode, defers a
+/// trailing `,` immediately after a digit (`"5,"` + `"000"`) until the next chunk arrives.
 fn is_delimiting_ascii_comma(chars: &[(usize, char)], idx: usize) -> bool {
     let prev = idx.checked_sub(1).and_then(|i| chars.get(i)).map(|&(_, c)| c);
     let next = chars.get(idx + 1).map(|&(_, c)| c);
-    !(prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()))
+    !(prev.is_some_and(|c| c.is_ascii_digit())
+        && (next.is_none() || next.is_some_and(|c| c.is_ascii_digit())))
 }

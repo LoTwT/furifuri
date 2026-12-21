@@ -67,6 +67,21 @@ impl SpeakableSanitizer {
     /// Sanitizes `raw` (whose start corresponds to `base_offset` inside the turn's `generated`
     /// text) into speakable text with strictly monotonic anchors and block-level signals.
     pub fn sanitize(&self, raw: &str, base_offset: usize) -> SanitizedSpan {
+        self.sanitize_with_context(raw, base_offset, true, None)
+    }
+
+    /// Context-aware variant of [`Self::sanitize`] for streaming chunks that may start mid-line.
+    ///
+    /// When `at_line_start` is `false`, `lines[0]` will never be treated as a Markdown fenced
+    /// code block, GFM table, horizontal rule, heading, blockquote, or list item, and boundary
+    /// checks at index 0 consult `prev_char`.
+    pub fn sanitize_with_context(
+        &self,
+        raw: &str,
+        base_offset: usize,
+        at_line_start: bool,
+        prev_char: Option<char>,
+    ) -> SanitizedSpan {
         let mut hit_code_fence = false;
         let mut hit_table = false;
         let mut out = AnchorBuilder::new(raw, base_offset);
@@ -76,6 +91,18 @@ impl SpeakableSanitizer {
 
         while idx < lines.len() {
             let line = lines[idx];
+            let line_at_start = idx > 0 || at_line_start;
+
+            if !line_at_start {
+                if line.content.trim().is_empty() {
+                    out.mark_separator(line.end_with_newline);
+                } else {
+                    self.sanitize_inline(line.content, line.start, prev_char, &mut out);
+                    out.mark_separator(line.end_with_newline);
+                }
+                idx += 1;
+                continue;
+            }
 
             // 1. Fenced code blocks (``` or ~~~), optionally nested under blockquote markers.
             let stripped_quote = strip_blockquote_prefix(line.content);
@@ -123,7 +150,7 @@ impl SpeakableSanitizer {
             let body_start = line.start + body_rel_start;
             let body_clean = strip_trailing_heading_hashes(body, line.content);
 
-            self.sanitize_inline(body_clean, body_start, &mut out);
+            self.sanitize_inline(body_clean, body_start, None, &mut out);
             out.mark_separator(line.end_with_newline);
             idx += 1;
         }
@@ -146,10 +173,25 @@ impl SpeakableSanitizer {
         raw: &str,
         base_offset: usize,
     ) -> (SanitizedSpan, Option<usize>) {
+        self.sanitize_until_non_speakable_with_context(raw, base_offset, true, None)
+    }
+
+    /// Context-aware variant of [`Self::sanitize_until_non_speakable`] for streaming chunks that
+    /// may start mid-line.
+    pub fn sanitize_until_non_speakable_with_context(
+        &self,
+        raw: &str,
+        base_offset: usize,
+        at_line_start: bool,
+        prev_char: Option<char>,
+    ) -> (SanitizedSpan, Option<usize>) {
         let lines = split_lines_with_offsets(raw);
         let mut stop_at: Option<(usize, bool, bool)> = None;
 
         for idx in 0..lines.len() {
+            if idx == 0 && !at_line_start {
+                continue;
+            }
             let stripped = strip_blockquote_prefix(lines[idx].content);
             if detect_code_fence(stripped.text).is_some() {
                 stop_at = Some((lines[idx].start, true, false));
@@ -165,12 +207,16 @@ impl SpeakableSanitizer {
         }
 
         if let Some((offset, is_fence, is_table)) = stop_at {
-            let mut span = self.sanitize(&raw[..offset], base_offset);
+            let mut span =
+                self.sanitize_with_context(&raw[..offset], base_offset, at_line_start, prev_char);
             span.hit_code_fence |= is_fence;
             span.hit_table |= is_table;
             (span, Some(offset))
         } else {
-            (self.sanitize(raw, base_offset), None)
+            (
+                self.sanitize_with_context(raw, base_offset, at_line_start, prev_char),
+                None,
+            )
         }
     }
 
@@ -178,6 +224,17 @@ impl SpeakableSanitizer {
     /// (such as an unclosed Markdown link, inline code span, bare URL, file path, emphasis
     /// run, or potential GFM table header awaiting its separator line).
     pub fn safe_streaming_prefix_len(&self, raw: &str) -> usize {
+        self.safe_streaming_prefix_len_with_context(raw, true, None)
+    }
+
+    /// Context-aware variant of [`Self::safe_streaming_prefix_len`] for streaming chunks that
+    /// may start mid-line.
+    pub fn safe_streaming_prefix_len_with_context(
+        &self,
+        raw: &str,
+        at_line_start: bool,
+        prev_char: Option<char>,
+    ) -> usize {
         if raw.is_empty() {
             return 0;
         }
@@ -186,31 +243,47 @@ impl SpeakableSanitizer {
         let Some(&last_line) = lines.last() else {
             return 0;
         };
-
-        // If the trailing line has no trailing newline yet and looks like a potential fence
-        // start (` `` ` / `~~`), table header (`| a | b |`), or list/heading marker alone,
-        // hold that trailing line back until the next delta or turn completion.
+        let last_idx = lines.len() - 1;
+        let last_at_start = last_idx > 0 || at_line_start;
         let has_trailing_newline = last_line.end_with_newline > last_line.end;
+
         if !has_trailing_newline {
-            let trimmed = strip_blockquote_prefix(last_line.content).text.trim_start();
-            if trimmed.starts_with('`')
-                || trimmed.starts_with('~')
-                || trimmed.contains('|')
-                || trimmed.starts_with('#')
-                || matches!(trimmed, "-" | "*" | "+" | ">" | "--" | "**")
-            {
-                return last_line.start;
+            // If the penultimate line looks like a GFM table header and the trailing partial
+            // line only contains separator prefix chars (`|`, `:`, `-`, whitespace), hold back
+            // to the start of the penultimate line so token-by-token `|`/`|:` never leaks the
+            // table header as spoken prose.
+            if lines.len() >= 2 {
+                let prev_idx = lines.len() - 2;
+                let prev_at_start = prev_idx > 0 || at_line_start;
+                if prev_at_start {
+                    let prev_stripped = strip_blockquote_prefix(lines[prev_idx].content).text;
+                    let last_stripped = strip_blockquote_prefix(last_line.content).text;
+                    if looks_like_table_header(prev_stripped)
+                        && is_potential_table_separator_prefix(last_stripped)
+                    {
+                        return lines[prev_idx].start;
+                    }
+                }
             }
 
-            // Also hold back an incomplete inline construct on the last line.
-            if let Some(hold_rel) = find_incomplete_inline_start(last_line.content) {
+            if last_at_start {
+                let trimmed = strip_blockquote_prefix(last_line.content).text.trim_start();
+                if should_hold_line_start_prefix(trimmed) {
+                    return last_line.start;
+                }
+            }
+
+            // Hold back any incomplete inline construct on the last line.
+            let line_prev_char = if last_idx == 0 { prev_char } else { None };
+            if let Some(hold_rel) = find_incomplete_inline_start(last_line.content, line_prev_char)
+            {
                 return floor_char_boundary(raw, last_line.start + hold_rel);
             }
         }
 
-        // If the last line ended with `\n` and looked like a table header, hold it back one
-        // more delta so the next line can confirm whether it is a GFM table separator.
-        if has_trailing_newline {
+        // If the last line ended with `\n` and looked like a table header at line start, hold it
+        // back one more delta so the next line can confirm whether it is a GFM table separator.
+        if has_trailing_newline && last_at_start {
             let stripped = strip_blockquote_prefix(last_line.content).text;
             if looks_like_table_header(stripped) {
                 return last_line.start;
@@ -220,7 +293,13 @@ impl SpeakableSanitizer {
         raw.len()
     }
 
-    fn sanitize_inline(&self, text: &str, text_base: usize, out: &mut AnchorBuilder<'_>) {
+    fn sanitize_inline(
+        &self,
+        text: &str,
+        text_base: usize,
+        prev_char: Option<char>,
+        out: &mut AnchorBuilder<'_>,
+    ) {
         let bytes = text.as_bytes();
         let mut i = 0usize;
 
@@ -285,7 +364,7 @@ impl SpeakableSanitizer {
             {
                 let label = &text[label_start..label_end];
                 if !label.trim().is_empty() {
-                    self.sanitize_inline(label, text_base + label_start, out);
+                    self.sanitize_inline(label, text_base + label_start, None, out);
                 }
                 i = after_link;
                 continue;
@@ -295,7 +374,7 @@ impl SpeakableSanitizer {
             {
                 let label = &text[label_start..label_end];
                 if !label.trim().is_empty() {
-                    self.sanitize_inline(label, text_base + label_start, out);
+                    self.sanitize_inline(label, text_base + label_start, None, out);
                 }
                 i = after_link;
                 continue;
@@ -316,7 +395,7 @@ impl SpeakableSanitizer {
             }
 
             // 5. Long file path (>= 2 `/` or `\`) -> basename mapped to exact path end.
-            if is_path_start_boundary(text, i)
+            if is_path_start_boundary(text, i, prev_char)
                 && let Some((path_end, basename)) = scan_long_file_path(text, i)
             {
                 out.push_atomic_replacement(basename, text_base + i, text_base + path_end);
@@ -333,17 +412,27 @@ impl SpeakableSanitizer {
             // 7. Emphasis markers `*` and `_`
             if b == b'*' {
                 let run = count_consecutive(bytes, i, b'*');
-                if is_emphasis_star(text, i, run) {
+                if is_emphasis_star(text, i, run, prev_char) {
                     i += run;
                     continue;
                 }
+                for offset in 0..run {
+                    out.push_char('*', text_base + i + offset, text_base + i + offset + 1);
+                }
+                i += run;
+                continue;
             }
             if b == b'_' {
                 let run = count_consecutive(bytes, i, b'_');
-                if is_emphasis_underscore(text, i, run) {
+                if is_emphasis_underscore(text, i, run, prev_char) {
                     i += run;
                     continue;
                 }
+                for offset in 0..run {
+                    out.push_char('_', text_base + i + offset, text_base + i + offset + 1);
+                }
+                i += run;
+                continue;
             }
 
             // 8. Normal character (or whitespace collapsed cleanly).
@@ -763,7 +852,14 @@ fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, usize, usize)
 
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    let next_ch = text[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else {
+                    i += 1;
+                }
+            }
             b'[' => {
                 depth += 1;
                 i += 1;
@@ -776,7 +872,10 @@ fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, usize, usize)
                 depth -= 1;
                 i += 1;
             }
-            _ => i += 1,
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
         }
     }
 
@@ -789,7 +888,14 @@ fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, usize, usize)
     let mut j = close_bracket + 2;
     while j < bytes.len() {
         match bytes[j] {
-            b'\\' => j += 2,
+            b'\\' => {
+                if j + 1 < bytes.len() {
+                    let next_ch = text[j + 1..].chars().next().unwrap();
+                    j += 1 + next_ch.len_utf8();
+                } else {
+                    j += 1;
+                }
+            }
             b'(' => {
                 paren_depth += 1;
                 j += 1;
@@ -801,7 +907,10 @@ fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, usize, usize)
                 }
                 j += 1;
             }
-            _ => j += 1,
+            _ => {
+                let ch = text[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+            }
         }
     }
     None
@@ -856,14 +965,17 @@ fn scan_bare_url_end(text: &str, start: usize) -> usize {
     end
 }
 
-fn is_path_start_boundary(text: &str, idx: usize) -> bool {
-    if idx == 0 {
+fn is_path_start_boundary(text: &str, idx: usize, prev_char: Option<char>) -> bool {
+    let prev = if idx == 0 {
+        prev_char
+    } else {
+        text[..idx].chars().next_back()
+    };
+    let Some(prev) = prev else {
         return true;
-    }
-    let prev = text[..idx].chars().next_back().unwrap();
+    };
     prev.is_whitespace()
-        || !prev.is_ascii_alphanumeric()
-            && !matches!(prev, '_' | '-' | '/' | '\\' | '.')
+        || (!prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-' | '/' | '\\' | '.'))
 }
 
 fn is_valid_path_char(ch: char) -> bool {
@@ -937,18 +1049,26 @@ fn scan_long_file_path(text: &str, start: usize) -> Option<(usize, &str)> {
     Some((end, basename))
 }
 
-fn is_emphasis_star(text: &str, idx: usize, run: usize) -> bool {
+fn is_emphasis_star(text: &str, idx: usize, run: usize, prev_char: Option<char>) -> bool {
     if run >= 2 {
         return true;
     }
-    let prev = text[..idx].chars().next_back();
+    let prev = if idx == 0 {
+        prev_char
+    } else {
+        text[..idx].chars().next_back()
+    };
     let next = text[idx + run..].chars().next();
     // Standalone `2 * 3` surrounded by spaces on both sides is multiplication, not emphasis.
     !(prev.is_some_and(char::is_whitespace) && next.is_some_and(char::is_whitespace))
 }
 
-fn is_emphasis_underscore(text: &str, idx: usize, run: usize) -> bool {
-    let prev = text[..idx].chars().next_back();
+fn is_emphasis_underscore(text: &str, idx: usize, run: usize, prev_char: Option<char>) -> bool {
+    let prev = if idx == 0 {
+        prev_char
+    } else {
+        text[..idx].chars().next_back()
+    };
     let next = text[idx + run..].chars().next();
     let prev_word = prev.is_some_and(|c| c.is_ascii_alphanumeric());
     let next_word = next.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -959,9 +1079,59 @@ fn is_emphasis_underscore(text: &str, idx: usize, run: usize) -> bool {
     !(prev.is_some_and(char::is_whitespace) && next.is_some_and(char::is_whitespace))
 }
 
+fn is_potential_table_separator_prefix(line: &str) -> bool {
+    line.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '|' | ':' | '-'))
+}
+
+fn should_hold_line_start_prefix(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Hold potential fenced code block openings (`>= 3` leading backticks/tildes, or 1–2
+    // standalone backticks/tildes that could still extend to a fence), without blocking
+    // normal inline code such as `` `Cargo.toml` 已经配置完毕... ``.
+    let lead_bt = count_consecutive(trimmed.as_bytes(), 0, b'`');
+    if lead_bt >= 3 || ((1..=2).contains(&lead_bt) && trimmed.len() == lead_bt) {
+        return true;
+    }
+    let lead_ti = count_consecutive(trimmed.as_bytes(), 0, b'~');
+    if lead_ti >= 3 || ((1..=2).contains(&lead_ti) && trimmed.len() == lead_ti) {
+        return true;
+    }
+
+    if trimmed.starts_with('#') || trimmed.contains('|') {
+        return true;
+    }
+
+    // Unclosed unordered list / blockquote / horizontal rule / task checkbox prefixes.
+    let no_trail_ws = trimmed.trim_end();
+    if matches!(
+        no_trail_ws,
+        "-" | "*" | "+" | ">" | "--" | "**" | "__" | "---" | "***" | "___" | "- [" | "* [" | "+ ["
+    ) {
+        return true;
+    }
+
+    // Unclosed ordered list prefix (`1`, `1.`, `1)`, `12.`, `12)` without body text yet).
+    let digit_len = no_trail_ws
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_len > 0 && digit_len <= 9 {
+        let rest = &no_trail_ws[digit_len..];
+        if matches!(rest, "." | ")") {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Scans `line` for an unclosed inline Markdown construct or trailing token that may still
 /// be receiving characters in the next streaming delta.
-fn find_incomplete_inline_start(line: &str) -> Option<usize> {
+fn find_incomplete_inline_start(line: &str, prev_char: Option<char>) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
 
@@ -971,7 +1141,8 @@ fn find_incomplete_inline_start(line: &str) -> Option<usize> {
                 if i + 1 >= bytes.len() {
                     return Some(i);
                 }
-                i += 2;
+                let next_ch = line[i + 1..].chars().next().unwrap();
+                i += 1 + next_ch.len_utf8();
             }
             b'`' => {
                 let ticks = count_consecutive(bytes, i, b'`');
@@ -1005,7 +1176,7 @@ fn find_incomplete_inline_start(line: &str) -> Option<usize> {
                     i = url_end;
                     continue;
                 }
-                if is_path_start_boundary(line, i)
+                if is_path_start_boundary(line, i, prev_char)
                     && let Some((path_end, _)) = scan_long_file_path(line, i)
                 {
                     if path_end == line.len() {
