@@ -1,8 +1,18 @@
-import { cleanup, effect, linkedSignal, signal, Text, View } from "nsh";
+import {
+  type Accessor,
+  cleanup,
+  effect,
+  keymap,
+  linkedSignal,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import { Input } from "nsh/base";
 import { GlobalShortcut, Window } from "nsh/desktop";
 import {
   AttachmentChips,
+  ingestDroppedAttachments,
   ingestPastedAttachments,
   revokeAttachmentPreview,
   type AttachmentChipItem,
@@ -11,13 +21,21 @@ import {
   QUICK_ASK_SHORTCUT_CANDIDATES,
   capturedForeground,
   closeQuickAsk,
-  commitPromptTurn,
+  interruptActiveTurn,
+  isActiveTurnRunning,
+  openCapsule,
   quickAskOpen,
   quickAskShortcut,
   quickAskShortcutStatus,
   quickAskShortcutWarning,
+  sendUserTurn,
+  sessionProjection,
   toggleQuickAsk,
 } from "./window-store";
+
+export interface QuickAskWindowProps {
+  onOpenMain?: () => void;
+}
 
 /**
  * L1.5 QuickAsk Spotlight-style popup window.
@@ -26,11 +44,33 @@ import {
  *   whenever closed by blur, `Esc`, cancel, or submission.
  * - Registers a configurable global shortcut (default `mod+shift+k`, never hijacking `alt+space`)
  *   and displays a conflict prompt when another app holds the keystroke.
- * - Supports text + image paste (`BlobStore` chips, zero Base64 in QuickJS state).
+ * - Submits text + `BlobStore` image/file attachment chips + foreground context directly to
+ *   `AgentBridge.sendTurn(...)`, surfacing live progress in `Capsule` when `Main` is hidden.
+ * - Supports `Esc` and a Stop button to interrupt an active turn during generation.
  */
-export function QuickAskWindow() {
+function QuickAskEscapeInterrupt(props: {
+  active: Accessor<boolean>;
+  onInterrupt: () => void;
+}) {
+  effect(() => {
+    if (!props.active()) return;
+    return keymap.bind(
+      "escape",
+      () => {
+        if (props.active()) {
+          props.onInterrupt();
+        }
+      },
+      { when: "always", scope: "window" },
+    );
+  });
+  return null;
+}
+
+export function QuickAskWindow(props: QuickAskWindowProps) {
   const inputText = signal("");
   const attachments = signal<AttachmentChipItem[]>([]);
+  const dragActive = signal(false);
   const notice = signal<string | null>(null);
   // Reset transient IME composition state whenever QuickAsk open state changes (e.g. closed/hidden)
   // so reopening never leaves Enter submission permanently blocked by a missed compositionend.
@@ -38,6 +78,8 @@ export function QuickAskWindow() {
     quickAskOpen();
     return false;
   });
+
+  const turnActive = () => isActiveTurnRunning(sessionProjection());
 
   // Register configurable global shortcut with explicit conflict detection.
   effect(() => {
@@ -106,9 +148,27 @@ export function QuickAskWindow() {
     const items = attachments();
     if (!text.trim() && items.length === 0) return;
 
-    await commitPromptTurn(text, items, "quick-ask");
-    clearDraft();
-    await closeQuickAsk("submit");
+    const mainVisible = Boolean(Window.get("main")?.state()?.visible);
+    try {
+      await sendUserTurn({
+        text,
+        attachments: items,
+        provenance: "quick_ask",
+        foreground: capturedForeground(),
+      });
+      clearDraft();
+      await closeQuickAsk("submit");
+      if (!mainVisible) {
+        openCapsule(text.trim() || `${items.length} attachment(s)`, "thinking");
+      }
+    } catch (err) {
+      notice.set(`Failed to send turn: ${String(err)}`);
+    }
+  };
+
+  const handleOpenMain = () => {
+    quickAskOpen.set(false);
+    props.onOpenMain?.();
   };
 
   const foregroundLabel = () => {
@@ -138,9 +198,9 @@ export function QuickAskWindow() {
       title="Furifuri QuickAsk"
       open={quickAskOpen()}
       closeOnBlur={true}
-      closeOnEscape={true}
+      closeOnEscape={!turnActive()}
       backdrop="popover"
-      defaultSize={{ width: 560, height: 220 }}
+      defaultSize={{ width: 560, height: 236 }}
       defaultPosition="center"
       onOpenChange={({ open, reason }) => {
         if (!open) {
@@ -148,9 +208,32 @@ export function QuickAskWindow() {
         }
       }}
     >
+      <QuickAskEscapeInterrupt
+        active={turnActive}
+        onInterrupt={() => {
+          void interruptActiveTurn("user_cancel");
+        }}
+      />
       <View
         testID="quick-ask-window-root"
-        class="flex-1 p-4 gap-3 bg-background border border-border rounded-xl"
+        class={
+          dragActive()
+            ? "flex-1 p-4 gap-3 bg-background border-2 border-primary rounded-xl"
+            : "flex-1 p-4 gap-3 bg-background border border-border rounded-xl"
+        }
+        onFileDragEnter={() => dragActive.set(true)}
+        onFileDragLeave={() => dragActive.set(false)}
+        onFileDrop={(event) => {
+          dragActive.set(false);
+          void ingestDroppedAttachments(event).then((res) => {
+            if (res.added.length > 0) {
+              attachments.update((prev) => [...prev, ...res.added]);
+            }
+            if (res.warnings.length > 0) {
+              notice.set(res.warnings.join(" "));
+            }
+          });
+        }}
       >
         <View class="flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-2 flex-1">
@@ -164,6 +247,17 @@ export function QuickAskWindow() {
             </Text>
           </View>
           <View class="flex-row items-center gap-1.5">
+            {() =>
+              props.onOpenMain ? (
+                <View
+                  testID="quick-ask-open-main"
+                  class="px-2 py-0.5 rounded bg-secondary"
+                  onPress={handleOpenMain}
+                >
+                  <Text class="text-secondary-foreground text-[11px]">Main</Text>
+                </View>
+              ) : null
+            }
             <View
               testID="quick-ask-shortcut-cycle"
               class="px-2 py-0.5 rounded bg-secondary"
@@ -199,7 +293,7 @@ export function QuickAskWindow() {
         <Input
           testID="quick-ask-input"
           value={inputText()}
-          placeholder="Ask Furifuri anything, or paste an image…"
+          placeholder="Ask Furifuri anything, paste an image, or drop files…"
           autoFocus={true}
           submitBehavior="submit"
           onChange={({ value }) => inputText.set(value)}
@@ -245,20 +339,37 @@ export function QuickAskWindow() {
           ) : null
         }
 
-        <View class="flex-row items-center justify-between">
+        <View class="flex-row items-center justify-between gap-2">
           <Text class="text-muted-foreground text-[11px]">
             {imeComposing()
               ? "IME composing…"
-              : "Esc or blur restores previous window focus"}
+              : turnActive()
+                ? "Generating… press Esc or Stop to interrupt"
+                : "Esc or blur restores previous window focus"}
           </Text>
-          <View
-            testID="quick-ask-submit-button"
-            class="px-3 py-1 rounded-md bg-primary"
-            onPress={() => {
-              void handleSubmit();
-            }}
-          >
-            <Text class="text-primary-foreground text-xs font-medium">Send</Text>
+          <View class="flex-row items-center gap-1.5">
+            {() =>
+              turnActive() ? (
+                <View
+                  testID="quick-ask-stop-button"
+                  class="px-3 py-1 rounded-md bg-destructive"
+                  onPress={() => {
+                    void interruptActiveTurn("user_cancel");
+                  }}
+                >
+                  <Text class="text-white text-xs font-medium">Stop</Text>
+                </View>
+              ) : null
+            }
+            <View
+              testID="quick-ask-submit-button"
+              class="px-3 py-1 rounded-md bg-primary"
+              onPress={() => {
+                void handleSubmit();
+              }}
+            >
+              <Text class="text-primary-foreground text-xs font-medium">Send</Text>
+            </View>
           </View>
         </View>
       </View>

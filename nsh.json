@@ -24,6 +24,12 @@
     "picker": true,
     "audio": true,
     "notifications": true,
+    "fs": {
+      "read": ["${dataDir}/blobs"]
+    },
+    "openUrl": {
+      "schemes": ["https", "http", "mailto"]
+    },
     "network": {
       "hosts": ["generativelanguage.googleapis.com"]
     }

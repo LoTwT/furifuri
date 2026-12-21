@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { UiBridge, type JsBlockSnapshot } from "furifuri-native";
+import { AgentBridge, UiBridge, type JsBlockSnapshot } from "furifuri-native";
 import {
   ingestDroppedAttachments,
   ingestPastedAttachments,
@@ -168,6 +168,149 @@ test("applyClientPatchBatch finalizes open blocks on TurnInterrupted, trims maxB
   });
 });
 
+test("applyClientPatchBatch supports M1 ops, epoch/conversation mismatch resync, and copy-on-write identity for frozen blocks", () => {
+  const initial = emptyProjection(16);
+  initial.conversationId = "conv-1";
+  initial.epoch = 2;
+
+  const afterStart = applyClientPatchBatch(initial, {
+    conversationId: "conv-1",
+    epoch: 2,
+    baseRevision: 0,
+    targetRevision: 4,
+    windowMs: 33,
+    maxBlocks: 16,
+    emittedAtMs: 100,
+    coalescedDeltaCount: 0,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [
+      { op: "turn_started", turnId: "t1" },
+      {
+        op: "block_started",
+        turnId: "t1",
+        blockId: "u1",
+        role: "user",
+        kind: "markdown",
+        text: "Hello",
+        lastSeq: 2,
+      },
+      { op: "block_completed", turnId: "t1", blockId: "u1", lastSeq: 3 },
+      {
+        op: "block_started",
+        turnId: "t1",
+        blockId: "a1",
+        role: "assistant",
+        kind: "markdown",
+        text: "Hi",
+        lastSeq: 4,
+      },
+    ],
+  });
+  expect(afterStart).not.toBeNull();
+  const frozenUserBlockRef = afterStart!.blocks[0];
+  const activeAssistantBlockRef = afterStart!.blocks[1];
+
+  // Delta + meta + state axes update only copies touched blocks; untouched frozen blocks keep exact `===` ref.
+  const afterDelta = applyClientPatchBatch(afterStart!, {
+    conversationId: "conv-1",
+    epoch: 2,
+    baseRevision: 4,
+    targetRevision: 7,
+    windowMs: 33,
+    maxBlocks: 16,
+    emittedAtMs: 133,
+    coalescedDeltaCount: 1,
+    droppedStaleCount: 0,
+    totalDroppedStaleEvents: 0,
+    ops: [
+      { op: "block_delta", turnId: "t1", blockId: "a1", text: " there!", lastSeq: 5 },
+      {
+        op: "block_meta_updated",
+        turnId: "t1",
+        blockId: "a1",
+        meta: { metaType: "reasoning", collapsed: false, durationMs: 42 },
+        lastSeq: 6,
+      },
+      {
+        op: "state_axes_updated",
+        turnId: "",
+        companionPhase: "streaming",
+        axes: {
+          inputState: "off",
+          runState: "streaming",
+          runningToolIds: [],
+          speechState: "silent",
+          overlayState: "none",
+          backgroundTasks: [],
+          companionPhase: "streaming",
+        },
+        lastSeq: 7,
+      },
+    ],
+  });
+
+  expect(afterDelta).not.toBeNull();
+  // O(1) copy-on-write invariant: untouched frozen block preserves exact object reference.
+  expect(afterDelta!.blocks[0]).toBe(frozenUserBlockRef);
+  // Modified active block gets a new cloned object without mutating previous snapshot.
+  expect(afterDelta!.blocks[1]).not.toBe(activeAssistantBlockRef);
+  expect(activeAssistantBlockRef.content).toBe("Hi");
+  expect(afterDelta!.blocks[1].content).toBe("Hi there!");
+  expect(afterDelta!.blocks[1].meta).toMatchObject({ metaType: "reasoning", durationMs: 42 });
+  expect(afterDelta!.companionPhase).toBe("streaming");
+  expect(afterDelta!.axes?.runState).toBe("streaming");
+
+  // Mismatched epoch, conversationId, or revision returns null to trigger getSnapshot().
+  expect(
+    applyClientPatchBatch(afterDelta!, {
+      conversationId: "conv-1",
+      epoch: 3,
+      baseRevision: 7,
+      targetRevision: 8,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 166,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [],
+    }),
+  ).toBeNull();
+
+  expect(
+    applyClientPatchBatch(afterDelta!, {
+      conversationId: "conv-2",
+      epoch: 2,
+      baseRevision: 7,
+      targetRevision: 8,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 166,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [],
+    }),
+  ).toBeNull();
+
+  expect(
+    applyClientPatchBatch(afterDelta!, {
+      conversationId: "conv-1",
+      epoch: 2,
+      baseRevision: 7,
+      targetRevision: 8,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 166,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [{ op: "conversation_hydrated", turnId: "" }],
+    }),
+  ).toBeNull();
+});
+
 test("shouldRestoreForegroundOnBlur respects clicks on Main or another external app", async () => {
   const tokenA = "macos:pid:1111";
 
@@ -283,6 +426,7 @@ for (const platform of ["macos", "windows"] as const) {
     // Clicking inside Capsule expands its internal animated container without activating Capsule.
     await app.press("id:capsule-toggle-expand");
     expect(app.shows("id:capsule-expanded-meta")).toBe(true);
+    expect(app.shows("id:capsule-expanded-details")).toBe(true);
     expect(app.window("capsule").state()).toMatchObject({
       visible: true,
       focused: false,
@@ -365,138 +509,177 @@ test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores 
 });
 
 test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stream ordering, and snapshot recovery after hide/reopen", async () => {
-  UiBridge.resetSession();
-  const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      steps: [{ chunks: [{ type: "text", text: "Acknowledged follow-up." }] }],
+    }),
+  );
+  try {
+    const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
 
-  const app = await open("../../App.tsx", {
-    platform: "macos",
-    modules: {
-      "nsh/desktop": {
-        "Tray.set": () => {},
-        "GlobalShortcut.register": () => true,
-        "GlobalShortcut.unregister": () => {},
+    const app = await open("../../App.tsx", {
+      platform: "macos",
+      width: 1120,
+      height: 860,
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
       },
-    },
-  });
+    });
 
-  await app.reopen();
+    await app.reopen();
 
-  // Paste an image into Main composer -> stored in BlobStore as an attachment chip.
-  await app.paste("id:main-composer-input", { files: [fixtureBlob.path] });
-  await app.waitFor("id:main-attachment-chip-0");
-  expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
+    // Paste an image into Main composer -> stored in BlobStore as an attachment chip.
+    await app.paste("id:main-composer-input", { files: [fixtureBlob.path] });
+    await app.waitFor("id:main-attachment-chip-0");
+    expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
 
-  // Drop a real local file URI onto Main drop zone -> ingested into BlobStore via storeBlobFromFileUri.
-  await app.dropFiles("id:main-drop-zone", [fixtureBlob.fileUrl]);
-  await app.waitFor("id:main-attachment-chip-1");
-  expect(app.texts().filter((t) => t.includes("blob:") && t.includes("2×2")).length).toBe(2);
+    // Drop a real local file URI onto Main drop zone -> ingested into BlobStore via storeBlobFromFileUri.
+    await app.dropFiles("id:main-drop-zone", [fixtureBlob.fileUrl]);
+    await app.waitFor("id:main-attachment-chip-1");
+    expect(app.texts().filter((t) => t.includes("blob:") && t.includes("2×2")).length).toBe(2);
 
-  // IME composition updates composing status without corrupting composer text.
-  await app.compose("id:main-composer-input", "nihao");
-  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
-  await app.compose("id:main-composer-input", "");
+    // IME composition updates composing status without corrupting composer text.
+    await app.compose("id:main-composer-input", "nihao");
+    expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
+    await app.compose("id:main-composer-input", "");
 
-  // Trigger 30Hz coalesced stream probe, then send a new message:
-  // prior streaming block must finalize/freeze and remain ABOVE the new turn in chronological order.
-  await app.press("id:main-run-stream-probe");
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Coalesced tokens: [1] [2] [3] [4] [5]")),
-  );
-  expect(app.texts().some((t) => t.includes("[STALE-IGNORED]"))).toBe(false);
-  expect(app.texts().some((t) => t.includes("dropped 1"))).toBe(true);
+    // Open collapsible Dev drawer to trigger 30Hz coalesced stream probe, then collapse it
+    // so the virtualized stream has full viewport height to display both turns chronologically.
+    await app.press("id:main-toggle-dev");
+    await app.press("id:main-run-stream-probe");
+    await app.press("id:main-toggle-dev");
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.includes("Coalesced tokens: [1] [2] [3] [4] [5]")),
+    );
+    expect(app.texts().some((t) => t.includes("[STALE-IGNORED]"))).toBe(false);
+    expect(app.texts().some((t) => t.includes("dropped 1"))).toBe(true);
 
-  await app.type("id:main-composer-input", "Follow-up after probe");
-  await app.press("id:main-send-button");
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Follow-up after probe")),
-  );
+    await app.type("id:main-composer-input", "Follow-up after probe");
+    await app.press("id:main-send-button");
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.includes("Acknowledged follow-up.")),
+    );
 
-  const renderedTexts = app.texts();
-  const probeIdx = renderedTexts.findIndex((t) =>
-    t.includes("Coalesced tokens: [1] [2] [3] [4] [5]"),
-  );
-  const followUpIdx = renderedTexts.findIndex((t) =>
-    t.includes("Follow-up after probe"),
-  );
-  expect(probeIdx).toBeGreaterThan(-1);
-  expect(followUpIdx).toBeGreaterThan(probeIdx);
+    const blocks = UiBridge.getSnapshot().blocks;
+    const probeBlockIdx = blocks.findIndex((b) =>
+      b.content.includes("Coalesced tokens: [1] [2] [3] [4] [5]"),
+    );
+    const followUpBlockIdx = blocks.findIndex((b) =>
+      b.content.includes("Follow-up after probe"),
+    );
+    expect(probeBlockIdx).toBeGreaterThan(-1);
+    expect(followUpBlockIdx).toBeGreaterThan(probeBlockIdx);
 
-  // Hide Main without quitting, then reopen -> Main recovers projection from Rust getSnapshot().
-  await app.window("main").pressClose();
-  expect(app.windowIds()).toEqual([]);
-  expect(app.quit()).toBe(false);
+    const renderedTexts = app.texts();
+    const probeIdx = renderedTexts.findIndex((t) =>
+      t.includes("Coalesced tokens: [1] [2] [3] [4] [5]"),
+    );
+    const followUpIdx = renderedTexts.findIndex((t) =>
+      t.includes("Follow-up after probe"),
+    );
+    expect(probeIdx).toBeGreaterThan(-1);
+    expect(followUpIdx).toBeGreaterThan(probeIdx);
 
-  await app.reopen();
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Follow-up after probe")),
-  );
+    // Hide Main without quitting, then reopen -> Main recovers projection from Rust getSnapshot().
+    await app.window("main").pressClose();
+    expect(app.windowIds()).toEqual([]);
+    expect(app.quit()).toBe(false);
 
-  UiBridge.removeBlob(fixtureBlob.blobId);
-  UiBridge.resetSession();
+    await app.reopen();
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.includes("Acknowledged follow-up.")),
+    );
+    expect(
+      UiBridge.getSnapshot().blocks.some((b) =>
+        b.content.includes("Follow-up after probe"),
+      ),
+    ).toBe(true);
+
+    UiBridge.removeBlob(fixtureBlob.blobId);
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
 });
 
 test("closing Main or QuickAsk mid-IME composition resets imeComposing so submit works on reopen", async () => {
-  UiBridge.resetSession();
-
-  const app = await open("../../App.tsx", {
-    platform: "macos",
-    modules: {
-      "nsh/desktop": {
-        "Tray.set": () => {},
-        "GlobalShortcut.register": () => true,
-        "GlobalShortcut.unregister": () => {},
-      },
-      "furifuri-native": {
-        "UiBridge.captureForegroundContext": () => ({
-          appName: "Notes",
-          windowTitle: "Draft",
-          handleToken: "macos:pid:5555",
-        }),
-        "UiBridge.restoreForeground": () => true,
-      },
-    },
-  });
-
-  await app.reopen();
-
-  // 1. MainWindow: enter IME composition, close Main without ending composition, reopen and submit.
-  await app.type("id:main-composer-input", "Main after IME close");
-  await app.compose("id:main-composer-input", "nihao");
-  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
-
-  await app.window("main").pressClose();
-  expect(app.windowIds()).toEqual([]);
-
-  await app.reopen();
-  await app.waitFor("id:main-composer-input");
-  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(false);
-
-  await app.press("id:main-send-button");
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Main after IME close")),
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      steps: [
+        { chunks: [{ type: "text", text: "Reply 1" }] },
+        { chunks: [{ type: "text", text: "Reply 2" }] },
+      ],
+    }),
   );
 
-  // 2. QuickAskWindow: enter IME composition, close QuickAsk mid-composition, reopen and submit.
-  await app.press("id:main-open-quick-ask");
-  await app.waitUntil(() => app.windowIds().includes("quick-ask"));
-  await app.type("id:quick-ask-input", "QuickAsk after IME close");
-  await app.compose("id:quick-ask-input", "zhong");
-  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
+  try {
+    const app = await open("../../App.tsx", {
+      platform: "macos",
+      width: 1120,
+      height: 860,
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+        "furifuri-native": {
+          "UiBridge.captureForegroundContext": () => ({
+            appName: "Notes",
+            windowTitle: "Draft",
+            handleToken: "macos:pid:5555",
+          }),
+          "UiBridge.restoreForeground": () => true,
+        },
+      },
+    });
 
-  await app.press("id:quick-ask-close-button");
-  await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+    await app.reopen();
 
-  await app.press("id:main-open-quick-ask");
-  await app.waitUntil(() => app.windowIds().includes("quick-ask"));
-  expect(app.texts().some((t) => t.includes("IME composing"))).toBe(false);
+    // 1. MainWindow: enter IME composition, close Main without ending composition, reopen and submit.
+    await app.type("id:main-composer-input", "Main after IME close");
+    await app.compose("id:main-composer-input", "nihao");
+    expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
 
-  await app.press("id:quick-ask-submit-button");
-  await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("QuickAsk after IME close")),
-  );
+    await app.window("main").pressClose();
+    expect(app.windowIds()).toEqual([]);
 
-  UiBridge.resetSession();
+    await app.reopen();
+    await app.waitFor("id:main-composer-input");
+    expect(app.texts().some((t) => t.includes("IME composing"))).toBe(false);
+
+    await app.press("id:main-send-button");
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.includes("Main after IME close")),
+    );
+    await app.waitUntil(() => app.texts().some((t) => t.includes("Reply 1")));
+
+    // 2. QuickAskWindow: enter IME composition, close QuickAsk mid-composition, reopen and submit.
+    await app.press("id:main-open-quick-ask");
+    await app.waitUntil(() => app.windowIds().includes("quick-ask"));
+    await app.type("id:quick-ask-input", "QuickAsk after IME close");
+    await app.compose("id:quick-ask-input", "zhong");
+    expect(app.texts().some((t) => t.includes("IME composing"))).toBe(true);
+
+    await app.press("id:quick-ask-close-button");
+    await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+
+    await app.press("id:main-open-quick-ask");
+    await app.waitUntil(() => app.windowIds().includes("quick-ask"));
+    expect(app.texts().some((t) => t.includes("IME composing"))).toBe(false);
+
+    await app.press("id:quick-ask-submit-button");
+    await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.includes("QuickAsk after IME close")),
+    );
+    await app.waitUntil(() => app.texts().some((t) => t.includes("Reply 2")));
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
 });
 
 test("AudioPanel automatically stops panel-initiated capture when MainWindow closes", async () => {
@@ -536,6 +719,7 @@ test("AudioPanel automatically stops panel-initiated capture when MainWindow clo
 
   // Closing while idle must NOT call stopCapture.
   await app.reopen();
+  await app.press("id:main-toggle-dev");
   await app.waitFor("id:audio-start-capture");
   await app.window("main").pressClose();
   expect(stopCaptureCalls).toBe(0);

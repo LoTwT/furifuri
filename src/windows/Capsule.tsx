@@ -1,18 +1,26 @@
 import { createAnimatedValue, effect, platform, Text, View } from "nsh";
 import { displays, Window } from "nsh/desktop";
+import { CapsuleView } from "../components/CapsuleView";
 import {
   CAPSULE_WINDOW_SIZE,
   capsuleExpanded,
-  capsuleOpen,
   capsulePressCount,
   capsuleStatus,
   capsuleSubtitle,
   closeCapsule,
   computeCapsulePlacement,
   currentPlatformLabel,
+  deriveCapsuleSubtitle,
+  interruptActiveTurn,
+  isCapsuleVisible,
   resolvePrimaryDisplay,
+  sessionProjection,
   toggleCapsuleExpanded,
 } from "./window-store";
+
+export interface CapsuleWindowProps {
+  onOpenMain?: () => void;
+}
 
 /**
  * L1 Capsule non-activating floating panel.
@@ -21,8 +29,10 @@ import {
  *   so morphing between compact pill and expanded subtitle card never resizes the OS frame.
  * - Default placement: macOS top-center (Dynamic Island slot) / Windows bottom-right above tray.
  * - `activate={false}` & `focusable={false}` ensure showing and clicking never steal focus.
+ * - Drives `CapsuleView` from authoritative orthogonal `projection.axes` (never passing a stale
+ *   `"idle"` phase prop to override active axes).
  */
-export function CapsuleWindow() {
+export function CapsuleWindow(props: CapsuleWindowProps) {
   const morphProgress = createAnimatedValue(0);
 
   const placementOrigin = () => {
@@ -44,7 +54,7 @@ export function CapsuleWindow() {
   };
 
   effect(() => {
-    const open = capsuleOpen();
+    const open = isCapsuleVisible();
     const origin = placementOrigin();
     if (!open) return;
     Window.get("capsule")?.setBounds({ origin });
@@ -54,19 +64,6 @@ export function CapsuleWindow() {
     const expanded = capsuleExpanded();
     void morphProgress.timing(expanded ? 1 : 0, { duration: 180 });
   });
-
-  const statusColorClass = () => {
-    switch (capsuleStatus()) {
-      case "listening":
-        return "bg-emerald-500";
-      case "thinking":
-        return "bg-amber-500";
-      case "speaking":
-        return "bg-sky-500";
-      default:
-        return "bg-muted-foreground";
-    }
-  };
 
   const containerAlignmentClass = () =>
     platform.os === "windows" ? "justify-end items-end" : "justify-start items-center";
@@ -82,7 +79,7 @@ export function CapsuleWindow() {
       id="capsule"
       kind="panel"
       title="Furifuri Capsule"
-      open={capsuleOpen()}
+      open={isCapsuleVisible()}
       activate={false}
       focusable={false}
       workspaces="all"
@@ -109,60 +106,34 @@ export function CapsuleWindow() {
         <View
           testID="capsule-surface"
           style={{ pointerEvents: "auto", transform: [{ scale: pillScale }] }}
-          class={
-            capsuleExpanded()
-              ? "w-[388px] rounded-2xl border border-border/80 bg-card/95 px-4 py-3 gap-2"
-              : "w-[288px] rounded-full border border-border/80 bg-card/95 px-3.5 py-2 gap-1"
-          }
+          class="gap-1"
         >
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2 flex-1">
-              <View class={`w-2.5 h-2.5 rounded-full ${statusColorClass()}`} />
-              <Text
-                testID="capsule-status-label"
-                class="text-foreground text-xs font-semibold"
-              >
-                {`Furifuri · ${capsuleStatus()}`}
-              </Text>
-            </View>
-            <View class="flex-row items-center gap-1.5">
-              <View
-                testID="capsule-toggle-expand"
-                class="px-2 py-0.5 rounded-full bg-secondary"
-                onPress={toggleCapsuleExpanded}
-              >
-                <Text class="text-secondary-foreground text-[11px]">
-                  {capsuleExpanded() ? "Compact" : "Expand"}
-                </Text>
-              </View>
-              <View
-                testID="capsule-close-button"
-                class="px-2 py-0.5 rounded-full bg-secondary"
-                onPress={closeCapsule}
-              >
-                <Text class="text-secondary-foreground text-[11px]">×</Text>
-              </View>
-            </View>
-          </View>
-
-          <Text
-            testID="capsule-subtitle-text"
-            class="text-muted-foreground text-xs"
-            style={{ numberOfLines: capsuleExpanded() ? 3 : 1 }}
-          >
-            {capsuleSubtitle()}
-          </Text>
+          <CapsuleView
+            testID="capsule-view"
+            axes={() => sessionProjection().axes ?? null}
+            companionPhase={() =>
+              sessionProjection().axes ? undefined : capsuleStatus()
+            }
+            subtitle={() =>
+              deriveCapsuleSubtitle(sessionProjection(), capsuleSubtitle())
+            }
+            expanded={capsuleExpanded}
+            platformLabel={currentPlatformLabel}
+            onToggleExpand={toggleCapsuleExpanded}
+            onOpenMain={props.onOpenMain}
+            onInterrupt={() => {
+              void interruptActiveTurn("user_barge_in");
+            }}
+            onClose={closeCapsule}
+          />
 
           {() =>
             capsuleExpanded() ? (
               <View
                 testID="capsule-expanded-meta"
-                class="flex-row items-center justify-between pt-1 border-t border-border/60"
+                class="px-3 flex-row items-center justify-between"
               >
-                <Text class="text-muted-foreground text-[11px]">
-                  {currentPlatformLabel()}
-                </Text>
-                <Text class="text-muted-foreground text-[11px]">
+                <Text class="text-muted-foreground text-[10px]">
                   {`clicks: ${capsulePressCount()} · no-focus`}
                 </Text>
               </View>

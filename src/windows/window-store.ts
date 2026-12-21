@@ -1,13 +1,25 @@
 import { type Bounds, type Point, type Size, platform, signal } from "nsh";
 import { focusedWindow, Window, type Display } from "nsh/desktop";
 import {
+  AgentBridge,
   UiBridge,
+  type JsApprovalDecisionInput,
+  type JsApprovalDecisionResult,
+  type JsAttachmentPartInput,
   type JsBlockSnapshot,
+  type JsConnectivityResult,
+  type JsConversationSummary,
   type JsForegroundContext,
+  type JsInterruptTurnResult,
+  type JsSecretStatusView,
+  type JsSendTurnAck,
   type JsSessionProjection,
+  type JsSettingsView,
+  type JsStateAxesSnapshot,
   type JsUiPatchBatch,
 } from "furifuri-native";
 import type { AttachmentChipItem } from "../components/AttachmentChips";
+import type { OutputSafetyModeValue } from "../tray-state";
 
 export type CapsuleStatus = "idle" | "listening" | "thinking" | "speaking";
 export type QuickAskShortcutStatus = "pending" | "registered" | "conflict" | "unavailable";
@@ -70,6 +82,48 @@ export function resolvePrimaryDisplay(list: Display[]): Display | null {
   return list.find((d) => d.primary) ?? list[0];
 }
 
+export function defaultStateAxes(): JsStateAxesSnapshot {
+  return {
+    inputState: "off",
+    followUpExpiresAtMs: null,
+    runState: "idle",
+    runningToolIds: [],
+    awaitingApprovalId: null,
+    errorMessage: null,
+    speechState: "silent",
+    speakingSegmentId: null,
+    speakingPlayedMs: null,
+    overlayState: "none",
+    backgroundTasks: [],
+    attentionReason: null,
+    companionPhase: "idle",
+  };
+}
+
+export function defaultSettingsView(): JsSettingsView {
+  return {
+    provider: {
+      providerId: "gemini",
+      apiBaseUrl: "https://generativelanguage.googleapis.com",
+      primaryModel: "gemini-2.5-flash",
+      liteModel: "gemini-2.5-flash-lite",
+      proxyUrl: null,
+      forceDirect: false,
+      requestTimeoutMs: 60000,
+    },
+    outputSafetyMode: "auto",
+    pttBinding: {
+      kind: "single_modifier",
+      modifier: "right_alt_option",
+      modifiers: [],
+      key: null,
+    },
+    showL0Badge: false,
+    quickAskShortcut: DEFAULT_QUICK_ASK_SHORTCUT,
+    activeConversationId: null,
+  };
+}
+
 export function emptyProjection(maxBlocks = 2048): JsSessionProjection {
   return {
     revision: 0,
@@ -79,12 +133,20 @@ export function emptyProjection(maxBlocks = 2048): JsSessionProjection {
     maxBlocks,
     totalAcceptedEvents: 0,
     droppedStaleEvents: 0,
+    conversationId: "",
+    epoch: 0,
+    axes: defaultStateAxes(),
+    companionPhase: "idle",
   };
 }
 
 /**
- * Applies a Rust `UiPatchBatch` onto a client `JsSessionProjection`.
- * Returns `null` when base revision mismatches so the caller re-syncs via `getSnapshot()`.
+ * Applies a Rust `UiPatchBatch` onto a client `JsSessionProjection` using copy-on-write
+ * block updates so untouched frozen blocks preserve object identity (`===`) for
+ * `FrozenBlockSource`'s O(1) prefix comparison.
+ *
+ * Returns `null` when revision, epoch, or conversationId diverges (or on a hydration/reset op)
+ * so the caller immediately re-aligns via `UiBridge.getSnapshot()`.
  */
 export function applyClientPatchBatch(
   current: JsSessionProjection,
@@ -93,61 +155,131 @@ export function applyClientPatchBatch(
   if (current.revision !== batch.baseRevision) {
     return null;
   }
+  if (
+    batch.epoch != null &&
+    current.epoch != null &&
+    current.epoch !== batch.epoch
+  ) {
+    return null;
+  }
+  if (
+    batch.conversationId != null &&
+    current.conversationId != null &&
+    current.conversationId !== batch.conversationId
+  ) {
+    return null;
+  }
 
   let activeTurnId = current.activeTurnId ?? null;
   let draft = current.draft ? { ...current.draft } : null;
+  let axes = current.axes ?? null;
+  let companionPhase = current.companionPhase ?? axes?.companionPhase ?? "idle";
   const maxBlocks = Math.max(1, batch.maxBlocks || current.maxBlocks || 2048);
-  const blocks: JsBlockSnapshot[] = current.blocks.map((b) => ({ ...b }));
+
+  // Shallow array copy only; copy individual blocks on write so untouched frozen blocks
+  // retain exact object references (`===`) for `FrozenMarkdownStream`.
+  const blocks: JsBlockSnapshot[] = current.blocks.slice();
+  const mutableBlocks = new Set<JsBlockSnapshot>();
+
+  const getMutableBlock = (idx: number): JsBlockSnapshot => {
+    const existing = blocks[idx];
+    if (mutableBlocks.has(existing)) {
+      return existing;
+    }
+    const cloned: JsBlockSnapshot = { ...existing };
+    blocks[idx] = cloned;
+    mutableBlocks.add(cloned);
+    return cloned;
+  };
 
   for (const op of batch.ops) {
     switch (op.op) {
+      case "conversation_hydrated":
+      case "session_reset":
+      case "reset":
+        return null;
+
       case "turn_started":
         activeTurnId = op.turnId;
         break;
+
       case "turn_completed":
       case "turn_interrupted":
         if (activeTurnId === op.turnId) activeTurnId = null;
         if (draft && draft.turnId === op.turnId) draft = null;
-        for (const block of blocks) {
-          if (block.turnId === op.turnId && !block.completed) {
-            block.completed = true;
-            if (op.lastSeq != null) block.lastSeq = op.lastSeq;
+        for (let i = 0; i < blocks.length; i += 1) {
+          const existing = blocks[i];
+          if (existing.turnId === op.turnId && !existing.completed) {
+            const target = getMutableBlock(i);
+            target.completed = true;
+            if (op.lastSeq != null) {
+              target.lastSeq = Math.max(target.lastSeq, op.lastSeq);
+            }
           }
         }
         break;
-      case "block_started":
+
+      case "block_started": {
         if (blocks.length >= maxBlocks) {
           blocks.splice(0, blocks.length + 1 - maxBlocks);
         }
-        blocks.push({
+        const created: JsBlockSnapshot = {
           blockId: op.blockId ?? "",
           turnId: op.turnId,
           kind: op.kind ?? "markdown",
           content: op.text ?? "",
           completed: false,
           lastSeq: op.lastSeq ?? 0,
-        });
+          role: op.role ?? "assistant",
+          meta: op.meta ?? null,
+        };
+        blocks.push(created);
+        mutableBlocks.add(created);
         break;
+      }
+
       case "block_delta": {
-        const target = blocks.find(
+        const idx = blocks.findIndex(
           (b) => b.turnId === op.turnId && b.blockId === op.blockId,
         );
-        if (target) {
+        if (idx !== -1) {
+          const target = getMutableBlock(idx);
           target.content += op.text ?? "";
-          if (op.lastSeq != null) target.lastSeq = op.lastSeq;
+          if (op.lastSeq != null) {
+            target.lastSeq = Math.max(target.lastSeq, op.lastSeq);
+          }
         }
         break;
       }
-      case "block_completed": {
-        const target = blocks.find(
+
+      case "block_meta_updated": {
+        const idx = blocks.findIndex(
           (b) => b.turnId === op.turnId && b.blockId === op.blockId,
         );
-        if (target) {
-          target.completed = true;
-          if (op.lastSeq != null) target.lastSeq = op.lastSeq;
+        if (idx !== -1) {
+          const target = getMutableBlock(idx);
+          target.meta = op.meta ?? null;
+          if (op.lastSeq != null) {
+            target.lastSeq = Math.max(target.lastSeq, op.lastSeq);
+          }
         }
         break;
       }
+
+      case "block_completed": {
+        const idx = blocks.findIndex(
+          (b) => b.turnId === op.turnId && b.blockId === op.blockId,
+        );
+        if (idx !== -1) {
+          const target = getMutableBlock(idx);
+          target.completed = true;
+          if (op.lastSeq != null) {
+            target.lastSeq = Math.max(target.lastSeq, op.lastSeq);
+          }
+        }
+        break;
+      }
+
       case "draft_updated":
         draft = {
           turnId: op.turnId,
@@ -155,8 +287,20 @@ export function applyClientPatchBatch(
           provisionalText: op.provisionalText ?? "",
         };
         break;
+
       case "draft_cleared":
         if (draft && draft.turnId === op.turnId) draft = null;
+        break;
+
+      case "state_axes_updated":
+        if (op.axes) {
+          axes = op.axes;
+        }
+        if (op.companionPhase) {
+          companionPhase = op.companionPhase;
+        } else if (op.axes?.companionPhase) {
+          companionPhase = op.axes.companionPhase;
+        }
         break;
     }
   }
@@ -171,11 +315,72 @@ export function applyClientPatchBatch(
       current.totalAcceptedEvents +
       Math.max(0, batch.targetRevision - batch.baseRevision),
     droppedStaleEvents: batch.totalDroppedStaleEvents,
+    conversationId: batch.conversationId ?? current.conversationId ?? "",
+    epoch: batch.epoch ?? current.epoch ?? 0,
+    axes,
+    companionPhase,
   };
 }
 
-// Shared reactive window state across Main, Capsule, and QuickAsk.
+/** Returns true when a turn is currently running, streaming, running tools, or awaiting approval. */
+export function isActiveTurnRunning(projection: JsSessionProjection): boolean {
+  if (projection.activeTurnId) return true;
+  const run = (projection.axes?.runState ?? "idle").toLowerCase();
+  return (
+    run === "thinking" ||
+    run === "streaming" ||
+    run === "tool_running" ||
+    run === "awaiting_approval"
+  );
+}
+
+/** Derives a concise live subtitle for the L1 Capsule from draft, active block, or fallback copy. */
+export function deriveCapsuleSubtitle(
+  projection: JsSessionProjection,
+  fallbackSubtitle: string,
+): string {
+  const draft = projection.draft;
+  if (draft) {
+    const combined = `${draft.stableText}${draft.provisionalText}`.trim();
+    if (combined.length > 0) return combined;
+  }
+
+  for (let i = projection.blocks.length - 1; i >= 0; i -= 1) {
+    const block = projection.blocks[i];
+    if (block.completed) continue;
+    if (block.meta?.metaType === "approval") {
+      return (
+        block.meta.summary ||
+        `Approval needed for ${block.meta.toolName || "tool"}`
+      );
+    }
+    if (block.meta?.metaType === "tool_call" || block.kind === "tool_call") {
+      return `Running ${block.meta?.toolName || "tool"}…`;
+    }
+    if (block.kind === "reasoning" || block.meta?.metaType === "reasoning") {
+      const firstLine = block.content
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      return firstLine ? `Thinking: ${firstLine}` : "Thinking…";
+    }
+    const text = block.content.trim();
+    if (text.length > 0) {
+      const lines = text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const snippet = lines[lines.length - 1] ?? text;
+      return snippet.length > 140 ? `${snippet.slice(0, 139)}…` : snippet;
+    }
+  }
+
+  return fallbackSubtitle;
+}
+
+// Shared reactive window state across Main, Capsule, QuickAsk, and Tray.
 export const capsuleOpen = signal(false);
+export const capsuleBadgeDismissed = signal(false);
 export const capsuleExpanded = signal(false);
 export const capsuleStatus = signal<CapsuleStatus>("idle");
 export const capsuleSubtitle = signal("Ready — non-activating floating panel");
@@ -193,6 +398,17 @@ export const lastForegroundRestore = signal<{
 } | null>(null);
 
 export const sessionProjection = signal<JsSessionProjection>(emptyProjection());
+export const conversations = signal<JsConversationSummary[]>([]);
+export const activeConversationId = signal<string | null>(null);
+export const appSettings = signal<JsSettingsView>(defaultSettingsView());
+export const secretStatus = signal<JsSecretStatusView>({
+  hasKey: false,
+  source: "none",
+  maskedHint: null,
+});
+export const settingsOpen = signal(false);
+export const devPanelOpen = signal(false);
+
 export const lastPatchStats = signal<{
   batches: number;
   coalescedDeltas: number;
@@ -268,18 +484,27 @@ async function resolveSyncOrAsync<T>(value: T | PromiseLike<T>): Promise<T> {
   return value;
 }
 
-export function openCapsule(subtitle?: string, status: CapsuleStatus = "speaking"): void {
+export function isCapsuleVisible(): boolean {
+  return capsuleOpen() || (appSettings().showL0Badge && !capsuleBadgeDismissed());
+}
+
+export function openCapsule(
+  subtitle?: string,
+  status: CapsuleStatus = "speaking",
+): void {
   if (subtitle) capsuleSubtitle.set(subtitle);
   capsuleStatus.set(status);
+  capsuleBadgeDismissed.set(false);
   capsuleOpen.set(true);
 }
 
 export function closeCapsule(): void {
   capsuleOpen.set(false);
+  capsuleBadgeDismissed.set(true);
 }
 
 export function toggleCapsule(): void {
-  if (capsuleOpen()) {
+  if (isCapsuleVisible()) {
     closeCapsule();
   } else {
     openCapsule();
@@ -356,24 +581,82 @@ export async function toggleQuickAsk(): Promise<void> {
 export async function syncProjectionSnapshot(): Promise<JsSessionProjection> {
   const snap = await resolveSyncOrAsync(UiBridge.getSnapshot());
   sessionProjection.set(snap);
+  if (snap.conversationId) {
+    activeConversationId.set(snap.conversationId);
+  }
   return snap;
 }
 
-/**
- * Flushes any due (or forced) 30Hz patch batch from Rust and applies it to TSX state.
- * Falls back to `syncProjectionSnapshot()` if client revision diverged.
- */
-export async function drainCoalescedPatches(force = false, nowMs?: number): Promise<JsUiPatchBatch | null> {
-  const batch = await resolveSyncOrAsync(
-    force ? UiBridge.flushPatches(nowMs ?? null) : UiBridge.flushIfDue(nowMs ?? null),
-  );
-  if (!batch) return null;
+/** Refreshes the sidebar conversation list from native SQLite storage. */
+export async function refreshConversations(): Promise<JsConversationSummary[]> {
+  try {
+    const list = await resolveSyncOrAsync(AgentBridge.listConversations(false));
+    conversations.set(list);
+    return list;
+  } catch {
+    return conversations();
+  }
+}
 
+/**
+ * Hydrates settings, masked secret status, conversation list, and authoritative projection
+ * from the native Rust runtime.
+ */
+export async function hydrateFromNative(): Promise<void> {
+  try {
+    const loadedSettings = await resolveSyncOrAsync(AgentBridge.getSettings());
+    if (loadedSettings) {
+      appSettings.set(loadedSettings);
+      if (loadedSettings.quickAskShortcut?.trim()) {
+        quickAskShortcut.set(loadedSettings.quickAskShortcut.trim());
+      }
+      if (loadedSettings.activeConversationId) {
+        activeConversationId.set(loadedSettings.activeConversationId);
+      }
+    }
+  } catch {
+    // Keep default settings if native bridge is stubbed or unavailable.
+  }
+
+  try {
+    const loadedSecret = await resolveSyncOrAsync(AgentBridge.getSecretStatus());
+    if (loadedSecret) {
+      secretStatus.set(loadedSecret);
+    }
+  } catch {
+    // Keep default unconfigured status.
+  }
+
+  const list = await refreshConversations();
+
+  try {
+    const snap = await syncProjectionSnapshot();
+    if (!activeConversationId()) {
+      const fallbackId =
+        snap.conversationId ||
+        appSettings().activeConversationId ||
+        list[0]?.id ||
+        null;
+      activeConversationId.set(fallbackId);
+    }
+  } catch {
+    // Ignore snapshot fetch failure during isolated tests.
+  }
+}
+
+/**
+ * Applies a live 30Hz `JsUiPatchBatch` emitted by `AgentBridge.subscribePatches`,
+ * falling back to `syncProjectionSnapshot()` whenever revision, epoch, or conversationId diverges.
+ */
+export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
   const next = applyClientPatchBatch(sessionProjection(), batch);
   if (next) {
     sessionProjection.set(next);
+    if (next.conversationId) {
+      activeConversationId.set(next.conversationId);
+    }
   } else {
-    await syncProjectionSnapshot();
+    void syncProjectionSnapshot();
   }
 
   lastPatchStats.update((prev) => ({
@@ -381,6 +664,74 @@ export async function drainCoalescedPatches(force = false, nowMs?: number): Prom
     coalescedDeltas: prev.coalescedDeltas + batch.coalescedDeltaCount,
     droppedStale: prev.droppedStale + batch.droppedStaleCount,
   }));
+
+  const turnFinished = batch.ops.some(
+    (op) => op.op === "turn_completed" || op.op === "turn_interrupted",
+  );
+  if (turnFinished) {
+    void refreshConversations();
+  }
+}
+
+/**
+ * Subscribes to Rust's 30Hz `AgentBridge.subscribePatches` stream and returns a cleanup handle.
+ * Always invoke the returned disposer in `cleanup()` so headless `nsh test` never hangs.
+ */
+export function subscribeToAgentPatches(): () => void {
+  let disposed = false;
+  let stopHandle: (() => void) | null = null;
+
+  try {
+    const result = AgentBridge.subscribePatches((batch) => {
+      if (disposed) return;
+      handleIncomingPatchBatch(batch);
+    }) as (() => void) | PromiseLike<() => void>;
+
+    if (isPromiseLike<() => void>(result)) {
+      void Promise.resolve(result).then((fn) => {
+        if (disposed) {
+          if (typeof fn === "function") fn();
+        } else if (typeof fn === "function") {
+          stopHandle = fn;
+        }
+      });
+    } else if (typeof result === "function") {
+      stopHandle = result;
+    }
+  } catch {
+    // Ignore if AgentBridge.subscribePatches is unavailable in an isolated test.
+  }
+
+  return () => {
+    disposed = true;
+    if (stopHandle) {
+      const fn = stopHandle;
+      stopHandle = null;
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  };
+}
+
+/**
+ * Flushes any due (or forced) 30Hz patch batch from Rust and applies it to TSX state.
+ * Falls back to `syncProjectionSnapshot()` if client revision diverged.
+ */
+export async function drainCoalescedPatches(
+  force = false,
+  nowMs?: number,
+): Promise<JsUiPatchBatch | null> {
+  const batch = await resolveSyncOrAsync(
+    force
+      ? UiBridge.flushPatches(nowMs ?? null)
+      : UiBridge.flushIfDue(nowMs ?? null),
+  );
+  if (!batch) return null;
+
+  handleIncomingPatchBatch(batch);
   return batch;
 }
 
@@ -394,76 +745,230 @@ async function finalizeOpenProbeTurn(nowMs: number): Promise<void> {
       nowMs,
     ),
   );
+  await drainCoalescedPatches(true, nowMs + 40);
+}
+
+function mapAttachmentChipsToParts(
+  attachments: AttachmentChipItem[],
+): JsAttachmentPartInput[] {
+  return attachments.map((item) => {
+    if (item.kind === "image" && item.blobId) {
+      return {
+        kind: "image_blob",
+        blobId: item.blobId,
+        mime: item.mime,
+        width: item.width ?? null,
+        height: item.height ?? null,
+        byteLen: item.byteLen,
+        fileName: item.name,
+      };
+    }
+    if (item.blobId) {
+      return {
+        kind: "file_blob",
+        blobId: item.blobId,
+        mime: item.mime,
+        byteLen: item.byteLen,
+        fileName: item.name,
+      };
+    }
+    return {
+      kind: "context_ref",
+      label: item.path || item.name,
+      fileName: item.name,
+    };
+  });
+}
+
+export interface SendUserTurnOptions {
+  text: string;
+  attachments?: AttachmentChipItem[];
+  provenance?:
+    | "user_typed"
+    | "user_voice"
+    | "user_paste"
+    | "user_file_drop"
+    | "quick_ask";
+  concurrencyPolicy?: "interrupt" | "queue" | "background";
+  foreground?: JsForegroundContext | null;
+  conversationId?: string | null;
 }
 
 /**
- * Commits a user message (plus optional attachment chips) through the Rust `UiPatchCoalescer`
- * and updates both Main's frozen stream and Capsule's subtitle preview.
+ * Submits a multimodal user turn to the live Rust `AgentRuntime` via `AgentBridge.sendTurn`.
+ */
+export async function sendUserTurn(
+  options: SendUserTurnOptions,
+): Promise<JsSendTurnAck | null> {
+  const trimmed = options.text.trim();
+  const items = options.attachments ?? [];
+  if (!trimmed && items.length === 0) return null;
+
+  await finalizeOpenProbeTurn(Date.now());
+
+  const parts = mapAttachmentChipsToParts(items);
+  const ack = await resolveSyncOrAsync(
+    AgentBridge.sendTurn({
+      conversationId: options.conversationId ?? activeConversationId() ?? null,
+      text: options.text,
+      attachments: parts.length > 0 ? parts : null,
+      provenance: options.provenance ?? "user_typed",
+      concurrencyPolicy: options.concurrencyPolicy ?? "interrupt",
+      foreground: options.foreground ?? null,
+    }),
+  );
+
+  if (ack.conversationId) {
+    activeConversationId.set(ack.conversationId);
+  }
+  capsuleSubtitle.set(trimmed || `${items.length} attachment(s) sent`);
+  void refreshConversations();
+  return ack;
+}
+
+/** Interrupts the active agent turn with transactional closure. */
+export async function interruptActiveTurn(
+  reason: "user_barge_in" | "user_cancel" | "app_quit" | "superseded" = "user_barge_in",
+  turnId?: string | null,
+): Promise<JsInterruptTurnResult> {
+  const result = await resolveSyncOrAsync(
+    AgentBridge.interruptTurn({
+      conversationId: activeConversationId() ?? null,
+      turnId: turnId ?? sessionProjection().activeTurnId ?? null,
+      reason,
+    }),
+  );
+  void refreshConversations();
+  return result;
+}
+
+/** Resolves a pending tool approval card (`approved` or `denied`). */
+export async function resolveApproval(
+  decision: JsApprovalDecisionInput,
+): Promise<JsApprovalDecisionResult> {
+  return await resolveSyncOrAsync(AgentBridge.resolveApproval(decision));
+}
+
+/** Creates a new conversation, activates it, hydrates projection, and refreshes the list. */
+export async function createConversation(
+  title?: string | null,
+): Promise<JsConversationSummary> {
+  const summary = await resolveSyncOrAsync(
+    AgentBridge.createConversation(title ?? null),
+  );
+  activeConversationId.set(summary.id);
+  await syncProjectionSnapshot();
+  await refreshConversations();
+  return summary;
+}
+
+/** Switches active conversation, hydrates projection history, and refreshes the list. */
+export async function switchConversation(
+  conversationId: string,
+): Promise<JsSessionProjection> {
+  const projection = await resolveSyncOrAsync(
+    AgentBridge.switchConversation(conversationId),
+  );
+  sessionProjection.set(projection);
+  activeConversationId.set(conversationId);
+  await refreshConversations();
+  return projection;
+}
+
+/** Renames a conversation and refreshes the sidebar list. */
+export async function renameConversation(
+  conversationId: string,
+  title: string,
+): Promise<JsConversationSummary> {
+  const updated = await resolveSyncOrAsync(
+    AgentBridge.renameConversation(conversationId, title),
+  );
+  await refreshConversations();
+  return updated;
+}
+
+/** Deletes a conversation, syncs fallback projection, and refreshes the sidebar list. */
+export async function deleteConversation(
+  conversationId: string,
+): Promise<boolean> {
+  const removed = await resolveSyncOrAsync(
+    AgentBridge.deleteConversation(conversationId),
+  );
+  if (removed) {
+    const snap = await syncProjectionSnapshot();
+    const list = await refreshConversations();
+    const nextActive = snap.conversationId || list[0]?.id || null;
+    activeConversationId.set(nextActive);
+  }
+  return removed;
+}
+
+/** Persists updated non-secret settings and syncs reactive store & shortcut/badge state. */
+export async function saveSettings(
+  next: JsSettingsView,
+): Promise<JsSettingsView> {
+  const prevBadge = appSettings().showL0Badge;
+  const saved = await resolveSyncOrAsync(AgentBridge.saveSettings(next));
+  appSettings.set(saved);
+  if (saved.quickAskShortcut?.trim() && saved.quickAskShortcut !== quickAskShortcut()) {
+    quickAskShortcut.set(saved.quickAskShortcut.trim());
+  }
+  if (!prevBadge && saved.showL0Badge) {
+    capsuleBadgeDismissed.set(false);
+  }
+  return saved;
+}
+
+/** Updates and persists the 3-mode output safety valve (`auto` / `silent` / `voice_first`). */
+export async function setOutputSafetyMode(
+  mode: OutputSafetyModeValue,
+): Promise<JsSettingsView> {
+  const current = appSettings();
+  return await saveSettings({
+    ...current,
+    provider: { ...current.provider },
+    pttBinding: {
+      ...current.pttBinding,
+      modifiers: [...current.pttBinding.modifiers],
+    },
+    outputSafetyMode: mode,
+  });
+}
+
+/** Stores a provider API key in the native secret store and updates masked status. */
+export async function saveApiKey(apiKey: string): Promise<JsSecretStatusView> {
+  const updated = await resolveSyncOrAsync(AgentBridge.setApiKey(apiKey));
+  secretStatus.set(updated);
+  return updated;
+}
+
+/** Clears the stored provider API key and updates masked status. */
+export async function clearApiKey(): Promise<JsSecretStatusView> {
+  const updated = await resolveSyncOrAsync(AgentBridge.clearApiKey());
+  secretStatus.set(updated);
+  return updated;
+}
+
+/** Executes an asynchronous provider connectivity probe. */
+export async function testConnectivity(
+  model?: string | null,
+): Promise<JsConnectivityResult> {
+  return await AgentBridge.testConnectivity(model ?? null);
+}
+
+/**
+ * Legacy helper preserved for dev tooling compatibility; routes through `sendUserTurn`.
  */
 export async function commitPromptTurn(
   promptText: string,
   attachments: AttachmentChipItem[] = [],
   source: "main" | "quick-ask" = "main",
 ): Promise<void> {
-  const trimmed = promptText.trim();
-  if (!trimmed && attachments.length === 0) return;
-
-  const baseMs = Date.now();
-  await finalizeOpenProbeTurn(baseMs);
-
-  turnCounter += 1;
-  const turnId = `${source}-turn-${turnCounter}`;
-  let seq = 1;
-
-  const attachmentLines = attachments.map((item) =>
-    item.blobId
-      ? `- [${item.kind}] ${item.name} (blob:${item.blobId.slice(0, 8)}, ${item.mime})`
-      : `- [${item.kind}] ${item.name}`,
-  );
-  const fullText = [
-    trimmed ? `**You (${source})**: ${trimmed}` : `**You (${source})** sent attachments:`,
-    ...attachmentLines,
-  ].join("\n");
-
-  await resolveSyncOrAsync(
-    UiBridge.ingestEvent(
-      { eventType: "turn_started", turnId, seq: seq++ },
-      baseMs,
-    ),
-  );
-  await resolveSyncOrAsync(
-    UiBridge.ingestEvent(
-      {
-        eventType: "block_started",
-        turnId,
-        seq: seq++,
-        blockId: `${turnId}-user`,
-        kind: "markdown",
-        text: fullText,
-      },
-      baseMs + 2,
-    ),
-  );
-  await resolveSyncOrAsync(
-    UiBridge.ingestEvent(
-      {
-        eventType: "block_completed",
-        turnId,
-        seq: seq++,
-        blockId: `${turnId}-user`,
-      },
-      baseMs + 4,
-    ),
-  );
-  await resolveSyncOrAsync(
-    UiBridge.ingestEvent(
-      { eventType: "turn_completed", turnId, seq: seq++ },
-      baseMs + 6,
-    ),
-  );
-
-  await drainCoalescedPatches(true, baseMs + 40);
-  capsuleSubtitle.set(trimmed || `${attachments.length} attachment(s) queued`);
+  await sendUserTurn({
+    text: promptText,
+    attachments,
+    provenance: source === "quick-ask" ? "quick_ask" : "user_typed",
+  });
 }
 
 /**
