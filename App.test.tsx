@@ -7,6 +7,7 @@ import {
   toggleMainWindow,
 } from "./src/tray-state";
 import { appSettings, hydrateFromNative, setOutputSafetyMode } from "./src/windows/window-store";
+import { makeTempDataDir, removeDirRecursive } from "./src/windows/test-helpers";
 
 interface CapturedMenuItem {
   label?: string;
@@ -99,8 +100,10 @@ for (const platform of ["macos", "windows"] as const) {
   });
 
   test(`[${platform}] tray exposes QuickAsk + 3-mode output safety valve synced with SettingsPanel and triggers AgentBridge.shutdown on quit`, async () => {
+    const dataDir = makeTempDataDir(`app-tray-${platform}`);
     AgentBridge.configureTestMockRuntime(
       JSON.stringify({
+        data_dir: dataDir,
         coalesce_window_ms: 16,
         steps: [
           {
@@ -199,12 +202,16 @@ for (const platform of ["macos", "windows"] as const) {
       expect(afterQuitInterrupt.interrupted).toBe(false);
     } finally {
       AgentBridge.resetTestRuntime();
+      await removeDirRecursive(dataDir);
     }
   });
 }
 
 test("tray Output Safety Mode onSelect persists via setOutputSafetyMode and syncs reactive appSettings", async () => {
-  AgentBridge.configureTestMockRuntime(JSON.stringify({ steps: [] }));
+  const dataDir = makeTempDataDir("app-tray-onselect");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({ data_dir: dataDir, steps: [] }),
+  );
   try {
     await hydrateFromNative();
     expect(appSettings().outputSafetyMode).toBe("auto");
@@ -240,6 +247,7 @@ test("tray Output Safety Mode onSelect persists via setOutputSafetyMode and sync
     expect(AgentBridge.getSettings().outputSafetyMode).toBe("silent");
   } finally {
     AgentBridge.resetTestRuntime();
+    await removeDirRecursive(dataDir);
   }
 });
 

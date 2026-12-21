@@ -18,6 +18,7 @@ import {
   emptyProjection,
   shouldRestoreForegroundOnBlur,
 } from "./window-store";
+import { makeTempDataDir, removeDirRecursive } from "./test-helpers";
 
 // Valid 2x2 PNG bytes (8-byte signature + IHDR chunk) for BlobStore paste/drop verification.
 function makeTinyPngBytes(): Uint8Array {
@@ -441,76 +442,108 @@ for (const platform of ["macos", "windows"] as const) {
   });
 }
 
-test("QuickAsk captures foreground context, surfaces shortcut conflicts, stores pasted images in BlobStore, and restores focus on explicit close", async () => {
-  const registeredShortcuts: string[] = [];
-  const captureCalls: number[] = [];
-  const restoreCalls: string[] = [];
+test("QuickAsk captures foreground context, surfaces shortcut conflicts, persists cycled shortcut across Main reopen, stores pasted images in BlobStore, and restores focus on explicit close", async () => {
+  const dataDir = makeTempDataDir("quickask-shortcut");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({ data_dir: dataDir, steps: [] }),
+  );
+  try {
+    const registeredShortcuts: string[] = [];
+    const captureCalls: number[] = [];
+    const restoreCalls: string[] = [];
 
-  // Create a real local PNG file via BlobStore so app.paste can read real image bytes.
-  const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
+    // Create a real local PNG file via BlobStore so app.paste can read real image bytes.
+    const fixtureBlob = UiBridge.storeBlob(makeTinyPngBytes(), "image/png");
 
-  const app = await open("../../App.tsx", {
-    platform: "macos",
-    modules: {
-      "nsh/desktop": {
-        "Tray.set": () => {},
-        "GlobalShortcut.register": (shortcut: string) => {
-          registeredShortcuts.push(shortcut);
-          // Simulate conflict on first shortcut, success on alternate.
-          return shortcut !== DEFAULT_QUICK_ASK_SHORTCUT;
+    const app = await open("../../App.tsx", {
+      platform: "macos",
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": (shortcut: string) => {
+            registeredShortcuts.push(shortcut);
+            // Simulate conflict on first shortcut, success on alternate.
+            return shortcut !== DEFAULT_QUICK_ASK_SHORTCUT;
+          },
+          "GlobalShortcut.unregister": () => {},
         },
-        "GlobalShortcut.unregister": () => {},
+        "furifuri-native": {
+          "UiBridge.captureForegroundContext": () => {
+            captureCalls.push(Date.now());
+            return {
+              appName: "Code",
+              windowTitle: "App.tsx",
+              handleToken: "macos:pid:4321",
+            };
+          },
+          "UiBridge.restoreForeground": (token: string) => {
+            restoreCalls.push(token);
+            return true;
+          },
+        },
       },
-      "furifuri-native": {
-        "UiBridge.captureForegroundContext": () => {
-          captureCalls.push(Date.now());
-          return {
-            appName: "Code",
-            windowTitle: "App.tsx",
-            handleToken: "macos:pid:4321",
-          };
-        },
-        "UiBridge.restoreForeground": (token: string) => {
-          restoreCalls.push(token);
-          return true;
-        },
-      },
-    },
-  });
+    });
 
-  await app.reopen();
-  await app.waitUntil(() => registeredShortcuts.includes(DEFAULT_QUICK_ASK_SHORTCUT));
-  await app.waitFor("id:main-shortcut-conflict-banner");
+    await app.reopen();
+    await app.waitUntil(() => registeredShortcuts.includes(DEFAULT_QUICK_ASK_SHORTCUT));
+    await app.waitFor("id:main-shortcut-conflict-banner");
 
-  // Open QuickAsk from Main: captures foreground context before showing popup.
-  await app.press("id:main-open-quick-ask");
-  await app.waitUntil(() => app.windowIds().includes("quick-ask"));
-  expect(captureCalls.length).toBe(1);
-  expect(app.shows("id:quick-ask-window-root")).toBe(true);
-  expect(app.texts().some((t) => t.includes("Code — App.tsx"))).toBe(true);
+    // Open QuickAsk from Main: captures foreground context before showing popup.
+    await app.press("id:main-open-quick-ask");
+    await app.waitUntil(() => app.windowIds().includes("quick-ask"));
+    expect(captureCalls.length).toBe(1);
+    expect(app.shows("id:quick-ask-window-root")).toBe(true);
+    expect(app.texts().some((t) => t.includes("Code — App.tsx"))).toBe(true);
 
-  // Paste image + type text: image goes to BlobStore chip, no Base64 in text state.
-  await app.paste("id:quick-ask-input", {
-    text: "Check screenshot",
-    files: [fixtureBlob.path],
-  });
-  await app.waitFor("id:quick-ask-attachment-chip-0");
-  expect(app.value("id:quick-ask-input")).toBe("Check screenshot");
-  expect(app.value("id:quick-ask-input")?.includes("data:image")).toBe(false);
-  expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
+    // Cycle to the alternate conflict-free candidate shortcut and verify persistence.
+    const nextCandidate = QUICK_ASK_SHORTCUT_CANDIDATES[1];
+    await app.press("id:quick-ask-shortcut-cycle");
+    await app.waitUntil(
+      () =>
+        registeredShortcuts.includes(nextCandidate) &&
+        AgentBridge.getSettings().quickAskShortcut === nextCandidate,
+    );
+    expect(app.shows("id:quick-ask-shortcut-warning")).toBe(false);
 
-  // Closing QuickAsk explicitly restores the captured foreground token.
-  await app.press("id:quick-ask-close-button");
-  await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
-  await app.waitUntil(() => restoreCalls.length === 1);
-  expect(restoreCalls).toEqual(["macos:pid:4321"]);
+    // Paste image + type text: image goes to BlobStore chip, no Base64 in text state.
+    await app.paste("id:quick-ask-input", {
+      text: "Check screenshot",
+      files: [fixtureBlob.path],
+    });
+    await app.waitFor("id:quick-ask-attachment-chip-0");
+    expect(app.value("id:quick-ask-input")).toBe("Check screenshot");
+    expect(app.value("id:quick-ask-input")?.includes("data:image")).toBe(false);
+    expect(app.texts().some((t) => t.includes("blob:") && t.includes("2×2"))).toBe(true);
 
-  UiBridge.removeBlob(fixtureBlob.blobId);
+    // Closing QuickAsk explicitly restores the captured foreground token.
+    await app.press("id:quick-ask-close-button");
+    await app.waitUntil(() => !app.windowIds().includes("quick-ask"));
+    await app.waitUntil(() => restoreCalls.length === 1);
+    expect(restoreCalls).toEqual(["macos:pid:4321"]);
+
+    // Close and reopen Main (triggers hydrateFromNative): cycled shortcut must remain persisted.
+    await app.window("main").pressClose();
+    expect(app.windowIds()).toEqual([]);
+    await app.reopen();
+    await app.waitFor("id:main-open-quick-ask");
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.includes(`QuickAsk (${nextCandidate})`)),
+    );
+    expect(app.shows("id:main-shortcut-conflict-banner")).toBe(false);
+    expect(AgentBridge.getSettings().quickAskShortcut).toBe(nextCandidate);
+
+    UiBridge.removeBlob(fixtureBlob.blobId);
+  } finally {
+    AgentBridge.resetTestRuntime();
+    await removeDirRecursive(dataDir);
+  }
 });
 
 test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stream ordering, and snapshot recovery after hide/reopen", async () => {
+  const dataDir = makeTempDataDir("main-stream-recovery");
   AgentBridge.configureTestMockRuntime(
     JSON.stringify({
+      data_dir: dataDir,
       steps: [{ chunks: [{ type: "text", text: "Acknowledged follow-up." }] }],
     }),
   );
@@ -602,12 +635,15 @@ test("Main handles pasted/dropped BlobStore chips, chronological multi-turn stre
     UiBridge.removeBlob(fixtureBlob.blobId);
   } finally {
     AgentBridge.resetTestRuntime();
+    await removeDirRecursive(dataDir);
   }
 });
 
 test("closing Main or QuickAsk mid-IME composition resets imeComposing so submit works on reopen", async () => {
+  const dataDir = makeTempDataDir("ime-close-reset");
   AgentBridge.configureTestMockRuntime(
     JSON.stringify({
+      data_dir: dataDir,
       steps: [
         { chunks: [{ type: "text", text: "Reply 1" }] },
         { chunks: [{ type: "text", text: "Reply 2" }] },
@@ -679,6 +715,7 @@ test("closing Main or QuickAsk mid-IME composition resets imeComposing so submit
     await app.waitUntil(() => app.texts().some((t) => t.includes("Reply 2")));
   } finally {
     AgentBridge.resetTestRuntime();
+    await removeDirRecursive(dataDir);
   }
 });
 

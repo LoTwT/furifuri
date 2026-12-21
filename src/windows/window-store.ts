@@ -935,6 +935,32 @@ export async function setOutputSafetyMode(
   });
 }
 
+/** Updates the QuickAsk global shortcut signal and persists it via `saveSettings`. */
+export async function setQuickAskShortcut(
+  shortcut: string,
+): Promise<JsSettingsView | null> {
+  const trimmed = shortcut.trim();
+  if (!trimmed) return null;
+  quickAskShortcutStatus.set("pending");
+  quickAskShortcutWarning.set(null);
+  quickAskShortcut.set(trimmed);
+
+  const current = appSettings();
+  try {
+    return await saveSettings({
+      ...current,
+      provider: { ...current.provider },
+      pttBinding: {
+        ...current.pttBinding,
+        modifiers: [...current.pttBinding.modifiers],
+      },
+      quickAskShortcut: trimmed,
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** Stores a provider API key in the native secret store and updates masked status. */
 export async function saveApiKey(apiKey: string): Promise<JsSecretStatusView> {
   const updated = await resolveSyncOrAsync(AgentBridge.setApiKey(apiKey));

@@ -1,7 +1,6 @@
-import fs from "fs/promises";
-import process from "process";
 import { expect, open, test } from "nsh/test";
 import { AgentBridge, UiBridge } from "furifuri-native";
+import { makeTempDataDir, removeDirRecursive } from "./test-helpers";
 
 interface CapturedMenuItem {
   label?: string;
@@ -15,8 +14,6 @@ interface CapturedTrayOptions {
   menu?: CapturedMenuItem[];
 }
 
-let tempDirNonce = 0;
-
 function makeTinyPngBytes(): Uint8Array {
   return new Uint8Array([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -25,34 +22,6 @@ function makeTinyPngBytes(): Uint8Array {
     0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d,
     0x24,
   ]);
-}
-
-function makeTempDataDir(label: string): string {
-  tempDirNonce += 1;
-  const rawBase =
-    process.env.TMPDIR || process.env.TEMP || process.env.TMP || "/tmp";
-  const base = rawBase.replace(/[\\/]+$/, "");
-  const sep = base.includes("\\") ? "\\" : "/";
-  const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}-${tempDirNonce}`;
-  return `${base}${sep}furifuri-m1-e2e-${label}-${stamp}`;
-}
-
-async function removeDirRecursive(target: string): Promise<void> {
-  try {
-    const entries = await fs.readdir(target, { withFileTypes: true });
-    for (const entry of entries) {
-      const sep = target.includes("\\") ? "\\" : "/";
-      const fullPath = `${target}${sep}${entry.name}`;
-      if (entry.isDirectory()) {
-        await removeDirRecursive(fullPath);
-      } else {
-        await fs.unlink(fullPath);
-      }
-    }
-    await fs.rmdir(target);
-  } catch {
-    // Best-effort cleanup when directory does not exist or fs capability is restricted.
-  }
 }
 
 for (const platform of ["macos", "windows"] as const) {

@@ -30,6 +30,7 @@ import {
   quickAskShortcutWarning,
   sendUserTurn,
   sessionProjection,
+  setQuickAskShortcut,
   toggleQuickAsk,
 } from "./window-store";
 
@@ -186,9 +187,7 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
     );
     const next =
       QUICK_ASK_SHORTCUT_CANDIDATES[(idx + 1) % QUICK_ASK_SHORTCUT_CANDIDATES.length];
-    quickAskShortcutStatus.set("pending");
-    quickAskShortcutWarning.set(null);
-    quickAskShortcut.set(next);
+    void setQuickAskShortcut(next);
   };
 
   return (
