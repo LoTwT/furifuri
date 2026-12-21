@@ -28,6 +28,7 @@ import {
   formatSecretSourceLabel,
   isEnvOverrideSource,
   normalizeVoiceSettings,
+  validateVoiceSettings,
 } from "./SettingsPanel";
 import {
   formatCancelPolicyLabel,
@@ -436,6 +437,27 @@ test("FrozenBlockCache, ReasoningBlock, ToolCallCard, SettingsPanel, and Capsule
   expect(formatAudioTransportLabel("usb")).toBe("USB");
   expect(formatAudioTransportLabel("bluetooth")).toBe("Bluetooth");
   expect(normalizeVoiceSettings(null)).toEqual(defaultVoiceSettingsView());
+
+  // R-3 validateVoiceSettings mirrors Rust bridge_voice.rs / storage.rs bounds
+  const baseVoice = defaultVoiceSettingsView();
+  expect(validateVoiceSettings(baseVoice)).toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 1000, nearFieldRmsRatio: 0 })).toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 30000, nearFieldRmsRatio: 2, ttsBackend: "os_native" })).toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, sttModel: "   " })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, ttsModel: "" })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, ttsVoice: "  " })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, ttsBackend: "invalid_backend" })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 500 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 30001 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, followUpWindowMs: 1500.5 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: -0.1 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: 2.5 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: 1e100 })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, nearFieldRmsRatio: Number.NaN })).not.toBeNull();
+  expect(validateVoiceSettings({ ...baseVoice, firstSentenceMinChars: 0 })).not.toBeNull();
+  expect(
+    validateVoiceSettings({ ...baseVoice, firstSentenceMinChars: 20, speechBudgetChars: 10 }),
+  ).not.toBeNull();
 });
 
 // -----------------------------------------------------------------------------
@@ -691,6 +713,52 @@ test("SettingsPanel saves masked API keys without echoing plaintext, handles Env
   await app.press("id:btn-disable-env-override");
   expect(app.shows("id:settings-api-key-input")).toBe(true);
   expect(app.value("id:settings-api-key-input")).toBe("");
+});
+
+test("R-3 SettingsPanel blocks saving empty, non-numeric, or out-of-range voice fields instead of silently writing 0 or ignoring edits", async () => {
+  const app = await open("./m1-ui.harness.tsx", {
+    platform: "macos",
+    width: 900,
+    height: 920,
+    host: { params: { scenario: "settings" } },
+  });
+
+  // 1. Clearing Near-field RMS Ratio must NOT silently write 0 or invoke onSaveSettings.
+  await app.clear("id:settings-voice-near-field-ratio-input");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 2. Non-numeric input ("abc") must block save with clear notice.
+  await app.type("id:settings-voice-near-field-ratio-input", "abc");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 3. Out-of-range Near-field RMS Ratio (2.5 > 2.0) must block save.
+  await app.clear("id:settings-voice-near-field-ratio-input");
+  await app.type("id:settings-voice-near-field-ratio-input", "2.5");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 4. Out-of-range Follow-up Window (500 < 1000) must block save even when ratio is valid.
+  await app.clear("id:settings-voice-near-field-ratio-input");
+  await app.type("id:settings-voice-near-field-ratio-input", "0.75");
+  await app.clear("id:settings-voice-followup-window-input");
+  await app.type("id:settings-voice-followup-window-input", "500");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Invalid voice settings"))).toBe(true);
+  expect(app.texts().some((t) => t === "none")).toBe(true);
+
+  // 5. Restoring valid Follow-up Window (6000) lets save succeed with exact updated values.
+  await app.clear("id:settings-voice-followup-window-input");
+  await app.type("id:settings-voice-followup-window-input", "6000");
+  await app.press("id:settings-save-button");
+  expect(app.texts().some((t) => t.includes("Settings saved."))).toBe(true);
+  const savedLog = app.texts().find((t) => t.includes('"nearFieldRmsRatio"')) ?? "";
+  expect(savedLog).toContain('"nearFieldRmsRatio":0.75');
+  expect(savedLog).toContain('"followUpWindowMs":6000');
 });
 
 test("CapsuleView derives status from orthogonal state axes, toggles expanded details, opens Main, and fires Barge-in interrupt", async () => {

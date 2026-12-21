@@ -1,4 +1,11 @@
-import { type Bounds, type Point, type Size, platform, signal } from "nsh";
+import {
+  type Bounds,
+  type Point,
+  type Size,
+  platform,
+  signal,
+  untracked,
+} from "nsh";
 import { focusedWindow, Window, type Display } from "nsh/desktop";
 import {
   AgentBridge,
@@ -475,6 +482,8 @@ export function deriveCapsuleSubtitle(
 // Shared reactive window state across Main, Capsule, QuickAsk, and Tray.
 export const capsuleOpen = signal(false);
 export const capsuleAutoShown = signal(false);
+/** Suppresses automatic voice re-open after user manually dismisses Capsule during an active voice session. */
+export const capsuleAutoSuppressed = signal(false);
 export const capsuleAutoHideDelayMs = signal(2500);
 export const capsuleBadgeDismissed = signal(false);
 export const capsuleExpanded = signal(false);
@@ -610,10 +619,15 @@ export function isVoiceAndRunIdle(projection: JsSessionProjection): boolean {
 export function syncAutoCapsuleOnVoiceActivity(
   projection: JsSessionProjection = sessionProjection(),
 ): void {
-  if (
-    (shouldAutoShowCapsule(projection) || speakingBlockId() !== null) &&
-    !capsuleOpen()
-  ) {
+  const voiceActive =
+    shouldAutoShowCapsule(projection) || speakingBlockId() !== null;
+  if (!voiceActive) {
+    if (capsuleAutoSuppressed()) {
+      capsuleAutoSuppressed.set(false);
+    }
+    return;
+  }
+  if (!capsuleAutoSuppressed() && !capsuleOpen()) {
     openCapsule(undefined, deriveAutoCapsuleStatus(projection), { auto: true });
   }
 }
@@ -635,12 +649,19 @@ export function openCapsule(
       capsuleAutoShown.set(true);
     }
   } else {
+    capsuleAutoSuppressed.set(false);
     capsuleAutoShown.set(false);
   }
   capsuleOpen.set(true);
 }
 
 export function closeCapsule(): void {
+  const voiceActive =
+    shouldAutoShowCapsule(untracked(sessionProjection)) ||
+    untracked(speakingBlockId) !== null;
+  if (voiceActive) {
+    capsuleAutoSuppressed.set(true);
+  }
   capsuleOpen.set(false);
   capsuleAutoShown.set(false);
   capsuleBadgeDismissed.set(true);
@@ -731,6 +752,12 @@ export async function syncProjectionSnapshot(): Promise<JsSessionProjection> {
   if (snap.conversationId) {
     activeConversationId.set(snap.conversationId);
   }
+  if (
+    speakingBlockId() !== null &&
+    (!isSpeechActiveInProjection(snap) || snap.activeTurnId != null)
+  ) {
+    speakingBlockId.set(null);
+  }
   syncAutoCapsuleOnVoiceActivity(snap);
   return snap;
 }
@@ -752,7 +779,17 @@ export async function refreshVoiceDiagnostics(): Promise<void> {
     Promise.resolve()
       .then(() => resolveSyncOrAsync(VoiceBridge.getVoiceStatus()))
       .then((status) => {
-        if (status) voiceStatus.set(status);
+        if (status) {
+          voiceStatus.set(status);
+          if (
+            speakingBlockId() !== null &&
+            !status.ttsActive &&
+            status.caption == null &&
+            !isSpeechActiveInProjection(untracked(sessionProjection))
+          ) {
+            speakingBlockId.set(null);
+          }
+        }
       })
       .catch(() => {}),
     Promise.resolve()
@@ -776,6 +813,9 @@ export async function refreshVoiceDiagnostics(): Promise<void> {
  */
 export async function stopSpeechOnly(): Promise<JsVoiceActionResult> {
   speakingBlockId.set(null);
+  if (!shouldAutoShowCapsule(untracked(sessionProjection))) {
+    capsuleAutoSuppressed.set(false);
+  }
   let result: JsVoiceActionResult = { accepted: false, reason: "voice_bridge_unavailable" };
   try {
     result = await resolveSyncOrAsync(VoiceBridge.stopSpeech());
@@ -807,6 +847,7 @@ export async function speakMessageBlock(
   }
   const result = await resolveSyncOrAsync(VoiceBridge.speakBlock(blockId, text));
   if (result.accepted) {
+    capsuleAutoSuppressed.set(false);
     speakingBlockId.set(blockId);
     voiceStatus.update((prev) => ({
       ...prev,
@@ -952,15 +993,49 @@ export async function hydrateFromNative(): Promise<void> {
 export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
   const prev = sessionProjection();
   const prevSpeechActive = isSpeechActiveInProjection(prev);
+  const prevInputState = (prev.axes?.inputState ?? "off").toLowerCase();
   const next = applyClientPatchBatch(prev, batch);
   if (next) {
     sessionProjection.set(next);
     if (next.conversationId) {
       activeConversationId.set(next.conversationId);
     }
-    if (prevSpeechActive && !isSpeechActiveInProjection(next)) {
-      speakingBlockId.set(null);
+
+    const nextSpeechActive = isSpeechActiveInProjection(next);
+    const nextInputState = (next.axes?.inputState ?? "off").toLowerCase();
+    const hasTurnStarted = batch.ops.some((op) => op.op === "turn_started");
+
+    const activeSpeakingBlock = speakingBlockId();
+    if (activeSpeakingBlock !== null) {
+      const shouldClearSpeakingBlock =
+        (prevSpeechActive && !nextSpeechActive) ||
+        batch.ops.some(
+          (op) =>
+            op.op === "turn_started" ||
+            op.op === "speech_caption_cleared" ||
+            (op.op === "state_axes_updated" && !nextSpeechActive),
+        ) ||
+        next.activeTurnId != null ||
+        nextInputState !== "off" ||
+        (next.speechCaption != null &&
+          next.speechCaption.turnId !== `block-${activeSpeakingBlock}`);
+
+      if (shouldClearSpeakingBlock) {
+        speakingBlockId.set(null);
+      }
     }
+
+    const newCaptureStarted =
+      prevInputState === "off" &&
+      (nextInputState === "ptt_listening" || nextInputState === "vad_listening");
+    if (
+      hasTurnStarted ||
+      newCaptureStarted ||
+      (!shouldAutoShowCapsule(next) && speakingBlockId() === null)
+    ) {
+      capsuleAutoSuppressed.set(false);
+    }
+
     syncAutoCapsuleOnVoiceActivity(next);
   } else {
     void syncProjectionSnapshot();
@@ -1111,6 +1186,11 @@ export async function sendUserTurn(
   const items = options.attachments ?? [];
   if (!trimmed && items.length === 0) return null;
 
+  const policy = options.concurrencyPolicy ?? "interrupt";
+  if (policy === "interrupt" && speakingBlockId() !== null) {
+    await stopSpeechOnly();
+  }
+
   await finalizeOpenProbeTurn(Date.now());
 
   const parts = mapAttachmentChipsToParts(items);
@@ -1120,7 +1200,7 @@ export async function sendUserTurn(
       text: options.text,
       attachments: parts.length > 0 ? parts : null,
       provenance: options.provenance ?? "user_typed",
-      concurrencyPolicy: options.concurrencyPolicy ?? "interrupt",
+      concurrencyPolicy: policy,
       foreground: options.foreground ?? null,
     }),
   );
@@ -1160,6 +1240,9 @@ export async function resolveApproval(
 export async function createConversation(
   title?: string | null,
 ): Promise<JsConversationSummary> {
+  if (speakingBlockId() !== null) {
+    await stopSpeechOnly();
+  }
   const summary = await resolveSyncOrAsync(
     AgentBridge.createConversation(title ?? null),
   );
@@ -1173,11 +1256,15 @@ export async function createConversation(
 export async function switchConversation(
   conversationId: string,
 ): Promise<JsSessionProjection> {
+  if (speakingBlockId() !== null) {
+    await stopSpeechOnly();
+  }
   const projection = await resolveSyncOrAsync(
     AgentBridge.switchConversation(conversationId),
   );
   sessionProjection.set(projection);
   activeConversationId.set(conversationId);
+  syncAutoCapsuleOnVoiceActivity(projection);
   await refreshConversations();
   return projection;
 }
@@ -1198,6 +1285,9 @@ export async function renameConversation(
 export async function deleteConversation(
   conversationId: string,
 ): Promise<boolean> {
+  if (speakingBlockId() !== null) {
+    await stopSpeechOnly();
+  }
   const removed = await resolveSyncOrAsync(
     AgentBridge.deleteConversation(conversationId),
   );

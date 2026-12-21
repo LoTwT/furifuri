@@ -60,9 +60,12 @@ function App() {
 
   void hydrateFromNative();
 
+  let lastTraySignature: string | null = null;
+
   effect(() => {
     const visible = isMainVisible();
     const safetyMode = appSettings().outputSafetyMode;
+    const capVisible = isCapsuleVisible();
     const proj = sessionProjection();
     const blockSpeaking = speakingBlockId() !== null;
     const derivedPhase = blockSpeaking
@@ -71,13 +74,19 @@ function App() {
     const speechActive = blockSpeaking || isSpeechActiveInProjection(proj);
     const voiceSummary = formatTrayVoiceStatus(derivedPhase);
 
+    // Deduplicate by scalar signature so 30Hz pure text block_delta patches never
+    // rebuild the native system tray when tray state is unchanged.
+    const signature = `${visible ? 1 : 0}|${safetyMode}|${capVisible ? 1 : 0}|${voiceSummary.label}|${speechActive ? 1 : 0}`;
+    if (signature === lastTraySignature) return;
+    lastTraySignature = signature;
+
     Tray.set({
       tooltip: voiceSummary.tooltip,
       title: [{ text: voiceSummary.title }],
       menu: buildTrayMenu({
         mainVisible: visible,
         outputSafetyMode: safetyMode,
-        capsuleVisible: isCapsuleVisible(),
+        capsuleVisible: capVisible,
         voicePhase: derivedPhase,
         speechActive,
         onToggleMain: toggleMain,

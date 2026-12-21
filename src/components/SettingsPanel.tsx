@@ -100,6 +100,64 @@ export function normalizeVoiceSettings(
   };
 }
 
+export const MIN_FOLLOW_UP_WINDOW_MS = 1000;
+export const MAX_FOLLOW_UP_WINDOW_MS = 30000;
+export const MIN_NEAR_FIELD_RMS_RATIO = 0.0;
+export const MAX_NEAR_FIELD_RMS_RATIO = 2.0;
+export const MIN_FIRST_SENTENCE_MIN_CHARS = 1;
+const VALID_TTS_BACKENDS = new Set(["gemini", "os_native", "mock"]);
+
+/**
+ * Validates voice settings strictly matching Rust `VoiceSettings::validate` and
+ * `bridge_voice.rs::TryFrom<JsVoiceSettingsView>`. Returns `null` when valid or a
+ * human-readable error message when invalid.
+ */
+export function validateVoiceSettings(voice: JsVoiceSettingsView): string | null {
+  if (!voice.sttModel || voice.sttModel.trim().length === 0) {
+    return "STT Model must not be empty.";
+  }
+  if (!voice.ttsModel || voice.ttsModel.trim().length === 0) {
+    return "TTS Model must not be empty.";
+  }
+  if (!voice.ttsVoice || voice.ttsVoice.trim().length === 0) {
+    return "TTS Voice must not be empty.";
+  }
+  if (!VALID_TTS_BACKENDS.has(voice.ttsBackend)) {
+    return `Unsupported TTS backend "${voice.ttsBackend}".`;
+  }
+  if (
+    !Number.isFinite(voice.followUpWindowMs) ||
+    !Number.isInteger(voice.followUpWindowMs) ||
+    voice.followUpWindowMs < MIN_FOLLOW_UP_WINDOW_MS ||
+    voice.followUpWindowMs > MAX_FOLLOW_UP_WINDOW_MS
+  ) {
+    return `Follow-up Window must be an integer between ${MIN_FOLLOW_UP_WINDOW_MS} and ${MAX_FOLLOW_UP_WINDOW_MS} ms.`;
+  }
+  if (
+    !Number.isFinite(voice.nearFieldRmsRatio) ||
+    !Number.isFinite(Math.fround(voice.nearFieldRmsRatio)) ||
+    voice.nearFieldRmsRatio < MIN_NEAR_FIELD_RMS_RATIO ||
+    voice.nearFieldRmsRatio > MAX_NEAR_FIELD_RMS_RATIO
+  ) {
+    return `Near-field RMS Ratio must be a finite number between ${MIN_NEAR_FIELD_RMS_RATIO} and ${MAX_NEAR_FIELD_RMS_RATIO}.`;
+  }
+  if (
+    !Number.isFinite(voice.firstSentenceMinChars) ||
+    !Number.isInteger(voice.firstSentenceMinChars) ||
+    voice.firstSentenceMinChars < MIN_FIRST_SENTENCE_MIN_CHARS
+  ) {
+    return `First-sentence minimum characters must be an integer >= ${MIN_FIRST_SENTENCE_MIN_CHARS}.`;
+  }
+  if (
+    !Number.isFinite(voice.speechBudgetChars) ||
+    !Number.isInteger(voice.speechBudgetChars) ||
+    voice.speechBudgetChars < voice.firstSentenceMinChars
+  ) {
+    return "Speech budget characters must be an integer >= firstSentenceMinChars.";
+  }
+  return null;
+}
+
 /** Formats audio transport kind into a compact human-readable badge label. */
 export function formatAudioTransportLabel(transport?: string | null): string {
   switch ((transport ?? "unknown").toLowerCase()) {
@@ -365,30 +423,60 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
   const handleSaveSettings = async () => {
     if (saveBusy() || !props.onSaveSettings) return;
-    saveBusy.set(true);
     saveNotice.set(null);
+
+    const rawWindow = followUpWindowText().trim();
+    if (rawWindow.length === 0) {
+      saveNotice.set(
+        `Invalid voice settings: Follow-up Window must be an integer between ${MIN_FOLLOW_UP_WINDOW_MS} and ${MAX_FOLLOW_UP_WINDOW_MS} ms.`,
+      );
+      return;
+    }
+    const parsedWindow = Number(rawWindow);
+    if (!Number.isFinite(parsedWindow) || !Number.isInteger(parsedWindow)) {
+      saveNotice.set(
+        `Invalid voice settings: Follow-up Window must be an integer between ${MIN_FOLLOW_UP_WINDOW_MS} and ${MAX_FOLLOW_UP_WINDOW_MS} ms.`,
+      );
+      return;
+    }
+
+    const rawRatio = nearFieldRatioText().trim();
+    if (rawRatio.length === 0) {
+      saveNotice.set(
+        `Invalid voice settings: Near-field RMS Ratio must be a finite number between ${MIN_NEAR_FIELD_RMS_RATIO} and ${MAX_NEAR_FIELD_RMS_RATIO}.`,
+      );
+      return;
+    }
+    const parsedRatio = Number(rawRatio);
+    if (!Number.isFinite(parsedRatio)) {
+      saveNotice.set(
+        `Invalid voice settings: Near-field RMS Ratio must be a finite number between ${MIN_NEAR_FIELD_RMS_RATIO} and ${MAX_NEAR_FIELD_RMS_RATIO}.`,
+      );
+      return;
+    }
+
+    const payload = cloneSettings(draft());
+    payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
+    payload.provider.primaryModel = payload.provider.primaryModel.trim();
+    payload.provider.liteModel = payload.provider.liteModel.trim();
+
+    const voice = normalizeVoiceSettings(payload.voice);
+    voice.sttModel = voice.sttModel.trim();
+    voice.ttsModel = voice.ttsModel.trim();
+    voice.ttsVoice = voice.ttsVoice.trim();
+    voice.inputDeviceId = voice.inputDeviceId?.trim() || null;
+    voice.followUpWindowMs = parsedWindow;
+    voice.nearFieldRmsRatio = parsedRatio;
+
+    const voiceError = validateVoiceSettings(voice);
+    if (voiceError) {
+      saveNotice.set(`Invalid voice settings: ${voiceError}`);
+      return;
+    }
+    payload.voice = voice;
+
+    saveBusy.set(true);
     try {
-      const payload = cloneSettings(draft());
-      payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
-      payload.provider.primaryModel = payload.provider.primaryModel.trim();
-      payload.provider.liteModel = payload.provider.liteModel.trim();
-
-      const voice = normalizeVoiceSettings(payload.voice);
-      voice.sttModel = voice.sttModel.trim();
-      voice.ttsModel = voice.ttsModel.trim();
-      voice.ttsVoice = voice.ttsVoice.trim();
-      voice.inputDeviceId = voice.inputDeviceId?.trim() || null;
-
-      const parsedWindow = Number(followUpWindowText().trim());
-      if (Number.isFinite(parsedWindow) && parsedWindow > 0) {
-        voice.followUpWindowMs = Math.round(parsedWindow);
-      }
-      const parsedRatio = Number(nearFieldRatioText().trim());
-      if (Number.isFinite(parsedRatio)) {
-        voice.nearFieldRmsRatio = parsedRatio;
-      }
-      payload.voice = voice;
-
       const saved = await Promise.resolve(props.onSaveSettings(payload));
       if (disposed) return;
       if (saved) {
@@ -1079,11 +1167,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         placeholder="6000"
                         onChange={({ value }) => {
                           followUpWindowText.set(value);
-                          const parsed = Number(value.trim());
-                          if (Number.isFinite(parsed) && parsed > 0) {
+                          saveNotice.set(null);
+                          const trimmed = value.trim();
+                          if (trimmed.length === 0) return;
+                          const parsed = Number(trimmed);
+                          if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
                             updateVoiceDraft((voice) => ({
                               ...voice,
-                              followUpWindowMs: Math.round(parsed),
+                              followUpWindowMs: parsed,
                             }));
                           }
                         }}
@@ -1100,7 +1191,10 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         placeholder="0.5"
                         onChange={({ value }) => {
                           nearFieldRatioText.set(value);
-                          const parsed = Number(value.trim());
+                          saveNotice.set(null);
+                          const trimmed = value.trim();
+                          if (trimmed.length === 0) return;
+                          const parsed = Number(trimmed);
                           if (Number.isFinite(parsed)) {
                             updateVoiceDraft((voice) => ({
                               ...voice,
@@ -1347,7 +1441,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         : "px-2 py-0.5 rounded bg-secondary"
                     }
                   >
-                    <Text class="text-secondary-foreground text-[10px] font-mono">
+                    <Text
+                      class={
+                        ptt.accessibilityTrusted === false
+                          ? "text-amber-600 text-[10px] font-mono"
+                          : "text-secondary-foreground text-[10px] font-mono"
+                      }
+                    >
                       {`Accessibility: ${formatBoolDiagnostic(ptt.accessibilityTrusted, "Trusted", "Not Granted")}`}
                     </Text>
                   </View>
@@ -1359,7 +1459,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         : "px-2 py-0.5 rounded bg-secondary"
                     }
                   >
-                    <Text class="text-secondary-foreground text-[10px] font-mono">
+                    <Text
+                      class={
+                        ptt.inputMonitoringGranted === false
+                          ? "text-amber-600 text-[10px] font-mono"
+                          : "text-secondary-foreground text-[10px] font-mono"
+                      }
+                    >
                       {`Input Monitoring: ${formatBoolDiagnostic(ptt.inputMonitoringGranted, "Granted", "Not Granted")}`}
                     </Text>
                   </View>
@@ -1371,7 +1477,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         : "px-2 py-0.5 rounded bg-secondary"
                     }
                   >
-                    <Text class="text-secondary-foreground text-[10px] font-mono">
+                    <Text
+                      class={
+                        ptt.secureInputEnabled
+                          ? "text-amber-600 text-[10px] font-mono"
+                          : "text-secondary-foreground text-[10px] font-mono"
+                      }
+                    >
                       {`Secure Input: ${formatBoolDiagnostic(ptt.secureInputEnabled, "Active", "Off")}`}
                     </Text>
                   </View>

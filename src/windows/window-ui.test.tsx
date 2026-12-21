@@ -17,7 +17,10 @@ import {
   classifyEscapeAction,
   computeCapsulePlacement,
   emptyProjection,
+  handleIncomingPatchBatch,
+  sessionProjection,
   shouldRestoreForegroundOnBlur,
+  speakingBlockId,
 } from "./window-store";
 import { makeTempDataDir } from "./test-helpers";
 
@@ -407,6 +410,143 @@ test("applyClientPatchBatch supports M1 ops, epoch/conversation mismatch resync,
     ),
   ).toBe("interrupt_turn_or_speech");
   expect(classifyEscapeAction(idleProj, null)).toBe("fallback");
+});
+
+test("R-2 handleIncomingPatchBatch resets speakingBlockId on <33ms coalesced silent/cleared batches, turn_started, capture start, and foreign captions", () => {
+  const prevProj = sessionProjection();
+  const prevSpeaking = speakingBlockId();
+
+  try {
+    // (a) <33ms coalesced completion where prevSpeechActive was false, but batch carries speech_caption_cleared
+    sessionProjection.set(emptyProjection(16));
+    speakingBlockId.set("blk-1");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 0,
+      targetRevision: 1,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 100,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [{ op: "speech_caption_cleared", turnId: "block-blk-1", lastSeq: 1 }],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (b) <33ms coalesced completion where prevSpeechActive was false, but batch carries state_axes_updated(silent)
+    speakingBlockId.set("blk-2");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 1,
+      targetRevision: 2,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 133,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        {
+          op: "state_axes_updated",
+          turnId: "",
+          lastSeq: 2,
+          companionPhase: "idle",
+          axes: {
+            inputState: "off",
+            followUpExpiresAtMs: null,
+            runState: "idle",
+            runningToolIds: [],
+            speechState: "silent",
+            overlayState: "none",
+            backgroundTasks: [],
+            companionPhase: "idle",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (c) Own block caption (`block-blk-3`) preserves speakingBlockId, whereas foreign turnId clears it
+    speakingBlockId.set("blk-3");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 2,
+      targetRevision: 3,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 166,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        {
+          op: "speech_caption_updated",
+          turnId: "block-blk-3",
+          lastSeq: 3,
+          speechCaption: {
+            turnId: "block-blk-3",
+            segmentId: "seg-1",
+            text: "Reading block 3",
+            kind: "verbatim",
+            mode: "verbatim",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBe("blk-3");
+
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 3,
+      targetRevision: 4,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 200,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [
+        {
+          op: "speech_caption_updated",
+          turnId: "turn-other",
+          lastSeq: 4,
+          speechCaption: {
+            turnId: "turn-other",
+            segmentId: "seg-2",
+            text: "Different turn speaking",
+            kind: "verbatim",
+            mode: "progressive",
+          },
+        },
+      ],
+    });
+    expect(speakingBlockId()).toBeNull();
+
+    // (d) turn_started resets speakingBlockId
+    speakingBlockId.set("blk-4");
+    handleIncomingPatchBatch({
+      conversationId: "",
+      epoch: 0,
+      baseRevision: 4,
+      targetRevision: 5,
+      windowMs: 33,
+      maxBlocks: 16,
+      emittedAtMs: 233,
+      coalescedDeltaCount: 0,
+      droppedStaleCount: 0,
+      totalDroppedStaleEvents: 0,
+      ops: [{ op: "turn_started", turnId: "t-next" }],
+    });
+    expect(speakingBlockId()).toBeNull();
+  } finally {
+    sessionProjection.set(prevProj);
+    speakingBlockId.set(prevSpeaking);
+  }
 });
 
 test("shouldRestoreForegroundOnBlur respects clicks on Main or another external app", async () => {

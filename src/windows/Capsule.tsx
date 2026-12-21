@@ -19,6 +19,7 @@ import {
   cancelFollowUpWindow,
   capsuleAutoHideDelayMs,
   capsuleAutoShown,
+  capsuleAutoSuppressed,
   capsuleExpanded,
   capsuleOpen,
   capsuleStatus,
@@ -193,14 +194,16 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
     const showL0Badge = appSettings().showL0Badge;
     const isOpen = capsuleOpen();
     const wasAutoShown = capsuleAutoShown();
+    const suppressed = capsuleAutoSuppressed();
 
     if (shouldAutoShowCapsule(proj) || blockSpeaking !== null) {
       clearAutoHideTimer();
-      if (!isOpen) {
+      if (!isOpen && !suppressed) {
         queueMicrotask(() => {
           const latest = untracked(sessionProjection);
           if (
             (shouldAutoShowCapsule(latest) || untracked(speakingBlockId) !== null) &&
+            !untracked(capsuleAutoSuppressed) &&
             !untracked(capsuleOpen)
           ) {
             openCapsule(undefined, deriveAutoCapsuleStatus(latest), { auto: true });
@@ -208,6 +211,18 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
         });
       }
       return;
+    }
+
+    if (suppressed) {
+      queueMicrotask(() => {
+        if (
+          !shouldAutoShowCapsule(untracked(sessionProjection)) &&
+          untracked(speakingBlockId) === null &&
+          untracked(capsuleAutoSuppressed)
+        ) {
+          capsuleAutoSuppressed.set(false);
+        }
+      });
     }
 
     if (isVoiceAndRunIdle(proj)) {
@@ -336,9 +351,21 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
           <CapsuleView
             testID="capsule-view"
             axes={() => sessionProjection().axes ?? null}
-            companionPhase={() =>
-              sessionProjection().axes ? undefined : capsuleStatus()
-            }
+            companionPhase={() => {
+              const axes = sessionProjection().axes;
+              const blockSpeaking = speakingBlockId() !== null;
+              if (!axes) {
+                return blockSpeaking ? "speaking" : capsuleStatus();
+              }
+              if (
+                blockSpeaking &&
+                (axes.inputState || "off").toLowerCase() === "off" &&
+                (axes.runState || "idle").toLowerCase() === "idle"
+              ) {
+                return "speaking";
+              }
+              return undefined;
+            }}
             subtitle={() =>
               deriveCapsuleSubtitle(sessionProjection(), capsuleSubtitle())
             }

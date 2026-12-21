@@ -157,9 +157,12 @@ function VoiceE2EHarness() {
 
   void hydrateFromNative();
 
+  let lastTraySignature: string | null = null;
+
   effect(() => {
     const visible = isMainVisible();
     const safetyMode = appSettings().outputSafetyMode;
+    const capVisible = isCapsuleVisible();
     const proj = sessionProjection();
     const blockSpeaking = speakingBlockId() !== null;
     const derivedPhase = blockSpeaking
@@ -167,10 +170,15 @@ function VoiceE2EHarness() {
       : deriveCompanionPhaseFromAxes(proj.axes);
     const speechActive = blockSpeaking || isSpeechActiveInProjection(proj);
     const voiceSummary = formatTrayVoiceStatus(derivedPhase);
+
+    const signature = `${visible ? 1 : 0}|${safetyMode}|${capVisible ? 1 : 0}|${voiceSummary.label}|${speechActive ? 1 : 0}`;
+    if (signature === lastTraySignature) return;
+    lastTraySignature = signature;
+
     const menu = buildTrayMenu({
       mainVisible: visible,
       outputSafetyMode: safetyMode,
-      capsuleVisible: isCapsuleVisible(),
+      capsuleVisible: capVisible,
       voicePhase: derivedPhase,
       speechActive,
       onToggleMain: toggleMain,

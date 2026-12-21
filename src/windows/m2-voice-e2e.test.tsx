@@ -546,14 +546,19 @@ for (const platform of ["macos", "windows"] as const) {
       const speakBtnSelector = `id:block-speak-button-${assistantBlock!.blockId}`;
       expect(app.shows(speakBtnSelector)).toBe(true);
 
-      // Click Speak button -> calls VoiceBridge.speakBlock and switches button to Stop.
+      // Click Speak button -> calls VoiceBridge.speakBlock, switches button to Stop,
+      // and [F-1] auto-opens Capsule in Speaking phase on the very first frame.
       await app.press(speakBtnSelector);
       await app.waitUntil(() => speakCalls.length === 1);
       expect(speakCalls[0]).toEqual({
         blockId: assistantBlock!.blockId,
         text: "Completed card ready to read aloud.",
       });
-      await app.waitUntil(() => app.texts().some((t) => t === "Stop"));
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t === "Stop") &&
+          app.texts().some((t) => t.includes("Furifuri · Speaking")),
+      );
 
       // Press Esc while manually reading aloud (no active LLM turn):
       // MUST call VoiceBridge.stopSpeech ONLY and NEVER call AgentBridge.interruptTurn!
@@ -561,6 +566,25 @@ for (const platform of ["macos", "windows"] as const) {
       await app.waitUntil(() => stopSpeechCalls === 1);
       expect(interruptCalls).toHaveLength(0);
       await app.waitUntil(() => !app.texts().some((t) => t === "Stop"));
+
+      // [R-2] Switching/creating conversation while manually reading aloud stops speech and resets speakingBlockId.
+      await app.press(speakBtnSelector);
+      await app.waitUntil(() => speakCalls.length === 2);
+      await app.waitUntil(() => app.texts().some((t) => t === "Stop"));
+      const convAId = AgentBridge.listConversations(false)[0].id;
+
+      await app.press("id:main-new-chat-button");
+      await app.waitUntil(
+        () =>
+          stopSpeechCalls === 2 &&
+          AgentBridge.listConversations(false).length === 2,
+      );
+      expect(interruptCalls).toHaveLength(0);
+
+      // Switching back to original conversation must show Speak (never stuck on Stop).
+      await app.press(`id:conv-item-${convAId}`);
+      await app.waitUntil(() => app.shows(speakBtnSelector));
+      expect(app.texts().some((t) => t === "Stop")).toBe(false);
 
       // Turn 2: start an active streaming LLM turn, then press Esc -> stops speech FIRST then interrupts turn.
       await app.type("id:main-composer-input", "Stream long output");
@@ -877,6 +901,229 @@ for (const platform of ["macos", "windows"] as const) {
           Boolean(
             latestTray()?.menu?.some((item) => item.label === "Voice: Follow-up"),
           ),
+      );
+
+      // [F-2] Pure text block_delta streaming while tray signature is unchanged must NOT rebuild Tray.set.
+      await app.host.send("ingest-voice-events", {
+        events: [
+          {
+            eventType: "state_axes_updated",
+            turnId: "",
+            seq: 4,
+            axes: {
+              inputState: "off",
+              followUpExpiresAtMs: null,
+              runState: "streaming",
+              runningToolIds: [],
+              speechState: "silent",
+              overlayState: "none",
+              backgroundTasks: [],
+              companionPhase: "streaming",
+            },
+          },
+          { eventType: "turn_started", turnId: "t-tray-dedup", seq: 1 },
+          {
+            eventType: "block_started",
+            turnId: "t-tray-dedup",
+            seq: 2,
+            blockId: "b-dedup",
+            kind: "markdown",
+            text: "Start",
+          },
+        ],
+      });
+      await app.waitUntil(() => latestTray()?.tooltip === "Furifuri");
+      const trayCountBeforeDeltas = trayUpdates.length;
+
+      for (let i = 0; i < 4; i += 1) {
+        await app.host.send("ingest-voice-events", {
+          events: [
+            {
+              eventType: "block_delta",
+              turnId: "t-tray-dedup",
+              seq: 3 + i,
+              blockId: "b-dedup",
+              text: ` chunk-${i}`,
+            },
+          ],
+        });
+      }
+      await app.wait(40);
+      expect(trayUpdates.length).toBe(trayCountBeforeDeltas);
+    } finally {
+      AgentBridge.resetTestRuntime();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Voice E2E 6 (R-1 regression): Manual Capsule dismiss stays hidden during active voice session
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] Voice E2E 6 (R-1): manually closing Capsule during speaking or follow-up does not flash back open until a new voice session starts`, async () => {
+    const dataDir = makeTempDataDir(`voice-r1-${platform}`);
+    AgentBridge.configureTestMockRuntime(
+      JSON.stringify({ data_dir: dataDir, steps: [] }),
+    );
+
+    const meterSpy = makeMeterSpy();
+
+    try {
+      const app = await open("./m2-voice-e2e.harness.tsx", {
+        platform,
+        width: 1120,
+        height: 760,
+        modules: {
+          "nsh/desktop": {
+            "Tray.set": () => {},
+            "GlobalShortcut.register": () => true,
+            "GlobalShortcut.unregister": () => {},
+          },
+          "furifuri-native": {
+            "UiBridge.isCurrentProcessToken": meterSpy.interceptToken,
+          },
+        },
+      });
+
+      await app.reopen();
+      expect(app.windowIds()).toEqual(["main"]);
+
+      // 1. Voice speaking starts -> Capsule auto-opens.
+      await app.host.send("ingest-voice-events", {
+        events: [
+          {
+            eventType: "state_axes_updated",
+            turnId: "",
+            seq: 1,
+            axes: {
+              inputState: "off",
+              followUpExpiresAtMs: null,
+              runState: "idle",
+              runningToolIds: [],
+              speechState: "speaking",
+              speakingSegmentId: "seg-r1-1",
+              speakingPlayedMs: 50,
+              overlayState: "capsule_visible",
+              backgroundTasks: [],
+              companionPhase: "speaking",
+            },
+          },
+          {
+            eventType: "speech_caption_updated",
+            turnId: "t-r1-1",
+            seq: 1,
+            speechCaption: {
+              turnId: "t-r1-1",
+              segmentId: "seg-r1-1",
+              text: "First spoken sentence.",
+              kind: "verbatim",
+              mode: "progressive",
+            },
+          },
+        ],
+      });
+      await app.waitUntil(() => app.windowIds().includes("capsule"));
+
+      // 2. User manually clicks Capsule close button (`×`) while speaking -> MUST stay closed across microtasks and subsequent 33ms caption patches.
+      await app.press("id:capsule-close-button");
+      await app.waitUntil(() => !app.windowIds().includes("capsule"));
+      await app.wait(60);
+      expect(app.windowIds()).toEqual(["main"]);
+      expect(meterSpy.stats().activeCount).toBe(0);
+
+      await app.host.send("ingest-voice-events", {
+        events: [
+          {
+            eventType: "speech_caption_updated",
+            turnId: "t-r1-1",
+            seq: 2,
+            speechCaption: {
+              turnId: "t-r1-1",
+              segmentId: "seg-r1-2",
+              text: "Second spoken sentence while dismissed.",
+              kind: "verbatim",
+              mode: "progressive",
+            },
+          },
+        ],
+      });
+      await app.wait(60);
+      expect(app.windowIds()).toEqual(["main"]);
+
+      // 3. Explicit user toggle (`Show Capsule` -> `Hide Capsule`) works and suppresses flash-back in follow-up too.
+      await app.press("id:main-toggle-capsule");
+      await app.waitUntil(() => app.windowIds().includes("capsule"));
+
+      await app.host.send("ingest-voice-events", {
+        events: [
+          { eventType: "speech_caption_cleared", turnId: "t-r1-1", seq: 3 },
+          {
+            eventType: "state_axes_updated",
+            turnId: "",
+            seq: 2,
+            axes: {
+              inputState: "follow_up",
+              followUpExpiresAtMs: Date.now() + 6000,
+              runState: "idle",
+              runningToolIds: [],
+              speechState: "silent",
+              overlayState: "capsule_visible",
+              backgroundTasks: [],
+              companionPhase: "follow_up",
+            },
+          },
+        ],
+      });
+      await app.waitFor("id:capsule-followup-bar");
+
+      await app.press("id:main-toggle-capsule");
+      await app.waitUntil(() => !app.windowIds().includes("capsule"));
+      await app.wait(60);
+      expect(app.windowIds()).toEqual(["main"]);
+
+      // 4. Voice returns to idle then a new PTT capture starts -> suppression resets and Capsule auto-opens again!
+      await app.host.send("ingest-voice-events", {
+        events: [
+          {
+            eventType: "state_axes_updated",
+            turnId: "",
+            seq: 3,
+            axes: {
+              inputState: "off",
+              followUpExpiresAtMs: null,
+              runState: "idle",
+              runningToolIds: [],
+              speechState: "silent",
+              overlayState: "none",
+              backgroundTasks: [],
+              companionPhase: "idle",
+            },
+          },
+        ],
+      });
+      await app.wait(40);
+      expect(app.windowIds()).toEqual(["main"]);
+
+      await app.host.send("ingest-voice-events", {
+        events: [
+          {
+            eventType: "state_axes_updated",
+            turnId: "",
+            seq: 4,
+            axes: {
+              inputState: "ptt_listening",
+              followUpExpiresAtMs: null,
+              runState: "idle",
+              runningToolIds: [],
+              speechState: "silent",
+              overlayState: "capsule_visible",
+              backgroundTasks: [],
+              companionPhase: "listening",
+            },
+          },
+        ],
+      });
+      await app.waitUntil(() => app.windowIds().includes("capsule"));
+      expect(app.texts().some((t) => t.includes("Furifuri · Listening"))).toBe(
+        true,
       );
     } finally {
       AgentBridge.resetTestRuntime();
