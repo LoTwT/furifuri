@@ -1,6 +1,6 @@
 # 开发与验证指南
 
-本文档记录 Furifuri 的本地环境要求、目录边界、根 Cargo Workspace 实测结论、常用开发/压测命令、M1+ 跨平台 Windows 验证策略及 lockfile 冲突约定。
+本文档记录 Furifuri 的本地环境要求、目录边界、根 Cargo Workspace 实测结论、常用开发/压测/探针命令、M2 开发约束、跨平台 Windows 验证策略及 lockfile 冲突约定。
 
 ## 1. 本机依赖
 
@@ -24,40 +24,45 @@ nsh.lock                    # NSH 模块锁文件（入库）
 App.tsx                     # 薄 TSX 组合根（系统托盘、reopen 与窗口槽位挂载）
 App.test.tsx                # 托盘常驻与显式退出生命周期测试
 crates/
-├── furifuri-core/          # 纯 Rust headless 核心（多模态协议、正交状态轴、事件、存储 Trait、Barge-in 闭环、UiPatchCoalescer、持久化 BlobStore）
+├── furifuri-core/          # 纯 Rust headless 核心（多模态协议、VoiceSettings/语音控制面、正交状态轴、事件、存储 Trait、Barge-in 闭环、UiPatchCoalescer、持久化 BlobStore）
+├── furifuri-net/           # 共享网络底座（rustls/ring + native roots 零 aws-lc-sys、ProxyDecision、build_http_client、redact_secrets、SseFrameDecoder）
 ├── furifuri-storage/       # SQLite (rusqlite bundled + WAL) 会话持久化、OS 密钥链（含 secret_probe）与原子 JsonSettingsStore
-├── furifuri-agent/         # 异步 AgentRuntime、ToolRegistry、MockLlmProvider 与 GeminiProvider（reqwest + rustls/ring，零依赖 furifuri-storage）
-├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗（M0-PR3）
-└── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、设备热切换（M0-PR4）
-ext/furifuri-native/        # 薄 nshm 胶水层，依赖上述 5 个纯 Rust crate
+├── furifuri-agent/         # 异步 AgentRuntime（语音协同/听觉截断/summarize_tail/ForegroundContext）、ToolRegistry、MockLlmProvider 与 GeminiProvider（零依赖 furifuri-storage）
+├── furifuri-voice/         # 语音流水线（STT/TTS Trait、ws_proxy、GeminiLiveSttProvider、GeminiTtsProvider、OsNativeTtsProvider 含 os_tts_probe、SpeakableSanitizer、ProgressiveChunker、ProgressiveSpeechRouter、FollowUpController、VoiceOrchestrator；严格零依赖 storage/agent/audio/nsh-core）
+├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗（含 ptt_probe）
+└── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、AudioTransport 检测、SegmentPlaybackTracker、外部 MediaActivity 探针、设备热切换（含 audio_probe）
+ext/furifuri-native/        # 薄 nshm 胶水层，依赖上述 7 个纯 Rust crate
 └── src/
-    ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，注册 4 个原生桥接模块
-    ├── agent_host.rs       # 统一 BlobStore (${dataDir}/blobs)、UiPatchCoalescer、DirtySignal 30Hz 唤醒与 <= 150ms shutdown()
+    ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，注册 5 个原生桥接模块
+    ├── agent_host.rs       # 统一可重置宿主（持有 BlobStore、UiPatchCoalescer、AgentRuntime、VoiceOrchestrator、AudioEngine、PttRuntime、DirtySignal 30Hz 唤醒与 <= 150ms 并行 shutdown()）
+    ├── voice_adapters.rs   # furifuri-voice Trait 到 AudioEngine/AgentRuntime 的适配器、300ms TTL CachedAudioMediaProbe、敏感度过滤热词构建与 Debug Mock Sinks
     ├── bridge_ui.rs        # UI 桥接原生导出（窗口快照、前台采集、附件落盘）
-    ├── bridge_agent.rs     # AgentBridge 与 M1 JS DTO 端到端接线
-    ├── bridge_ptt.rs       # PTT 原生导出槽位（M0-PR3）
-    └── bridge_audio.rs     # 音频原生导出槽位（M0-PR4）
+    ├── bridge_agent.rs     # AgentBridge 与多模态/设置 JS DTO 端到端接线
+    ├── bridge_ptt.rs       # PTT 原生导出（复用 AgentHost 共享 PttRuntime，无私有 OnceLock）
+    ├── bridge_audio.rs     # 音频原生导出（复用 AgentHost 共享 AudioEngine，无私有 OnceLock）
+    └── bridge_voice.rs     # VoiceBridge 原生导出（状态、卡片朗读、停播、Follow-up 取消、音频传输枚举及 Debug 测试钩子）
 src/
-├── tray-state.ts           # L0 托盘 3 档输出安全阀状态与持久化辅助
+├── tray-state.ts           # L0 托盘 3 档输出安全阀、语音状态与菜单辅助
 ├── components/
 │   ├── AttachmentChips.tsx     # 零 Base64 附件芯片与 ObjectURL 预览
-│   ├── FrozenMarkdownStream.tsx # NSH <List> 虚拟化块级冻结 Markdown 渲染组件
+│   ├── FrozenMarkdownStream.tsx # NSH <List> 虚拟化块级冻结 Markdown 渲染组件（含助手卡片朗读入口）
 │   ├── ReasoningBlock.tsx      # 折叠思考块组件
 │   ├── ToolCallCard.tsx        # 工具调用状态卡片组件
 │   ├── ApprovalCard.tsx        # 工具审批交互卡片组件
-│   ├── SettingsPanel.tsx       # Provider / 密钥 / 安全阀设置面板
-│   ├── CapsuleView.tsx         # L1 胶囊视图与正交状态展示
+│   ├── SettingsPanel.tsx       # Provider / 密钥 / 安全阀 / 全项 VoiceSettings 与 PTT/音频传输诊断面板
+│   ├── CapsuleView.tsx         # L1 胶囊视图与正交状态/字幕/Follow-up 倒计时展示
 │   └── m1-ui.test.tsx          # M1 组件无头测试（配套 m1-ui.harness.tsx）
 ├── windows/
-│   ├── Capsule.tsx         # L1 胶囊窗口
+│   ├── Capsule.tsx         # L1 胶囊窗口（可见态按需 25Hz 电平订阅、自动显隐与手动关闭防闪回）
 │   ├── QuickAsk.tsx        # L1.5 快输弹窗
-│   ├── Main.tsx            # L2 主窗口与 dev 面板宿主
-│   ├── window-store.ts     # 窗口共享响应式状态、COW 补丁应用与快照同步
+│   ├── Main.tsx            # L2 主窗口（卡片朗读、Esc 扩展打断与 dev 面板宿主）
+│   ├── window-store.ts     # 窗口共享响应式状态、COW 补丁应用与语音控制状态同步
 │   ├── window-ui.test.tsx  # 多窗交互、粘贴/拖拽与 IME 无头测试
-│   └── m1-e2e.test.tsx     # M1 端到端离线无头集成测试（配套 test-helpers.ts）
+│   ├── m1-e2e.test.tsx     # M1 端到端离线无头集成测试（配套 test-helpers.ts）
+│   └── m2-voice-e2e.test.tsx # M2 双平台 9 组语音 UI + 真实原生全栈无头 E2E 测试（配套 m2-voice-e2e.harness.tsx）
 └── dev/
-    ├── PttPanel.tsx        # PTT 诊断面板槽位（M0-PR3）
-    └── AudioPanel.tsx      # 音频诊断面板槽位（M0-PR4）
+    ├── PttPanel.tsx        # PTT 诊断面板槽位
+    └── AudioPanel.tsx      # 音频诊断面板槽位
 spikes/
 └── stream-bench/           # 独立 NSH 0.10.x mixed 5,000 行流式压测基准（M0-PR2，隔离保留，不进根 Workspace/主 bundle）
 ```
@@ -68,7 +73,7 @@ spikes/
 
 经 macOS 本机使用 `nsh 0.10.0` 实测验证：
 
-- **完全兼容**：根目录 `Cargo.toml` 声明 `[workspace]`（包含 `crates/furifuri-core`、`crates/furifuri-storage`、`crates/furifuri-agent`、`crates/furifuri-ptt`、`crates/furifuri-audio`、`ext/furifuri-native`，并配置 `exclude = [".nsh"]`）后，`cargo test --workspace`、`nsh check`、`nsh build` 与 `nsh test` 均正常构建并通过。
+- **完全兼容**：根目录 `Cargo.toml` 声明 `[workspace]`（包含 `crates/furifuri-core`、`crates/furifuri-net`、`crates/furifuri-storage`、`crates/furifuri-agent`、`crates/furifuri-voice`、`crates/furifuri-ptt`、`crates/furifuri-audio`、`ext/furifuri-native` 共 8 个成员，并配置 `exclude = [".nsh"]`）后，`cargo test --workspace`、`nsh check`、`nsh build` 与 `nsh test` 均正常构建并通过。
 - **Manifest 约定**：`ext/furifuri-native/Cargo.toml` 不再保留独立的 `[workspace]` 表，但显式声明 `version`、`edition`、`publish` 字段（避免 `nsh` 直接解析该 TOML 时依赖 workspace 继承）。
 - **Schema 实测要点**：
   - `singleInstance` 为 `nsh.json` 顶层键，不在 `application` 对象下。
@@ -79,12 +84,14 @@ spikes/
 
 ### 快反馈优先（修改纯 Rust headless crate 时）
 
-修改 `crates/furifuri-core`、`crates/furifuri-storage`、`crates/furifuri-agent`、`crates/furifuri-ptt` 或 `crates/furifuri-audio` 时，优先只跑对应子 crate 的单测（无需重编 QuickJS 宿主，秒级反馈）：
+修改任意纯 Rust headless crate 时，优先只跑对应子 crate 的单测（无需重编 QuickJS 宿主，秒级反馈）：
 
 ```sh
 cargo test -p furifuri-core
+cargo test -p furifuri-net
 cargo test -p furifuri-storage
 cargo test -p furifuri-agent
+cargo test -p furifuri-voice
 cargo test -p furifuri-ptt
 cargo test -p furifuri-audio
 ```
@@ -92,27 +99,53 @@ cargo test -p furifuri-audio
 ### 全量检查、测试与运行命令
 
 ```sh
-# 1. Rust Workspace 全量单测与严格静态检查
+# 1. 双目标零 aws-lc-sys 依赖门禁（两条命令均须返回 0 匹配）
+cargo tree -i aws-lc-sys --workspace --all-targets --locked
+cargo tree -i aws-lc-sys --workspace --target x86_64-pc-windows-msvc --locked
+
+# 2. Rust Workspace 全量单测与严格静态检查
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check --release --workspace --all-targets --locked
 
-# 2. macOS 本机 Windows MSVC 交叉检查（Debug + Release）
+# 3. macOS 本机 Windows MSVC 交叉检查（Debug + Release）
 cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked
 cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked
 
-# 3. Rust + TSX 类型检查（首次运行会自动下载 TypeScript 7.0.2）
+# 4. Rust + TSX 类型检查（首次运行会自动下载 TypeScript 7.0.2）
 nsh check
 
-# 4. 打包校验（检查 nsh.json schema、capabilities 与 QuickJS 字节码构建）
+# 5. 打包校验（检查 nsh.json schema、capabilities 与 QuickJS 字节码构建）
 nsh build -v
 
-# 5. Headless 自动化测试（运行 furifuri-native 单测与 *.test.tsx）
+# 6. Headless 自动化测试（运行 furifuri-native 单测与 *.test.tsx，含双平台 m2-voice-e2e.test.tsx）
 nsh test
 
-# 6. 本地桌面宿主热重载运行（默认使用当前系统原生宿主）
+# 7. 本地桌面宿主热重载运行（默认使用当前系统原生宿主）
 nsh dev
 ```
+
+### M2 音频与原生 TTS 硬件探针
+
+除 `secret_probe` 与 `ptt_probe` 外，M2 补充以下两个独立真机探针（不被 `cargo test` 自动执行）：
+
+```sh
+# 1. 音频端点传输分类（BuiltIn / Usb / Bluetooth）与外部媒体播放活动探针
+cargo run --release -p furifuri-audio --example audio_probe -- --transports
+
+# 2. OS 原生内存 PCM TTS 探针（macOS AVSpeechSynthesizer / Windows WinRT SpeechSynthesizer）
+cargo run --release -p furifuri-voice --example os_tts_probe
+```
+
+- **macOS `os_tts_probe` 说明**：`AVSpeechSynthesizer::writeUtterance_toBufferCallback` 在 `NSRunLoop::mainRunLoop()` 上分发回调；桌面应用由 AppKit 自动泵送主循环，独立 CLI 探针已在 `main` 线程显式泵送 `NSRunLoop`。
+- **Windows 探针说明**：在 Windows（如 `LO-WINDOWS`）执行 `audio_probe`、`os_tts_probe` 与 `secret_probe` 时，**均须在活动交互式控制台会话（Session 1）中运行**。
+
+### M2 架构与开发约束（后续迭代须保持）
+
+1. **依赖边界与零 `aws-lc-sys`**：`furifuri-voice` 严格仅依赖 `furifuri-core` 与 `furifuri-net`（禁止引入 `furifuri-storage`、`furifuri-agent`、`furifuri-audio` 或 `nsh-core`），且 `crates/furifuri-voice/src/lib.rs` 刻意不做子模块批量 re-export，保持模块边界清晰；任何新增 TLS/HTTP/WebSocket 依赖必须复用 `furifuri-net`（`rustls` + `ring` + native roots），确保 macOS 与 Windows MSVC 双目标 0 `aws-lc-sys`。
+2. **统一宿主生命周期**：所有音频与 PTT 原生桥接（`bridge_audio.rs`、`bridge_ptt.rs`、`bridge_voice.rs`）统一经 `agent_host::shared_audio()` / `shared_ptt()` / `ensure_host()` 访问共享实例，禁止恢复模块私有 `OnceLock`，确保测试可重置与 `AgentHost::shutdown()` `<= 150ms` 并行收口。
+3. **听觉截断严格顺序**：任何用户主动 Barge-in 或语音打断路径必须遵循“先停止 TTS 并依据消费端游标采集保守 `spoken_until` 落账，再取消 `AgentRuntime` 活跃轮次”的顺序；`ManualBlock` 卡片朗读严禁污染 `InterruptedTurnInfo`。
+4. **前端性能与测试隔离**：`CapsuleWindow` 仅在可见态按需订阅 25Hz `Audio.subscribeMeters`（隐藏/卸载立即停止并归零）；`App.tsx` 托盘 `effect` 保持标量签名去重；`VoiceBridge` 的测试钩子（`configureTestVoiceRuntime` / `simulateVoiceCaptureFrame` / `finishTestVoicePlayback`）仅在 `debug_assertions` 生效，Release 下干净拒绝且不改动运行态。
 
 ### 密钥联调与 OS 凭据探针约定
 
@@ -158,13 +191,38 @@ nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-
 
 ## 5. M1+ 跨平台 Windows 验证策略
 
-为兼顾日常 PR 吞吐速度与跨平台质量，M1 起执行分级 Windows 验证策略：
+为兼顾日常 PR 吞吐速度与跨平台质量，M1+ 持续执行分级 Windows 验证策略：
 
 | PR 变更范围 | macOS 本地必跑 | Windows 验证机（`LO-WINDOWS`）策略 |
 |---|---|---|
-| **日常纯 Rust / 协议 / 通用 TSX PR**（不涉及 Windows 原生 FFI 或驱动） | 全量验证：`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`nsh check`、`nsh build -v`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked`（里程碑收口加跑 `--release`） | **无需逐 PR 调度**（省去重复排队开销） |
-| **直接修改 `#[cfg(target_os = "windows")]` FFI / 驱动的 PR**（Win32 / WASAPI / 钩子等） | 同上（macOS 全量 + Windows 交叉检查） | **按需单跑**：在 `LO-WINDOWS` 交互式 Session 1 针对该 PR 分支执行 MSVC 编译、单测与对应真机探针 |
-| **每个 Milestone 收尾阶段**（M1 / M2 / M3 收口） | `main` 全量验证通过 | **统一全量真机回归**：由 Windows 验证机在 `main` 上执行一次统一全量真机回归（MSVC `cargo test --workspace`、`nsh check`、`nsh test`、`nsh build` 及对应里程碑交互/硬件探针） |
+| **日常纯 Rust / 协议 / 通用 TSX PR**（不涉及 Windows 原生 FFI 或驱动） | 全量验证：`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`nsh check`、`nsh build -v`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked`（里程碑收口加跑 `--release`）+ 双目标零 `aws-lc-sys` 核验 | **无需逐 PR 调度**（省去重复排队开销） |
+| **直接修改 `#[cfg(target_os = "windows")]` FFI / 驱动的 PR**（Win32 / WASAPI / WinRT / 钩子等） | 同上（macOS 全量 + Windows 交叉检查） | **按需单跑**：在 `LO-WINDOWS` 交互式 Session 1 针对该 PR 分支执行 MSVC 编译、单测与对应真机探针 |
+| **每个 Milestone 收尾阶段**（M1 / M2 / M3 收口） | `main` 全量验证通过 | **统一全量真机回归**：由 Windows 验证机在 `main` 上执行一次统一全量真机回归（MSVC 编译、单测、NSH 校验与真机硬件探针） |
+
+### M2 `LO-WINDOWS`（Session 1）整阶段 9 项全量回归清单
+
+在 `LO-WINDOWS` 活动控制台 Session 1 检出 `main` 基线后依次执行以下 9 项：
+
+```sh
+# 1. Windows 目标零 aws-lc-sys 核验（须返回 0 匹配）
+cargo tree -i aws-lc-sys --workspace --all-targets --locked
+# 2. Rust Workspace 全量单测（含 furifuri-audio 30 / furifuri-voice 61 / furifuri-native 42）
+cargo test --workspace --locked
+# 3. Clippy 严格零警告检查
+cargo clippy --workspace --all-targets --locked -- -D warnings
+# 4. Release 全目标编译零警告检查
+cargo check --release --workspace --all-targets --locked
+# 5. NSH 类型检查
+nsh check
+# 6. NSH 无头自动化测试（111/111，含双平台 m2-voice-e2e.test.tsx，零临时目录残留）
+nsh test
+# 7. NSH 打包校验（零未知 capability 警告）
+nsh build -v
+# 8. 真机音频端点传输分类与外部 WASAPI 媒体活动探针（覆盖 M2-PR1 Round 2）
+cargo run --release -p furifuri-audio --example audio_probe -- --transports
+# 9. 真机 WinRT SpeechSynthesizer 内存 PCM TTS 探针（覆盖 M2-PR3 Round 2）
+cargo run --release -p furifuri-voice --example os_tts_probe
+```
 
 > 注：引入 `rusqlite (bundled)`（编译 C 版 SQLite）与 `ring`（编译 C/汇编加密实现）后，裸 `cargo check --target x86_64-pc-windows-msvc` 在 macOS 上会因缺少 Windows CRT / SDK 头文件而失败，因此 M1 起统一升级为 **`cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked`**（依赖本机 `cargo-xwin`、`clang-cl`、`llvm-lib`；首次下载 CRT sysroot 若受 `all_proxy=socks5://` 影响，可临时使用 `env -u all_proxy` 完成缓存）。`cargo xwin check` 仅校验类型、条件编译分支与 C/asm 交叉编译，**不替代** MSVC 链接器与 Windows 真机运行时验收；因此任何直接改动 Windows 原生 FFI/驱动的 PR 仍须按需实机验证。
 
