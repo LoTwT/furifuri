@@ -31,7 +31,7 @@ crates/
 ├── furifuri-voice/         # 语音流水线（STT/TTS Trait、ws_proxy、GeminiLiveSttProvider、GeminiTtsProvider、OsNativeTtsProvider 含 os_tts_probe、SpeakableSanitizer、ProgressiveChunker、ProgressiveSpeechRouter、FollowUpController、VoiceOrchestrator；严格零依赖 storage/agent/audio/nsh-core）
 ├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗（含 ptt_probe）
 └── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、AudioTransport 检测、SegmentPlaybackTracker、外部 MediaActivity 探针、设备热切换（含 audio_probe）
-ext/furifuri-native/        # 薄 nshm 胶水层，依赖上述 7 个纯 Rust crate
+ext/furifuri-native/        # 薄 nshm 胶水层，直接或传递依赖上述 7 个纯 Rust crate（其中 furifuri-net 经 furifuri-agent / furifuri-voice 传递复用）
 └── src/
     ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，注册 5 个原生桥接模块
     ├── agent_host.rs       # 统一可重置宿主（持有 BlobStore、UiPatchCoalescer、AgentRuntime、VoiceOrchestrator、AudioEngine、PttRuntime、DirtySignal 30Hz 唤醒与 <= 150ms 并行 shutdown()）
@@ -206,7 +206,7 @@ nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-
 ```sh
 # 1. Windows 目标零 aws-lc-sys 核验（须返回 0 匹配）
 cargo tree -i aws-lc-sys --workspace --all-targets --locked
-# 2. Rust Workspace 全量单测（含 furifuri-audio 30 / furifuri-voice 61 / furifuri-native 42）
+# 2. Rust Workspace 全量单测（Windows 预期 262/262，含 furifuri-audio 30 / furifuri-voice 61 / furifuri-native 41；较 macOS 264 扣除 bridge_ui.rs 与 ptt macos 后端 2 项 macOS 专属单测）
 cargo test --workspace --locked
 # 3. Clippy 严格零警告检查
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -214,7 +214,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check --release --workspace --all-targets --locked
 # 5. NSH 类型检查
 nsh check
-# 6. NSH 无头自动化测试（111/111，含双平台 m2-voice-e2e.test.tsx，零临时目录残留）
+# 6. NSH 无头自动化测试（Windows 预期 110/110 = 41 原生 + 69 TSX，对应 macOS 111/111；含双平台 m2-voice-e2e.test.tsx，零临时目录残留）
 nsh test
 # 7. NSH 打包校验（零未知 capability 警告）
 nsh build -v

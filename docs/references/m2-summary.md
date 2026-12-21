@@ -67,7 +67,7 @@ M2 围绕“音频前端增强 + Progressive 统一语音闭环”拆分 8 个�
 - [ ] **（Pending — 整阶段 `LO-WINDOWS` 全量回归，`main@c9710ef`）**：M2 文档收口时刻目标机 `LO-WINDOWS` 处于离线状态（`MACHINE_OFFLINE`），尚未在 `main@c9710ef` 上执行最终整阶段 Windows 回归。待机器上线后须在活动控制台 Session 1 按 [development.md](../development.md#5-m1-跨平台-windows-验证策略) 补跑全部 9 项回归，重点覆盖：
   - `M2-PR1` Round 2（`furifuri-audio` 最终态 30 项单测与 `audio_probe --transports`）；
   - `M2-PR3` Round 2（WinRT `os_tts` `unbounded_channel` / `oneshot` / 超时守卫与 `os_tts_probe`）；
-  - `M2-PR5b` / `M2-PR5c`（全量 `cargo test --workspace --locked`、双目标零 `aws-lc-sys`、`clippy`、`check --release`、`nsh check`、`nsh test` 111/111 与 `nsh build -v`）。
+  - `M2-PR5b` / `M2-PR5c`（全量 `cargo test --workspace --locked` 预期 `262/262` [较 macOS `264` 扣除 2 项 `#[cfg(target_os = "macos")]` 单测，其中 `furifuri-native` `41`、`furifuri-ptt` `16`]、双目标零 `aws-lc-sys`、`clippy`、`check --release`、`nsh check`、`nsh test` 预期 `110/110` [`41` 原生 + `69` TSX，对应 macOS `111/111`] 与 `nsh build -v`）。
 
 ---
 
@@ -111,10 +111,10 @@ M2 已将 [architecture.md](../architecture.md) 中的语音链路与 Progressiv
 | 编号 | 事项 | 来源 | 问题描述与建议改进方向 | 建议时机 |
 |---|---|---|---|---|
 | **M2-F01** | 设备热切超长语音段 `played_ms` 跨环续接 | `M2-PR1` (`#21`) | `SegmentPlaybackTracker::sync_and_reset_ring` 在默认输出设备热切重建 ring buffer 后清空 sample-space spans；若热切发生在超长单段播报中途，可进一步持久化已消费样本偏移以实现跨环连续 `played_ms` 累加 | M3 / 音频打磨 |
-| **M2-F02** | `FollowUpState::Capturing` `started_at_ms` 类型化 | `M2-PR2` (`#19`) | 将 `FollowUpState::Capturing { started_at_ms: u64, .. }` 的 `started_at_ms` 调整为 `Option<u64>`（或在进入态前显式注入），消除与 `0` 初始时间戳的语义耦合 | M3 / 语音打磨 |
+| **M2-F02** | `ProgressiveSpeechRouter` `started_at_ms` 改为 `Option<u64>` | `M2-PR2` (`#19`) | 将 `crates/furifuri-voice/src/router.rs` 中 `ProgressiveSpeechRouter` 的 `started_at_ms: u64` 调整为 `Option<u64>`，消除 `VoiceClock` 起点为 `0ms` 时被迟到 `TurnStarted` 覆写的哨兵耦合 | M3 / 语音打磨 |
 | **M2-F03** | `FollowUpController::on_vad_frame` 声学帧时间与挂钟解耦 | `M2-PR2` (`#19`) | 将 `on_vad_frame` 中基于帧计数推进的声学 onset/hangover 时长与 `VoiceClock` 挂钟超时判断进一步解耦，提升抖动或丢帧场景下的状态机一致性 | M3 / 语音打磨 |
 | **M2-F04** | `SpeakableSanitizer` 裸 URL 中文冒号 `'：'` 边界处理 | `M2-PR2` (`#19`) | 在裸 HTTP(S) URL 尾界截断规则中补充中文全角冒号 `'：'`，避免紧邻中文标点时把后续标点吞入占位符“这个链接” | M3 / 语音打磨 |
-| **M2-F05** | `AgentRuntime::record_speech_interruption` 轻锁与 `Background` 跳过软提示 | `M2-PR4` (`#20`) | 缩小 `record_speech_interruption` 持锁区间避免与同步落盘竞争；同时在 `ConcurrencyPolicy::Background` 后台轮次中显式跳过 `VOICE_ALITE_SOFT_PROMPT` 注入，避免后台长任务引入口语首句引导 | M3 / Agent 打磨 |
+| **M2-F05** | `AgentRuntime::record_speech_interruption` 独立轻锁与 `Background` 跳过软提示 | `M2-PR4` (`#20`) | 为 `AgentRuntime::record_speech_interruption` 对已完结（`TurnStatus::Completed`）轮次的读-改-写路径补充独立轻锁序列化，消除并发 TOCTOU 竞态（同时避免复用 `turn_alloc_lock` 阻塞新轮次分配）；同时在 `ConcurrencyPolicy::Background` 后台轮次中显式跳过 `VOICE_ALITE_SOFT_PROMPT` 注入，避免后台长任务引入口语首句引导 | M3 / Agent 打磨 |
 | **M2-F06** | `StatusChanged` 清空 `active_speech_turn_id` 亚毫秒竞态复核 | `M2-PR5b` (`#25`) | 复核 `agent_host.rs` 处理 `VoiceOrchestratorEvent::StatusChanged` 清空 `active_speech_turn_id` 时的轮次切换窗口，按 `turn_id` / 序列严格校验，杜绝极快连续语音打断场景下亚毫秒级误清空新轮次 ID | M3 / 语音打磨 |
 
 ---
@@ -127,6 +127,6 @@ M2 规划的全部 8 个代码切片（`#18`–`#25`）已稳定合入 `main@c97
 
 ### 推进 M3 的伴随与补跑项
 
-1. **优先补跑 `LO-WINDOWS` 整阶段 9 项回归**：`LO-WINDOWS` 重新上线后，在活动交互式 Session 1 检出 `main@c9710ef` 补跑全套 9 项验证（含 `audio_probe --transports`、WinRT `os_tts_probe` 与 `nsh test` 111/111）并回填结果，确认 Windows 实机零回归。
+1. **优先补跑 `LO-WINDOWS` 整阶段 9 项回归**：`LO-WINDOWS` 重新上线后，在活动交互式 Session 1 检出 `main@c9710ef` 补跑全套 9 项验证（含 Workspace `262/262`、`nsh test` `110/110` [`41` 原生 + `69` TSX，与 macOS `264 / 111` 区分]、`audio_probe --transports` 与 WinRT `os_tts_probe`）并回填结果，确认 Windows 实机零回归。
 2. **完成 Gate C 人工声学与云端实测**：在开展 M3（单帧截屏上下文、轻量长期记忆与用量/延迟看板）的同时，完成第 4 节 3 项人工实机语音验收，并顺手收口蓝牙实机传输分类确认。
 3. **按需吸收 M2 Follow-ups**：将 `M2-F01`–`M2-F06` 及前序 `F-07` / `F-10` 纳入 M3 迭代清理清单，继续遵循 [development.md](../development.md#5-m1-跨平台-windows-验证策略) 的分级 Windows 验证策略。
