@@ -13,12 +13,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
     AgentEvent, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind, BlockMeta, BlockRole,
-    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, ConversationItem,
-    ConversationStore, InFlightTurnState, InputAxis, InterruptReason, InterruptedTurnClosure,
-    ItemContent, ItemRole, OverlayAxis, PendingApproval, PendingToolCall, RunAxis, SecretKey,
+    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, ConversationAgentEvent,
+    ConversationItem, ConversationStore, ForegroundContext, InFlightTurnState, InputAxis,
+    InputProvenance, InterruptReason, InterruptedTurnClosure, InterruptedTurnInfo, ItemContent,
+    ItemRole, OutputSafetyMode, OverlayAxis, PendingApproval, PendingToolCall, RunAxis, SecretKey,
     SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSummary,
     TurnFailureKind, TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
-    close_interrupted_turn,
+    close_interrupted_turn, floor_char_boundary,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -35,6 +36,135 @@ use crate::provider::{
     ProviderFunctionCall, ProviderStreamEvent,
 };
 use crate::tools::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
+
+/// Dynamic A-lite soft style prompt appended to `system_instruction` ONLY for turns that will
+/// be spoken aloud (`OutputSafetyMode::VoiceFirst`, or `OutputSafetyMode::Auto` with
+/// `InputProvenance::UserVoice`). Never introduces custom XML/speech tags.
+pub const VOICE_ALITE_SOFT_PROMPT: &str = "语音输出风格指引：请先用一两句自然口语直接给出核心结论，再按需展开细节或代码，不要使用任何自定义 XML 或播报标签。";
+
+/// System instruction used for ephemeral `summarize_tail` calls via `lite_model`.
+const TAIL_SUMMARY_SYSTEM_INSTRUCTION: &str = "你正在为桌面语音助手生成口语收尾接续语。请严格遵守：1）只用 1 到 2 句自然口语接续收尾并引导用户查看文字面板中的完整内容；2）严禁重复或复述已经播报过的内容（already_spoken）；3）不要输出 Markdown、代码、列表符号或任何自定义 XML/播报标签；4）总长度严格不超过指定字符数上限。";
+
+/// Returns `true` when dynamic A-lite voice soft prompting should be injected for a turn.
+pub fn should_inject_voice_soft_prompt(
+    safety_mode: OutputSafetyMode,
+    provenance: InputProvenance,
+) -> bool {
+    matches!(
+        (safety_mode, provenance),
+        (OutputSafetyMode::VoiceFirst, _) | (OutputSafetyMode::Auto, InputProvenance::UserVoice)
+    )
+}
+
+/// Composes the effective `system_instruction` for a turn, dynamically appending
+/// [`VOICE_ALITE_SOFT_PROMPT`] only when [`should_inject_voice_soft_prompt`] holds.
+pub fn build_effective_system_instruction(
+    base_instruction: Option<&str>,
+    safety_mode: OutputSafetyMode,
+    provenance: InputProvenance,
+) -> Option<String> {
+    let trimmed_base = base_instruction
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if !should_inject_voice_soft_prompt(safety_mode, provenance) {
+        return base_instruction.map(ToOwned::to_owned);
+    }
+
+    match trimmed_base {
+        Some(base) => Some(format!("{base}\n\n{VOICE_ALITE_SOFT_PROMPT}")),
+        None => Some(VOICE_ALITE_SOFT_PROMPT.to_owned()),
+    }
+}
+
+fn sanitize_inline_context(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Formats a non-empty [`ForegroundContext`] (app name and optional window title) into a
+/// controlled single-line context snippet suitable for LLM input injection.
+///
+/// Returns `None` when both `app_name` and `window_title` are blank (ignoring OS-internal
+/// `handle_token`).
+pub fn format_foreground_context(fg: &ForegroundContext) -> Option<String> {
+    let app = sanitize_inline_context(&fg.app_name);
+    let title = sanitize_inline_context(&fg.window_title);
+    match (app.is_empty(), title.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!("[Foreground Context] App: {app}")),
+        (true, false) => Some(format!("[Foreground Context] Window: {title}")),
+        (false, false) => Some(format!("[Foreground Context] App: {app} | Window: {title}")),
+    }
+}
+
+/// Builds the in-memory `ItemRole::User` audible interruption note appended at the end of a
+/// voice-interrupted turn during history reconstruction.
+///
+/// Returns `None` for non-audible interrupts (no `spoken_until`, no `spoken_text`, and no
+/// `spoken_extras`). Always slices `info.generated` via [`floor_char_boundary`] so multi-byte
+/// UTF-8 / CJK offsets can never panic.
+pub fn format_audible_interruption_note(info: &InterruptedTurnInfo) -> Option<String> {
+    let explicit_spoken = info
+        .spoken_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let extras: Vec<&str> = info
+        .spoken_extras
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if info.spoken_until.is_none() && explicit_spoken.is_none() && extras.is_empty() {
+        return None;
+    }
+
+    let sliced_generated = info.spoken_until.map(|offset| {
+        let boundary = floor_char_boundary(&info.generated, offset);
+        info.generated[..boundary].trim()
+    });
+    let heard_main = explicit_spoken.or_else(|| sliced_generated.filter(|s| !s.is_empty()));
+
+    let mut lines = Vec::with_capacity(3);
+    lines.push(
+        "[语音播报听觉截断说明] 用户在上一轮语音播报此处打断了，未播出的其余内容仅在文字面板可见，请勿假定用户已听完全文。"
+            .to_owned(),
+    );
+    match heard_main {
+        Some(heard) => lines.push(format!("用户实际听到的正文片段：「{heard}」")),
+        None => lines.push("用户尚未听到上一轮正文的任何语音播报内容。".to_owned()),
+    }
+    if !extras.is_empty() {
+        lines.push(format!("用户听到的附加语音提示：{}", extras.join(" / ")));
+    }
+    Some(lines.join("\n"))
+}
+
+fn truncate_to_max_chars(text: &str, max_chars: usize) -> String {
+    let normalized = sanitize_inline_context(text);
+    if max_chars == 0 || normalized.is_empty() {
+        return String::new();
+    }
+    let char_count = normalized.chars().count();
+    if char_count <= max_chars {
+        return normalized;
+    }
+
+    let prefix: String = normalized.chars().take(max_chars).collect();
+    let half = max_chars / 2;
+    let mut sentence_cut_bytes = None;
+    for (idx, (byte_pos, ch)) in prefix.char_indices().enumerate() {
+        if idx >= half && matches!(ch, '。' | '！' | '？' | '.' | '!' | '?') {
+            sentence_cut_bytes = Some(byte_pos + ch.len_utf8());
+        }
+    }
+    if let Some(cut) = sentence_cut_bytes {
+        prefix[..cut].trim().to_owned()
+    } else {
+        prefix.trim().to_owned()
+    }
+}
 
 /// Configuration knobs for [`AgentRuntime`].
 #[derive(Debug, Clone)]
@@ -122,10 +252,47 @@ struct PendingApprovalChannel {
 }
 
 #[derive(Clone)]
+struct InterruptMetadata {
+    reason: InterruptReason,
+    spoken_until: Option<usize>,
+    spoken_text: Option<String>,
+    spoken_extras: Vec<String>,
+}
+
+impl InterruptMetadata {
+    fn reason_only(reason: InterruptReason) -> Self {
+        Self {
+            reason,
+            spoken_until: None,
+            spoken_text: None,
+            spoken_extras: Vec::new(),
+        }
+    }
+}
+
+fn set_interrupt_metadata(slot_lock: &Mutex<Option<InterruptMetadata>>, incoming: InterruptMetadata) {
+    let mut slot = slot_lock.lock().unwrap_or_else(|p| p.into_inner());
+    match slot.as_mut() {
+        None => *slot = Some(incoming),
+        Some(existing) => {
+            if existing.spoken_until.is_none() && incoming.spoken_until.is_some() {
+                existing.spoken_until = incoming.spoken_until;
+            }
+            if existing.spoken_text.is_none() && incoming.spoken_text.is_some() {
+                existing.spoken_text = incoming.spoken_text;
+            }
+            if existing.spoken_extras.is_empty() && !incoming.spoken_extras.is_empty() {
+                existing.spoken_extras = incoming.spoken_extras;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct ActiveTurnControl {
     turn_id: String,
     cancel_token: CancellationToken,
-    interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
+    interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
     steer_queue: Arc<Mutex<VecDeque<TurnInput>>>,
     closed_rx: watch::Receiver<Option<InterruptSummary>>,
 }
@@ -148,7 +315,7 @@ struct BackgroundTaskControl {
     conversation_id: String,
     summary: TaskSummary,
     cancel_token: CancellationToken,
-    interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
+    interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
     closed_rx: watch::Receiver<Option<InterruptSummary>>,
 }
 
@@ -161,6 +328,7 @@ struct RuntimeInner {
     tools: Arc<ToolRegistry>,
     config: AgentRuntimeConfig,
     event_tx: broadcast::Sender<AgentEvent>,
+    conversation_event_tx: broadcast::Sender<ConversationAgentEvent>,
     axes: Mutex<StateAxesSnapshot>,
     conversation_seqs: Mutex<HashMap<String, u64>>,
     scheduler: Mutex<ForegroundScheduler>,
@@ -176,21 +344,17 @@ impl RuntimeInner {
         self.next_id_nonce.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Returns the next strictly monotonic sequence number for `conversation_id`.
-    ///
-    /// On the first access to an unregistered conversation (not explicitly reset via
-    /// [`AgentRuntime::reset_conversation_epoch`]), seeds the baseline from persisted item
-    /// history so emitted `seq` stays strictly greater than any hydrated `BlockSnapshot::last_seq`
-    /// (`item.ord + 1`) across restarts.
-    fn next_seq(&self, conversation_id: &str) -> u64 {
+    /// Ensures the sequence baseline for `conversation_id` is seeded from persisted item
+    /// history on first access (outside any lock) so emitted `seq` stays strictly greater
+    /// than any hydrated `BlockSnapshot::last_seq` (`item.ord + 1`) across restarts.
+    fn ensure_seq_seeded(&self, conversation_id: &str) {
         {
-            let mut map = self
+            let map = self
                 .conversation_seqs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = map.get_mut(conversation_id) {
-                *entry += 1;
-                return *entry;
+            if map.contains_key(conversation_id) {
+                return;
             }
         }
 
@@ -212,9 +376,7 @@ impl RuntimeInner {
             .conversation_seqs
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let entry = map.entry(conversation_id.to_owned()).or_insert(baseline);
-        *entry += 1;
-        *entry
+        map.entry(conversation_id.to_owned()).or_insert(baseline);
     }
 
     fn reset_seq(&self, conversation_id: &str) {
@@ -225,21 +387,65 @@ impl RuntimeInner {
         map.insert(conversation_id.to_owned(), 0);
     }
 
-    fn emit(&self, event: AgentEvent) {
-        let _ = self.event_tx.send(event);
+    /// Atomically allocates the next strictly monotonic `seq` for `conversation_id`, builds
+    /// the [`AgentEvent`], and broadcasts it to BOTH `event_tx` and `conversation_event_tx`
+    /// under `conversation_seqs` lock so concurrent emitters never deliver out-of-order `seq`s.
+    fn emit_conversation_event<F>(&self, conversation_id: &str, build: F) -> AgentEvent
+    where
+        F: FnOnce(u64) -> AgentEvent,
+    {
+        self.ensure_seq_seeded(conversation_id);
+        let mut map = self
+            .conversation_seqs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map.entry(conversation_id.to_owned()).or_insert(0);
+        *entry += 1;
+        let seq = *entry;
+        let event = build(seq);
+        let _ = self.event_tx.send(event.clone());
+        let _ = self.conversation_event_tx.send(ConversationAgentEvent {
+            conversation_id: conversation_id.to_owned(),
+            event: event.clone(),
+        });
+        event
+    }
+
+    /// Atomically mutates the single authoritative [`StateAxesSnapshot`] and broadcasts
+    /// [`AgentEvent::StateAxesChanged`] in strict mutation order (lock order: `axes` ->
+    /// `conversation_seqs`).
+    fn mutate_axes<F>(&self, conversation_id: &str, turn_id: &str, mutate: F) -> StateAxesSnapshot
+    where
+        F: FnOnce(&mut StateAxesSnapshot),
+    {
+        self.ensure_seq_seeded(conversation_id);
+        let mut axes = self.axes.lock().unwrap_or_else(|p| p.into_inner());
+        mutate(&mut axes);
+        let snapshot = axes.clone();
+
+        let mut map = self
+            .conversation_seqs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map.entry(conversation_id.to_owned()).or_insert(0);
+        *entry += 1;
+        let seq = *entry;
+        let event = AgentEvent::StateAxesChanged {
+            turn_id: turn_id.to_owned(),
+            seq,
+            axes: snapshot.clone(),
+        };
+        let _ = self.event_tx.send(event.clone());
+        let _ = self.conversation_event_tx.send(ConversationAgentEvent {
+            conversation_id: conversation_id.to_owned(),
+            event,
+        });
+        snapshot
     }
 
     fn update_run_axis(&self, conversation_id: &str, turn_id: &str, run: RunAxis) {
-        let snapshot = {
-            let mut axes = self.axes.lock().unwrap_or_else(|p| p.into_inner());
+        self.mutate_axes(conversation_id, turn_id, |axes| {
             axes.run = run;
-            axes.clone()
-        };
-        let seq = self.next_seq(conversation_id);
-        self.emit(AgentEvent::StateAxesChanged {
-            turn_id: turn_id.to_owned(),
-            seq,
-            axes: snapshot,
         });
     }
 
@@ -302,8 +508,7 @@ impl RuntimeInner {
                 .collect()
         };
 
-        let snapshot = {
-            let mut axes = self.axes.lock().unwrap_or_else(|p| p.into_inner());
+        self.mutate_axes(conversation_id, turn_id, |axes| {
             if tasks.is_empty() {
                 if matches!(axes.overlay, OverlayAxis::BackgroundTasks { .. }) {
                     axes.overlay = OverlayAxis::None;
@@ -311,14 +516,6 @@ impl RuntimeInner {
             } else {
                 axes.overlay = OverlayAxis::BackgroundTasks { tasks };
             }
-            axes.clone()
-        };
-
-        let seq = self.next_seq(conversation_id);
-        self.emit(AgentEvent::StateAxesChanged {
-            turn_id: turn_id.to_owned(),
-            seq,
-            axes: snapshot,
         });
     }
 
@@ -339,8 +536,7 @@ impl RuntimeInner {
             ctrl.summary.progress = progress;
             ctrl.summary.clone()
         };
-        let seq = self.next_seq(conversation_id);
-        self.emit(AgentEvent::TaskUpdated {
+        self.emit_conversation_event(conversation_id, |seq| AgentEvent::TaskUpdated {
             turn_id: task_id.to_owned(),
             seq,
             task: updated,
@@ -390,7 +586,9 @@ impl AgentRuntime {
         tools: Arc<ToolRegistry>,
         config: AgentRuntimeConfig,
     ) -> Self {
-        let (event_tx, _) = broadcast::channel(config.event_channel_capacity.max(16));
+        let capacity = config.event_channel_capacity.max(16);
+        let (event_tx, _) = broadcast::channel(capacity);
+        let (conversation_event_tx, _) = broadcast::channel(capacity);
         Self {
             inner: Arc::new(RuntimeInner {
                 store,
@@ -401,6 +599,7 @@ impl AgentRuntime {
                 tools,
                 config,
                 event_tx,
+                conversation_event_tx,
                 axes: Mutex::new(StateAxesSnapshot::default()),
                 conversation_seqs: Mutex::new(HashMap::new()),
                 scheduler: Mutex::new(ForegroundScheduler::default()),
@@ -418,6 +617,38 @@ impl AgentRuntime {
         self.inner.event_tx.subscribe()
     }
 
+    /// Subscribes to the conversation-scoped [`ConversationAgentEvent`] envelope stream
+    /// where every event carries its authoritative `conversation_id`.
+    pub fn subscribe_conversation_events(&self) -> broadcast::Receiver<ConversationAgentEvent> {
+        self.inner.conversation_event_tx.subscribe()
+    }
+
+    /// Allocates the next strictly monotonic `seq` for `conversation_id`, builds the
+    /// [`AgentEvent`], and broadcasts it atomically to both [`Self::subscribe_events`] and
+    /// [`Self::subscribe_conversation_events`].
+    ///
+    /// Intended for sibling subsystems (such as `VoiceOrchestrator` emitting `Draft*` /
+    /// `Speech*` events) so all control-plane events for a conversation share a single
+    /// monotonic `seq` sequence.
+    pub fn emit_conversation_event(
+        &self,
+        conversation_id: &str,
+        build: impl FnOnce(u64) -> AgentEvent,
+    ) -> AgentEvent {
+        self.inner.emit_conversation_event(conversation_id, build)
+    }
+
+    /// Atomically mutates the single authoritative [`StateAxesSnapshot`] and broadcasts
+    /// [`AgentEvent::StateAxesChanged`] on both event channels with a monotonic `seq`.
+    pub fn mutate_axes(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        mutate: impl FnOnce(&mut StateAxesSnapshot),
+    ) -> StateAxesSnapshot {
+        self.inner.mutate_axes(conversation_id, turn_id, mutate)
+    }
+
     /// Returns a snapshot of the four orthogonal state axes.
     pub fn state_axes(&self) -> StateAxesSnapshot {
         self.inner
@@ -429,46 +660,22 @@ impl AgentRuntime {
 
     /// Updates the `input` orthogonal axis without disturbing `run`, `speech`, or `overlay`.
     pub fn update_input_axis(&self, conversation_id: &str, input: InputAxis) {
-        let snapshot = {
-            let mut axes = self.inner.axes.lock().unwrap_or_else(|p| p.into_inner());
+        self.mutate_axes(conversation_id, "", |axes| {
             axes.input = input;
-            axes.clone()
-        };
-        let seq = self.inner.next_seq(conversation_id);
-        self.inner.emit(AgentEvent::StateAxesChanged {
-            turn_id: String::new(),
-            seq,
-            axes: snapshot,
         });
     }
 
     /// Updates the `speech` orthogonal axis without disturbing `input`, `run`, or `overlay`.
     pub fn update_speech_axis(&self, conversation_id: &str, speech: SpeechAxis) {
-        let snapshot = {
-            let mut axes = self.inner.axes.lock().unwrap_or_else(|p| p.into_inner());
+        self.mutate_axes(conversation_id, "", |axes| {
             axes.speech = speech;
-            axes.clone()
-        };
-        let seq = self.inner.next_seq(conversation_id);
-        self.inner.emit(AgentEvent::StateAxesChanged {
-            turn_id: String::new(),
-            seq,
-            axes: snapshot,
         });
     }
 
     /// Updates the `overlay` orthogonal axis without disturbing `input`, `run`, or `speech`.
     pub fn update_overlay_axis(&self, conversation_id: &str, overlay: OverlayAxis) {
-        let snapshot = {
-            let mut axes = self.inner.axes.lock().unwrap_or_else(|p| p.into_inner());
+        self.mutate_axes(conversation_id, "", |axes| {
             axes.overlay = overlay;
-            axes.clone()
-        };
-        let seq = self.inner.next_seq(conversation_id);
-        self.inner.emit(AgentEvent::StateAxesChanged {
-            turn_id: String::new(),
-            seq,
-            axes: snapshot,
         });
     }
 
@@ -571,14 +778,14 @@ impl AgentRuntime {
         }
 
         let cancel_token = CancellationToken::new();
-        let interrupt_reason = Arc::new(Mutex::new(None));
+        let interrupt_metadata = Arc::new(Mutex::new(None));
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
         let (closed_tx, closed_rx) = watch::channel(None);
 
         let control = ActiveTurnControl {
             turn_id: turn_id.clone(),
             cancel_token: cancel_token.clone(),
-            interrupt_reason: interrupt_reason.clone(),
+            interrupt_metadata: interrupt_metadata.clone(),
             steer_queue: steer_queue.clone(),
             closed_rx,
         };
@@ -629,7 +836,7 @@ impl AgentRuntime {
                         let target = sched.active.get(&conversation_id).map(|c| {
                             (
                                 c.cancel_token.clone(),
-                                c.interrupt_reason.clone(),
+                                c.interrupt_metadata.clone(),
                                 c.closed_rx.clone(),
                             )
                         });
@@ -641,13 +848,11 @@ impl AgentRuntime {
         };
 
         // If superseding an active turn, cancel it and await its atomic closure before returning.
-        if let Some((old_cancel, old_reason, mut old_closed_rx)) = interrupt_target {
-            {
-                let mut slot = old_reason.lock().unwrap_or_else(|p| p.into_inner());
-                if slot.is_none() {
-                    *slot = Some(InterruptReason::Superseded);
-                }
-            }
+        if let Some((old_cancel, old_meta, mut old_closed_rx)) = interrupt_target {
+            set_interrupt_metadata(
+                &old_meta,
+                InterruptMetadata::reason_only(InterruptReason::Superseded),
+            );
             old_cancel.cancel();
             while old_closed_rx.borrow().is_none() {
                 if old_closed_rx.changed().await.is_err() {
@@ -691,20 +896,23 @@ impl AgentRuntime {
                     res = start_rx => res.is_err(),
                 };
                 if cancelled_while_queued || cancel_token.is_cancelled() {
-                    let reason = interrupt_reason
+                    let meta = interrupt_metadata
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .unwrap_or(InterruptReason::UserCancel);
-                    let closure = close_interrupted_turn(InFlightTurnState {
+                        .clone()
+                        .unwrap_or_else(|| InterruptMetadata::reason_only(InterruptReason::UserCancel));
+                    let mut closure = close_interrupted_turn(InFlightTurnState {
                         turn_id: turn_id_task.clone(),
                         generated: String::new(),
-                        spoken_until: None,
-                        reason,
+                        spoken_until: meta.spoken_until,
+                        reason: meta.reason,
                         tool_calls: Vec::new(),
                         approvals: Vec::new(),
                         next_item_ord: 0,
                         now_ms: now_unix_ms(),
                     });
+                    closure.interrupted_info.spoken_text = meta.spoken_text;
+                    closure.interrupted_info.spoken_extras = meta.spoken_extras;
                     let summary = InterruptSummary {
                         interrupted: true,
                         turn_id: Some(turn_id_task.clone()),
@@ -743,7 +951,7 @@ impl AgentRuntime {
                 turn_record,
                 input,
                 cancel_token,
-                interrupt_reason,
+                interrupt_metadata,
                 steer_queue,
             )
             .await;
@@ -829,7 +1037,7 @@ impl AgentRuntime {
         };
 
         let cancel_token = CancellationToken::new();
-        let interrupt_reason = Arc::new(Mutex::new(None));
+        let interrupt_metadata = Arc::new(Mutex::new(None));
         let (closed_tx, closed_rx) = watch::channel(None);
 
         {
@@ -844,7 +1052,7 @@ impl AgentRuntime {
                     conversation_id: conversation_id.clone(),
                     summary: initial_summary.clone(),
                     cancel_token: cancel_token.clone(),
-                    interrupt_reason: interrupt_reason.clone(),
+                    interrupt_metadata: interrupt_metadata.clone(),
                     closed_rx,
                 },
             );
@@ -858,13 +1066,13 @@ impl AgentRuntime {
             order.push(turn_id.clone());
         }
 
-        let seq = self.inner.next_seq(&conversation_id);
-        self.inner.emit(AgentEvent::TaskUpdated {
-            turn_id: turn_id.clone(),
-            seq,
-            task: initial_summary,
-            completed: false,
-        });
+        self.inner
+            .emit_conversation_event(&conversation_id, |seq| AgentEvent::TaskUpdated {
+                turn_id: turn_id.clone(),
+                seq,
+                task: initial_summary,
+                completed: false,
+            });
         self.inner.sync_background_overlay(&conversation_id, &turn_id);
 
         let inner = self.inner.clone();
@@ -878,7 +1086,7 @@ impl AgentRuntime {
                 turn_record,
                 input,
                 cancel_token,
-                interrupt_reason,
+                interrupt_metadata,
             )
             .await;
 
@@ -888,8 +1096,7 @@ impl AgentRuntime {
                 if matches!(result, Ok(TurnOutcome::Completed { .. })) {
                     summary.progress = Some(100);
                 }
-                let seq = inner.next_seq(&conv_id);
-                inner.emit(AgentEvent::TaskUpdated {
+                inner.emit_conversation_event(&conv_id, |seq| AgentEvent::TaskUpdated {
                     turn_id: turn_id_task.clone(),
                     seq,
                     task: summary,
@@ -995,23 +1202,59 @@ impl AgentRuntime {
         conversation_id: &str,
         reason: InterruptReason,
     ) -> Result<InterruptSummary, AgentError> {
+        self.interrupt_turn_with_spoken_until(
+            conversation_id,
+            None,
+            None,
+            None,
+            Vec::new(),
+            reason,
+        )
+        .await
+    }
+
+    /// Atomically interrupts the active foreground turn in `conversation_id` with an optional
+    /// `expected_turn_id` guard and spoken truncation metadata (`spoken_until`, `spoken_text`,
+    /// `spoken_extras`).
+    ///
+    /// When `expected_turn_id` is `Some(expected)` and the currently active turn has a different
+    /// ID (or no turn is active), returns `InterruptSummary { interrupted: false, .. }` without
+    /// cancelling the active turn.
+    pub async fn interrupt_turn_with_spoken_until(
+        &self,
+        conversation_id: &str,
+        expected_turn_id: Option<&str>,
+        spoken_until: Option<usize>,
+        spoken_text: Option<String>,
+        spoken_extras: Vec<String>,
+        reason: InterruptReason,
+    ) -> Result<InterruptSummary, AgentError> {
         let maybe_ctrl = {
             let sched = self
                 .inner
                 .scheduler
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            sched.active.get(conversation_id).map(|c| {
-                (
-                    c.turn_id.clone(),
-                    c.cancel_token.clone(),
-                    c.interrupt_reason.clone(),
-                    c.closed_rx.clone(),
-                )
-            })
+            sched
+                .active
+                .get(conversation_id)
+                .filter(|c| expected_turn_id.is_none_or(|expected| c.turn_id == expected))
+                .map(|c| {
+                    set_interrupt_metadata(
+                        &c.interrupt_metadata,
+                        InterruptMetadata {
+                            reason,
+                            spoken_until,
+                            spoken_text,
+                            spoken_extras,
+                        },
+                    );
+                    c.cancel_token.cancel();
+                    (c.turn_id.clone(), c.closed_rx.clone())
+                })
         };
 
-        let Some((turn_id, cancel_token, reason_slot, mut closed_rx)) = maybe_ctrl else {
+        let Some((turn_id, mut closed_rx)) = maybe_ctrl else {
             return Ok(InterruptSummary {
                 interrupted: false,
                 turn_id: None,
@@ -1020,14 +1263,6 @@ impl AgentRuntime {
                 closure: None,
             });
         };
-
-        {
-            let mut slot = reason_slot.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(reason);
-            }
-        }
-        cancel_token.cancel();
 
         loop {
             if let Some(summary) = closed_rx.borrow().clone() {
@@ -1045,6 +1280,184 @@ impl AgentRuntime {
         }
     }
 
+    /// Records a voice barge-in interruption for `turn_id` whether the LLM turn is still running
+    /// OR has already persisted [`TurnStatus::Completed`] while TTS playback was still ongoing.
+    ///
+    /// - If `turn_id` is currently the active foreground turn, delegates atomically to
+    ///   [`Self::interrupt_turn_with_spoken_until`].
+    /// - If `turn_id` already reached [`TurnStatus::Completed`] (including a completion race
+    ///   right as interruption arrived), aggregates the turn's non-thought `ItemRole::Model`
+    ///   generated text, aligns `spoken_until` via [`floor_char_boundary`], and atomically
+    ///   updates the persisted turn to [`TurnStatus::Interrupted`] while preserving its original
+    ///   `usage` and `finished_at_ms`.
+    ///
+    /// Returns `Ok(true)` if the turn was interrupted or updated, or `Ok(false)` if the turn
+    /// does not exist, belongs to another conversation, or is in a non-interruptible terminal
+    /// state.
+    pub async fn record_speech_interruption(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        spoken_until: Option<usize>,
+        spoken_text: Option<String>,
+        spoken_extras: Vec<String>,
+        reason: InterruptReason,
+    ) -> Result<bool, AgentError> {
+        let summary = self
+            .interrupt_turn_with_spoken_until(
+                conversation_id,
+                Some(turn_id),
+                spoken_until,
+                spoken_text.clone(),
+                spoken_extras.clone(),
+                reason,
+            )
+            .await?;
+        if summary.interrupted {
+            return Ok(true);
+        }
+
+        let Some(turn) = self.inner.store.get_turn(turn_id)? else {
+            return Ok(false);
+        };
+        if turn.conversation_id != conversation_id || turn.status != TurnStatus::Completed {
+            return Ok(false);
+        }
+
+        let mut items = self.inner.store.list_turn_items(turn_id)?;
+        items.sort_by_key(|i| i.ord);
+        let mut generated = String::new();
+        for item in &items {
+            if item.role == ItemRole::Model
+                && let Ok(ItemContent::Text { markdown }) = item.decode_content()
+            {
+                generated.push_str(&markdown);
+            }
+        }
+
+        let aligned_spoken_until =
+            spoken_until.map(|offset| floor_char_boundary(&generated, offset));
+        let update = TurnStatusUpdate {
+            status: TurnStatus::Interrupted,
+            finished_at_ms: turn.finished_at_ms.or_else(|| Some(now_unix_ms())),
+            interrupted: Some(InterruptedTurnInfo {
+                generated,
+                spoken_until: aligned_spoken_until,
+                reason,
+                spoken_text,
+                spoken_extras,
+            }),
+            usage: turn.usage.clone(),
+            failure_kind: turn.failure_kind.clone(),
+            failure_message: turn.failure_message.clone(),
+        };
+        self.inner.store.update_turn_status(turn_id, &update)?;
+        Ok(true)
+    }
+
+    /// Generates a short (1–2 sentence) natural spoken continuation for Progressive Tail Handoff
+    /// using `settings.provider.lite_model` through an ephemeral, non-persisted single-step LLM
+    /// call (never touches `ConversationStore` or control-plane events).
+    ///
+    /// Explicitly passes `already_spoken` so the model never repeats already-heard content,
+    /// honors `cancel` immediately, and safely truncates output to at most `max_chars` Unicode
+    /// scalar values.
+    pub async fn summarize_tail(
+        &self,
+        already_spoken: &str,
+        remaining_text: &str,
+        max_chars: usize,
+        cancel: CancellationToken,
+    ) -> Result<String, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        let remaining_trimmed = remaining_text.trim();
+        if remaining_trimmed.is_empty() || max_chars == 0 {
+            return Ok(String::new());
+        }
+
+        let settings = self.inner.settings.load_settings()?;
+        let api_key = self.inner.secrets.get_secret(SecretKey::GeminiApiKey)?;
+        let lite_model = settings.provider.lite_model.trim();
+        let model_override = (!lite_model.is_empty()).then(|| lite_model.to_owned());
+
+        let nonce = self.inner.next_nonce();
+        let now_ms = now_unix_ms();
+        let conversation_id = format!("ephemeral-tail-summary-{nonce}");
+        let turn_id = format!("tail-summary-{now_ms}-{nonce}");
+
+        let spoken_section = already_spoken.trim();
+        let prompt = format!(
+            "请基于以下信息生成 1 到 2 句自然口语接续收尾语（严禁复读已播报内容，字数上限 {max_chars} 字）：\n\n\
+             [已播报内容（already_spoken，严禁复读）]\n{spoken_section}\n\n\
+             [尚未播报的剩余正文]\n{remaining_trimmed}"
+        );
+
+        let prompt_item = ConversationItem::from_content(
+            format!("{turn_id}-u0"),
+            turn_id.clone(),
+            0,
+            ItemRole::User,
+            &ItemContent::Text { markdown: prompt },
+            None,
+            None,
+            now_ms,
+        )?;
+
+        let request = LlmTurnRequest {
+            conversation_id,
+            turn_id,
+            model: model_override,
+            system_instruction: Some(TAIL_SUMMARY_SYSTEM_INSTRUCTION.to_owned()),
+            items: vec![prompt_item],
+            tools: Vec::new(),
+            config: settings.provider,
+            api_key,
+            blob_store: None,
+        };
+
+        let mut stream = self
+            .inner
+            .provider
+            .stream_turn(request, cancel.clone())
+            .await?;
+
+        let mut collected = String::new();
+        loop {
+            let next_ev = tokio::select! {
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                ev = stream.next() => ev,
+            };
+            let Some(item_res) = next_ev else {
+                break;
+            };
+            match item_res {
+                Ok(ProviderStreamEvent::TextDelta { text, .. }) => {
+                    collected.push_str(&text);
+                }
+                Ok(ProviderStreamEvent::Completed { .. }) => break,
+                Ok(
+                    ProviderStreamEvent::ThoughtDelta { .. }
+                    | ProviderStreamEvent::FunctionCall(_)
+                    | ProviderStreamEvent::Usage(_),
+                ) => {}
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+
+        Ok(truncate_to_max_chars(&collected, max_chars))
+    }
+
     /// Cancels a single active background task by `task_id` (`turn_id`) and awaits its closure.
     pub async fn cancel_background_task(
         &self,
@@ -1058,15 +1471,16 @@ impl AgentRuntime {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             map.get(task_id).map(|c| {
-                (
-                    c.cancel_token.clone(),
-                    c.interrupt_reason.clone(),
-                    c.closed_rx.clone(),
-                )
+                set_interrupt_metadata(
+                    &c.interrupt_metadata,
+                    InterruptMetadata::reason_only(reason),
+                );
+                c.cancel_token.cancel();
+                c.closed_rx.clone()
             })
         };
 
-        let Some((cancel_token, reason_slot, mut closed_rx)) = maybe_ctrl else {
+        let Some(mut closed_rx) = maybe_ctrl else {
             return Ok(InterruptSummary {
                 interrupted: false,
                 turn_id: None,
@@ -1075,14 +1489,6 @@ impl AgentRuntime {
                 closure: None,
             });
         };
-
-        {
-            let mut slot = reason_slot.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(reason);
-            }
-        }
-        cancel_token.cancel();
 
         loop {
             if let Some(summary) = closed_rx.borrow().clone() {
@@ -1114,16 +1520,10 @@ impl AgentRuntime {
                 .unwrap_or_else(|p| p.into_inner());
             for (_conv_id, mut q) in sched.queues.drain() {
                 while let Some(entry) = q.pop_front() {
-                    {
-                        let mut slot = entry
-                            .control
-                            .interrupt_reason
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(InterruptReason::AppQuit);
-                        }
-                    }
+                    set_interrupt_metadata(
+                        &entry.control.interrupt_metadata,
+                        InterruptMetadata::reason_only(InterruptReason::AppQuit),
+                    );
                     entry.control.cancel_token.cancel();
                     queued_waiters.push(entry.control.closed_rx);
                 }
@@ -1294,7 +1694,31 @@ fn load_isolated_turn_history(
         if t.ord < turn_record.ord && t.status != TurnStatus::Running
             && let Some(items) = by_turn.remove(&t.id)
         {
+            let next_ord = items.last().map(|i| i.ord.saturating_add(1)).unwrap_or(0);
             ordered.extend(items);
+
+            // Preserve all persisted `ItemRole::Model` (`provider_raw_json` / `thoughtSignature`)
+            // and adjacent `ItemRole::Tool` (`FunctionResponse`) items untouched; append an
+            // in-memory `ItemRole::User` audible truncation note at the end of the interrupted
+            // turn so the model knows exactly what the user actually heard.
+            if t.status == TurnStatus::Interrupted
+                && let Some(info) = t.interrupted.as_ref()
+                && let Some(note_text) = format_audible_interruption_note(info)
+                && let Ok(note_item) = ConversationItem::from_content(
+                    format!("{}-audible-truncation", t.id),
+                    t.id.clone(),
+                    next_ord,
+                    ItemRole::User,
+                    &ItemContent::Text {
+                        markdown: note_text,
+                    },
+                    None,
+                    None,
+                    t.finished_at_ms.unwrap_or(t.started_at_ms),
+                )
+            {
+                ordered.push(note_item);
+            }
         }
     }
     if let Some(own_items) = by_turn.remove(&turn_record.id) {
@@ -1432,13 +1856,12 @@ async fn execute_foreground_turn(
     turn_record: TurnRecord,
     initial_input: TurnInput,
     cancel_token: CancellationToken,
-    interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
+    interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
     steer_queue: Arc<Mutex<VecDeque<TurnInput>>>,
 ) -> Result<TurnOutcome, AgentError> {
     let mut tracker = TurnExecutionTracker::new(conversation_id.clone(), turn_record.id.clone(), false);
 
-    let seq = inner.next_seq(&conversation_id);
-    inner.emit(AgentEvent::TurnStarted {
+    inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::TurnStarted {
         turn_id: turn_record.id.clone(),
         seq,
     });
@@ -1449,7 +1872,7 @@ async fn execute_foreground_turn(
         &turn_record,
         &initial_input,
         &cancel_token,
-        &interrupt_reason,
+        &interrupt_metadata,
         Some(&steer_queue),
     )
     .await
@@ -1460,7 +1883,7 @@ async fn execute_foreground_turn(
                 Ok(finalize_interrupted_best_effort(
                     &inner,
                     &mut tracker,
-                    &interrupt_reason,
+                    &interrupt_metadata,
                 ))
             } else {
                 Ok(finalize_failed_best_effort(&inner, &mut tracker, err))
@@ -1475,7 +1898,7 @@ async fn execute_background_turn(
     turn_record: TurnRecord,
     initial_input: TurnInput,
     cancel_token: CancellationToken,
-    interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
+    interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
 ) -> Result<TurnOutcome, AgentError> {
     let mut tracker = TurnExecutionTracker::new(conversation_id, turn_record.id.clone(), true);
 
@@ -1485,7 +1908,7 @@ async fn execute_background_turn(
         &turn_record,
         &initial_input,
         &cancel_token,
-        &interrupt_reason,
+        &interrupt_metadata,
         None,
     )
     .await
@@ -1496,7 +1919,7 @@ async fn execute_background_turn(
                 Ok(finalize_interrupted_best_effort(
                     &inner,
                     &mut tracker,
-                    &interrupt_reason,
+                    &interrupt_metadata,
                 ))
             } else {
                 Ok(finalize_failed_best_effort(&inner, &mut tracker, err))
@@ -1518,7 +1941,7 @@ async fn run_turn_body(
     turn_record: &TurnRecord,
     initial_input: &TurnInput,
     cancel_token: &CancellationToken,
-    interrupt_reason: &Arc<Mutex<Option<InterruptReason>>>,
+    interrupt_metadata: &Arc<Mutex<Option<InterruptMetadata>>>,
     steer_queue: Option<&Arc<Mutex<VecDeque<TurnInput>>>>,
 ) -> Result<TurnOutcome, AgentError> {
     let conversation_id = tracker.conversation_id.clone();
@@ -1535,7 +1958,7 @@ async fn run_turn_body(
             return Ok(finalize_interrupted_best_effort(
                 inner,
                 tracker,
-                interrupt_reason,
+                interrupt_metadata,
             ));
         }
 
@@ -1548,12 +1971,17 @@ async fn run_turn_body(
         let api_key = inner.secrets.get_secret(SecretKey::GeminiApiKey)?;
         let history_items =
             load_isolated_turn_history(inner.store.as_ref(), &conversation_id, turn_record)?;
+        let system_instruction = build_effective_system_instruction(
+            inner.config.system_instruction.as_deref(),
+            settings.output_safety_mode,
+            initial_input.provenance,
+        );
 
         let request = LlmTurnRequest {
             conversation_id: conversation_id.clone(),
             turn_id: turn_id.clone(),
             model: None,
-            system_instruction: inner.config.system_instruction.clone(),
+            system_instruction,
             items: history_items,
             tools: inner.tools.declarations(),
             config: settings.provider,
@@ -1577,7 +2005,7 @@ async fn run_turn_body(
                     return Ok(finalize_interrupted_best_effort(
                         inner,
                         tracker,
-                        interrupt_reason,
+                        interrupt_metadata,
                     ));
                 }
                 ev = stream.next() => ev,
@@ -1600,19 +2028,20 @@ async fn run_turn_body(
                         None => {
                             let block_id = format!("{}-thought-{}", turn_id, inner.next_nonce());
                             if !tracker.is_background {
-                                let seq = inner.next_seq(&conversation_id);
-                                inner.emit(AgentEvent::BlockStarted {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: block_id.clone(),
-                                    role: BlockRole::Assistant,
-                                    kind: BlockKind::Reasoning,
-                                    initial_text: text.clone(),
-                                    meta: Some(BlockMeta::Reasoning {
-                                        collapsed: true,
-                                        thought_signature: thought_signature.clone(),
-                                        duration_ms: None,
-                                    }),
+                                inner.emit_conversation_event(&conversation_id, |seq| {
+                                    AgentEvent::BlockStarted {
+                                        turn_id: turn_id.clone(),
+                                        seq,
+                                        block_id: block_id.clone(),
+                                        role: BlockRole::Assistant,
+                                        kind: BlockKind::Reasoning,
+                                        initial_text: text.clone(),
+                                        meta: Some(BlockMeta::Reasoning {
+                                            collapsed: true,
+                                            thought_signature: thought_signature.clone(),
+                                            duration_ms: None,
+                                        }),
+                                    }
                                 });
                             }
                             let mut raw_parts = Vec::new();
@@ -1632,12 +2061,13 @@ async fn run_turn_body(
                             if !text.is_empty() {
                                 block.text.push_str(&text);
                                 if !tracker.is_background {
-                                    let seq = inner.next_seq(&conversation_id);
-                                    inner.emit(AgentEvent::BlockDelta {
-                                        turn_id: turn_id.clone(),
-                                        seq,
-                                        block_id: block.block_id.clone(),
-                                        delta: text,
+                                    inner.emit_conversation_event(&conversation_id, |seq| {
+                                        AgentEvent::BlockDelta {
+                                            turn_id: turn_id.clone(),
+                                            seq,
+                                            block_id: block.block_id.clone(),
+                                            delta: text,
+                                        }
                                     });
                                 }
                             }
@@ -1647,16 +2077,17 @@ async fn run_turn_body(
                             if let Some(sig) = thought_signature {
                                 block.thought_signature = Some(sig.clone());
                                 if !tracker.is_background {
-                                    let seq = inner.next_seq(&conversation_id);
-                                    inner.emit(AgentEvent::BlockMetaUpdated {
-                                        turn_id: turn_id.clone(),
-                                        seq,
-                                        block_id: block.block_id.clone(),
-                                        meta: BlockMeta::Reasoning {
-                                            collapsed: true,
-                                            thought_signature: Some(sig),
-                                            duration_ms: None,
-                                        },
+                                    inner.emit_conversation_event(&conversation_id, |seq| {
+                                        AgentEvent::BlockMetaUpdated {
+                                            turn_id: turn_id.clone(),
+                                            seq,
+                                            block_id: block.block_id.clone(),
+                                            meta: BlockMeta::Reasoning {
+                                                collapsed: true,
+                                                thought_signature: Some(sig),
+                                                duration_ms: None,
+                                            },
+                                        }
                                     });
                                 }
                             }
@@ -1686,15 +2117,16 @@ async fn run_turn_body(
                         None => {
                             let block_id = format!("{}-text-{}", turn_id, inner.next_nonce());
                             if !tracker.is_background {
-                                let seq = inner.next_seq(&conversation_id);
-                                inner.emit(AgentEvent::BlockStarted {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: block_id.clone(),
-                                    role: BlockRole::Assistant,
-                                    kind: BlockKind::Markdown,
-                                    initial_text: text.clone(),
-                                    meta: None,
+                                inner.emit_conversation_event(&conversation_id, |seq| {
+                                    AgentEvent::BlockStarted {
+                                        turn_id: turn_id.clone(),
+                                        seq,
+                                        block_id: block_id.clone(),
+                                        role: BlockRole::Assistant,
+                                        kind: BlockKind::Markdown,
+                                        initial_text: text.clone(),
+                                        meta: None,
+                                    }
                                 });
                             }
                             let mut raw_parts = Vec::new();
@@ -1714,12 +2146,13 @@ async fn run_turn_body(
                             if !text.is_empty() {
                                 block.text.push_str(&text);
                                 if !tracker.is_background {
-                                    let seq = inner.next_seq(&conversation_id);
-                                    inner.emit(AgentEvent::BlockDelta {
-                                        turn_id: turn_id.clone(),
-                                        seq,
-                                        block_id: block.block_id.clone(),
-                                        delta: text,
+                                    inner.emit_conversation_event(&conversation_id, |seq| {
+                                        AgentEvent::BlockDelta {
+                                            turn_id: turn_id.clone(),
+                                            seq,
+                                            block_id: block.block_id.clone(),
+                                            delta: text,
+                                        }
                                     });
                                 }
                             }
@@ -1762,16 +2195,17 @@ async fn run_turn_body(
                     inner.store.append_item(&item)?;
 
                     if !tracker.is_background {
-                        let seq = inner.next_seq(&conversation_id);
-                        inner.emit(AgentEvent::ToolCallRequested {
-                            turn_id: turn_id.clone(),
-                            seq,
-                            block_id: block_id.clone(),
-                            call_id: fc.call_id.clone(),
-                            name: fc.name.clone(),
-                            args_json: args_json.clone(),
-                            cancel_policy,
-                            thought_signature: fc.thought_signature.clone(),
+                        inner.emit_conversation_event(&conversation_id, |seq| {
+                            AgentEvent::ToolCallRequested {
+                                turn_id: turn_id.clone(),
+                                seq,
+                                block_id: block_id.clone(),
+                                call_id: fc.call_id.clone(),
+                                name: fc.name.clone(),
+                                args_json: args_json.clone(),
+                                cancel_policy,
+                                thought_signature: fc.thought_signature.clone(),
+                            }
                         });
                     }
 
@@ -1811,7 +2245,7 @@ async fn run_turn_body(
             return Ok(finalize_interrupted_best_effort(
                 inner,
                 tracker,
-                interrupt_reason,
+                interrupt_metadata,
             ));
         }
 
@@ -1841,8 +2275,7 @@ async fn run_turn_body(
             inner.store.update_turn_status(&turn_id, &update)?;
 
             if !tracker.is_background {
-                let seq = inner.next_seq(&conversation_id);
-                inner.emit(AgentEvent::TurnCompleted {
+                inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::TurnCompleted {
                     turn_id: turn_id.clone(),
                     seq,
                     usage: tracker.accumulated_usage.clone(),
@@ -1915,15 +2348,16 @@ async fn run_turn_body(
                 }
 
                 if !tracker.is_background {
-                    let seq = inner.next_seq(&conversation_id);
-                    inner.emit(AgentEvent::ApprovalRequested {
-                        turn_id: turn_id.clone(),
-                        seq,
-                        block_id: approval_block_id.clone(),
-                        request_id: request_id.clone(),
-                        tool_name: fc.name.clone(),
-                        summary: summary.clone(),
-                        args_json: args_json.clone(),
+                    inner.emit_conversation_event(&conversation_id, |seq| {
+                        AgentEvent::ApprovalRequested {
+                            turn_id: turn_id.clone(),
+                            seq,
+                            block_id: approval_block_id.clone(),
+                            request_id: request_id.clone(),
+                            tool_name: fc.name.clone(),
+                            summary: summary.clone(),
+                            args_json: args_json.clone(),
+                        }
                     });
                     inner.update_run_axis(
                         &conversation_id,
@@ -1944,7 +2378,7 @@ async fn run_turn_body(
                         return Ok(finalize_interrupted_best_effort(
                             inner,
                             tracker,
-                            interrupt_reason,
+                            interrupt_metadata,
                         ));
                     }
                     res = rx => res,
@@ -1975,17 +2409,18 @@ async fn run_turn_body(
                         inner.store.append_item(&dec_item)?;
 
                         if !tracker.is_background {
-                            let seq = inner.next_seq(&conversation_id);
-                            inner.emit(AgentEvent::ApprovalResolved {
-                                turn_id: turn_id.clone(),
-                                seq,
-                                block_id: approval_block_id,
-                                request_id,
-                                tool_name: fc.name.clone(),
-                                summary,
-                                args_json,
-                                status: ApprovalStatus::Approved,
-                                reason,
+                            inner.emit_conversation_event(&conversation_id, |seq| {
+                                AgentEvent::ApprovalResolved {
+                                    turn_id: turn_id.clone(),
+                                    seq,
+                                    block_id: approval_block_id,
+                                    request_id,
+                                    tool_name: fc.name.clone(),
+                                    summary,
+                                    args_json,
+                                    status: ApprovalStatus::Approved,
+                                    reason,
+                                }
                             });
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
@@ -2015,17 +2450,18 @@ async fn run_turn_body(
                         inner.store.append_item(&dec_item)?;
 
                         if !tracker.is_background {
-                            let seq = inner.next_seq(&conversation_id);
-                            inner.emit(AgentEvent::ApprovalResolved {
-                                turn_id: turn_id.clone(),
-                                seq,
-                                block_id: approval_block_id,
-                                request_id,
-                                tool_name: fc.name.clone(),
-                                summary,
-                                args_json,
-                                status: ApprovalStatus::Denied,
-                                reason: reason.clone(),
+                            inner.emit_conversation_event(&conversation_id, |seq| {
+                                AgentEvent::ApprovalResolved {
+                                    turn_id: turn_id.clone(),
+                                    seq,
+                                    block_id: approval_block_id,
+                                    request_id,
+                                    tool_name: fc.name.clone(),
+                                    summary,
+                                    args_json,
+                                    status: ApprovalStatus::Denied,
+                                    reason: reason.clone(),
+                                }
                             });
                         }
 
@@ -2043,7 +2479,7 @@ async fn run_turn_body(
                         return Ok(finalize_interrupted_best_effort(
                             inner,
                             tracker,
-                            interrupt_reason,
+                            interrupt_metadata,
                         ));
                     }
                 }
@@ -2166,7 +2602,7 @@ async fn run_turn_body(
             return Ok(finalize_interrupted_best_effort(
                 inner,
                 tracker,
-                interrupt_reason,
+                interrupt_metadata,
             ));
         }
 
@@ -2199,6 +2635,38 @@ fn persist_and_emit_user_input(
 ) -> Result<(), AgentError> {
     let now = now_unix_ms();
     let mut blob_refs = Vec::new();
+
+    if let Some(fg) = input.foreground.as_ref()
+        && let Some(context_text) = format_foreground_context(fg)
+    {
+        let ord = tracker.alloc_ord();
+        let item_id = format!("{}-fg-{}", tracker.turn_id, inner.next_nonce());
+        let item = ConversationItem::from_content(
+            item_id.clone(),
+            tracker.turn_id.clone(),
+            ord,
+            ItemRole::User,
+            &ItemContent::Text {
+                markdown: context_text.clone(),
+            },
+            None,
+            None,
+            now,
+        )?;
+        inner.store.append_item(&item)?;
+        if !tracker.is_background {
+            emit_completed_block(
+                inner,
+                &tracker.conversation_id,
+                &tracker.turn_id,
+                item_id,
+                BlockRole::User,
+                BlockKind::Markdown,
+                context_text,
+                None,
+            );
+        }
+    }
 
     for part in &input.parts {
         let ord = tracker.alloc_ord();
@@ -2424,20 +2892,18 @@ fn emit_completed_block(
     initial_text: String,
     meta: Option<BlockMeta>,
 ) {
-    let seq1 = inner.next_seq(conversation_id);
-    inner.emit(AgentEvent::BlockStarted {
+    inner.emit_conversation_event(conversation_id, |seq| AgentEvent::BlockStarted {
         turn_id: turn_id.to_owned(),
-        seq: seq1,
+        seq,
         block_id: block_id.clone(),
         role,
         kind,
         initial_text,
         meta,
     });
-    let seq2 = inner.next_seq(conversation_id);
-    inner.emit(AgentEvent::BlockCompleted {
+    inner.emit_conversation_event(conversation_id, |seq| AgentEvent::BlockCompleted {
         turn_id: turn_id.to_owned(),
-        seq: seq2,
+        seq,
         block_id,
     });
 }
@@ -2455,23 +2921,23 @@ fn close_and_persist_streaming_block(
 
     if !tracker.is_background {
         if block.is_thought {
-            let seq_meta = inner.next_seq(&tracker.conversation_id);
-            inner.emit(AgentEvent::BlockMetaUpdated {
-                turn_id: tracker.turn_id.clone(),
-                seq: seq_meta,
-                block_id: block.block_id.clone(),
-                meta: BlockMeta::Reasoning {
-                    collapsed: true,
-                    thought_signature: block.thought_signature.clone(),
-                    duration_ms: Some(duration_ms),
-                },
+            inner.emit_conversation_event(&tracker.conversation_id, |seq| {
+                AgentEvent::BlockMetaUpdated {
+                    turn_id: tracker.turn_id.clone(),
+                    seq,
+                    block_id: block.block_id.clone(),
+                    meta: BlockMeta::Reasoning {
+                        collapsed: true,
+                        thought_signature: block.thought_signature.clone(),
+                        duration_ms: Some(duration_ms),
+                    },
+                }
             });
         }
 
-        let seq_done = inner.next_seq(&tracker.conversation_id);
-        inner.emit(AgentEvent::BlockCompleted {
+        inner.emit_conversation_event(&tracker.conversation_id, |seq| AgentEvent::BlockCompleted {
             turn_id: tracker.turn_id.clone(),
-            seq: seq_done,
+            seq,
             block_id: block.block_id.clone(),
         });
     }
@@ -2538,19 +3004,20 @@ fn persist_and_emit_tool_result(
     tracker.mark_call_responded(&fc.call_id);
 
     if !tracker.is_background {
-        let seq = inner.next_seq(&tracker.conversation_id);
-        inner.emit(AgentEvent::ToolCallCompleted {
-            turn_id: tracker.turn_id.clone(),
-            seq,
-            block_id: block_id.to_owned(),
-            call_id: fc.call_id.clone(),
-            name: fc.name.clone(),
-            args_json: fc.args.to_string(),
-            result_json,
-            cancel_policy,
-            is_error: output.is_error,
-            cancelled,
-            thought_signature: fc.thought_signature.clone(),
+        inner.emit_conversation_event(&tracker.conversation_id, |seq| {
+            AgentEvent::ToolCallCompleted {
+                turn_id: tracker.turn_id.clone(),
+                seq,
+                block_id: block_id.to_owned(),
+                call_id: fc.call_id.clone(),
+                name: fc.name.clone(),
+                args_json: fc.args.to_string(),
+                result_json,
+                cancel_policy,
+                is_error: output.is_error,
+                cancelled,
+                thought_signature: fc.thought_signature.clone(),
+            }
         });
     }
     Ok(())
@@ -2562,12 +3029,14 @@ fn persist_and_emit_tool_result(
 fn finalize_interrupted_best_effort(
     inner: &RuntimeInner,
     tracker: &mut TurnExecutionTracker,
-    interrupt_reason: &Arc<Mutex<Option<InterruptReason>>>,
+    interrupt_metadata: &Arc<Mutex<Option<InterruptMetadata>>>,
 ) -> TurnOutcome {
-    let reason = interrupt_reason
+    let meta = interrupt_metadata
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .unwrap_or(InterruptReason::UserCancel);
+        .clone()
+        .unwrap_or_else(|| InterruptMetadata::reason_only(InterruptReason::UserCancel));
+    let reason = meta.reason;
     let now = now_unix_ms();
 
     let pending_calls: Vec<PendingToolCall> = tracker
@@ -2592,17 +3061,18 @@ fn finalize_interrupted_best_effort(
         })
         .collect();
 
-    // M1 text-only barge-in/cancel strictly keeps `spoken_until: None`.
-    let closure = close_interrupted_turn(InFlightTurnState {
+    let mut closure = close_interrupted_turn(InFlightTurnState {
         turn_id: tracker.turn_id.clone(),
         generated: tracker.generated_text.clone(),
-        spoken_until: None,
+        spoken_until: meta.spoken_until,
         reason,
         tool_calls: pending_calls,
         approvals: pending_approvals,
         next_item_ord: tracker.next_item_ord,
         now_ms: now,
     });
+    closure.interrupted_info.spoken_text = meta.spoken_text;
+    closure.interrupted_info.spoken_extras = meta.spoken_extras;
 
     let update = TurnStatusUpdate {
         status: TurnStatus::Interrupted,
@@ -2626,17 +3096,18 @@ fn finalize_interrupted_best_effort(
                 .iter()
                 .find(|a| a.request_id == closed_ap.request_id)
             {
-                let seq = inner.next_seq(&tracker.conversation_id);
-                inner.emit(AgentEvent::ApprovalResolved {
-                    turn_id: tracker.turn_id.clone(),
-                    seq,
-                    block_id: tracked.block_id.clone(),
-                    request_id: closed_ap.request_id.clone(),
-                    tool_name: closed_ap.tool_name.clone(),
-                    summary: tracked.summary.clone(),
-                    args_json: tracked.args_json.clone(),
-                    status: closed_ap.status,
-                    reason: Some(reason.as_str().to_owned()),
+                inner.emit_conversation_event(&tracker.conversation_id, |seq| {
+                    AgentEvent::ApprovalResolved {
+                        turn_id: tracker.turn_id.clone(),
+                        seq,
+                        block_id: tracked.block_id.clone(),
+                        request_id: closed_ap.request_id.clone(),
+                        tool_name: closed_ap.tool_name.clone(),
+                        summary: tracked.summary.clone(),
+                        args_json: tracked.args_json.clone(),
+                        status: closed_ap.status,
+                        reason: Some(reason.as_str().to_owned()),
+                    }
                 });
             }
         }
@@ -2647,28 +3118,30 @@ fn finalize_interrupted_best_effort(
                 .iter()
                 .find(|c| c.call_id == synth.call_id)
             {
-                let seq = inner.next_seq(&tracker.conversation_id);
-                inner.emit(AgentEvent::ToolCallCompleted {
-                    turn_id: tracker.turn_id.clone(),
-                    seq,
-                    block_id: tracked.block_id.clone(),
-                    call_id: synth.call_id.clone(),
-                    name: synth.name.clone(),
-                    args_json: tracked.args_json.clone(),
-                    result_json: synth.response.to_string(),
-                    cancel_policy: synth.cancel_policy,
-                    is_error: true,
-                    cancelled: true,
-                    thought_signature: tracked.thought_signature.clone(),
+                inner.emit_conversation_event(&tracker.conversation_id, |seq| {
+                    AgentEvent::ToolCallCompleted {
+                        turn_id: tracker.turn_id.clone(),
+                        seq,
+                        block_id: tracked.block_id.clone(),
+                        call_id: synth.call_id.clone(),
+                        name: synth.name.clone(),
+                        args_json: tracked.args_json.clone(),
+                        result_json: synth.response.to_string(),
+                        cancel_policy: synth.cancel_policy,
+                        is_error: true,
+                        cancelled: true,
+                        thought_signature: tracked.thought_signature.clone(),
+                    }
                 });
             }
         }
 
-        let seq = inner.next_seq(&tracker.conversation_id);
-        inner.emit(AgentEvent::TurnInterrupted {
-            turn_id: tracker.turn_id.clone(),
-            seq,
-            info: closure.interrupted_info.clone(),
+        inner.emit_conversation_event(&tracker.conversation_id, |seq| {
+            AgentEvent::TurnInterrupted {
+                turn_id: tracker.turn_id.clone(),
+                seq,
+                info: closure.interrupted_info.clone(),
+            }
         });
         inner.update_run_axis(&tracker.conversation_id, &tracker.turn_id, RunAxis::Idle);
     }
@@ -2720,8 +3193,7 @@ fn finalize_failed_best_effort(
     let _ = inner.store.update_turn_status(&tracker.turn_id, &update);
 
     if !tracker.is_background {
-        let seq = inner.next_seq(&tracker.conversation_id);
-        inner.emit(AgentEvent::TurnFailed {
+        inner.emit_conversation_event(&tracker.conversation_id, |seq| AgentEvent::TurnFailed {
             turn_id: tracker.turn_id.clone(),
             seq,
             kind: kind.clone(),
@@ -2748,4 +3220,165 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alite_soft_prompt_matrix_respects_safety_mode_and_provenance() {
+        assert!(!should_inject_voice_soft_prompt(
+            OutputSafetyMode::Auto,
+            InputProvenance::UserTyped
+        ));
+        assert!(!should_inject_voice_soft_prompt(
+            OutputSafetyMode::Auto,
+            InputProvenance::QuickAsk
+        ));
+        assert!(should_inject_voice_soft_prompt(
+            OutputSafetyMode::Auto,
+            InputProvenance::UserVoice
+        ));
+        assert!(!should_inject_voice_soft_prompt(
+            OutputSafetyMode::Silent,
+            InputProvenance::UserVoice
+        ));
+        assert!(!should_inject_voice_soft_prompt(
+            OutputSafetyMode::Silent,
+            InputProvenance::UserTyped
+        ));
+        assert!(should_inject_voice_soft_prompt(
+            OutputSafetyMode::VoiceFirst,
+            InputProvenance::UserTyped
+        ));
+        assert!(should_inject_voice_soft_prompt(
+            OutputSafetyMode::VoiceFirst,
+            InputProvenance::UserVoice
+        ));
+
+        assert_eq!(
+            build_effective_system_instruction(
+                Some("Base rule."),
+                OutputSafetyMode::Silent,
+                InputProvenance::UserVoice
+            ),
+            Some("Base rule.".to_owned())
+        );
+        assert_eq!(
+            build_effective_system_instruction(
+                None,
+                OutputSafetyMode::Auto,
+                InputProvenance::UserTyped
+            ),
+            None
+        );
+        assert_eq!(
+            build_effective_system_instruction(
+                None,
+                OutputSafetyMode::Auto,
+                InputProvenance::UserVoice
+            ),
+            Some(VOICE_ALITE_SOFT_PROMPT.to_owned())
+        );
+        let merged = build_effective_system_instruction(
+            Some("Base rule."),
+            OutputSafetyMode::VoiceFirst,
+            InputProvenance::UserTyped,
+        )
+        .unwrap();
+        assert!(merged.starts_with("Base rule.\n\n"));
+        assert!(merged.contains(VOICE_ALITE_SOFT_PROMPT));
+    }
+
+    #[test]
+    fn format_foreground_context_handles_optional_title_sanitization_and_empty() {
+        assert_eq!(
+            format_foreground_context(&ForegroundContext::default()),
+            None
+        );
+        assert_eq!(
+            format_foreground_context(&ForegroundContext::new("  ", "\n\t", "macos:pid:42")),
+            None
+        );
+        assert_eq!(
+            format_foreground_context(&ForegroundContext::new("Safari", "", "macos:pid:9")),
+            Some("[Foreground Context] App: Safari".to_owned())
+        );
+        assert_eq!(
+            format_foreground_context(&ForegroundContext::new("", "notes.md", "win32:hwnd:0x1")),
+            Some("[Foreground Context] Window: notes.md".to_owned())
+        );
+        assert_eq!(
+            format_foreground_context(&ForegroundContext::new(
+                "VS\nCode",
+                "runtime.rs\t—\nfurifuri",
+                "macos:pid:99"
+            )),
+            Some("[Foreground Context] App: VS Code | Window: runtime.rs — furifuri".to_owned())
+        );
+    }
+
+    #[test]
+    fn audible_interruption_note_handles_cjk_offsets_and_ignores_text_only_interrupts() {
+        // Plain M1 text-only interrupt emits no audible note.
+        let text_only = InterruptedTurnInfo {
+            generated: "你好世界，这是完整文本。".into(),
+            spoken_until: None,
+            reason: InterruptReason::UserCancel,
+            spoken_text: None,
+            spoken_extras: Vec::new(),
+        };
+        assert_eq!(format_audible_interruption_note(&text_only), None);
+
+        // Mid-UTF-8 CJK byte offset (byte 5 splits '好' in "你好世界") must never panic.
+        let cjk_mid = InterruptedTurnInfo {
+            generated: "你好世界，详细代码见面板。".into(),
+            spoken_until: Some(5),
+            reason: InterruptReason::UserBargeIn,
+            spoken_text: None,
+            spoken_extras: vec!["我查一下…".into()],
+        };
+        let note = format_audible_interruption_note(&cjk_mid).expect("expected audible note");
+        assert!(note.contains("「你」"), "unexpected note: {note}");
+        assert!(note.contains("我查一下…"));
+        assert!(note.contains("请勿假定用户已听完全文"));
+
+        // Explicit spoken_text takes precedence over raw generated slice.
+        let with_spoken_text = InterruptedTurnInfo {
+            generated: "### 标题\n详情见 https://example.com".into(),
+            spoken_until: Some(12),
+            reason: InterruptReason::UserBargeIn,
+            spoken_text: Some("标题，详情见这个链接".into()),
+            spoken_extras: Vec::new(),
+        };
+        let note2 = format_audible_interruption_note(&with_spoken_text).unwrap();
+        assert!(note2.contains("「标题，详情见这个链接」"));
+
+        // Interrupted before hearing any words (offset 0) still informs model.
+        let zero_offset = InterruptedTurnInfo {
+            generated: "完全没听到的回复".into(),
+            spoken_until: Some(0),
+            reason: InterruptReason::UserBargeIn,
+            spoken_text: None,
+            spoken_extras: Vec::new(),
+        };
+        let note3 = format_audible_interruption_note(&zero_offset).unwrap();
+        assert!(note3.contains("尚未听到"));
+    }
+
+    #[test]
+    fn truncate_to_max_chars_respects_unicode_char_limit() {
+        assert_eq!(truncate_to_max_chars("短句。", 10), "短句。");
+        assert_eq!(truncate_to_max_chars("超长内容", 0), "");
+
+        let long_cjk = "第一句已经说完了。第二句还有很多详细实现细节和示例代码请直接看面板。🎉🚀";
+        let truncated = truncate_to_max_chars(long_cjk, 16);
+        assert!(truncated.chars().count() <= 16);
+        assert_eq!(truncated, "第一句已经说完了。");
+
+        let no_punct = "一二三四五六七八九十甲乙丙丁🎉🚀";
+        let cut = truncate_to_max_chars(no_punct, 12);
+        assert_eq!(cut.chars().count(), 12);
+    }
 }

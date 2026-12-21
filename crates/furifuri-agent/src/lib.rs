@@ -27,6 +27,8 @@ pub use provider::{
 };
 pub use runtime::{
     AgentRuntime, AgentRuntimeConfig, ApprovalResolution, InterruptSummary, TurnHandle, TurnOutcome,
+    VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction, format_audible_interruption_note,
+    format_foreground_context, should_inject_voice_soft_prompt,
 };
 pub use sse::{SseDecodeError, SseEvent, SseFrameDecoder};
 pub use tools::{
