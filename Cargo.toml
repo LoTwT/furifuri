@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/furifuri-core",
+    "crates/furifuri-storage",
+    "crates/furifuri-agent",
     "crates/furifuri-ptt",
     "crates/furifuri-audio",
     "ext/furifuri-native",
@@ -12,3 +14,8 @@ exclude = [".nsh"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

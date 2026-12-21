@@ -1,0 +1,14 @@
+[package]
+name = "furifuri-storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+furifuri-core = { path = "../furifuri-core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize = { version = "1", features = ["derive"] }

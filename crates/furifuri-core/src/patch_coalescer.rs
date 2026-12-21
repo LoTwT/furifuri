@@ -7,6 +7,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+use crate::events::{BlockMeta, BlockRole};
+use crate::state_axes::{CompanionPhase, StateAxesSnapshot, derive_companion_phase};
+
 /// Minimum supported coalescing window (~60Hz).
 pub const MIN_COALESCE_WINDOW_MS: u64 = 16;
 /// Maximum supported coalescing window (~30Hz).
@@ -17,7 +22,8 @@ pub const DEFAULT_COALESCE_WINDOW_MS: u64 = 33;
 pub const DEFAULT_MAX_BLOCKS: usize = 2048;
 
 /// Display block kinds defined in `docs/architecture.md` §2.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BlockKind {
     Reasoning,
     Markdown,
@@ -56,18 +62,20 @@ impl BlockKind {
 }
 
 /// Snapshot of a single display block inside [`SessionProjection`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockSnapshot {
     pub block_id: String,
     pub turn_id: String,
+    pub role: BlockRole,
     pub kind: BlockKind,
     pub content: String,
+    pub meta: Option<BlockMeta>,
     pub completed: bool,
     pub last_seq: u64,
 }
 
 /// Snapshot of an in-progress draft transcript/input before commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSnapshot {
     pub turn_id: String,
     pub stable_text: String,
@@ -76,10 +84,14 @@ pub struct DraftSnapshot {
 
 /// Authoritative session projection returned by `get_snapshot()` for cold start
 /// and window reopen / hot-reload recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionProjection {
+    pub conversation_id: String,
+    pub epoch: u64,
     pub revision: u64,
     pub active_turn_id: Option<String>,
+    pub axes: StateAxesSnapshot,
+    pub companion_phase: CompanionPhase,
     pub blocks: Vec<BlockSnapshot>,
     pub draft: Option<DraftSnapshot>,
     pub max_blocks: usize,
@@ -90,8 +102,12 @@ pub struct SessionProjection {
 impl Default for SessionProjection {
     fn default() -> Self {
         Self {
+            conversation_id: String::new(),
+            epoch: 0,
             revision: 0,
             active_turn_id: None,
+            axes: StateAxesSnapshot::default(),
+            companion_phase: CompanionPhase::Idle,
             blocks: Vec::new(),
             draft: None,
             max_blocks: DEFAULT_MAX_BLOCKS,
@@ -102,7 +118,8 @@ impl Default for SessionProjection {
 }
 
 /// Control-plane events entering [`UiPatchCoalescer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
 pub enum StreamEvent {
     TurnStarted {
         turn_id: String,
@@ -123,11 +140,26 @@ pub enum StreamEvent {
         kind: BlockKind,
         initial_text: String,
     },
+    RichBlockStarted {
+        turn_id: String,
+        seq: u64,
+        block_id: String,
+        role: BlockRole,
+        kind: BlockKind,
+        initial_text: String,
+        meta: Option<BlockMeta>,
+    },
     BlockDelta {
         turn_id: String,
         seq: u64,
         block_id: String,
         delta: String,
+    },
+    BlockMetaUpdated {
+        turn_id: String,
+        seq: u64,
+        block_id: String,
+        meta: BlockMeta,
     },
     BlockCompleted {
         turn_id: String,
@@ -144,6 +176,11 @@ pub enum StreamEvent {
         turn_id: String,
         seq: u64,
     },
+    StateAxesUpdated {
+        turn_id: String,
+        seq: u64,
+        axes: StateAxesSnapshot,
+    },
 }
 
 impl StreamEvent {
@@ -153,10 +190,13 @@ impl StreamEvent {
             | Self::TurnCompleted { turn_id, .. }
             | Self::TurnInterrupted { turn_id, .. }
             | Self::BlockStarted { turn_id, .. }
+            | Self::RichBlockStarted { turn_id, .. }
             | Self::BlockDelta { turn_id, .. }
+            | Self::BlockMetaUpdated { turn_id, .. }
             | Self::BlockCompleted { turn_id, .. }
             | Self::DraftUpdated { turn_id, .. }
-            | Self::DraftCleared { turn_id, .. } => turn_id,
+            | Self::DraftCleared { turn_id, .. }
+            | Self::StateAxesUpdated { turn_id, .. } => turn_id,
         }
     }
 
@@ -166,10 +206,13 @@ impl StreamEvent {
             | Self::TurnCompleted { seq, .. }
             | Self::TurnInterrupted { seq, .. }
             | Self::BlockStarted { seq, .. }
+            | Self::RichBlockStarted { seq, .. }
             | Self::BlockDelta { seq, .. }
+            | Self::BlockMetaUpdated { seq, .. }
             | Self::BlockCompleted { seq, .. }
             | Self::DraftUpdated { seq, .. }
-            | Self::DraftCleared { seq, .. } => *seq,
+            | Self::DraftCleared { seq, .. }
+            | Self::StateAxesUpdated { seq, .. } => *seq,
         }
     }
 }
@@ -206,7 +249,8 @@ pub enum IngestResult {
 }
 
 /// Coalesced patch operations shipped across the Rust -> QuickJS boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum UiPatchOp {
     TurnStarted {
         turn_id: String,
@@ -222,14 +266,22 @@ pub enum UiPatchOp {
     BlockStarted {
         turn_id: String,
         block_id: String,
+        role: BlockRole,
         kind: BlockKind,
         initial_text: String,
+        meta: Option<BlockMeta>,
         last_seq: u64,
     },
     BlockDelta {
         turn_id: String,
         block_id: String,
         delta: String,
+        last_seq: u64,
+    },
+    BlockMetaUpdated {
+        turn_id: String,
+        block_id: String,
+        meta: BlockMeta,
         last_seq: u64,
     },
     BlockCompleted {
@@ -245,11 +297,18 @@ pub enum UiPatchOp {
     DraftCleared {
         turn_id: String,
     },
+    StateAxesUpdated {
+        axes: StateAxesSnapshot,
+        companion_phase: CompanionPhase,
+        last_seq: u64,
+    },
 }
 
 /// A single coalesced batch spanning `(base_revision, target_revision]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPatchBatch {
+    pub conversation_id: String,
+    pub epoch: u64,
     pub base_revision: u64,
     pub target_revision: u64,
     pub window_ms: u64,
@@ -265,6 +324,7 @@ pub struct UiPatchBatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchApplyError {
     RevisionMismatch { expected: u64, got: u64 },
+    EpochMismatch { expected: u64, got: u64 },
 }
 
 impl fmt::Display for PatchApplyError {
@@ -274,6 +334,12 @@ impl fmt::Display for PatchApplyError {
                 write!(
                     f,
                     "patch base revision mismatch: client at {expected}, batch expects {got}; call get_snapshot()"
+                )
+            }
+            Self::EpochMismatch { expected, got } => {
+                write!(
+                    f,
+                    "patch epoch mismatch: client at {expected}, batch expects {got}; call get_snapshot()"
                 )
             }
         }
@@ -313,6 +379,7 @@ pub struct UiPatchCoalescer {
     config: CoalescerConfig,
     projection: SessionProjection,
     last_seq_by_turn: HashMap<String, u64>,
+    last_axes_seq: u64,
     closed_turns: HashSet<String>,
     seen_blocks: HashSet<(String, String)>,
     pending_ops: Vec<UiPatchOp>,
@@ -344,6 +411,7 @@ impl UiPatchCoalescer {
             config: clamped,
             projection,
             last_seq_by_turn: HashMap::new(),
+            last_axes_seq: 0,
             closed_turns: HashSet::new(),
             seen_blocks: HashSet::new(),
             pending_ops: Vec::new(),
@@ -371,6 +439,7 @@ impl UiPatchCoalescer {
             ..SessionProjection::default()
         };
         self.last_seq_by_turn.clear();
+        self.last_axes_seq = 0;
         self.closed_turns.clear();
         self.seen_blocks.clear();
         self.pending_ops.clear();
@@ -378,6 +447,63 @@ impl UiPatchCoalescer {
         self.batch_base_revision = 0;
         self.batch_coalesced_deltas = 0;
         self.batch_dropped_stale = 0;
+    }
+
+    /// Hydrates the projection for a conversation switch or initial load.
+    ///
+    /// Increments `epoch`, resets `revision` to `0`, clears prior conversation tracking sets
+    /// (`closed_turns`, `seen_blocks`, `last_seq_by_turn`, `last_axes_seq`) to bound memory,
+    /// installs the loaded blocks and orthogonal state axes, and returns the fresh snapshot.
+    pub fn hydrate_conversation(
+        &mut self,
+        conversation_id: impl Into<String>,
+        mut blocks: Vec<BlockSnapshot>,
+        axes: StateAxesSnapshot,
+    ) -> SessionProjection {
+        let next_epoch = self.projection.epoch + 1;
+        if blocks.len() > self.config.max_blocks {
+            let overflow = blocks.len() - self.config.max_blocks;
+            blocks.drain(0..overflow);
+        }
+
+        self.last_seq_by_turn.clear();
+        self.last_axes_seq = 0;
+        self.closed_turns.clear();
+        self.seen_blocks.clear();
+        self.pending_ops.clear();
+        self.batch_started_at_ms = None;
+        self.batch_base_revision = 0;
+        self.batch_coalesced_deltas = 0;
+        self.batch_dropped_stale = 0;
+
+        for block in &blocks {
+            self.seen_blocks
+                .insert((block.turn_id.clone(), block.block_id.clone()));
+            let entry = self
+                .last_seq_by_turn
+                .entry(block.turn_id.clone())
+                .or_insert(0);
+            if block.last_seq > *entry {
+                *entry = block.last_seq;
+            }
+        }
+
+        let companion_phase = derive_companion_phase(&axes);
+        self.projection = SessionProjection {
+            conversation_id: conversation_id.into(),
+            epoch: next_epoch,
+            revision: 0,
+            active_turn_id: None,
+            axes,
+            companion_phase,
+            blocks,
+            draft: None,
+            max_blocks: self.config.max_blocks,
+            total_accepted_events: 0,
+            dropped_stale_events: 0,
+        };
+
+        self.projection.clone()
     }
 
     /// Returns a full authoritative snapshot for initial mount or window reopen recovery.
@@ -399,6 +525,31 @@ impl UiPatchCoalescer {
             return self.record_drop(StaleReason::InvalidSeq);
         }
 
+        // Session-level orthogonal state-axis updates remain valid between turns and
+        // immediately after turn completion, gated by their own monotonic epoch sequence.
+        if let StreamEvent::StateAxesUpdated { axes, .. } = event {
+            if seq <= self.last_axes_seq {
+                return self.record_drop(StaleReason::OutOfOrderSeq);
+            }
+            if self.batch_started_at_ms.is_none() {
+                self.batch_started_at_ms = Some(now_ms);
+                self.batch_base_revision = self.projection.revision;
+            }
+            self.last_axes_seq = seq;
+            self.projection.revision += 1;
+            self.projection.total_accepted_events += 1;
+            let revision = self.projection.revision;
+            let companion_phase = derive_companion_phase(&axes);
+            self.projection.axes = axes.clone();
+            self.projection.companion_phase = companion_phase;
+            self.enqueue_coalesced(UiPatchOp::StateAxesUpdated {
+                axes,
+                companion_phase,
+                last_seq: seq,
+            });
+            return IngestResult::Accepted { revision };
+        }
+
         if self.closed_turns.contains(&turn_id) {
             return self.record_drop(StaleReason::TurnInactive);
         }
@@ -411,12 +562,14 @@ impl UiPatchCoalescer {
 
         // Validate block-specific preconditions before advancing revision or seq.
         match &event {
-            StreamEvent::BlockStarted { block_id, .. } => {
+            StreamEvent::BlockStarted { block_id, .. }
+            | StreamEvent::RichBlockStarted { block_id, .. } => {
                 if self.seen_blocks.contains(&(turn_id.clone(), block_id.clone())) {
                     return self.record_drop(StaleReason::DuplicateBlockId);
                 }
             }
             StreamEvent::BlockDelta { block_id, .. }
+            | StreamEvent::BlockMetaUpdated { block_id, .. }
             | StreamEvent::BlockCompleted { block_id, .. } => {
                 let Some(existing) = self
                     .projection
@@ -511,16 +664,54 @@ impl UiPatchCoalescer {
                 self.projection.blocks.push(BlockSnapshot {
                     block_id: block_id.clone(),
                     turn_id: turn_id.clone(),
+                    role: BlockRole::Assistant,
                     kind,
                     content: initial_text.clone(),
+                    meta: None,
                     completed: false,
                     last_seq: seq,
                 });
                 UiPatchOp::BlockStarted {
                     turn_id,
                     block_id,
+                    role: BlockRole::Assistant,
                     kind,
                     initial_text,
+                    meta: None,
+                    last_seq: seq,
+                }
+            }
+            StreamEvent::RichBlockStarted {
+                turn_id,
+                seq,
+                block_id,
+                role,
+                kind,
+                initial_text,
+                meta,
+            } => {
+                self.seen_blocks.insert((turn_id.clone(), block_id.clone()));
+                if self.projection.blocks.len() >= self.config.max_blocks {
+                    let overflow = self.projection.blocks.len() + 1 - self.config.max_blocks;
+                    self.projection.blocks.drain(0..overflow);
+                }
+                self.projection.blocks.push(BlockSnapshot {
+                    block_id: block_id.clone(),
+                    turn_id: turn_id.clone(),
+                    role,
+                    kind,
+                    content: initial_text.clone(),
+                    meta: meta.clone(),
+                    completed: false,
+                    last_seq: seq,
+                });
+                UiPatchOp::BlockStarted {
+                    turn_id,
+                    block_id,
+                    role,
+                    kind,
+                    initial_text,
+                    meta,
                     last_seq: seq,
                 }
             }
@@ -543,6 +734,28 @@ impl UiPatchCoalescer {
                     turn_id,
                     block_id,
                     delta,
+                    last_seq: seq,
+                }
+            }
+            StreamEvent::BlockMetaUpdated {
+                turn_id,
+                seq,
+                block_id,
+                meta,
+            } => {
+                if let Some(block) = self
+                    .projection
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.turn_id == turn_id && b.block_id == block_id)
+                {
+                    block.meta = Some(meta.clone());
+                    block.last_seq = seq;
+                }
+                UiPatchOp::BlockMetaUpdated {
+                    turn_id,
+                    block_id,
+                    meta,
                     last_seq: seq,
                 }
             }
@@ -594,6 +807,7 @@ impl UiPatchCoalescer {
                 }
                 UiPatchOp::DraftCleared { turn_id }
             }
+            StreamEvent::StateAxesUpdated { .. } => unreachable!("handled above"),
         };
 
         self.enqueue_coalesced(op);
@@ -617,6 +831,8 @@ impl UiPatchCoalescer {
         }
         let ops = std::mem::take(&mut self.pending_ops);
         let batch = UiPatchBatch {
+            conversation_id: self.projection.conversation_id.clone(),
+            epoch: self.projection.epoch,
             base_revision: self.batch_base_revision,
             target_revision: self.projection.revision,
             window_ms: self.config.window_ms,
@@ -679,6 +895,11 @@ impl UiPatchCoalescer {
                             turn_id: p_turn,
                             block_id: p_block,
                             ..
+                        }
+                        | UiPatchOp::BlockMetaUpdated {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            ..
                         } if *p_turn == turn_id && *p_block == block_id => {
                             break;
                         }
@@ -715,6 +936,82 @@ impl UiPatchCoalescer {
                     provisional_text,
                 });
             }
+            UiPatchOp::BlockMetaUpdated {
+                turn_id,
+                block_id,
+                meta,
+                last_seq,
+            } => {
+                for pending in self.pending_ops.iter_mut().rev() {
+                    match pending {
+                        UiPatchOp::BlockMetaUpdated {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            meta: p_meta,
+                            last_seq: p_seq,
+                        } if *p_turn == turn_id && *p_block == block_id => {
+                            *p_meta = meta;
+                            *p_seq = last_seq;
+                            self.batch_coalesced_deltas += 1;
+                            return;
+                        }
+                        UiPatchOp::BlockStarted {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            meta: p_meta,
+                            last_seq: p_seq,
+                            ..
+                        } if *p_turn == turn_id && *p_block == block_id => {
+                            *p_meta = Some(meta);
+                            *p_seq = last_seq;
+                            self.batch_coalesced_deltas += 1;
+                            return;
+                        }
+                        UiPatchOp::BlockCompleted {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            ..
+                        }
+                        | UiPatchOp::BlockDelta {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            ..
+                        } if *p_turn == turn_id && *p_block == block_id => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                self.pending_ops.push(UiPatchOp::BlockMetaUpdated {
+                    turn_id,
+                    block_id,
+                    meta,
+                    last_seq,
+                });
+            }
+            UiPatchOp::StateAxesUpdated {
+                axes,
+                companion_phase,
+                last_seq,
+            } => {
+                if let Some(UiPatchOp::StateAxesUpdated {
+                    axes: p_axes,
+                    companion_phase: p_phase,
+                    last_seq: p_seq,
+                }) = self.pending_ops.last_mut()
+                {
+                    *p_axes = axes;
+                    *p_phase = companion_phase;
+                    *p_seq = last_seq;
+                    self.batch_coalesced_deltas += 1;
+                    return;
+                }
+                self.pending_ops.push(UiPatchOp::StateAxesUpdated {
+                    axes,
+                    companion_phase,
+                    last_seq,
+                });
+            }
             other => self.pending_ops.push(other),
         }
     }
@@ -725,6 +1022,12 @@ pub fn apply_patch_batch(
     projection: &mut SessionProjection,
     batch: &UiPatchBatch,
 ) -> Result<(), PatchApplyError> {
+    if projection.epoch != batch.epoch {
+        return Err(PatchApplyError::EpochMismatch {
+            expected: projection.epoch,
+            got: batch.epoch,
+        });
+    }
     if projection.revision != batch.base_revision {
         return Err(PatchApplyError::RevisionMismatch {
             expected: projection.revision,
@@ -755,15 +1058,17 @@ pub fn apply_patch_batch(
                 for block in &mut projection.blocks {
                     if block.turn_id == *turn_id && !block.completed {
                         block.completed = true;
-                        block.last_seq = *last_seq;
+                        block.last_seq = block.last_seq.max(*last_seq);
                     }
                 }
             }
             UiPatchOp::BlockStarted {
                 turn_id,
                 block_id,
+                role,
                 kind,
                 initial_text,
+                meta,
                 last_seq,
             } => {
                 if projection.blocks.len() >= max_blocks {
@@ -773,8 +1078,10 @@ pub fn apply_patch_batch(
                 projection.blocks.push(BlockSnapshot {
                     block_id: block_id.clone(),
                     turn_id: turn_id.clone(),
+                    role: *role,
                     kind: *kind,
                     content: initial_text.clone(),
+                    meta: meta.clone(),
                     completed: false,
                     last_seq: *last_seq,
                 });
@@ -791,7 +1098,22 @@ pub fn apply_patch_batch(
                     .find(|b| b.turn_id == *turn_id && b.block_id == *block_id)
                 {
                     block.content.push_str(delta);
-                    block.last_seq = *last_seq;
+                    block.last_seq = block.last_seq.max(*last_seq);
+                }
+            }
+            UiPatchOp::BlockMetaUpdated {
+                turn_id,
+                block_id,
+                meta,
+                last_seq,
+            } => {
+                if let Some(block) = projection
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.turn_id == *turn_id && b.block_id == *block_id)
+                {
+                    block.meta = Some(meta.clone());
+                    block.last_seq = block.last_seq.max(*last_seq);
                 }
             }
             UiPatchOp::BlockCompleted {
@@ -805,7 +1127,7 @@ pub fn apply_patch_batch(
                     .find(|b| b.turn_id == *turn_id && b.block_id == *block_id)
                 {
                     block.completed = true;
-                    block.last_seq = *last_seq;
+                    block.last_seq = block.last_seq.max(*last_seq);
                 }
             }
             UiPatchOp::DraftUpdated {
@@ -827,6 +1149,14 @@ pub fn apply_patch_batch(
                 {
                     projection.draft = None;
                 }
+            }
+            UiPatchOp::StateAxesUpdated {
+                axes,
+                companion_phase,
+                ..
+            } => {
+                projection.axes = axes.clone();
+                projection.companion_phase = *companion_phase;
             }
         }
     }
@@ -901,8 +1231,10 @@ mod tests {
             UiPatchOp::BlockStarted {
                 turn_id: "t1".into(),
                 block_id: "b1".into(),
+                role: BlockRole::Assistant,
                 kind: BlockKind::Markdown,
                 initial_text: "Hello, world! Streaming".into(),
+                meta: None,
                 last_seq: 6,
             }
         );
@@ -1341,5 +1673,248 @@ mod tests {
         assert_eq!(client.blocks[1].block_id, "b3");
         assert_eq!(client.total_accepted_events, 5);
         assert_eq!(client.dropped_stale_events, 2);
+    }
+
+    #[test]
+    fn hydrate_conversation_increments_epoch_clears_tracking_and_applies_axes_and_meta() {
+        use crate::events::ToolCallStatus;
+        use crate::protocol::CancelPolicy;
+        use crate::state_axes::RunAxis;
+
+        let mut coalescer = UiPatchCoalescer::default();
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            10,
+        );
+        coalescer.ingest(
+            StreamEvent::TurnCompleted {
+                turn_id: "t1".into(),
+                seq: 2,
+            },
+            20,
+        );
+        let stale_batch = coalescer.flush(60).unwrap();
+        assert_eq!(stale_batch.epoch, 0);
+
+        // Switching conversations increments epoch and clears `closed_turns`, so `t1` can be reused.
+        let initial_block = BlockSnapshot {
+            block_id: "hist-1".into(),
+            turn_id: "hist-t0".into(),
+            role: BlockRole::User,
+            kind: BlockKind::Markdown,
+            content: "Prior message".into(),
+            meta: None,
+            completed: true,
+            last_seq: 1,
+        };
+        let mut client = coalescer.hydrate_conversation(
+            "conv-42",
+            vec![initial_block],
+            StateAxesSnapshot {
+                run: RunAxis::Thinking,
+                ..StateAxesSnapshot::default()
+            },
+        );
+        assert_eq!(client.conversation_id, "conv-42");
+        assert_eq!(client.epoch, 1);
+        assert_eq!(client.revision, 0);
+        assert_eq!(client.companion_phase, CompanionPhase::Thinking);
+
+        // Old-epoch patch batch is rejected with EpochMismatch.
+        assert_eq!(
+            apply_patch_batch(&mut client, &stale_batch),
+            Err(PatchApplyError::EpochMismatch {
+                expected: 1,
+                got: 0
+            })
+        );
+
+        // New epoch accepts `t1` again plus BlockMetaUpdated and StateAxesUpdated.
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    seq: 1,
+                },
+                100
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::RichBlockStarted {
+                    turn_id: "t1".into(),
+                    seq: 2,
+                    block_id: "tool-1".into(),
+                    role: BlockRole::Tool,
+                    kind: BlockKind::ToolCall,
+                    initial_text: "Running tool".into(),
+                    meta: Some(BlockMeta::ToolCall {
+                        call_id: "c1".into(),
+                        name: "lookup".into(),
+                        args_json: "{}".into(),
+                        result_json: None,
+                        status: ToolCallStatus::Running,
+                        cancel_policy: CancelPolicy::Abortable,
+                        is_error: false,
+                        thought_signature: Some("sig-a".into()),
+                    }),
+                },
+                105
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        let b1 = coalescer.flush(150).unwrap();
+        apply_patch_batch(&mut client, &b1).unwrap();
+
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::BlockMetaUpdated {
+                    turn_id: "t1".into(),
+                    seq: 3,
+                    block_id: "tool-1".into(),
+                    meta: BlockMeta::ToolCall {
+                        call_id: "c1".into(),
+                        name: "lookup".into(),
+                        args_json: "{}".into(),
+                        result_json: Some(r#"{"ok":true}"#.into()),
+                        status: ToolCallStatus::Succeeded,
+                        cancel_policy: CancelPolicy::Abortable,
+                        is_error: false,
+                        thought_signature: Some("sig-a".into()),
+                    },
+                },
+                160
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::StateAxesUpdated {
+                    turn_id: "t1".into(),
+                    seq: 4,
+                    axes: StateAxesSnapshot::default(),
+                },
+                165
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        let b2 = coalescer.flush(210).unwrap();
+        apply_patch_batch(&mut client, &b2).unwrap();
+
+        assert_eq!(client, coalescer.get_snapshot());
+        assert_eq!(client.companion_phase, CompanionPhase::Idle);
+        assert_eq!(client.blocks.len(), 2);
+        assert!(matches!(
+            client.blocks[1].meta,
+            Some(BlockMeta::ToolCall {
+                status: ToolCallStatus::Succeeded,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn interleaved_block_delta_and_meta_updates_preserve_client_parity_and_monotonic_last_seq() {
+        let mut coalescer = UiPatchCoalescer::new(CoalescerConfig::clamped(33));
+        let mut client = coalescer.get_snapshot();
+
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            100,
+        );
+        coalescer.ingest(
+            StreamEvent::RichBlockStarted {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "reason-1".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Reasoning,
+                initial_text: "Step 1".into(),
+                meta: Some(BlockMeta::Reasoning {
+                    collapsed: true,
+                    thought_signature: Some("sig-1".into()),
+                    duration_ms: Some(10),
+                }),
+            },
+            102,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 3,
+                block_id: "reason-1".into(),
+                delta: " -> Step 2".into(),
+            },
+            104,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockMetaUpdated {
+                turn_id: "t1".into(),
+                seq: 4,
+                block_id: "reason-1".into(),
+                meta: BlockMeta::Reasoning {
+                    collapsed: false,
+                    thought_signature: Some("sig-2".into()),
+                    duration_ms: Some(25),
+                },
+            },
+            106,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 5,
+                block_id: "reason-1".into(),
+                delta: " -> Step 3".into(),
+            },
+            108,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockMetaUpdated {
+                turn_id: "t1".into(),
+                seq: 6,
+                block_id: "reason-1".into(),
+                meta: BlockMeta::Reasoning {
+                    collapsed: false,
+                    thought_signature: Some("sig-3".into()),
+                    duration_ms: Some(40),
+                },
+            },
+            110,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 7,
+                block_id: "reason-1".into(),
+                delta: " -> Done".into(),
+            },
+            112,
+        );
+
+        // Flush all interleaved operations in a single 33ms batch.
+        let batch = coalescer.flush(135).expect("interleaved batch should flush");
+        apply_patch_batch(&mut client, &batch).unwrap();
+
+        let authoritative = coalescer.get_snapshot();
+        assert_eq!(client, authoritative);
+        assert_eq!(client.blocks.len(), 1);
+        assert_eq!(client.blocks[0].content, "Step 1 -> Step 2 -> Step 3 -> Done");
+        assert_eq!(client.blocks[0].last_seq, 7);
+        assert_eq!(
+            client.blocks[0].meta,
+            Some(BlockMeta::Reasoning {
+                collapsed: false,
+                thought_signature: Some("sig-3".into()),
+                duration_ms: Some(40),
+            })
+        );
     }
 }

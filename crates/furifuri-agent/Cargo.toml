@@ -1,0 +1,16 @@
+[package]
+name = "furifuri-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+furifuri-core = { path = "../furifuri-core" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "socks", "charset", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+thiserror.workspace = true

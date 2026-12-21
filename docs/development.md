@@ -8,6 +8,7 @@
 |---|---|---|
 | `nsh` CLI | `0.10.0` | 提供 `nsh check`、`nsh test`、`nsh build`、`nsh dev`、`nsh run` |
 | Rust / Cargo | 支持 Edition 2024（本地实测 `rustc 1.100.1`） | 推荐使用 [huacnlee/cargo](https://github.com/huacnlee/cargo) 共享跨 worktree 构建缓存；首次配置 Windows 交叉检查环境请执行 `rustup target add x86_64-pc-windows-msvc` |
+| `cargo-xwin` / `clang-cl` / `llvm-lib` | macOS 侧 Windows MSVC 交叉检查工具链 | 引入 `rusqlite (bundled)` 与 `ring` 后，macOS 上执行 Windows 目标检查需使用 `cargo xwin check`（依赖 `cargo-xwin` 与 Homebrew LLVM 提供的 `clang-cl` / `llvm-lib`） |
 | macOS | macOS 14+（AppKit 宿主） | 本地主开发与验证平台 |
 | Windows | Windows 10 1809+ / Windows 11（Win32 / Direct2D 宿主） | Windows 侧构建与交互验收需在 Windows 主机执行 |
 
@@ -23,13 +24,16 @@ nsh.lock                    # NSH 模块锁文件（入库）
 App.tsx                     # 薄 TSX 组合根（系统托盘、reopen 与窗口槽位挂载）
 App.test.tsx                # 托盘常驻与显式退出生命周期测试
 crates/
-├── furifuri-core/          # 纯 Rust headless 核心（状态机、事件、投影、UiPatchCoalescer、BlobStore）
+├── furifuri-core/          # 纯 Rust headless 核心（多模态协议、正交状态轴、事件、存储 Trait、Barge-in 闭环、UiPatchCoalescer、持久化 BlobStore）
+├── furifuri-storage/       # SQLite (rusqlite bundled + WAL) 会话持久化、OS 密钥链与设置存储（M1-PR0 骨架 / M1-PR1 实现）
+├── furifuri-agent/         # 异步 Agent 运行时与 Gemini 流式 Provider（reqwest + rustls/ring，零依赖 furifuri-storage；M1-PR0 骨架 / M1-PR2 实现）
 ├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗（M0-PR3）
 └── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、设备热切换（M0-PR4）
-ext/furifuri-native/        # 薄 nshm 胶水层，依赖上述 3 个纯 Rust crate
+ext/furifuri-native/        # 薄 nshm 胶水层，依赖上述 5 个纯 Rust crate
 └── src/
-    ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，调用 3 个桥接桩
-    ├── bridge_ui.rs        # UI 桥接原生导出槽位（M0-PR1）
+    ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，注册 4 个原生桥接模块
+    ├── bridge_ui.rs        # UI 桥接原生导出槽位（M0-PR1 / M1-PR0）
+    ├── bridge_agent.rs     # AgentBridge 与 M1 完整 Js* DTO 契约槽位（M1-PR0 桩 / M1-PR4a 接线）
     ├── bridge_ptt.rs       # PTT 原生导出槽位（M0-PR3）
     └── bridge_audio.rs     # 音频原生导出槽位（M0-PR4）
 src/
@@ -55,7 +59,7 @@ spikes/
 
 经 macOS 本机使用 `nsh 0.10.0` 实测验证：
 
-- **完全兼容**：根目录 `Cargo.toml` 声明 `[workspace]`（包含 `crates/furifuri-core`、`crates/furifuri-ptt`、`crates/furifuri-audio`、`ext/furifuri-native`，并配置 `exclude = [".nsh"]`）后，`cargo test --workspace`、`nsh check`、`nsh build` 与 `nsh test` 均正常构建并通过。
+- **完全兼容**：根目录 `Cargo.toml` 声明 `[workspace]`（包含 `crates/furifuri-core`、`crates/furifuri-storage`、`crates/furifuri-agent`、`crates/furifuri-ptt`、`crates/furifuri-audio`、`ext/furifuri-native`，并配置 `exclude = [".nsh"]`）后，`cargo test --workspace`、`nsh check`、`nsh build` 与 `nsh test` 均正常构建并通过。
 - **Manifest 约定**：`ext/furifuri-native/Cargo.toml` 不再保留独立的 `[workspace]` 表，但显式声明 `version`、`edition`、`publish` 字段（避免 `nsh` 直接解析该 TOML 时依赖 workspace 继承）。
 - **Schema 实测要点**：
   - `singleInstance` 为 `nsh.json` 顶层键，不在 `application` 对象下。
@@ -66,10 +70,12 @@ spikes/
 
 ### 快反馈优先（修改纯 Rust headless crate 时）
 
-修改 `crates/furifuri-core`、`crates/furifuri-ptt` 或 `crates/furifuri-audio` 时，优先只跑对应子 crate 的单测（无需重编 QuickJS 宿主，秒级反馈）：
+修改 `crates/furifuri-core`、`crates/furifuri-storage`、`crates/furifuri-agent`、`crates/furifuri-ptt` 或 `crates/furifuri-audio` 时，优先只跑对应子 crate 的单测（无需重编 QuickJS 宿主，秒级反馈）：
 
 ```sh
 cargo test -p furifuri-core
+cargo test -p furifuri-storage
+cargo test -p furifuri-agent
 cargo test -p furifuri-ptt
 cargo test -p furifuri-audio
 ```
@@ -121,11 +127,11 @@ nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-
 
 | PR 变更范围 | macOS 本地必跑 | Windows 验证机（`LO-WINDOWS`）策略 |
 |---|---|---|
-| **日常纯 Rust / 协议 / 通用 TSX PR**（不涉及 Windows 原生 FFI 或驱动） | 全量验证：`cargo test --workspace`、`nsh check`、`nsh build`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo check --target x86_64-pc-windows-msvc --workspace` | **无需逐 PR 调度**（省去重复排队开销） |
+| **日常纯 Rust / 协议 / 通用 TSX PR**（不涉及 Windows 原生 FFI 或驱动） | 全量验证：`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`nsh check`、`nsh build`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets` | **无需逐 PR 调度**（省去重复排队开销） |
 | **直接修改 `#[cfg(target_os = "windows")]` FFI / 驱动的 PR**（Win32 / WASAPI / 钩子等） | 同上（macOS 全量 + Windows 交叉检查） | **按需单跑**：在 `LO-WINDOWS` 交互式 Session 1 针对该 PR 分支执行 MSVC 编译、单测与对应真机探针 |
 | **每个 Milestone 收尾阶段**（M1 / M2 / M3 收口） | `main` 全量验证通过 | **统一全量真机回归**：由 Windows 验证机在 `main` 上执行一次统一全量真机回归（MSVC `cargo test --workspace`、`nsh check`、`nsh test`、`nsh build` 及对应里程碑交互/硬件探针） |
 
-> 注：macOS 上的 `cargo check --target x86_64-pc-windows-msvc --workspace` 仅校验类型与条件编译分支，**不替代** MSVC 链接器与 Windows 真机运行时验收；因此任何直接改动 Windows 原生 FFI/驱动的 PR 仍须按需实机验证。
+> 注：引入 `rusqlite (bundled)`（编译 C 版 SQLite）与 `ring`（编译 C/汇编加密实现）后，裸 `cargo check --target x86_64-pc-windows-msvc` 在 macOS 上会因缺少 Windows CRT / SDK 头文件而失败，因此 M1 起统一升级为 **`cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets`**（依赖本机 `cargo-xwin`、`clang-cl`、`llvm-lib`；首次下载 CRT sysroot 若受 `all_proxy=socks5://` 影响，可临时使用 `env -u all_proxy` 完成缓存）。`cargo xwin check` 仅校验类型、条件编译分支与 C/asm 交叉编译，**不替代** MSVC 链接器与 Windows 真机运行时验收；因此任何直接改动 Windows 原生 FFI/驱动的 PR 仍须按需实机验证。
 
 ## 6. Lockfile 冲突规则（`Cargo.lock` 与 `nsh.lock`）
 

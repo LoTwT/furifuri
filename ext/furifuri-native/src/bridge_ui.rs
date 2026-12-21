@@ -5,11 +5,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    BlobRecord, BlobStore, BlobStoreError, BlockKind, BlockSnapshot, DraftSnapshot,
+    BlobRecord, BlobStore, BlobStoreError, BlockKind, BlockRole, BlockSnapshot, DraftSnapshot,
     ForegroundContext, IngestResult, SessionProjection, StreamEvent, UiPatchBatch,
     UiPatchCoalescer, UiPatchOp, decode_file_uri,
 };
 use nsh_core::prelude::{JsError, JsObject, Registry, module};
+
+use crate::bridge_agent::{JsBlockMeta, JsStateAxesSnapshot};
 
 static COALESCER: OnceLock<Mutex<UiPatchCoalescer>> = OnceLock::new();
 static BLOB_STORE: OnceLock<BlobStore> = OnceLock::new();
@@ -93,6 +95,9 @@ pub struct JsFileUriStoreResult {
 }
 
 /// A display block inside the authoritative session projection.
+///
+/// New M1 fields (`role`, `meta`) are `Option` so existing M0 TSX object literals
+/// remain 100% type-compatible without modifying `src/**`.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsBlockSnapshot {
     pub block_id: String,
@@ -101,6 +106,8 @@ pub struct JsBlockSnapshot {
     pub content: String,
     pub completed: bool,
     pub last_seq: u64,
+    pub role: Option<String>,
+    pub meta: Option<JsBlockMeta>,
 }
 
 impl From<BlockSnapshot> for JsBlockSnapshot {
@@ -112,6 +119,8 @@ impl From<BlockSnapshot> for JsBlockSnapshot {
             content: value.content,
             completed: value.completed,
             last_seq: value.last_seq,
+            role: Some(value.role.as_str().to_owned()),
+            meta: value.meta.map(Into::into),
         }
     }
 }
@@ -135,6 +144,10 @@ impl From<DraftSnapshot> for JsDraftSnapshot {
 }
 
 /// Authoritative session projection returned by `UiBridge.getSnapshot()`.
+///
+/// New M1 fields (`conversation_id`, `epoch`, `axes`, `companion_phase`) are `Option`
+/// so existing M0 TSX projection helpers remain 100% type-compatible, while Rust always
+/// populates them with `Some(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsSessionProjection {
     pub revision: u64,
@@ -144,6 +157,10 @@ pub struct JsSessionProjection {
     pub max_blocks: u64,
     pub total_accepted_events: u64,
     pub dropped_stale_events: u64,
+    pub conversation_id: Option<String>,
+    pub epoch: Option<u64>,
+    pub axes: Option<JsStateAxesSnapshot>,
+    pub companion_phase: Option<String>,
 }
 
 impl From<SessionProjection> for JsSessionProjection {
@@ -156,6 +173,10 @@ impl From<SessionProjection> for JsSessionProjection {
             max_blocks: value.max_blocks as u64,
             total_accepted_events: value.total_accepted_events,
             dropped_stale_events: value.dropped_stale_events,
+            conversation_id: Some(value.conversation_id),
+            epoch: Some(value.epoch),
+            axes: Some(value.axes.into()),
+            companion_phase: Some(value.companion_phase.as_str().to_owned()),
         }
     }
 }
@@ -164,8 +185,8 @@ impl From<SessionProjection> for JsSessionProjection {
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsStreamEvent {
     /// One of `"turn_started"`, `"turn_completed"`, `"turn_interrupted"`,
-    /// `"block_started"`, `"block_delta"`, `"block_completed"`,
-    /// `"draft_updated"`, `"draft_cleared"`.
+    /// `"block_started"`, `"block_delta"`, `"block_meta_updated"`, `"block_completed"`,
+    /// `"draft_updated"`, `"draft_cleared"`, `"state_axes_updated"`.
     pub event_type: String,
     pub turn_id: String,
     pub seq: u64,
@@ -173,6 +194,9 @@ pub struct JsStreamEvent {
     pub kind: Option<String>,
     pub text: Option<String>,
     pub provisional_text: Option<String>,
+    pub role: Option<String>,
+    pub meta: Option<JsBlockMeta>,
+    pub axes: Option<JsStateAxesSnapshot>,
 }
 
 impl JsStreamEvent {
@@ -199,13 +223,34 @@ impl JsStreamEvent {
                         .ok_or_else(|| JsError::Type(format!("unknown block kind `{raw}`")))?,
                     None => BlockKind::Markdown,
                 };
-                Ok(StreamEvent::BlockStarted {
-                    turn_id: self.turn_id,
-                    seq: self.seq,
-                    block_id,
-                    kind,
-                    initial_text: self.text.unwrap_or_default(),
-                })
+                if self.role.is_some() || self.meta.is_some() {
+                    let role = match self.role.as_deref() {
+                        Some(raw) => BlockRole::parse(raw)
+                            .ok_or_else(|| JsError::Type(format!("unknown block role `{raw}`")))?,
+                        None => BlockRole::Assistant,
+                    };
+                    let meta = match self.meta {
+                        Some(m) => Some(m.into_core()?),
+                        None => None,
+                    };
+                    Ok(StreamEvent::RichBlockStarted {
+                        turn_id: self.turn_id,
+                        seq: self.seq,
+                        block_id,
+                        role,
+                        kind,
+                        initial_text: self.text.unwrap_or_default(),
+                        meta,
+                    })
+                } else {
+                    Ok(StreamEvent::BlockStarted {
+                        turn_id: self.turn_id,
+                        seq: self.seq,
+                        block_id,
+                        kind,
+                        initial_text: self.text.unwrap_or_default(),
+                    })
+                }
             }
             "block_delta" => {
                 let block_id = self
@@ -216,6 +261,21 @@ impl JsStreamEvent {
                     seq: self.seq,
                     block_id,
                     delta: self.text.unwrap_or_default(),
+                })
+            }
+            "block_meta_updated" => {
+                let block_id = self
+                    .block_id
+                    .ok_or_else(|| JsError::Type("block_meta_updated requires blockId".into()))?;
+                let meta = self
+                    .meta
+                    .ok_or_else(|| JsError::Type("block_meta_updated requires meta".into()))?
+                    .into_core()?;
+                Ok(StreamEvent::BlockMetaUpdated {
+                    turn_id: self.turn_id,
+                    seq: self.seq,
+                    block_id,
+                    meta,
                 })
             }
             "block_completed" => {
@@ -238,6 +298,17 @@ impl JsStreamEvent {
                 turn_id: self.turn_id,
                 seq: self.seq,
             }),
+            "state_axes_updated" => {
+                let axes = self
+                    .axes
+                    .ok_or_else(|| JsError::Type("state_axes_updated requires axes".into()))?
+                    .into_core()?;
+                Ok(StreamEvent::StateAxesUpdated {
+                    turn_id: self.turn_id,
+                    seq: self.seq,
+                    axes,
+                })
+            }
             other => Err(JsError::Type(format!("unknown stream eventType `{other}`"))),
         }
     }
@@ -261,6 +332,10 @@ pub struct JsUiPatchOp {
     pub text: Option<String>,
     pub provisional_text: Option<String>,
     pub last_seq: Option<u64>,
+    pub role: Option<String>,
+    pub meta: Option<JsBlockMeta>,
+    pub axes: Option<JsStateAxesSnapshot>,
+    pub companion_phase: Option<String>,
 }
 
 impl From<UiPatchOp> for JsUiPatchOp {
@@ -274,6 +349,10 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: None,
                 provisional_text: None,
                 last_seq: None,
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::TurnCompleted { turn_id, last_seq } => Self {
                 op: "turn_completed".into(),
@@ -283,6 +362,10 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: None,
                 provisional_text: None,
                 last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::TurnInterrupted { turn_id, last_seq } => Self {
                 op: "turn_interrupted".into(),
@@ -292,12 +375,18 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: None,
                 provisional_text: None,
                 last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::BlockStarted {
                 turn_id,
                 block_id,
+                role,
                 kind,
                 initial_text,
+                meta,
                 last_seq,
             } => Self {
                 op: "block_started".into(),
@@ -307,6 +396,10 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: Some(initial_text),
                 provisional_text: None,
                 last_seq: Some(last_seq),
+                role: Some(role.as_str().to_owned()),
+                meta: meta.map(Into::into),
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::BlockDelta {
                 turn_id,
@@ -321,6 +414,28 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: Some(delta),
                 provisional_text: None,
                 last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
+            },
+            UiPatchOp::BlockMetaUpdated {
+                turn_id,
+                block_id,
+                meta,
+                last_seq,
+            } => Self {
+                op: "block_meta_updated".into(),
+                turn_id,
+                block_id: Some(block_id),
+                kind: None,
+                text: None,
+                provisional_text: None,
+                last_seq: Some(last_seq),
+                role: None,
+                meta: Some(meta.into()),
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::BlockCompleted {
                 turn_id,
@@ -334,6 +449,10 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: None,
                 provisional_text: None,
                 last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::DraftUpdated {
                 turn_id,
@@ -347,6 +466,10 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: Some(stable_text),
                 provisional_text: Some(provisional_text),
                 last_seq: None,
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
             },
             UiPatchOp::DraftCleared { turn_id } => Self {
                 op: "draft_cleared".into(),
@@ -356,6 +479,27 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 text: None,
                 provisional_text: None,
                 last_seq: None,
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
+            },
+            UiPatchOp::StateAxesUpdated {
+                axes,
+                companion_phase,
+                last_seq,
+            } => Self {
+                op: "state_axes_updated".into(),
+                turn_id: String::new(),
+                block_id: None,
+                kind: None,
+                text: None,
+                provisional_text: None,
+                last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: Some(axes.into()),
+                companion_phase: Some(companion_phase.as_str().to_owned()),
             },
         }
     }
@@ -373,6 +517,8 @@ pub struct JsUiPatchBatch {
     pub dropped_stale_count: u64,
     pub total_dropped_stale_events: u64,
     pub ops: Vec<JsUiPatchOp>,
+    pub conversation_id: Option<String>,
+    pub epoch: Option<u64>,
 }
 
 impl From<UiPatchBatch> for JsUiPatchBatch {
@@ -387,6 +533,8 @@ impl From<UiPatchBatch> for JsUiPatchBatch {
             dropped_stale_count: value.dropped_stale_count,
             total_dropped_stale_events: value.total_dropped_stale_events,
             ops: value.ops.into_iter().map(Into::into).collect(),
+            conversation_id: Some(value.conversation_id),
+            epoch: Some(value.epoch),
         }
     }
 }
@@ -1048,6 +1196,9 @@ mod tests {
                 kind: None,
                 text: None,
                 provisional_text: None,
+                role: None,
+                meta: None,
+                axes: None,
             },
             Some(100),
         )
@@ -1064,6 +1215,9 @@ mod tests {
                 kind: Some("markdown".into()),
                 text: Some("Hi ".into()),
                 provisional_text: None,
+                role: None,
+                meta: None,
+                axes: None,
             },
             Some(105),
         )
@@ -1078,6 +1232,9 @@ mod tests {
                 kind: None,
                 text: Some("Furifuri".into()),
                 provisional_text: None,
+                role: None,
+                meta: None,
+                axes: None,
             },
             Some(110),
         )
