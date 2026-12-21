@@ -33,7 +33,7 @@ use crate::chunker::{ChunkerConfig, ProgressiveChunker};
 use crate::error::VoiceError;
 use crate::follow_up::{FollowUpAction, FollowUpConfig, FollowUpController, FollowUpState};
 use crate::router::{
-    ProgressiveSpeechRouter, RouterAction, SpeechRouterConfig, SpokenProgressSnapshot,
+    ProgressiveSpeechRouter, RouterAction, SpeechLane, SpeechRouterConfig, SpokenProgressSnapshot,
     TurnSpeechContext,
 };
 use crate::sanitizer::SpeakableSanitizer;
@@ -162,10 +162,17 @@ impl Default for VoiceOrchestratorConfig {
 
 impl fmt::Debug for VoiceOrchestratorConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secrets = collect_config_secrets(self);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let mut redacted_provider = self.provider.clone();
+        if let Some(ref mut proxy_url) = redacted_provider.proxy_url {
+            *proxy_url = redact_secrets(proxy_url, &secret_refs);
+        }
+
         f.debug_struct("VoiceOrchestratorConfig")
             .field("safety_mode", &self.safety_mode)
             .field("voice_settings", &self.voice_settings)
-            .field("provider", &self.provider)
+            .field("provider", &redacted_provider)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("input_transport", &self.input_transport)
             .field("output_transport", &self.output_transport)
@@ -539,6 +546,7 @@ struct TrackedSegment {
     mode: SpeechMode,
     estimated_duration_ms: u64,
     pushed_duration_ms: u64,
+    synthesis_complete: bool,
 }
 
 struct ActiveSpeechHandle {
@@ -548,6 +556,9 @@ struct ActiveSpeechHandle {
     speech_mode: SpeechMode,
     cancel: CancellationToken,
     turn_cancel: CancellationToken,
+    playback_epoch: u64,
+    router_origin_ms: u64,
+    last_status_hint_at_ms: Option<u64>,
     tts_queue: Option<Arc<TtsSegmentQueue>>,
     tts_worker_spawned: bool,
     tts_active: bool,
@@ -568,12 +579,15 @@ struct ActiveSpeechHandle {
 }
 
 impl ActiveSpeechHandle {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         generation: u64,
         source: PlaybackSource,
         mode_override: Option<SpeechMode>,
         speech_mode: SpeechMode,
         cancel: CancellationToken,
+        playback_epoch: u64,
+        router_origin_ms: u64,
         allow_follow_up: bool,
         estimated_ms_per_char: u64,
     ) -> Self {
@@ -585,6 +599,9 @@ impl ActiveSpeechHandle {
             speech_mode,
             cancel,
             turn_cancel,
+            playback_epoch,
+            router_origin_ms,
+            last_status_hint_at_ms: None,
             tts_queue: None,
             tts_worker_spawned: false,
             tts_active: false,
@@ -604,7 +621,10 @@ impl ActiveSpeechHandle {
         }
     }
 
-    fn record_emitted_segment(&mut self, segment: SpeechSegment, mode: SpeechMode) {
+    fn record_emitted_segment(&mut self, segment: SpeechSegment, mode: SpeechMode, now_ms: u64) {
+        if segment.kind == SegmentKind::StatusHint {
+            self.last_status_hint_at_ms = Some(now_ms);
+        }
         let chars = segment.spoken_text.chars().count().max(1) as u64;
         let est_ms = chars.saturating_mul(self.estimated_ms_per_char);
         let idx = self.emitted_segments.len();
@@ -614,18 +634,37 @@ impl ActiveSpeechHandle {
             mode,
             estimated_duration_ms: est_ms,
             pushed_duration_ms: 0,
+            synthesis_complete: false,
         });
         self.had_speakable_segments = true;
     }
 
-    fn record_pushed_duration_ms(&mut self, segment_id: &str, delta_ms: u64) {
+    /// Accumulates pushed PCM duration for `segment_id`.
+    ///
+    /// While `!is_segment_end`, NEVER lowers `estimated_duration_ms` below the character-rate
+    /// estimate (only grows monotonically via `.max(pushed_duration_ms)`). Locks the exact
+    /// synthesized duration and sets `synthesis_complete = true` only when `is_segment_end`.
+    fn record_pushed_duration_ms(
+        &mut self,
+        segment_id: &str,
+        delta_ms: u64,
+        is_segment_end: bool,
+    ) -> u64 {
         if let Some(&idx) = self.segment_index.get(segment_id)
             && let Some(rec) = self.emitted_segments.get_mut(idx)
         {
             rec.pushed_duration_ms = rec.pushed_duration_ms.saturating_add(delta_ms);
-            if rec.pushed_duration_ms > 0 {
-                rec.estimated_duration_ms = rec.pushed_duration_ms;
+            if is_segment_end {
+                rec.synthesis_complete = true;
+                if rec.pushed_duration_ms > 0 {
+                    rec.estimated_duration_ms = rec.pushed_duration_ms;
+                }
+            } else {
+                rec.estimated_duration_ms = rec.estimated_duration_ms.max(rec.pushed_duration_ms);
             }
+            rec.pushed_duration_ms
+        } else {
+            0
         }
     }
 
@@ -635,6 +674,39 @@ impl ActiveSpeechHandle {
         {
             self.completed_segments.push(segment_id.to_owned());
         }
+    }
+
+    fn mark_segments_before_completed(&mut self, segment_id: &str) {
+        let Some(&target_idx) = self.segment_index.get(segment_id) else {
+            return;
+        };
+        let ids: Vec<String> = self.emitted_segments[..target_idx]
+            .iter()
+            .map(|r| r.segment.segment_id.clone())
+            .collect();
+        for id in ids {
+            self.mark_segment_completed(&id);
+        }
+    }
+
+    fn has_verbatim_segment(&self) -> bool {
+        self.emitted_segments
+            .iter()
+            .any(|r| r.segment.kind == SegmentKind::Verbatim)
+    }
+
+    fn status_hints_emitted(&self) -> usize {
+        self.emitted_segments
+            .iter()
+            .filter(|r| r.segment.kind == SegmentKind::StatusHint)
+            .count()
+    }
+
+    fn all_pushed_segments_completed(&self) -> bool {
+        self.emitted_segments
+            .iter()
+            .filter(|r| r.pushed_duration_ms > 0)
+            .all(|r| self.completed_set.contains(&r.segment.segment_id))
     }
 
     fn caption_for_segment(&self, segment_id: &str) -> Option<SpeechCaptionSnapshot> {
@@ -768,8 +840,9 @@ impl ActiveSpeechHandle {
 }
 
 struct PendingRouterInit {
+    generation: u64,
     ctx: TurnSpeechContext,
-    effective_safety_mode: OutputSafetyMode,
+    mode_override: Option<SpeechMode>,
     voice_settings: VoiceSettings,
 }
 
@@ -794,6 +867,7 @@ struct OrchestratorState {
     follow_up: FollowUpController,
     follow_up_cancel: Option<CancellationToken>,
     follow_up_prebuffer: VecDeque<i16>,
+    follow_up_pcm_remainder: usize,
 
     last_emitted_status: Option<VoiceOrchestratorStatus>,
     last_emitted_caption: Option<SpeechCaptionSnapshot>,
@@ -860,6 +934,7 @@ impl VoiceOrchestrator {
             follow_up,
             follow_up_cancel: None,
             follow_up_prebuffer: VecDeque::new(),
+            follow_up_pcm_remainder: 0,
             last_emitted_status: None,
             last_emitted_caption: None,
         };
@@ -928,18 +1003,17 @@ impl VoiceOrchestrator {
                 guard.tts_backend = normalized.tts_backend;
             }
             let was_follow_up = is_follow_up_active(guard.follow_up.state());
+            if was_follow_up && !normalized.follow_up_enabled {
+                cancel_follow_up_locked(&mut guard, &mut events);
+            }
             guard
                 .follow_up
                 .update_config(FollowUpConfig::from_voice_settings(&normalized));
-            if was_follow_up && !is_follow_up_active(guard.follow_up.state()) {
-                if let Some(cancel) = guard.follow_up_cancel.take() {
-                    cancel.cancel();
-                }
-                guard.follow_up_prebuffer.clear();
-                events.push(VoiceOrchestratorEvent::FollowUpChanged {
-                    active: false,
-                    expires_at_ms: None,
-                });
+            if was_follow_up
+                && normalized.follow_up_enabled
+                && !is_follow_up_active(guard.follow_up.state())
+            {
+                cancel_follow_up_locked(&mut guard, &mut events);
             }
             push_status_if_changed(&mut guard, media_activity, &mut events);
         }
@@ -1099,6 +1173,14 @@ impl VoiceOrchestrator {
     }
 
     /// Pushes a 16kHz mono `i16` capture frame together with local VAD + RMS telemetry.
+    ///
+    /// # Integration Note (`M2-PR5b`)
+    ///
+    /// Downstream audio integration MUST feed this method directly from the 100Hz
+    /// `CaptureFrameSink` (10ms or batched 16kHz PCM frames), NOT from the 25Hz UI audio
+    /// meter stream. Multi-frame PCM batches (e.g. 20ms / 40ms) are sliced internally into
+    /// `FollowUpController::config().frame_ms` (default 10ms = 160 samples) steps so onset
+    /// accumulation and rolling pre-buffer draining remain exact without clipping or overflow.
     pub fn push_capture_frame(&self, pcm_16k: &[i16], is_speech: bool, rms: f32) {
         let mut events = Vec::new();
         let mut spawn_follow_up_stt = None;
@@ -1132,111 +1214,155 @@ impl VoiceOrchestrator {
                 return;
             }
 
-            // Case 2: Follow-up Armed -> maintain rolling pre-buffer and drive onset detection.
-            match guard.follow_up.state() {
-                FollowUpState::Armed { .. } => {
-                    let cap = ms_to_samples_16k(guard.config.follow_up_prebuffer_ms).max(160);
-                    push_ring_samples(&mut guard.follow_up_prebuffer, pcm_16k, cap);
+            // Case 2: Follow-up Armed / Capturing -> slice arbitrary PCM batches into exact
+            // `frame_ms` (default 10ms = 160 samples) VAD steps so pre-buffering & onset stay exact.
+            if !is_follow_up_active(guard.follow_up.state()) {
+                return;
+            }
 
-                    match guard.follow_up.on_vad_frame(is_speech, rms) {
-                        FollowUpAction::StartSttCapture { .. } => {
-                            let prebuffered: Vec<i16> =
-                                guard.follow_up_prebuffer.drain(..).collect();
-                            let max_samples =
-                                ms_to_samples_16k(guard.config.ptt_prebuffer_ms).max(cap);
-                            let input_queue =
-                                Arc::new(SttInputQueue::new(max_samples, Some(prebuffered)));
+            let cap = ms_to_samples_16k(guard.config.follow_up_prebuffer_ms).max(160);
+            let frame_samples = ms_to_samples_16k(guard.follow_up.config().frame_ms).max(1);
 
-                            cancel_stt_locked(&mut guard);
-                            guard.stt_generation += 1;
-                            let stt_gen = guard.stt_generation;
-                            let stt_cancel = self.inner.root_cancel.child_token();
-                            let effective_hotwords = if guard.config.voice_settings.hotwords_enabled
-                            {
-                                guard.last_hotwords.clone()
-                            } else {
-                                HotwordSet::empty()
-                            };
-                            let stt_config = SttSessionConfig {
-                                model: guard.config.voice_settings.stt_model.clone(),
-                                language_hint: guard.last_language_hint.clone(),
-                                sample_rate_hz: STT_SAMPLE_RATE_HZ,
-                                startup_timeout_ms: guard.config.stt_startup_timeout_ms,
-                                finalize_timeout_ms: guard.config.stt_finalize_timeout_ms,
-                                activity_mode: ActivityMode::AutoEndpoint,
-                                hotwords: effective_hotwords,
-                                provider: guard.config.provider.clone(),
-                                api_key: guard.config.api_key.clone(),
-                            };
+            // Split the incoming call into `(chunk_slice, should_step_vad)` operations.
+            // When `pcm_16k` is empty (e.g. `push_vad_frame`), run a single VAD tick directly.
+            let mut offset = 0usize;
+            let mut empty_vad_tick_pending = pcm_16k.is_empty();
 
-                            guard.active_stt = Some(ActiveSttHandle {
-                                generation: stt_gen,
-                                source: TranscriptSource::FollowUp,
-                                cancel: stt_cancel.clone(),
-                                input_queue: Arc::clone(&input_queue),
-                                ptt_rms_ema: None,
-                                finish_sent: false,
-                            });
+            while offset < pcm_16k.len() || empty_vad_tick_pending {
+                let (chunk, step_vad) = if empty_vad_tick_pending {
+                    empty_vad_tick_pending = false;
+                    (&[][..], true)
+                } else {
+                    let needed = frame_samples.saturating_sub(guard.follow_up_pcm_remainder).max(1);
+                    let take = needed.min(pcm_16k.len() - offset);
+                    let slice = &pcm_16k[offset..offset + take];
+                    offset += take;
+                    guard.follow_up_pcm_remainder =
+                        guard.follow_up_pcm_remainder.saturating_add(take);
+                    if guard.follow_up_pcm_remainder >= frame_samples {
+                        guard.follow_up_pcm_remainder = 0;
+                        (slice, true)
+                    } else {
+                        (slice, false)
+                    }
+                };
 
-                            // Switch Follow-up timer from Armed deadline to Capturing hangover/cap.
-                            if let Some(old_timer) = guard.follow_up_cancel.take() {
-                                old_timer.cancel();
-                            }
-                            let timer_cancel = self.inner.root_cancel.child_token();
-                            guard.follow_up_cancel = Some(timer_cancel.clone());
-                            restart_follow_up_timer = Some((guard.follow_up_generation, timer_cancel));
-
-                            push_status_if_changed(&mut guard, media_activity, &mut events);
-                            spawn_follow_up_stt = Some((
-                                stt_gen,
-                                TranscriptSource::FollowUp,
-                                stt_config,
-                                stt_cancel,
-                                input_queue,
-                            ));
+                match guard.follow_up.state() {
+                    FollowUpState::Armed { .. } => {
+                        push_ring_samples(&mut guard.follow_up_prebuffer, chunk, cap);
+                        if !step_vad {
+                            continue;
                         }
-                        FollowUpAction::Expired => {
+                        match guard.follow_up.on_vad_frame(is_speech, rms) {
+                            FollowUpAction::StartSttCapture { .. } => {
+                                let prebuffered: Vec<i16> =
+                                    guard.follow_up_prebuffer.drain(..).collect();
+                                let max_samples =
+                                    ms_to_samples_16k(guard.config.ptt_prebuffer_ms).max(cap);
+                                let input_queue =
+                                    Arc::new(SttInputQueue::new(max_samples, Some(prebuffered)));
+
+                                cancel_stt_locked(&mut guard);
+                                guard.stt_generation += 1;
+                                let stt_gen = guard.stt_generation;
+                                let stt_cancel = self.inner.root_cancel.child_token();
+                                let effective_hotwords =
+                                    if guard.config.voice_settings.hotwords_enabled {
+                                        guard.last_hotwords.clone()
+                                    } else {
+                                        HotwordSet::empty()
+                                    };
+                                let stt_config = SttSessionConfig {
+                                    model: guard.config.voice_settings.stt_model.clone(),
+                                    language_hint: guard.last_language_hint.clone(),
+                                    sample_rate_hz: STT_SAMPLE_RATE_HZ,
+                                    startup_timeout_ms: guard.config.stt_startup_timeout_ms,
+                                    finalize_timeout_ms: guard.config.stt_finalize_timeout_ms,
+                                    activity_mode: ActivityMode::AutoEndpoint,
+                                    hotwords: effective_hotwords,
+                                    provider: guard.config.provider.clone(),
+                                    api_key: guard.config.api_key.clone(),
+                                };
+
+                                guard.active_stt = Some(ActiveSttHandle {
+                                    generation: stt_gen,
+                                    source: TranscriptSource::FollowUp,
+                                    cancel: stt_cancel.clone(),
+                                    input_queue: Arc::clone(&input_queue),
+                                    ptt_rms_ema: None,
+                                    finish_sent: false,
+                                });
+
+                                // Switch Follow-up timer from Armed deadline to Capturing hangover/cap.
+                                if let Some(old_timer) = guard.follow_up_cancel.take() {
+                                    old_timer.cancel();
+                                }
+                                let timer_cancel = self.inner.root_cancel.child_token();
+                                guard.follow_up_cancel = Some(timer_cancel.clone());
+                                restart_follow_up_timer =
+                                    Some((guard.follow_up_generation, timer_cancel));
+
+                                push_status_if_changed(&mut guard, media_activity, &mut events);
+                                spawn_follow_up_stt = Some((
+                                    stt_gen,
+                                    TranscriptSource::FollowUp,
+                                    stt_config,
+                                    stt_cancel,
+                                    input_queue,
+                                ));
+                                // Remaining samples in this batch continue directly into `Capturing`
+                                // on subsequent iterations of this loop.
+                            }
+                            FollowUpAction::Expired => {
+                                if let Some(cancel) = guard.follow_up_cancel.take() {
+                                    cancel.cancel();
+                                }
+                                guard.follow_up_prebuffer.clear();
+                                guard.follow_up_pcm_remainder = 0;
+                                events.push(VoiceOrchestratorEvent::FollowUpChanged {
+                                    active: false,
+                                    expires_at_ms: None,
+                                });
+                                push_status_if_changed(&mut guard, media_activity, &mut events);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    FollowUpState::Capturing { .. } => {
+                        if let Some(stt) = guard.active_stt.as_ref()
+                            && stt.source == TranscriptSource::FollowUp
+                            && !stt.finish_sent
+                        {
+                            stt.input_queue.push_audio(chunk);
+                        }
+                        if !step_vad {
+                            continue;
+                        }
+                        if let FollowUpAction::EndOfSpeech { .. } =
+                            guard.follow_up.on_vad_frame(is_speech, rms)
+                        {
+                            if let Some(stt) = guard.active_stt.as_mut()
+                                && stt.source == TranscriptSource::FollowUp
+                                && !stt.finish_sent
+                            {
+                                stt.finish_sent = true;
+                                stt.input_queue.request_finish();
+                            }
                             if let Some(cancel) = guard.follow_up_cancel.take() {
                                 cancel.cancel();
                             }
-                            guard.follow_up_prebuffer.clear();
+                            guard.follow_up_pcm_remainder = 0;
                             events.push(VoiceOrchestratorEvent::FollowUpChanged {
                                 active: false,
                                 expires_at_ms: None,
                             });
                             push_status_if_changed(&mut guard, media_activity, &mut events);
+                            break;
                         }
-                        _ => {}
                     }
+                    _ => break,
                 }
-                FollowUpState::Capturing { .. } => {
-                    if let Some(stt) = guard.active_stt.as_ref()
-                        && stt.source == TranscriptSource::FollowUp
-                        && !stt.finish_sent
-                    {
-                        stt.input_queue.push_audio(pcm_16k);
-                    }
-                    if let FollowUpAction::EndOfSpeech { .. } =
-                        guard.follow_up.on_vad_frame(is_speech, rms)
-                    {
-                        if let Some(stt) = guard.active_stt.as_mut()
-                            && stt.source == TranscriptSource::FollowUp
-                            && !stt.finish_sent
-                        {
-                            stt.finish_sent = true;
-                            stt.input_queue.request_finish();
-                        }
-                        if let Some(cancel) = guard.follow_up_cancel.take() {
-                            cancel.cancel();
-                        }
-                        events.push(VoiceOrchestratorEvent::FollowUpChanged {
-                            active: false,
-                            expires_at_ms: None,
-                        });
-                        push_status_if_changed(&mut guard, media_activity, &mut events);
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -1250,8 +1376,10 @@ impl VoiceOrchestrator {
         }
     }
 
-    /// Convenience adapter pushing 16kHz PCM audio without VAD changes (useful when audio
-    /// capture and VAD telemetry are split in `M2-PR5b`).
+    /// Convenience adapter pushing 16kHz PCM audio without VAD changes.
+    ///
+    /// Prefer [`Self::push_capture_frame`] driven directly by the 100Hz `CaptureFrameSink`
+    /// in `M2-PR5b` so PCM pre-buffering and 10ms VAD frames remain strictly phase-locked.
     pub fn push_capture_pcm_16k(&self, pcm_16k: &[i16]) {
         if pcm_16k.is_empty() {
             return;
@@ -1274,7 +1402,12 @@ impl VoiceOrchestrator {
         }
     }
 
-    /// Convenience adapter pushing local VAD + RMS telemetry without PCM payload.
+    /// Convenience adapter pushing a single 10ms local VAD + RMS frame without PCM payload.
+    ///
+    /// # Integration Note (`M2-PR5b`)
+    ///
+    /// Must only be called at the 100Hz capture frame cadence (10ms per tick), never from
+    /// the 25Hz UI audio meter stream; prefer [`Self::push_capture_frame`] from `CaptureFrameSink`.
     pub fn push_vad_frame(&self, is_speech: bool, rms: f32) {
         self.push_capture_frame(&[], is_speech, rms);
     }
@@ -1380,14 +1513,7 @@ impl VoiceOrchestrator {
             let _ = self.stop_speech_locked(&mut guard, false, &mut events);
             cancel_follow_up_locked(&mut guard, &mut events);
 
-            let effective_safety = match mode_override {
-                Some(SpeechMode::Silent) => OutputSafetyMode::Silent,
-                Some(SpeechMode::Verbatim | SpeechMode::Progressive | SpeechMode::TailSummary) => {
-                    OutputSafetyMode::VoiceFirst
-                }
-                None => guard.config.safety_mode,
-            };
-
+            let effective_safety = resolve_effective_safety(mode_override, guard.config.safety_mode);
             let initial_mode = if effective_safety == OutputSafetyMode::Silent
                 || (effective_safety == OutputSafetyMode::Auto
                     && ctx.provenance != InputProvenance::UserVoice)
@@ -1403,6 +1529,14 @@ impl VoiceOrchestrator {
             let voice_settings = guard.config.voice_settings.clone();
             guard.tts_backend = voice_settings.tts_backend;
 
+            let now_ms = self.inner.deps.clock.now_ms();
+            let epoch = self
+                .inner
+                .deps
+                .playback
+                .playback_cursor()
+                .epoch
+                .max(guard.last_known_epoch);
             let est_ms_per_char = SpeechRouterConfig::default().estimated_ms_per_char;
             let handle = ActiveSpeechHandle::new(
                 speech_gen,
@@ -1413,6 +1547,8 @@ impl VoiceOrchestrator {
                 mode_override,
                 initial_mode,
                 speech_cancel,
+                epoch,
+                now_ms,
                 initial_mode != SpeechMode::Silent,
                 est_ms_per_char,
             );
@@ -1420,30 +1556,31 @@ impl VoiceOrchestrator {
             guard.active_speech = Some(handle);
 
             let pending = PendingRouterInit {
+                generation: speech_gen,
                 ctx: ctx.clone(),
-                effective_safety_mode: effective_safety,
+                mode_override,
                 voice_settings: voice_settings.clone(),
             };
 
-            // Initialize router immediately if unlocked; otherwise `on_conversation_event`
-            // / status-hint task will apply `pending_router_init` before touching the router.
+            // Initialize router immediately if unlocked; otherwise retain `pending_router_init`
+            // tagged with `speech_gen` until the router lock is acquired by the matching generation.
             if let Ok(mut router) = self.inner.router.try_lock() {
-                apply_router_init(&mut router, &pending, &self.inner.deps);
+                apply_router_init(&mut router, &pending, effective_safety, &self.inner.deps);
                 guard.pending_router_init = None;
             } else {
                 guard.pending_router_init = Some(pending);
             }
 
             if initial_mode != SpeechMode::Silent {
-                spawn_status_hint = Some((speech_gen, self.inner.deps.clock.now_ms(), turn_cancel));
+                spawn_status_hint = Some((speech_gen, turn_cancel));
             }
             push_status_if_changed(&mut guard, media_activity, &mut events);
         }
 
         emit_events(&self.inner.event_tx, events);
 
-        if let Some((speech_gen, started_at_ms, turn_cancel)) = spawn_status_hint {
-            self.spawn_status_hint_task(speech_gen, started_at_ms, turn_cancel);
+        if let Some((speech_gen, turn_cancel)) = spawn_status_hint {
+            self.spawn_status_hint_task(speech_gen, turn_cancel);
         }
     }
 
@@ -1456,9 +1593,11 @@ impl VoiceOrchestrator {
     pub async fn on_agent_event(&self, event: AgentEvent) {
         let mut pre_events = Vec::new();
         let media_activity = self.inner.deps.media_probe.probe();
+        let now_ms = self.inner.deps.clock.now_ms();
 
         // Handle safety-critical interrupts synchronously before router evaluation.
-        let (speech_gen, turn_cancel, pending_init, should_return) = {
+        // IMPORTANT: NEVER `.take()` `pending_router_init` before acquiring `self.inner.router`!
+        let (speech_gen, turn_cancel, should_return) = {
             let mut guard = self
                 .inner
                 .state
@@ -1496,6 +1635,8 @@ impl VoiceOrchestrator {
                 return;
             }
 
+            let speech_gen = active.generation;
+
             // Mirror raw assistant markdown so sync barge-in snapshots always stay up to date.
             match &event {
                 AgentEvent::ApprovalRequested { .. }
@@ -1504,12 +1645,23 @@ impl VoiceOrchestrator {
                     active.allow_follow_up = false;
                     let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
                     cancel_follow_up_locked(&mut guard, &mut pre_events);
+                    if guard
+                        .pending_router_init
+                        .as_ref()
+                        .is_some_and(|p| p.generation == speech_gen)
+                    {
+                        guard.pending_router_init = None;
+                    }
                     push_status_if_changed(&mut guard, media_activity, &mut pre_events);
-                    let pending = guard.pending_router_init.take();
-                    (0u64, CancellationToken::new(), pending, true)
+                    (speech_gen, CancellationToken::new(), true)
                 }
                 _ => {
                     match &event {
+                        AgentEvent::TurnStarted { .. } => {
+                            if active.router_origin_ms == 0 {
+                                active.router_origin_ms = now_ms;
+                            }
+                        }
                         AgentEvent::BlockStarted {
                             block_id,
                             role,
@@ -1534,10 +1686,8 @@ impl VoiceOrchestrator {
                         }
                         _ => {}
                     }
-                    let speech_gen = active.generation;
                     let tc = active.turn_cancel.clone();
-                    let pending = guard.pending_router_init.take();
-                    (speech_gen, tc, pending, false)
+                    (speech_gen, tc, false)
                 }
             }
         };
@@ -1546,14 +1696,21 @@ impl VoiceOrchestrator {
             emit_events(&self.inner.event_tx, pre_events);
         }
         if should_return {
-            // Also notify router so its internal state reflects termination.
+            // Only notify router if no newer speech generation superseded this terminated turn.
             let mut router = self.inner.router.lock().await;
-            if let Some(pending) = pending_init {
-                apply_router_init(&mut router, &pending, &self.inner.deps);
+            let still_latest = {
+                let guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                !guard.shut_down && guard.speech_generation == speech_gen
+            };
+            if still_latest {
+                let _ = router
+                    .on_agent_event(&event, CancellationToken::new())
+                    .await;
             }
-            let _ = router
-                .on_agent_event(&event, CancellationToken::new())
-                .await;
             return;
         }
 
@@ -1561,8 +1718,8 @@ impl VoiceOrchestrator {
 
         let actions = {
             let mut router = self.inner.router.lock().await;
-            if let Some(pending) = pending_init {
-                apply_router_init(&mut router, &pending, &self.inner.deps);
+            if !self.prepare_router_for_generation(&mut router, speech_gen) {
+                return;
             }
             router.on_agent_event(&event, turn_cancel.clone()).await
         };
@@ -1654,6 +1811,15 @@ impl VoiceOrchestrator {
             let speech_cancel = self.inner.root_cancel.child_token();
             guard.tts_backend = guard.config.voice_settings.tts_backend;
 
+            let now_ms = self.inner.deps.clock.now_ms();
+            let epoch = self
+                .inner
+                .deps
+                .playback
+                .playback_cursor()
+                .epoch
+                .max(guard.last_known_epoch);
+
             let queue = Arc::new(TtsSegmentQueue::new());
             let mut handle = ActiveSpeechHandle::new(
                 speech_gen,
@@ -1663,6 +1829,8 @@ impl VoiceOrchestrator {
                 Some(SpeechMode::Verbatim),
                 SpeechMode::Verbatim,
                 speech_cancel.clone(),
+                epoch,
+                now_ms,
                 false,
                 SpeechRouterConfig::default().estimated_ms_per_char,
             );
@@ -1672,19 +1840,12 @@ impl VoiceOrchestrator {
             handle.tts_queue = Some(Arc::clone(&queue));
 
             for seg in segments {
-                handle.record_emitted_segment(seg.clone(), SpeechMode::Verbatim);
+                handle.record_emitted_segment(seg.clone(), SpeechMode::Verbatim, now_ms);
                 queue.push_segment(seg, SpeechMode::Verbatim);
             }
             queue.request_flush();
 
             let tts_config = build_tts_config(&guard.config, guard.last_language_hint.clone());
-            let epoch = self
-                .inner
-                .deps
-                .playback
-                .playback_cursor()
-                .epoch
-                .max(guard.last_known_epoch);
 
             guard.active_speech = Some(handle);
             push_status_if_changed(&mut guard, media_activity, &mut events);
@@ -1716,8 +1877,9 @@ impl VoiceOrchestrator {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             cancel_follow_up_locked(&mut guard, &mut events);
+            let had_active_speech = guard.active_speech.is_some();
             let report = self.stop_speech_locked(&mut guard, true, &mut events);
-            if report.is_none()
+            if !had_active_speech
                 && let Ok(epoch) = self.inner.deps.playback.clear_playback()
             {
                 guard.last_known_epoch = epoch;
@@ -1815,13 +1977,74 @@ impl VoiceOrchestrator {
     // ------------------------------------------------------------------------
 
     fn register_task(&self, handle: JoinHandle<()>) {
+        if self.inner.root_cancel.is_cancelled() {
+            handle.abort();
+            return;
+        }
         let mut guard = self
             .inner
             .tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if self.inner.root_cancel.is_cancelled() {
+            handle.abort();
+            return;
+        }
         guard.retain(|h| !h.is_finished());
         guard.push(handle);
+    }
+
+    /// Validates that `speech_gen` is still the active speech generation after acquiring the
+    /// `router` async lock, and lazily applies any matching `pending_router_init` using the
+    /// latest `config.safety_mode`. Returns `false` if this generation is stale or shut down.
+    fn prepare_router_for_generation(
+        &self,
+        router: &mut ProgressiveSpeechRouter,
+        speech_gen: u64,
+    ) -> bool {
+        let mut events = Vec::new();
+        let media_activity = self.inner.deps.media_probe.probe();
+        let now_ms = self.inner.deps.clock.now_ms();
+        let valid = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.shut_down {
+                return false;
+            }
+            let matches = guard
+                .active_speech
+                .as_ref()
+                .is_some_and(|s| s.generation == speech_gen);
+            if !matches {
+                return false;
+            }
+            if guard
+                .pending_router_init
+                .as_ref()
+                .is_some_and(|p| p.generation == speech_gen)
+            {
+                let pending = guard.pending_router_init.take().unwrap();
+                let effective_safety =
+                    resolve_effective_safety(pending.mode_override, guard.config.safety_mode);
+                apply_router_init(router, &pending, effective_safety, &self.inner.deps);
+                if let Some(active) = guard.active_speech.as_mut() {
+                    active.router_origin_ms = now_ms;
+                    if effective_safety == OutputSafetyMode::Silent {
+                        active.speech_mode = SpeechMode::Silent;
+                        active.allow_follow_up = false;
+                    }
+                }
+                push_status_if_changed(&mut guard, media_activity, &mut events);
+            }
+            true
+        };
+        if !events.is_empty() {
+            emit_events(&self.inner.event_tx, events);
+        }
+        valid
     }
 
     fn stop_speech_locked(
@@ -1830,7 +2053,7 @@ impl VoiceOrchestrator {
         emit_interrupted: bool,
         events: &mut Vec<VoiceOrchestratorEvent>,
     ) -> Option<SpeechInterruptionReport> {
-        let active = guard.active_speech.take()?;
+        let mut active = guard.active_speech.take()?;
 
         // Snapshot playback cursor BEFORE clearing playback.
         let cursor = self.inner.deps.playback.playback_cursor();
@@ -1849,19 +2072,68 @@ impl VoiceOrchestrator {
 
         // Compute conservative interruption report ONLY for AssistantTurn when requested and
         // speech was actually active or had emitted segments.
+        let assistant_turn_id = match &active.source {
+            PlaybackSource::AssistantTurn { turn_id, .. } => Some(turn_id.clone()),
+            PlaybackSource::ManualBlock { .. } => None,
+        };
         let report = if emit_interrupted
             && (active.tts_active || active.had_speakable_segments)
-            && let PlaybackSource::AssistantTurn { ref turn_id, .. } = active.source
+            && let Some(turn_id) = assistant_turn_id
         {
-            let relevant_cursor = cursor
-                .segment_id
-                .as_deref()
-                .is_some_and(|id| active.segment_index.contains_key(id))
-                .then_some(&cursor);
-            let snapshot = if let Ok(router) = self.inner.router.try_lock() {
-                router.compute_spoken_snapshot(relevant_cursor, &active.completed_segments)
+            // Reconcile inter-segment gaps and intra-segment underruns on the same epoch.
+            let effective_cursor: Option<PlaybackCursor> = if let Some(cur_id) =
+                cursor.segment_id.as_deref()
+            {
+                if active.segment_index.contains_key(cur_id) {
+                    active.mark_segments_before_completed(cur_id);
+                    Some(cursor.clone())
+                } else {
+                    None
+                }
+            } else if cursor.epoch == active.playback_epoch {
+                if let Some(prev_id) = active.active_segment_id.clone() {
+                    active.mark_segments_before_completed(&prev_id);
+                    let prev_info = active
+                        .segment_index
+                        .get(&prev_id)
+                        .and_then(|&idx| active.emitted_segments.get(idx))
+                        .map(|r| (r.synthesis_complete, r.pushed_duration_ms));
+                    match prev_info {
+                        Some((true, _)) => {
+                            active.mark_segment_completed(&prev_id);
+                            None
+                        }
+                        Some((false, pushed_ms)) if pushed_ms > 0 => Some(PlaybackCursor {
+                            segment_id: Some(prev_id),
+                            epoch: cursor.epoch,
+                            played_ms: pushed_ms,
+                            is_playing: false,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             } else {
-                active.compute_fallback_snapshot(relevant_cursor)
+                None
+            };
+
+            let snapshot = if let Ok(mut router) = self.inner.router.try_lock() {
+                // Flush all finalized segment durations to router before computing snapshot.
+                for rec in &active.emitted_segments {
+                    if rec.synthesis_complete && rec.pushed_duration_ms > 0 {
+                        router.register_segment_duration_ms(
+                            &rec.segment.segment_id,
+                            rec.pushed_duration_ms,
+                        );
+                    }
+                }
+                router.compute_spoken_snapshot(
+                    effective_cursor.as_ref(),
+                    &active.completed_segments,
+                )
+            } else {
+                active.compute_fallback_snapshot(effective_cursor.as_ref())
             };
             let report = SpeechInterruptionReport {
                 turn_id: turn_id.clone(),
@@ -1931,7 +2203,8 @@ impl VoiceOrchestrator {
                     RouterAction::EmitSegment { segment, mode } => {
                         let effective_mode = active.effective_mode(mode);
                         active.speech_mode = effective_mode;
-                        active.record_emitted_segment(segment.clone(), effective_mode);
+                        let now_ms = self.inner.deps.clock.now_ms();
+                        active.record_emitted_segment(segment.clone(), effective_mode, now_ms);
 
                         let queue = active
                             .tts_queue
@@ -1951,6 +2224,7 @@ impl VoiceOrchestrator {
                                 .playback_cursor()
                                 .epoch
                                 .max(state.last_known_epoch);
+                            active.playback_epoch = epoch;
                             spawn_tts = Some((
                                 speech_gen,
                                 tts_config,
@@ -2033,7 +2307,7 @@ impl VoiceOrchestrator {
             let mut session = match open_res {
                 Ok(s) => s,
                 Err(VoiceError::Cancelled) => {
-                    finish_stt_state(&inner, generation, source, None, None, None);
+                    finish_stt_state(&inner, generation, source, None, None, None, false);
                     return;
                 }
                 Err(err) => {
@@ -2049,6 +2323,7 @@ impl VoiceOrchestrator {
                         None,
                         None,
                         Some((RuntimeNoticeLevel::Error, code.to_owned(), msg)),
+                        false,
                     );
                     return;
                 }
@@ -2059,6 +2334,7 @@ impl VoiceOrchestrator {
             let mut provisional_text = String::new();
             let mut language_code: Option<String> = None;
             let mut input_finished = false;
+            let mut emitted_non_empty_draft = false;
             let finalize_cancel = cancel.child_token();
             let mut finalize_sleep: Option<BoxFuture<'_, bool>> = None;
             let mut terminal_notice: Option<(RuntimeNoticeLevel, String, String)> = None;
@@ -2145,6 +2421,9 @@ impl VoiceOrchestrator {
                     Step::Event(Ok(Some(TranscriptEvent::Partial { text }))) => {
                         provisional_text = text;
                         if is_stt_gen_current(&inner, generation) && !cancel.is_cancelled() {
+                            if !stable_text.is_empty() || !provisional_text.is_empty() {
+                                emitted_non_empty_draft = true;
+                            }
                             let _ = inner.event_tx.send(VoiceOrchestratorEvent::DraftUpdated {
                                 source,
                                 stable_text: stable_text.clone(),
@@ -2162,6 +2441,9 @@ impl VoiceOrchestrator {
                             language_code = lang;
                         }
                         if is_stt_gen_current(&inner, generation) && !cancel.is_cancelled() {
+                            if !stable_text.is_empty() {
+                                emitted_non_empty_draft = true;
+                            }
                             let _ = inner.event_tx.send(VoiceOrchestratorEvent::DraftUpdated {
                                 source,
                                 stable_text: stable_text.clone(),
@@ -2211,7 +2493,15 @@ impl VoiceOrchestrator {
             finalize_cancel.cancel();
 
             if aborted || cancel.is_cancelled() {
-                finish_stt_state(&inner, generation, source, None, None, terminal_notice);
+                finish_stt_state(
+                    &inner,
+                    generation,
+                    source,
+                    None,
+                    None,
+                    terminal_notice,
+                    emitted_non_empty_draft,
+                );
             } else {
                 finish_stt_state(
                     &inner,
@@ -2220,6 +2510,7 @@ impl VoiceOrchestrator {
                     Some(stable_text),
                     language_code,
                     terminal_notice,
+                    false,
                 );
             }
         });
@@ -2227,85 +2518,144 @@ impl VoiceOrchestrator {
         self.register_task(handle);
     }
 
-    fn spawn_status_hint_task(
-        &self,
-        speech_gen: u64,
-        started_at_ms: u64,
-        turn_cancel: CancellationToken,
-    ) {
+    fn spawn_status_hint_task(&self, speech_gen: u64, turn_cancel: CancellationToken) {
         let orchestrator = self.clone();
         let handle = tokio::spawn(async move {
-            let mut emitted_hints = 0usize;
-            let mut last_hint_ms = started_at_ms;
-            let (delay_ms, repeat_ms, max_hints) = {
+            let (delay_ms, repeat_ms, max_hints, fallback_poll_ms) = {
                 let cfg = SpeechRouterConfig::default();
+                let poll_ms = orchestrator
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .config
+                    .cursor_poll_interval_ms
+                    .max(1);
                 (
                     cfg.status_hint_delay_ms,
                     cfg.status_hint_repeat_ms,
                     cfg.max_status_hints.clamp(1, 2),
+                    poll_ms,
                 )
             };
 
-            while emitted_hints < max_hints && !turn_cancel.is_cancelled() {
-                let target_ms = if emitted_hints == 0 {
-                    started_at_ms.saturating_add(delay_ms)
-                } else {
-                    last_hint_ms.saturating_add(repeat_ms)
-                };
-                let wait_ms = target_ms.saturating_sub(orchestrator.inner.deps.clock.now_ms());
-                if wait_ms > 0
-                    && !orchestrator
-                        .inner
-                        .deps
-                        .clock
-                        .sleep(Duration::from_millis(wait_ms), turn_cancel.clone())
-                        .await
-                {
-                    break;
-                }
+            loop {
                 if turn_cancel.is_cancelled() {
                     break;
                 }
 
-                // Check generation before polling router.
-                let still_active = {
+                // Read current turn timing & permanent-stop conditions under short state lock.
+                let schedule = {
                     let guard = orchestrator
                         .inner
                         .state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    guard
-                        .active_speech
-                        .as_ref()
-                        .is_some_and(|s| s.generation == speech_gen && !s.turn_completed)
+                    if guard.shut_down {
+                        None
+                    } else if let Some(active) = guard.active_speech.as_ref()
+                        && active.generation == speech_gen
+                        && !active.turn_completed
+                        && !active.has_verbatim_segment()
+                    {
+                        let hints = active.status_hints_emitted();
+                        if hints >= max_hints {
+                            None
+                        } else {
+                            let target_ms = match active.last_status_hint_at_ms {
+                                None => active.router_origin_ms.saturating_add(delay_ms),
+                                Some(prev) => prev.saturating_add(repeat_ms),
+                            };
+                            Some(target_ms)
+                        }
+                    } else {
+                        None
+                    }
                 };
-                if !still_active {
+
+                let Some(target_ms) = schedule else {
                     break;
+                };
+
+                let now_ms = orchestrator.inner.deps.clock.now_ms();
+                if now_ms < target_ms {
+                    let wait_ms = target_ms.saturating_sub(now_ms);
+                    if !orchestrator
+                        .inner
+                        .deps
+                        .clock
+                        .sleep(Duration::from_millis(wait_ms), turn_cancel.clone())
+                        .await
+                    {
+                        break;
+                    }
+                    continue;
                 }
 
-                let action = {
+                // Acquire router lock, verify generation / apply deferred init, and poll status hint.
+                enum PollOutcome {
+                    Emit(RouterAction),
+                    PermanentlyDone,
+                    NotDueYet,
+                }
+
+                let outcome = {
                     let mut router = orchestrator.inner.router.lock().await;
-                    let pending = {
-                        let mut guard = orchestrator
-                            .inner
-                            .state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        guard.pending_router_init.take()
-                    };
-                    if let Some(pending) = pending {
-                        apply_router_init(&mut router, &pending, &orchestrator.inner.deps);
+                    if !orchestrator.prepare_router_for_generation(&mut router, speech_gen)
+                        || router.lane() == SpeechLane::Silent
+                        || router.is_silenced_by_lag()
+                    {
+                        PollOutcome::PermanentlyDone
+                    } else if let Some(action) = router.poll_status_hint() {
+                        PollOutcome::Emit(action)
+                    } else {
+                        PollOutcome::NotDueYet
                     }
-                    router.poll_status_hint()
                 };
 
-                if let Some(action) = action {
-                    emitted_hints += 1;
-                    last_hint_ms = orchestrator.inner.deps.clock.now_ms();
-                    orchestrator.apply_router_actions(speech_gen, vec![action], false);
-                } else {
-                    // Either verbatim already started, turn finished, or router is silent.
-                    break;
+                match outcome {
+                    PollOutcome::Emit(action) => {
+                        orchestrator.apply_router_actions(speech_gen, vec![action], false);
+                    }
+                    PollOutcome::PermanentlyDone => break,
+                    PollOutcome::NotDueYet => {
+                        // Either `router_origin_ms` shifted (e.g. `TurnStarted` at t > 0 after
+                        // `clock == 0` init, or deferred `pending_router_init`), or an inline
+                        // hint just fired concurrently: check updated target before sleeping.
+                        let next_wait_ms = {
+                            let guard = orchestrator
+                                .inner
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let Some(active) = guard.active_speech.as_ref() else {
+                                break;
+                            };
+                            if active.generation != speech_gen
+                                || active.turn_completed
+                                || active.has_verbatim_segment()
+                                || active.status_hints_emitted() >= max_hints
+                            {
+                                break;
+                            }
+                            let now = orchestrator.inner.deps.clock.now_ms();
+                            let next_target = match active.last_status_hint_at_ms {
+                                None => active.router_origin_ms.saturating_add(delay_ms),
+                                Some(prev) => prev.saturating_add(repeat_ms),
+                            };
+                            let diff = next_target.saturating_sub(now);
+                            if diff > 0 { diff } else { fallback_poll_ms }
+                        };
+                        if !orchestrator
+                            .inner
+                            .deps
+                            .clock
+                            .sleep(Duration::from_millis(next_wait_ms), turn_cancel.clone())
+                            .await
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -2348,10 +2698,12 @@ impl VoiceOrchestrator {
                 };
 
                 let session_cancel = cancel.child_token();
-                let mut session: Box<dyn TtsStreamSession> = match provider
-                    .open_session(tts_config.clone(), session_cancel.clone())
-                    .await
-                {
+                let open_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    res = provider.open_session(tts_config.clone(), session_cancel.clone()) => res,
+                };
+                let mut session: Box<dyn TtsStreamSession> = match open_res {
                     Ok(s) => s,
                     Err(err) => {
                         if cancel.is_cancelled() {
@@ -2414,36 +2766,96 @@ impl VoiceOrchestrator {
                     break 'provider_loop;
                 }
 
-                // Pump incoming segments into `session` while consuming synthesized chunks into `PlaybackSink`.
+                let poll_ms = {
+                    inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .config
+                        .cursor_poll_interval_ms
+                        .max(1)
+                };
+                let poll_cancel = cancel.child_token();
+                let mut poll_sleep: Option<BoxFuture<'_, bool>> = None;
+
+                // Pump incoming segments into `session` while consuming synthesized chunks into
+                // `PlaybackSink`, and polling `playback_cursor()` on `VoiceClock` so L1 captions
+                // switch seamlessly across segments even before `TurnCompleted` arrives.
                 let session_error: Option<VoiceError> = loop {
                     if cancel.is_cancelled() {
                         let _ = session.cancel().await;
+                        poll_cancel.cancel();
                         return;
                     }
 
                     enum PumpStep {
                         Queue(TtsQueueMsg),
                         Chunk(Result<Option<crate::types::TtsAudioChunk>, VoiceError>),
+                        CursorPoll(bool),
                     }
 
-                    let step = if !flush_received {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                let _ = session.cancel().await;
-                                return;
+                    let has_unconfirmed_playback = last_pushed_segment.is_some();
+
+                    let step = match (!flush_received, has_unconfirmed_playback) {
+                        (true, true) => {
+                            let sleep_fut = poll_sleep.get_or_insert_with(|| {
+                                inner
+                                    .deps
+                                    .clock
+                                    .sleep(Duration::from_millis(poll_ms), poll_cancel.clone())
+                            });
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    let _ = session.cancel().await;
+                                    poll_cancel.cancel();
+                                    return;
+                                }
+                                msg = queue.next_msg(&cancel) => PumpStep::Queue(msg),
+                                chunk = session.next_chunk() => PumpStep::Chunk(chunk),
+                                ticked = sleep_fut => PumpStep::CursorPoll(ticked),
                             }
-                            msg = queue.next_msg(&cancel) => PumpStep::Queue(msg),
-                            chunk = session.next_chunk() => PumpStep::Chunk(chunk),
                         }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                let _ = session.cancel().await;
-                                return;
+                        (true, false) => {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    let _ = session.cancel().await;
+                                    poll_cancel.cancel();
+                                    return;
+                                }
+                                msg = queue.next_msg(&cancel) => PumpStep::Queue(msg),
+                                chunk = session.next_chunk() => PumpStep::Chunk(chunk),
                             }
-                            chunk = session.next_chunk() => PumpStep::Chunk(chunk),
+                        }
+                        (false, true) => {
+                            let sleep_fut = poll_sleep.get_or_insert_with(|| {
+                                inner
+                                    .deps
+                                    .clock
+                                    .sleep(Duration::from_millis(poll_ms), poll_cancel.clone())
+                            });
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    let _ = session.cancel().await;
+                                    poll_cancel.cancel();
+                                    return;
+                                }
+                                chunk = session.next_chunk() => PumpStep::Chunk(chunk),
+                                ticked = sleep_fut => PumpStep::CursorPoll(ticked),
+                            }
+                        }
+                        (false, false) => {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    let _ = session.cancel().await;
+                                    poll_cancel.cancel();
+                                    return;
+                                }
+                                chunk = session.next_chunk() => PumpStep::Chunk(chunk),
+                            }
                         }
                     };
 
@@ -2466,7 +2878,21 @@ impl VoiceOrchestrator {
                         }
                         PumpStep::Queue(TtsQueueMsg::Closed) => {
                             let _ = session.cancel().await;
+                            poll_cancel.cancel();
                             return;
+                        }
+                        PumpStep::CursorPoll(ticked) => {
+                            poll_sleep = None;
+                            if ticked && !cancel.is_cancelled() {
+                                let cursor = inner.deps.playback.playback_cursor();
+                                sync_caption_from_cursor(
+                                    &inner,
+                                    speech_gen,
+                                    &cursor,
+                                    playback_epoch,
+                                    routing,
+                                );
+                            }
                         }
                         PumpStep::Chunk(Ok(Some(chunk))) => {
                             let seg_id = chunk.segment_id.clone();
@@ -2492,6 +2918,7 @@ impl VoiceOrchestrator {
                                     .await
                             {
                                 let _ = session.cancel().await;
+                                poll_cancel.cancel();
                                 if cancel.is_cancelled() {
                                     return;
                                 }
@@ -2502,11 +2929,20 @@ impl VoiceOrchestrator {
                                 break Some(err);
                             }
 
-                            // Update duration tracking & L1 caption from playback cursor.
-                            let total_seg_ms =
-                                update_pushed_and_caption(&inner, speech_gen, &seg_id, delta_ms, routing);
-                            if let Ok(mut router) = inner.router.try_lock()
+                            // Accumulate duration without prematurely shrinking character-rate
+                            // estimate before `is_segment_end == true`; sync L1 caption from cursor.
+                            let total_seg_ms = update_pushed_and_caption(
+                                &inner,
+                                speech_gen,
+                                &seg_id,
+                                delta_ms,
+                                chunk.is_segment_end,
+                                playback_epoch,
+                                routing,
+                            );
+                            if chunk.is_segment_end
                                 && total_seg_ms > 0
+                                && let Ok(mut router) = inner.router.try_lock()
                             {
                                 router.register_segment_duration_ms(&seg_id, total_seg_ms);
                             }
@@ -2520,18 +2956,24 @@ impl VoiceOrchestrator {
                             // Session drained cleanly!
                             in_flight.clear();
                             if flush_received {
+                                poll_cancel.cancel();
                                 break 'provider_loop;
                             }
                             // If provider closed before flush, wait for remaining queue items or flush.
                             match queue.next_msg(&cancel).await {
                                 TtsQueueMsg::Segment { segment, mode } => {
                                     pending.push_back((segment, mode));
+                                    poll_cancel.cancel();
                                     continue 'provider_loop;
                                 }
                                 TtsQueueMsg::Flush => {
+                                    poll_cancel.cancel();
                                     break 'provider_loop;
                                 }
-                                TtsQueueMsg::Closed => return,
+                                TtsQueueMsg::Closed => {
+                                    poll_cancel.cancel();
+                                    return;
+                                }
                             }
                         }
                         PumpStep::Chunk(Err(err)) => {
@@ -2539,6 +2981,7 @@ impl VoiceOrchestrator {
                         }
                     }
                 };
+                poll_cancel.cancel();
 
                 if let Some(err) = session_error {
                     let _ = session.cancel().await;
@@ -2582,7 +3025,13 @@ impl VoiceOrchestrator {
                         return;
                     }
                     let cursor = inner.deps.playback.playback_cursor();
-                    sync_caption_from_cursor(&inner, speech_gen, &cursor, TtsOutputRouting::InProcessPcm);
+                    sync_caption_from_cursor(
+                        &inner,
+                        speech_gen,
+                        &cursor,
+                        playback_epoch,
+                        TtsOutputRouting::InProcessPcm,
+                    );
 
                     let playback_done = if !cursor.is_playing {
                         true
@@ -2674,6 +3123,7 @@ impl VoiceOrchestrator {
                     guard.follow_up.on_speech_finished(provenance, safety_mode, &env)
                 {
                     guard.follow_up_prebuffer.clear();
+                    guard.follow_up_pcm_remainder = 0;
                     guard.follow_up_generation += 1;
                     let fu_gen = guard.follow_up_generation;
                     if let Some(old_cancel) = guard.follow_up_cancel.take() {
@@ -2759,6 +3209,7 @@ impl VoiceOrchestrator {
                             FollowUpAction::Expired => {
                                 guard.follow_up_cancel = None;
                                 guard.follow_up_prebuffer.clear();
+                                guard.follow_up_pcm_remainder = 0;
                                 events.push(VoiceOrchestratorEvent::FollowUpChanged {
                                     active: false,
                                     expires_at_ms: None,
@@ -2768,6 +3219,7 @@ impl VoiceOrchestrator {
                             }
                             FollowUpAction::EndOfSpeech { .. } => {
                                 guard.follow_up_cancel = None;
+                                guard.follow_up_pcm_remainder = 0;
                                 if let Some(stt) = guard.active_stt.as_mut()
                                     && stt.source == TranscriptSource::FollowUp
                                     && !stt.finish_sent
@@ -2875,6 +3327,7 @@ fn cancel_follow_up_locked(
         cancel.cancel();
     }
     guard.follow_up_prebuffer.clear();
+    guard.follow_up_pcm_remainder = 0;
     guard.follow_up.cancel();
 
     // If a Follow-up STT session was running, cancel it cleanly as well.
@@ -2919,6 +3372,7 @@ fn finish_stt_state(
     final_text: Option<String>,
     language_code: Option<String>,
     notice: Option<(RuntimeNoticeLevel, String, String)>,
+    clear_draft_on_abort: bool,
 ) {
     let mut events = Vec::new();
     let media_activity = inner.deps.media_probe.probe();
@@ -2951,6 +3405,7 @@ fn finish_stt_state(
                 if let Some(cancel) = guard.follow_up_cancel.take() {
                     cancel.cancel();
                 }
+                guard.follow_up_pcm_remainder = 0;
                 guard.follow_up.finalize_transcript(trimmed);
                 if was_fu {
                     events.push(VoiceOrchestratorEvent::FollowUpChanged {
@@ -2968,16 +3423,26 @@ fn finish_stt_state(
                     source,
                 });
             }
-        } else if source == TranscriptSource::FollowUp && is_follow_up_active(guard.follow_up.state())
-        {
-            if let Some(cancel) = guard.follow_up_cancel.take() {
-                cancel.cancel();
+        } else {
+            if clear_draft_on_abort {
+                events.push(VoiceOrchestratorEvent::DraftUpdated {
+                    source,
+                    stable_text: String::new(),
+                    provisional_text: String::new(),
+                });
             }
-            guard.follow_up.cancel();
-            events.push(VoiceOrchestratorEvent::FollowUpChanged {
-                active: false,
-                expires_at_ms: None,
-            });
+            if source == TranscriptSource::FollowUp && is_follow_up_active(guard.follow_up.state())
+            {
+                if let Some(cancel) = guard.follow_up_cancel.take() {
+                    cancel.cancel();
+                }
+                guard.follow_up_pcm_remainder = 0;
+                guard.follow_up.cancel();
+                events.push(VoiceOrchestratorEvent::FollowUpChanged {
+                    active: false,
+                    expires_at_ms: None,
+                });
+            }
         }
 
         push_status_if_changed(&mut guard, media_activity, &mut events);
@@ -2986,13 +3451,26 @@ fn finish_stt_state(
     emit_events(&inner.event_tx, events);
 }
 
+fn resolve_effective_safety(
+    mode_override: Option<SpeechMode>,
+    config_safety: OutputSafetyMode,
+) -> OutputSafetyMode {
+    match mode_override {
+        Some(SpeechMode::Silent) => OutputSafetyMode::Silent,
+        Some(SpeechMode::Verbatim | SpeechMode::Progressive | SpeechMode::TailSummary) => {
+            OutputSafetyMode::VoiceFirst
+        }
+        None => config_safety,
+    }
+}
+
 fn apply_router_init(
     router: &mut ProgressiveSpeechRouter,
     pending: &PendingRouterInit,
+    effective_safety_mode: OutputSafetyMode,
     deps: &VoiceOrchestratorDeps,
 ) {
-    let cfg =
-        SpeechRouterConfig::from_settings(pending.effective_safety_mode, &pending.voice_settings);
+    let cfg = SpeechRouterConfig::from_settings(effective_safety_mode, &pending.voice_settings);
     *router = ProgressiveSpeechRouter::new(
         cfg,
         Arc::clone(&deps.clock),
@@ -3112,19 +3590,134 @@ fn infer_fallback_backend(
     }
 }
 
-fn redact_error_with_state(inner: &Arc<OrchestratorInner>, err: &VoiceError) -> String {
-    let api_key = inner
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .config
-        .api_key
-        .clone();
-    let raw = err.to_string();
-    match api_key.as_deref() {
-        Some(key) if !key.is_empty() => redact_secrets(&raw, &[key]),
-        _ => redact_secrets(&raw, &[]),
+fn collect_config_secrets(config: &VoiceOrchestratorConfig) -> Vec<String> {
+    let mut secrets: Vec<String> = Vec::new();
+    let mut push_unique = |val: &str| {
+        if !val.is_empty() && !secrets.iter().any(|existing| existing == val) {
+            secrets.push(val.to_owned());
+        }
+    };
+
+    if let Some(key) = config.api_key.as_deref()
+        && !key.trim().is_empty()
+    {
+        push_unique(key);
     }
+
+    let mut proxy_urls: Vec<String> = Vec::new();
+    if let Some(proxy_url) = config.provider.proxy_url.as_deref()
+        && !proxy_url.trim().is_empty()
+    {
+        proxy_urls.push(proxy_url.to_owned());
+    }
+    if !config.provider.force_direct {
+        for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            if let Ok(val) = std::env::var(var)
+                && !val.trim().is_empty()
+            {
+                proxy_urls.push(val);
+            }
+        }
+    }
+
+    for raw_url in &proxy_urls {
+        extract_proxy_url_secrets(raw_url, &mut push_unique);
+    }
+
+    secrets
+}
+
+fn extract_proxy_url_secrets(raw_url: &str, push: &mut impl FnMut(&str)) {
+    // 1. Structured URL parser extraction (handles percent-encoded userinfo cleanly).
+    if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+        let user = parsed.username();
+        let pass = parsed.password();
+        if !user.is_empty() {
+            push(user);
+            let decoded = percent_decode_lossy(user);
+            push(&decoded);
+        }
+        if let Some(p) = pass
+            && !p.is_empty()
+        {
+            push(p);
+            let decoded = percent_decode_lossy(p);
+            push(&decoded);
+        }
+        if !user.is_empty()
+            && let Some(p) = pass
+        {
+            let combined = format!("{user}:{p}");
+            push(&combined);
+            let decoded = format!("{}:{}", percent_decode_lossy(user), percent_decode_lossy(p));
+            push(&decoded);
+        }
+    }
+
+    // 2. String fallback for `://userinfo@` (handles malformed or unescaped proxy URLs).
+    if let Some(scheme_pos) = raw_url.find("://") {
+        let after_scheme = &raw_url[scheme_pos + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if !userinfo.is_empty() {
+                push(userinfo);
+                let decoded_info = percent_decode_lossy(userinfo);
+                push(&decoded_info);
+                if let Some((u, p)) = userinfo.split_once(':') {
+                    if !u.is_empty() {
+                        push(u);
+                        push(&percent_decode_lossy(u));
+                    }
+                    if !p.is_empty() {
+                        push(p);
+                        push(&percent_decode_lossy(p));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn redact_error_with_state(inner: &Arc<OrchestratorInner>, err: &VoiceError) -> String {
+    let secrets = {
+        let guard = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        collect_config_secrets(&guard.config)
+    };
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let raw = err.to_string();
+    redact_secrets(&raw, &secret_refs)
 }
 
 fn requeue_in_flight(
@@ -3153,6 +3746,8 @@ fn update_pushed_and_caption(
     speech_gen: u64,
     segment_id: &str,
     delta_ms: u64,
+    is_segment_end: bool,
+    playback_epoch: u64,
     routing: TtsOutputRouting,
 ) -> u64 {
     let cursor = inner.deps.playback.playback_cursor();
@@ -3161,13 +3756,7 @@ fn update_pushed_and_caption(
         if let Some(active) = guard.active_speech.as_mut()
             && active.generation == speech_gen
         {
-            active.record_pushed_duration_ms(segment_id, delta_ms);
-            active
-                .segment_index
-                .get(segment_id)
-                .and_then(|&idx| active.emitted_segments.get(idx))
-                .map(|r| r.pushed_duration_ms)
-                .unwrap_or(0)
+            active.record_pushed_duration_ms(segment_id, delta_ms, is_segment_end)
         } else {
             0
         }
@@ -3176,13 +3765,13 @@ fn update_pushed_and_caption(
     if routing == TtsOutputRouting::ExternalSystemAudio && cursor.segment_id.is_none() {
         let synthetic = PlaybackCursor {
             segment_id: Some(segment_id.to_owned()),
-            epoch: cursor.epoch,
+            epoch: playback_epoch,
             played_ms: delta_ms,
             is_playing: true,
         };
-        sync_caption_from_cursor(inner, speech_gen, &synthetic, routing);
+        sync_caption_from_cursor(inner, speech_gen, &synthetic, playback_epoch, routing);
     } else {
-        sync_caption_from_cursor(inner, speech_gen, &cursor, routing);
+        sync_caption_from_cursor(inner, speech_gen, &cursor, playback_epoch, routing);
     }
 
     total_ms
@@ -3192,46 +3781,67 @@ fn sync_caption_from_cursor(
     inner: &Arc<OrchestratorInner>,
     speech_gen: u64,
     cursor: &PlaybackCursor,
+    playback_epoch: u64,
     _routing: TtsOutputRouting,
 ) {
     let mut events = Vec::new();
     let media_activity = inner.deps.media_probe.probe();
     {
         let mut guard = inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(active) = guard.active_speech.as_mut() else {
+        let state = &mut *guard;
+        let Some(active) = state.active_speech.as_mut() else {
             return;
         };
         if active.generation != speech_gen {
             return;
         }
-        if !cursor.is_playing {
-            return;
-        }
-        let Some(cur_seg_id) = cursor.segment_id.as_deref() else {
-            return;
-        };
-        if !active.segment_index.contains_key(cur_seg_id) {
-            return;
-        }
-        if active.active_segment_id.as_deref() == Some(cur_seg_id) {
-            // Same segment still playing: NEVER emit high-frequency played_ms caption spam.
-            return;
-        }
 
-        // Previous segment finished when cursor moves to a new segment.
-        if let Some(prev_id) = active.active_segment_id.clone() {
-            active.mark_segment_completed(&prev_id);
-        }
-        if let Some(new_caption) = active.caption_for_segment(cur_seg_id) {
-            active.active_segment_id = Some(cur_seg_id.to_owned());
-            active.caption = Some(new_caption.clone());
-            if guard.last_emitted_caption.as_ref() != Some(&new_caption) {
-                guard.last_emitted_caption = Some(new_caption.clone());
-                events.push(VoiceOrchestratorEvent::CaptionChanged {
-                    caption: Some(new_caption),
-                });
+        if let Some(cur_seg_id) = cursor.segment_id.as_deref() {
+            if !cursor.is_playing || !active.segment_index.contains_key(cur_seg_id) {
+                return;
             }
-            push_status_if_changed(&mut guard, media_activity, &mut events);
+            active.mark_segments_before_completed(cur_seg_id);
+            if active.active_segment_id.as_deref() == Some(cur_seg_id) {
+                // Same segment still playing: NEVER emit high-frequency played_ms caption spam.
+                return;
+            }
+
+            if let Some(prev_id) = active.active_segment_id.clone() {
+                active.mark_segment_completed(&prev_id);
+            }
+            if let Some(new_caption) = active.caption_for_segment(cur_seg_id) {
+                active.active_segment_id = Some(cur_seg_id.to_owned());
+                active.caption = Some(new_caption.clone());
+                if state.last_emitted_caption.as_ref() != Some(&new_caption) {
+                    state.last_emitted_caption = Some(new_caption.clone());
+                    events.push(VoiceOrchestratorEvent::CaptionChanged {
+                        caption: Some(new_caption),
+                    });
+                }
+                push_status_if_changed(state, media_activity, &mut events);
+            }
+        } else if cursor.epoch == playback_epoch
+            && let Some(prev_id) = active.active_segment_id.clone()
+        {
+            // Inter-segment playback drain on the same epoch: mark prior segments completed,
+            // and mark `prev_id` completed if its `is_segment_end` was already pushed.
+            active.mark_segments_before_completed(&prev_id);
+            let prev_complete = active
+                .segment_index
+                .get(&prev_id)
+                .and_then(|&idx| active.emitted_segments.get(idx))
+                .is_some_and(|r| r.synthesis_complete);
+            if prev_complete {
+                active.mark_segment_completed(&prev_id);
+                if !cursor.is_playing && active.all_pushed_segments_completed() {
+                    active.active_segment_id = None;
+                    active.caption = None;
+                    if state.last_emitted_caption.take().is_some() {
+                        events.push(VoiceOrchestratorEvent::CaptionChanged { caption: None });
+                    }
+                    push_status_if_changed(state, media_activity, &mut events);
+                }
+            }
         }
     }
     emit_events(&inner.event_tx, events);
@@ -3292,6 +3902,31 @@ fn lookup_anchor_floor(anchors: &[(u32, usize)], target_char: u32) -> Option<usi
     best
 }
 
+fn is_clause_boundary_at(chars: &[char], idx: usize) -> bool {
+    let ch = chars[idx];
+    let prev = idx.checked_sub(1).and_then(|i| chars.get(i)).copied();
+    let next = chars.get(idx + 1).copied();
+    match ch {
+        '，' | '。' | '！' | '？' | '；' | '、' | '：' | '!' | '?' | ';' => true,
+        '.' => {
+            // Exclude decimals (`3.14`), versions (`v0.10.0`), filenames (`router.rs`),
+            // and ellipses (`...`).
+            if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return false;
+            }
+            if prev == Some('.') || next == Some('.') {
+                return false;
+            }
+            true
+        }
+        ',' | ':' => {
+            // Exclude thousands separators (`5,000`) and ratios/timestamps (`12:30`).
+            !(prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
 fn floor_chars_to_clause_conservative(text: &str, est_chars: usize) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
@@ -3299,15 +3934,10 @@ fn floor_chars_to_clause_conservative(text: &str, est_chars: usize) -> usize {
     if est == 0 || est >= total {
         return est;
     }
-    let is_punct = |ch: char| {
-        matches!(
-            ch,
-            '，' | '。' | '！' | '？' | '；' | '、' | '：' | '!' | '?' | ';' | ',' | '.' | ':'
-        )
-    };
-    if chars.iter().any(|&c| is_punct(c)) {
+    let has_any_punct = (0..total).any(|i| is_clause_boundary_at(&chars, i));
+    if has_any_punct {
         for idx in (0..est).rev() {
-            if is_punct(chars[idx]) {
+            if is_clause_boundary_at(&chars, idx) {
                 return idx + 1;
             }
         }

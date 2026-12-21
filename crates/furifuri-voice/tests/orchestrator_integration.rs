@@ -22,11 +22,11 @@ use furifuri_voice::orchestrator::{
 };
 use furifuri_voice::traits::{
     MediaActivityProbe, MockVoiceClock, PlaybackSink, SttProvider, SttSession, TailSummarizer,
-    TtsProvider, VoiceClock,
+    TtsProvider, TtsStreamSession, VoiceClock,
 };
 use furifuri_voice::types::{
     ActivityMode, HotwordSet, PlaybackCursor, SttSessionConfig, TailSummaryRequest,
-    TranscriptEvent,
+    TranscriptEvent, TtsAudioChunk, TtsOutputRouting, TtsSessionConfig,
 };
 use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, broadcast};
@@ -1696,4 +1696,1112 @@ async fn scenario_7_rapid_preemption_and_shutdown_within_strict_budget() {
     );
     let dbg = format!("{orch:?}");
     assert!(!dbg.contains("AIzaSyNeverPrintMe999"));
+}
+
+// ============================================================================
+// Fix Round 1 Regression Tests (R1–R5 + F1–F2)
+// ============================================================================
+
+/// Scriptable streaming TTS provider that emits chunks on demand via a deterministic gate,
+/// allowing tests to pause mid-segment (after chunk 0 with `is_segment_end == false`) or
+/// between segments (after `seg-1` finishes while `seg-2` is still synthesizing).
+struct SteppedTtsProvider {
+    chunks_per_segment: usize,
+    chunk_samples: usize,
+    sample_rate_hz: u32,
+    pause_after_chunks: usize,
+    gate: Arc<Notify>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+    emitted_chunks: Arc<AtomicUsize>,
+    emitted_notify: Arc<Notify>,
+    enqueued_segments: Arc<Mutex<Vec<furifuri_core::SpeechSegment>>>,
+}
+
+impl SteppedTtsProvider {
+    fn new(chunks_per_segment: usize, chunk_samples: usize, pause_after_chunks: usize) -> Self {
+        Self {
+            chunks_per_segment,
+            chunk_samples,
+            sample_rate_hz: 24_000,
+            pause_after_chunks,
+            gate: Arc::new(Notify::new()),
+            released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            emitted_chunks: Arc::new(AtomicUsize::new(0)),
+            emitted_notify: Arc::new(Notify::new()),
+            enqueued_segments: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.gate.notify_waiters();
+    }
+
+    fn enqueued_segments(&self) -> Vec<furifuri_core::SpeechSegment> {
+        self.enqueued_segments.lock().unwrap().clone()
+    }
+}
+
+enum SteppedTtsCmd {
+    Enqueue(furifuri_core::SpeechSegment),
+    Flush,
+}
+
+impl TtsProvider for SteppedTtsProvider {
+    fn provider_id(&self) -> &str {
+        "stepped-mock-tts"
+    }
+
+    fn output_routing(&self) -> TtsOutputRouting {
+        TtsOutputRouting::InProcessPcm
+    }
+
+    fn open_session(
+        &self,
+        _config: TtsSessionConfig,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Box<dyn TtsStreamSession>, VoiceError>> {
+        let chunks_per_segment = self.chunks_per_segment;
+        let chunk_samples = self.chunk_samples;
+        let sample_rate_hz = self.sample_rate_hz;
+        let pause_after_chunks = self.pause_after_chunks;
+        let gate = Arc::clone(&self.gate);
+        let released = Arc::clone(&self.released);
+        let emitted_chunks = Arc::clone(&self.emitted_chunks);
+        let emitted_notify = Arc::clone(&self.emitted_notify);
+        let enqueued_segments = Arc::clone(&self.enqueued_segments);
+
+        Box::pin(async move {
+            let session_cancel = cancel.child_token();
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<SteppedTtsCmd>(32);
+            let (out_tx, out_rx) =
+                tokio::sync::mpsc::channel::<Result<TtsAudioChunk, VoiceError>>(32);
+
+            let bg_cancel = session_cancel.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = tokio::select! {
+                    biased;
+                    _ = bg_cancel.cancelled() => None,
+                    c = cmd_rx.recv() => c,
+                } {
+                    match cmd {
+                        SteppedTtsCmd::Flush => break,
+                        SteppedTtsCmd::Enqueue(seg) => {
+                            enqueued_segments.lock().unwrap().push(seg.clone());
+                            for chunk_idx in 0..chunks_per_segment {
+                                let count_so_far = emitted_chunks.load(Ordering::Acquire);
+                                if count_so_far >= pause_after_chunks
+                                    && !released.load(Ordering::Acquire)
+                                {
+                                    let notified = gate.notified();
+                                    if !released.load(Ordering::Acquire) {
+                                        tokio::select! {
+                                            biased;
+                                            _ = bg_cancel.cancelled() => return,
+                                            _ = notified => {}
+                                        }
+                                    }
+                                }
+                                let chunk = TtsAudioChunk {
+                                    segment_id: seg.segment_id.clone(),
+                                    pcm_f32: vec![0.1f32; chunk_samples],
+                                    sample_rate_hz,
+                                    channels: 1,
+                                    is_segment_end: chunk_idx + 1 == chunks_per_segment,
+                                };
+                                let ok = tokio::select! {
+                                    biased;
+                                    _ = bg_cancel.cancelled() => false,
+                                    res = out_tx.send(Ok(chunk)) => res.is_ok(),
+                                };
+                                if !ok {
+                                    return;
+                                }
+                                emitted_chunks.fetch_add(1, Ordering::AcqRel);
+                                emitted_notify.notify_waiters();
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(Box::new(SteppedTtsSession {
+                cmd_tx: Some(cmd_tx),
+                out_rx,
+                cancel: session_cancel,
+            }) as Box<dyn TtsStreamSession>)
+        })
+    }
+}
+
+struct SteppedTtsSession {
+    cmd_tx: Option<tokio::sync::mpsc::Sender<SteppedTtsCmd>>,
+    out_rx: tokio::sync::mpsc::Receiver<Result<TtsAudioChunk, VoiceError>>,
+    cancel: CancellationToken,
+}
+
+impl TtsStreamSession for SteppedTtsSession {
+    fn enqueue_segment(
+        &mut self,
+        segment: furifuri_core::SpeechSegment,
+    ) -> BoxFuture<'_, Result<(), VoiceError>> {
+        Box::pin(async move {
+            let Some(tx) = self.cmd_tx.as_ref() else {
+                return Err(VoiceError::Cancelled);
+            };
+            tx.send(SteppedTtsCmd::Enqueue(segment))
+                .await
+                .map_err(|_| VoiceError::Cancelled)
+        })
+    }
+
+    fn flush(&mut self) -> BoxFuture<'_, Result<(), VoiceError>> {
+        Box::pin(async move {
+            if let Some(tx) = self.cmd_tx.take() {
+                let _ = tx.send(SteppedTtsCmd::Flush).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn cancel(&mut self) -> BoxFuture<'_, Result<(), VoiceError>> {
+        Box::pin(async move {
+            self.cmd_tx = None;
+            self.cancel.cancel();
+            Ok(())
+        })
+    }
+
+    fn output_routing(&self) -> TtsOutputRouting {
+        TtsOutputRouting::InProcessPcm
+    }
+
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<TtsAudioChunk>, VoiceError>> {
+        Box::pin(async move {
+            match self.out_rx.recv().await {
+                Some(Ok(c)) => Ok(Some(c)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+/// Gated [`TailSummarizer`] that intentionally holds `router` lock until released by the test
+/// (even after cancellation) to deterministically exercise queued `pending_router_init` races.
+struct GatedTailSummarizer {
+    started: Arc<Notify>,
+    started_flag: std::sync::atomic::AtomicBool,
+    release: Arc<Notify>,
+    released_flag: std::sync::atomic::AtomicBool,
+}
+
+impl GatedTailSummarizer {
+    fn new() -> Self {
+        Self {
+            started: Arc::new(Notify::new()),
+            started_flag: std::sync::atomic::AtomicBool::new(false),
+            release: Arc::new(Notify::new()),
+            released_flag: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    async fn wait_started(&self) {
+        if self.started_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.started.notified();
+        if !self.started_flag.load(Ordering::Acquire) {
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        self.released_flag.store(true, Ordering::Release);
+        self.release.notify_waiters();
+    }
+}
+
+impl TailSummarizer for GatedTailSummarizer {
+    fn summarize_tail(
+        &self,
+        _request: TailSummaryRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<String, VoiceError>> {
+        Box::pin(async move {
+            self.started_flag.store(true, Ordering::Release);
+            self.started.notify_waiters();
+            if !self.released_flag.load(Ordering::Acquire) {
+                let notified = self.release.notified();
+                if !self.released_flag.load(Ordering::Acquire) {
+                    notified.await;
+                }
+            }
+            Ok("已总结完毕。".into())
+        })
+    }
+}
+
+/// `[R1]` Streaming multi-chunk TTS (`chunks_per_segment >= 4`): receiving chunk 0 (100ms,
+/// `is_segment_end == false`) MUST NOT overwrite the character-rate duration estimate;
+/// barge-in at 100ms MUST NOT over-report the end of the unheard sentence.
+#[tokio::test]
+async fn r1_streaming_multi_chunk_tts_never_over_reports_before_segment_end() {
+    let clock = Arc::new(MockVoiceClock::new(1_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(ControlledPlaybackSink::new());
+    // 4 chunks * 2400 samples @ 24kHz = 4 * 100ms = 400ms total; pause right after chunk 0 (100ms).
+    let tts = Arc::new(SteppedTtsProvider::new(4, 2_400, 1));
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig::default(),
+    );
+
+    let long_sentence =
+        "这是第一段很长很长的回复开头，中间还有非常多尚未合成也尚未播报出来的详细结论。";
+    orch.begin_voice_turn("turn-r1".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-r1".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-r1".into(),
+        seq: 2,
+        block_id: "b-r1".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: long_sentence.into(),
+        meta: None,
+    }))
+    .await;
+
+    // Wait for ONLY chunk 0 (100ms, `is_segment_end == false`) to reach PlaybackSink.
+    playback.wait_writes_at_least(1).await;
+    yield_rounds(5).await;
+    assert_eq!(playback.write_count(), 1);
+
+    let seg_id = tts.enqueued_segments()[0].segment_id.clone();
+    // Simulate speaker having played 100ms of this multi-second sentence.
+    playback.set_cursor(Some(&seg_id), 100, true);
+
+    let report = orch
+        .stop_speech()
+        .expect("barge-in must emit SpeechInterruptionReport");
+    assert_eq!(report.turn_id, "turn-r1");
+    let spoken_until = report.spoken_until.expect("spoken_until must be Some");
+    assert!(
+        spoken_until < long_sentence.len(),
+        "barge-in at 100ms with is_segment_end==false must NEVER report full sentence length (got {spoken_until} vs {})",
+        long_sentence.len()
+    );
+    assert!(
+        report
+            .spoken_text
+            .as_deref()
+            .is_none_or(|t| !t.contains("尚未播报出来的详细结论")),
+        "unheard tail text must not appear in spoken_text: {:?}",
+        report.spoken_text
+    );
+
+    tts.release();
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[R2]` `VoiceOrchestratorConfig::Debug` and `RuntimeNotice` redact `api_key` AND proxy
+/// userinfo (`proxy_url` username/password, raw & percent-encoded).
+#[tokio::test]
+async fn r2_debug_and_runtime_notice_redact_proxy_credentials_and_api_key() {
+    let api_key = "AIzaSyProxyTestSecretKey4242";
+    let proxy_url = "socks5://proxy_user:proxy_secret@127.0.0.1:1080";
+    let cfg = VoiceOrchestratorConfig {
+        api_key: Some(api_key.to_owned()),
+        provider: ProviderConfig {
+            proxy_url: Some(proxy_url.to_owned()),
+            ..ProviderConfig::default()
+        },
+        ..VoiceOrchestratorConfig::default()
+    };
+
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains(api_key), "Debug leaked api_key: {cfg_dbg}");
+    assert!(
+        !cfg_dbg.contains("proxy_user"),
+        "Debug leaked proxy_user: {cfg_dbg}"
+    );
+    assert!(
+        !cfg_dbg.contains("proxy_secret"),
+        "Debug leaked proxy_secret: {cfg_dbg}"
+    );
+    assert!(cfg_dbg.contains("[REDACTED]"));
+
+    // Also verify percent-encoded proxy credentials in both Debug and RuntimeNotice.
+    let encoded_cfg = VoiceOrchestratorConfig {
+        api_key: Some(api_key.to_owned()),
+        provider: ProviderConfig {
+            proxy_url: Some("http://user%40corp:p%40ss%3Aword@127.0.0.1:8080".to_owned()),
+            ..ProviderConfig::default()
+        },
+        ..VoiceOrchestratorConfig::default()
+    };
+    let encoded_dbg = format!("{encoded_cfg:?}");
+    assert!(!encoded_dbg.contains("user%40corp"));
+    assert!(!encoded_dbg.contains("p%40ss%3Aword"));
+
+    // Trigger RuntimeNotice containing both proxy URL credentials and api_key.
+    let failing_tts = Arc::new(MockTtsProvider::new().with_open_error(
+        VoiceError::NetworkError(format!(
+            "tunnel failed via {proxy_url} with key {api_key}"
+        )),
+    ));
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: failing_tts as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::new(MockPlaybackSink::new()),
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive)),
+            clock: Arc::new(MockVoiceClock::new(0)),
+        },
+        cfg,
+    );
+    let mut rx = orch.subscribe();
+    let mut events = Vec::new();
+    assert!(orch.speak_block("blk-proxy".into(), "测试代理错误脱敏。".into()).accepted);
+
+    let notice_ev = recv_until(&mut rx, &mut events, |e| {
+        matches!(e, VoiceOrchestratorEvent::RuntimeNotice { code, .. } if code == "tts_failed")
+    })
+    .await;
+    let VoiceOrchestratorEvent::RuntimeNotice { message, .. } = notice_ev else {
+        panic!("expected RuntimeNotice");
+    };
+    assert!(!message.contains(api_key), "Notice leaked api_key: {message}");
+    assert!(
+        !message.contains("proxy_user"),
+        "Notice leaked proxy_user: {message}"
+    );
+    assert!(
+        !message.contains("proxy_secret"),
+        "Notice leaked proxy_secret: {message}"
+    );
+    assert!(message.contains("[REDACTED]"));
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[R3]` `pending_router_init` MUST NOT be taken before acquiring `router` lock, stale
+/// queued turns MUST NOT overwrite a newer turn's router state, and `update_safety_mode(Silent)`
+/// applied while `pending_router_init` is queued MUST take effect.
+#[tokio::test]
+async fn r3_pending_router_init_respects_generation_and_live_safety_mode() {
+    let clock = Arc::new(MockVoiceClock::new(1_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(MockPlaybackSink::new());
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+    let gated_summarizer = Arc::new(GatedTailSummarizer::new());
+
+    let cfg = VoiceOrchestratorConfig {
+        input_transport: AudioTransport::BuiltIn,
+        output_transport: AudioTransport::BuiltIn,
+        voice_settings: VoiceSettings {
+            speech_budget_chars: 25,
+            first_sentence_min_chars: 8,
+            ..VoiceSettings::default()
+        },
+        ..VoiceOrchestratorConfig::default()
+    };
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::clone(&gated_summarizer) as Arc<dyn TailSummarizer>,
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        cfg,
+    );
+
+    // 1. Start turn-1 exceeding budget so TurnCompleted holds `router` lock in GatedTailSummarizer.
+    orch.begin_voice_turn("turn-1".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-1".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-1".into(),
+        seq: 2,
+        block_id: "b-1".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: "第一轮先说出开头的一小段，后面接着超过预算的很长很长细节分析内容。".into(),
+        meta: None,
+    }))
+    .await;
+
+    let orch_t1 = orch.clone();
+    let t1_complete = tokio::spawn(async move {
+        orch_t1
+            .on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+                turn_id: "turn-1".into(),
+                seq: 3,
+                usage: None,
+            }))
+            .await;
+    });
+    gated_summarizer.wait_started().await;
+
+    // 2. While turn-1 holds `router`, start turn-2 (queues pending_router_init) and queue an event.
+    orch.begin_voice_turn("turn-2".into(), None);
+    let orch_t2 = orch.clone();
+    let t2_event = tokio::spawn(async move {
+        orch_t2
+            .on_conversation_event(conv_event(AgentEvent::BlockStarted {
+                turn_id: "turn-2".into(),
+                seq: 1,
+                block_id: "b-2".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Markdown,
+                initial_text: "第二轮过期文本绝不应覆盖第三轮。".into(),
+                meta: None,
+            }))
+            .await;
+    });
+    yield_rounds(5).await;
+
+    // 3. Preempt with turn-3 while turn-1 STILL holds `router` lock!
+    orch.begin_voice_turn("turn-3".into(), None);
+    let mut rx = orch.subscribe();
+    let mut events = Vec::new();
+    let orch_t3 = orch.clone();
+    let t3_events = tokio::spawn(async move {
+        orch_t3
+            .on_conversation_event(conv_event(AgentEvent::TurnStarted {
+                turn_id: "turn-3".into(),
+                seq: 1,
+            }))
+            .await;
+        orch_t3
+            .on_conversation_event(conv_event(AgentEvent::BlockStarted {
+                turn_id: "turn-3".into(),
+                seq: 2,
+                block_id: "b-3".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Markdown,
+                initial_text: "第三轮新回复正常完整播报。".into(),
+                meta: None,
+            }))
+            .await;
+        orch_t3
+            .on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+                turn_id: "turn-3".into(),
+                seq: 3,
+                usage: None,
+            }))
+            .await;
+    });
+    yield_rounds(5).await;
+
+    // Release turn-1: turn-2's stale event MUST be dropped without clobbering turn-3!
+    gated_summarizer.release();
+    t1_complete.await.unwrap();
+    t2_event.await.unwrap();
+    t3_events.await.unwrap();
+
+    let _ = recv_until(&mut rx, &mut events, |e| {
+        matches!(e, VoiceOrchestratorEvent::FollowUpChanged { active: true, .. })
+    })
+    .await;
+
+    let enqueued = tts.enqueued_segments();
+    assert!(
+        enqueued.iter().any(|s| s.turn_id == "turn-3" && s.spoken_text.contains("第三轮新回复")),
+        "turn-3 must synthesize normally; enqueued: {enqueued:#?}"
+    );
+    assert!(
+        !enqueued.iter().any(|s| s.turn_id == "turn-2"),
+        "stale turn-2 must never synthesize"
+    );
+
+    // 4. Verify `update_safety_mode(Silent)` applied while `pending_router_init` is queued takes effect.
+    let gated2 = Arc::new(GatedTailSummarizer::new());
+    let tts2 = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+    let orch2 = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts2) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::new(MockPlaybackSink::new()),
+            tail_summarizer: Arc::clone(&gated2) as Arc<dyn TailSummarizer>,
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig {
+            voice_settings: VoiceSettings {
+                speech_budget_chars: 25,
+                first_sentence_min_chars: 8,
+                ..VoiceSettings::default()
+            },
+            ..VoiceOrchestratorConfig::default()
+        },
+    );
+    orch2.begin_voice_turn("s-1".into(), None);
+    orch2
+        .on_conversation_event(conv_event(AgentEvent::BlockStarted {
+            turn_id: "s-1".into(),
+            seq: 1,
+            block_id: "sb-1".into(),
+            role: BlockRole::Assistant,
+            kind: BlockKind::Markdown,
+            initial_text: "先超预算进入总结锁住路由器，后面都是很长的多余细节文字内容。".into(),
+            meta: None,
+        }))
+        .await;
+    let orch2_c = orch2.clone();
+    let s1_done = tokio::spawn(async move {
+        orch2_c
+            .on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+                turn_id: "s-1".into(),
+                seq: 2,
+                usage: None,
+            }))
+            .await;
+    });
+    gated2.wait_started().await;
+
+    // Queue s-2 while router is locked, then switch global safety mode to Silent BEFORE release!
+    orch2.begin_voice_turn("s-2".into(), None);
+    orch2.update_safety_mode(OutputSafetyMode::Silent);
+    let orch2_s2 = orch2.clone();
+    let s2_task = tokio::spawn(async move {
+        orch2_s2
+            .on_conversation_event(conv_event(AgentEvent::BlockStarted {
+                turn_id: "s-2".into(),
+                seq: 1,
+                block_id: "sb-2".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Markdown,
+                initial_text: "静音模式下绝对不应该出声播报这一句。".into(),
+                meta: None,
+            }))
+            .await;
+        orch2_s2
+            .on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+                turn_id: "s-2".into(),
+                seq: 2,
+                usage: None,
+            }))
+            .await;
+    });
+    yield_rounds(5).await;
+    gated2.release();
+    s1_done.await.unwrap();
+    s2_task.await.unwrap();
+
+    assert!(
+        !tts2.enqueued_segments().iter().any(|s| s.turn_id == "s-2"),
+        "Silent mode applied while pending_router_init was queued must suppress s-2 speech"
+    );
+
+    orch.shutdown(Duration::from_millis(50)).await;
+    orch2.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[R4a]` Inter-segment gap barge-in: when `seg-1` finishes draining (`cursor = { None, false }`)
+/// while `seg-2` is still synthesizing, barge-in MUST preserve `seg-1`'s `spoken_until` and
+/// `spoken_text`.
+#[tokio::test]
+async fn r4a_barge_in_during_inter_segment_gap_preserves_completed_seg1() {
+    let clock = Arc::new(MockVoiceClock::new(1_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(ControlledPlaybackSink::new());
+    // 1 chunk per segment (200ms); pause right after seg-1 completes (before seg-2 emits chunks).
+    let tts = Arc::new(SteppedTtsProvider::new(1, 4_800, 1));
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig::default(),
+    );
+
+    let part1 = "第一句已经完全播完并排空了，";
+    let part2 = "第二句还在云端合成当中尚未到达扬声器，这段非常长用来保证触发第二分段。";
+    orch.begin_voice_turn("turn-gap".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-gap".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-gap".into(),
+        seq: 2,
+        block_id: "b-gap".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: format!("{part1}{part2}"),
+        meta: None,
+    }))
+    .await;
+
+    // Wait for seg-1 chunk (is_segment_end == true) to be pushed; seg-2 is paused in TTS.
+    playback.wait_writes_at_least(1).await;
+    yield_rounds(5).await;
+    assert_eq!(playback.write_count(), 1);
+
+    // Speaker finishes playing seg-1 and drains to idle (`segment_id: None, is_playing: false`)
+    // on the same epoch while seg-2 is still synthesizing!
+    playback.set_cursor(None, 0, false);
+
+    let report = orch
+        .on_ptt_press(HotwordSet::empty(), None)
+        .expect("barge-in in inter-segment gap must still return SpeechInterruptionReport");
+    assert_eq!(report.turn_id, "turn-gap");
+    assert_eq!(report.spoken_until, Some(part1.len()));
+    assert_eq!(report.spoken_text.as_deref(), Some(part1));
+
+    tts.release();
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[R4b]` Pre-`TurnCompleted` cursor polling: while a turn is still streaming (e.g. a long
+/// code block after `seg-1` + `Bridge`), advancing `PlaybackSink` cursor + `MockVoiceClock`
+/// MUST transition L1 captions from `seg-1` to `seg-2` BEFORE `TurnCompleted` arrives.
+#[tokio::test]
+async fn r4b_cursor_polling_updates_l1_captions_before_turn_completed() {
+    let clock = Arc::new(MockVoiceClock::new(1_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(ControlledPlaybackSink::new());
+    let tts = Arc::new(
+        MockTtsProvider::new()
+            .with_samples_per_segment(4_800)
+            .with_chunks_per_segment(1),
+    );
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig::default(),
+    );
+
+    let mut rx = orch.subscribe();
+    let mut events = Vec::new();
+
+    orch.begin_voice_turn("turn-pre-complete".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-pre-complete".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-pre-complete".into(),
+        seq: 2,
+        block_id: "b-pc".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: "先说一段简短开场白，\n```rust\nfn streaming_still_going() {}\n".into(),
+        meta: None,
+    }))
+    .await;
+
+    // Note: TurnCompleted has NOT been sent yet! Both seg-1 (Verbatim) and seg-2 (Bridge) are pushed.
+    playback.wait_writes_at_least(2).await;
+    let segs = tts.enqueued_segments();
+    assert!(segs.len() >= 2);
+    let seg1_id = segs[0].segment_id.clone();
+    let seg2_id = segs[1].segment_id.clone();
+
+    // Verify seg-1 caption arrived first.
+    let _ = recv_until(&mut rx, &mut events, |e| {
+        matches!(
+            e,
+            VoiceOrchestratorEvent::CaptionChanged { caption: Some(c) } if c.segment_id == seg1_id
+        )
+    })
+    .await;
+
+    // Now advance PlaybackSink cursor to seg-2 and advance virtual clock by one poll tick (30ms)
+    // WITHOUT sending TurnCompleted!
+    playback.set_cursor(Some(&seg2_id), 20, true);
+    yield_rounds(5).await;
+    clock.advance_ms(30);
+
+    let cap2 = recv_until(&mut rx, &mut events, |e| {
+        matches!(
+            e,
+            VoiceOrchestratorEvent::CaptionChanged { caption: Some(c) } if c.segment_id == seg2_id
+        )
+    })
+    .await;
+    assert!(matches!(
+        cap2,
+        VoiceOrchestratorEvent::CaptionChanged { caption: Some(c) } if c.segment_id == seg2_id
+    ));
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[R5a]` Status hint ticker starting at `MockVoiceClock::new(0)` with `TurnStarted` arriving
+/// at `t = 200ms`: MUST NOT break prematurely at `t = 600ms`, MUST emit hint #1 at `t = 800ms`,
+/// and MUST still emit hint #2 after `3000ms` (`t = 3800ms`).
+#[tokio::test]
+async fn r5a_status_hint_ticker_survives_zero_clock_origin_and_emits_second_hint() {
+    let clock = Arc::new(MockVoiceClock::new(0));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(MockPlaybackSink::new());
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig::default(),
+    );
+
+    // Begin at clock == 0.
+    orch.begin_voice_turn("turn-zero-clock".into(), None);
+    yield_rounds(5).await;
+
+    // TurnStarted + Reasoning arrive at t = 200ms (shifting router.started_at_ms to 200ms).
+    clock.advance_ms(200);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-zero-clock".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-zero-clock".into(),
+        seq: 2,
+        block_id: "r-zero".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Reasoning,
+        initial_text: "thinking...".into(),
+        meta: None,
+    }))
+    .await;
+
+    // Advance to t = 600ms: router isn't due yet (needs 200 + 600 = 800ms); ticker MUST NOT break!
+    clock.advance_ms(400);
+    yield_rounds(10).await;
+    assert_eq!(tts.enqueued_segments().len(), 0);
+
+    // Advance to t = 800ms: hint #1 MUST fire!
+    clock.advance_ms(200);
+    for _ in 0..100 {
+        if !tts.enqueued_segments().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let segs_after_first = tts.enqueued_segments();
+    assert_eq!(segs_after_first.len(), 1);
+    assert_eq!(segs_after_first[0].kind, SegmentKind::StatusHint);
+    assert_eq!(segs_after_first[0].spoken_text, "我想一下…");
+
+    // Advance by 3000ms (to t = 3800ms): hint #2 MUST fire!
+    yield_rounds(5).await;
+    clock.advance_ms(3_000);
+    for _ in 0..100 {
+        if tts.enqueued_segments().len() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let segs_after_second = tts.enqueued_segments();
+    assert_eq!(segs_after_second.len(), 2);
+    assert_eq!(segs_after_second[1].kind, SegmentKind::StatusHint);
+    assert_eq!(segs_after_second[1].spoken_text, "马上就好，再等我一下…");
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[R5b]` Follow-up batched PCM framing (40ms = 640 samples/call): MUST trigger `StartSttCapture`
+/// after 300ms (inside the 8th 40ms batch at the 30th 10ms frame) with zero pre-buffer overflow
+/// or lost opening samples, and forward remaining samples from the same batch into STT.
+#[tokio::test]
+async fn r5b_follow_up_batched_40ms_frames_trigger_at_300ms_without_prebuffer_overflow() {
+    let clock = Arc::new(MockVoiceClock::new(10_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(MockPlaybackSink::new());
+    let stt = Arc::new(MockSttProvider::new(vec![
+        MockSttStep::WaitForFinish,
+        MockSttStep::Event(TranscriptEvent::Final {
+            text: "追问内容".into(),
+            language_code: Some("zh-CN".into()),
+        }),
+        MockSttStep::Event(TranscriptEvent::EndOfTurn),
+    ]));
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+
+    let cfg = VoiceOrchestratorConfig {
+        input_transport: AudioTransport::BuiltIn,
+        output_transport: AudioTransport::BuiltIn,
+        ..VoiceOrchestratorConfig::default()
+    };
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::clone(&stt) as Arc<dyn SttProvider>,
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        cfg,
+    );
+
+    let mut rx = orch.subscribe();
+    let mut events = Vec::new();
+
+    // Run a short assistant voice turn so Follow-up arms cleanly.
+    orch.begin_voice_turn("t-batch-fu".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "t-batch-fu".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "t-batch-fu".into(),
+        seq: 2,
+        block_id: "b-bfu".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: "请说你的下一个问题。".into(),
+        meta: None,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+        turn_id: "t-batch-fu".into(),
+        seq: 3,
+        usage: None,
+    }))
+    .await;
+
+    let _ = recv_until(&mut rx, &mut events, |e| {
+        matches!(e, VoiceOrchestratorEvent::FollowUpChanged { active: true, .. })
+    })
+    .await;
+
+    // Push 40ms batches (640 samples @ 16kHz each):
+    // - 7 batches = 280ms (28 * 10ms frames) -> must NOT open STT yet.
+    let batch_40ms = vec![321i16; 640];
+    for _ in 0..7 {
+        clock.advance_ms(40);
+        orch.push_capture_frame(&batch_40ms, true, 0.20);
+    }
+    assert!(!orch.status().stt_active);
+    assert_eq!(stt.open_count(), 0);
+
+    // - 8th 40ms batch reaches 300ms (30th 10ms frame) mid-batch and drains ALL 4800 prebuffered
+    //   samples + forwards the remaining 320 samples (total 5120 = 8 * 640 samples)!
+    clock.advance_ms(40);
+    orch.push_capture_frame(&batch_40ms, true, 0.20);
+    assert!(orch.status().stt_active);
+
+    // Push 18 * 40ms = 720ms silence batches to trigger 700ms hangover EndOfSpeech -> finish_input.
+    let silence_40ms = vec![0i16; 640];
+    for _ in 0..18 {
+        clock.advance_ms(40);
+        orch.push_capture_frame(&silence_40ms, false, 0.001);
+    }
+
+    let committed = recv_until(&mut rx, &mut events, |e| {
+        matches!(
+            e,
+            VoiceOrchestratorEvent::TranscriptCommitted {
+                source: TranscriptSource::FollowUp,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        committed,
+        VoiceOrchestratorEvent::TranscriptCommitted {
+            text: "追问内容".into(),
+            language_code: Some("zh-CN".into()),
+            source: TranscriptSource::FollowUp,
+        }
+    );
+    assert_eq!(stt.open_count(), 1);
+    // All 8 opening speech batches (8 * 640 = 5120 samples) + hangover batches reached STT with
+    // zero dropped opening samples!
+    assert!(
+        stt.total_pushed_samples() >= 8 * 640,
+        "expected >= 5120 samples pushed without clipping, got {}",
+        stt.total_pushed_samples()
+    );
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[F1]/[F2]` Verifies:
+/// 1. Disabling `follow_up_enabled` while `FollowUpState::Capturing` cancels active Follow-up STT;
+/// 2. STT stream error after emitting a non-empty `DraftUpdated` emits an empty `DraftUpdated`;
+/// 3. `stop_speech()` on a `ManualBlock` calls `clear_playback()` only once (no duplicate clear).
+#[tokio::test]
+async fn f1_f2_follow_up_disable_cancels_stt_error_clears_draft_and_manual_stop_clears_once() {
+    let clock = Arc::new(MockVoiceClock::new(5_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(ControlledPlaybackSink::new());
+    let stt = Arc::new(MockSttProvider::new(Vec::new()).with_session_scripts(vec![
+        // Session 1 (PTT): emits Partial then errors -> must emit empty DraftUpdated to clear UI!
+        vec![
+            MockSttStep::Event(TranscriptEvent::Partial {
+                text: "说到一半断网".into(),
+            }),
+            MockSttStep::Error(VoiceError::NetworkError("ws reset".into())),
+        ],
+        // Session 2 (FollowUp): stays open waiting for finish so update_settings can cancel it.
+        vec![MockSttStep::WaitForFinish],
+    ]));
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::clone(&stt) as Arc<dyn SttProvider>,
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig {
+            input_transport: AudioTransport::BuiltIn,
+            output_transport: AudioTransport::BuiltIn,
+            ..VoiceOrchestratorConfig::default()
+        },
+    );
+
+    let mut rx = orch.subscribe();
+    let mut events = Vec::new();
+
+    // 1. STT stream error after non-empty DraftUpdated MUST emit empty DraftUpdated.
+    orch.on_ptt_press(HotwordSet::empty(), None);
+    let _ = recv_until(&mut rx, &mut events, |e| {
+        matches!(
+            e,
+            VoiceOrchestratorEvent::DraftUpdated {
+                source: TranscriptSource::Ptt,
+                provisional_text,
+                ..
+            } if provisional_text == "说到一半断网"
+        )
+    })
+    .await;
+    let cleared = recv_until(&mut rx, &mut events, |e| {
+        matches!(
+            e,
+            VoiceOrchestratorEvent::DraftUpdated {
+                source: TranscriptSource::Ptt,
+                stable_text,
+                provisional_text,
+            } if stable_text.is_empty() && provisional_text.is_empty()
+        )
+    })
+    .await;
+    assert!(matches!(
+        cleared,
+        VoiceOrchestratorEvent::DraftUpdated { .. }
+    ));
+
+    // 2. `stop_speech()` on a ManualBlock calls `clear_playback()` only once.
+    let writes_before = playback.write_count();
+    assert!(orch.speak_block("blk-once".into(), "卡片朗读测试单次清空。".into()).accepted);
+    playback.wait_writes_at_least(writes_before + 1).await;
+    let clears_before = playback.clear_count();
+    assert!(orch.stop_speech().is_none());
+    assert_eq!(
+        playback.clear_count(),
+        clears_before + 1,
+        "stop_speech on ManualBlock must call clear_playback() exactly once"
+    );
+
+    // 3. Disabling `follow_up_enabled` while `FollowUpState::Capturing` cancels active Follow-up STT.
+    let writes_before_fu = playback.write_count();
+    orch.begin_voice_turn("t-fu-disable".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "t-fu-disable".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "t-fu-disable".into(),
+        seq: 2,
+        block_id: "b-fud".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: "请继续说。".into(),
+        meta: None,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+        turn_id: "t-fu-disable".into(),
+        seq: 3,
+        usage: None,
+    }))
+    .await;
+    playback.wait_writes_at_least(writes_before_fu + 1).await;
+    playback.set_cursor(None, 0, false);
+    clock.advance_ms(30);
+
+    let _ = recv_until(&mut rx, &mut events, |e| {
+        matches!(e, VoiceOrchestratorEvent::FollowUpChanged { active: true, .. })
+    })
+    .await;
+
+    // Trigger Follow-up Capturing (30 * 10ms = 300ms).
+    let frame = vec![200i16; 160];
+    for _ in 0..30 {
+        clock.advance_ms(10);
+        orch.push_capture_frame(&frame, true, 0.25);
+    }
+    assert!(orch.status().follow_up_active);
+    assert!(orch.status().stt_active);
+
+    // Disable follow_up_enabled mid-Capturing -> must cancel both Follow-up AND its STT session!
+    orch.update_settings(VoiceSettings {
+        follow_up_enabled: false,
+        ..VoiceSettings::default()
+    });
+    assert!(!orch.status().follow_up_active);
+    assert!(!orch.status().stt_active);
+
+    orch.shutdown(Duration::from_millis(50)).await;
 }
