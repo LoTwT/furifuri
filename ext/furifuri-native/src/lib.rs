@@ -3,6 +3,7 @@
 //! Parallel M0/M1 PRs register their exports inside their dedicated `bridge_*.rs`
 //! module so this entry point does not need to be modified.
 
+mod agent_host;
 mod bridge_agent;
 mod bridge_audio;
 mod bridge_ptt;

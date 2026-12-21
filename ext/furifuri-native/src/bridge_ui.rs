@@ -1,7 +1,7 @@
 //! Native UI, foreground focus restoration, `BlobStore`, and 30Hz `UiPatchCoalescer`
 //! exports registered into `furifuri-native`.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
@@ -11,17 +11,15 @@ use furifuri_core::{
 };
 use nsh_core::prelude::{JsError, JsObject, Registry, module};
 
+use crate::agent_host;
 use crate::bridge_agent::{JsBlockMeta, JsStateAxesSnapshot};
 
-static COALESCER: OnceLock<Mutex<UiPatchCoalescer>> = OnceLock::new();
-static BLOB_STORE: OnceLock<BlobStore> = OnceLock::new();
-
-fn coalescer() -> &'static Mutex<UiPatchCoalescer> {
-    COALESCER.get_or_init(|| Mutex::new(UiPatchCoalescer::default()))
+fn coalescer() -> Arc<Mutex<UiPatchCoalescer>> {
+    agent_host::shared_coalescer()
 }
 
-fn blob_store() -> &'static BlobStore {
-    BLOB_STORE.get_or_init(BlobStore::default_temp)
+fn blob_store() -> Arc<BlobStore> {
+    agent_host::shared_blob_store()
 }
 
 fn now_millis(explicit: Option<u64>) -> u64 {
@@ -564,26 +562,23 @@ impl UiBridge {
 
     /// Sets the `UiPatchCoalescer` window (clamped to 16–33ms) and returns the effective window.
     pub(crate) fn configure_coalescer(window_ms: u64) -> u64 {
-        let mut guard = coalescer()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let c = coalescer();
+        let mut guard = c.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.set_window_ms(window_ms)
     }
 
     /// Resets the authoritative session projection and returns the fresh empty snapshot.
     pub(crate) fn reset_session() -> JsSessionProjection {
-        let mut guard = coalescer()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let c = coalescer();
+        let mut guard = c.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.reset();
         guard.get_snapshot().into()
     }
 
     /// Returns the full authoritative `SessionProjection` for cold-start or window reopen sync.
     pub(crate) fn get_snapshot() -> JsSessionProjection {
-        let guard = coalescer()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let c = coalescer();
+        let guard = c.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get_snapshot().into()
     }
 
@@ -593,9 +588,8 @@ impl UiBridge {
         now_ms: Option<u64>,
     ) -> Result<JsIngestResult, JsError> {
         let core_event = event.into_core()?;
-        let mut guard = coalescer()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let c = coalescer();
+        let mut guard = c.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let result = match guard.ingest(core_event, now_millis(now_ms)) {
             IngestResult::Accepted { revision } => JsIngestResult {
                 accepted: true,
@@ -613,17 +607,15 @@ impl UiBridge {
 
     /// Flushes a coalesced `UiPatchBatch` if the 16–33ms window has elapsed.
     pub(crate) fn flush_if_due(now_ms: Option<u64>) -> Option<JsUiPatchBatch> {
-        let mut guard = coalescer()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let c = coalescer();
+        let mut guard = c.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.flush_if_due(now_millis(now_ms)).map(Into::into)
     }
 
     /// Immediately flushes any pending coalesced operations into a `UiPatchBatch`.
     pub(crate) fn flush_patches(now_ms: Option<u64>) -> Option<JsUiPatchBatch> {
-        let mut guard = coalescer()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let c = coalescer();
+        let mut guard = c.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.flush(now_millis(now_ms)).map(Into::into)
     }
 
@@ -1184,6 +1176,7 @@ mod tests {
 
     #[test]
     fn bridge_coalescer_and_blob_store_roundtrip() {
+        let _lock = crate::agent_host::test_bridge_lock();
         let _ = UiBridge::reset_session();
         assert_eq!(UiBridge::configure_coalescer(25), 25);
 
@@ -1281,6 +1274,7 @@ mod tests {
 
     #[test]
     fn store_blob_from_file_uri_decodes_and_persists_local_file() {
+        let _lock = crate::agent_host::test_bridge_lock();
         let temp_dir = std::env::temp_dir().join(format!(
             "furifuri-bridge-uri-test-{}",
             std::process::id()

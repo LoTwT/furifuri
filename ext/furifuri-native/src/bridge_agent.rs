@@ -1,21 +1,24 @@
 //! `AgentBridge` native module and complete M1 `Js*` DTO contract for NSH TSX.
 //!
-//! M1-PR0 freezes the full DTO shapes and deterministic stub behaviors so M1-PR3 (TSX UI)
-//! can `import type` directly from `"furifuri-native"` with zero churn, while M1-PR4a wires
-//! these methods to the live SQLite `ConversationStore`, OS keychain `SecretStore`, and
-//! async `furifuri-agent` runtime.
+//! Wires `AgentBridge` to the live [`crate::agent_host::AgentHost`] (`SqliteConversationStore`,
+//! `JsonSettingsStore`, `OsKeyringSecretStore`, unified `BlobStore`, shared 30Hz
+//! `UiPatchCoalescer`, and `furifuri-agent` `AgentRuntime`), while preserving 100%
+//! backward compatibility with all frozen M1 DTO shapes and method signatures.
 
 use std::cell::RefCell;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Arc;
 
+use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
-    AppSettings, ApprovalStatus, BlockMeta, CancelPolicy, CompanionPhase, ConversationSummary,
-    InputAxis, OutputSafetyMode, OverlayAxis, ProviderConfig, PttKeySetting, RunAxis,
-    SecretSource, SecretStatus, SessionProjection, SpeechAxis, StateAxesSnapshot, TaskSummary,
-    ToolCallStatus, TurnFailureKind, derive_companion_phase, mask_secret_hint,
+    AppSettings, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy, ContentPart,
+    ConversationSummary, ForegroundContext, InputAxis, InputProvenance, InterruptReason,
+    OutputSafetyMode, OverlayAxis, ProviderConfig, PttKeySetting, RunAxis, SecretStatus,
+    SensitivityLevel, SpeechAxis, StateAxesSnapshot, TaskSummary, ToolCallStatus, TurnFailureKind,
+    TurnInput, TurnIntent, derive_companion_phase,
 };
-use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Stop, module};
+use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
+use crate::agent_host::{self, DirtySignal};
 use crate::bridge_ui::{JsForegroundContext, JsSessionProjection, JsUiPatchBatch};
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -650,109 +653,301 @@ pub struct JsConnectivityResult {
     pub message: String,
 }
 
-struct StubAgentState {
-    settings: AppSettings,
-    secret_status: SecretStatus,
-    conversations: Vec<ConversationSummary>,
-    active_conversation_id: String,
-    active_turn_id: Option<String>,
-    epoch: u64,
-    next_conv_seq: u64,
-    next_turn_seq: u64,
-}
-
-impl Default for StubAgentState {
-    fn default() -> Self {
-        let initial_id = "conv-default".to_owned();
-        let settings = AppSettings {
-            active_conversation_id: Some(initial_id.clone()),
-            ..AppSettings::default()
-        };
+impl From<ConnectivityReport> for JsConnectivityResult {
+    fn from(value: ConnectivityReport) -> Self {
         Self {
-            settings,
-            secret_status: SecretStatus {
-                has_key: false,
-                source: SecretSource::None,
-                masked_hint: None,
-            },
-            conversations: vec![ConversationSummary {
-                id: initial_id.clone(),
-                title: "New Chat".to_owned(),
-                archived: false,
-                created_at_ms: 1_700_000_000_000,
-                updated_at_ms: 1_700_000_000_000,
-                turn_count: 0,
-                preview_text: None,
-            }],
-            active_conversation_id: initial_id,
-            active_turn_id: None,
-            epoch: 1,
-            next_conv_seq: 1,
-            next_turn_seq: 1,
+            ok: value.ok,
+            provider_id: value.provider_id,
+            model: value.model,
+            latency_ms: value.latency_ms,
+            endpoint: value.endpoint,
+            used_proxy: value.used_proxy,
+            error_kind: value.error_kind.map(|k| k.as_str().to_owned()),
+            message: value.message,
         }
     }
-}
-
-static STUB_STATE: OnceLock<Mutex<StubAgentState>> = OnceLock::new();
-
-fn stub_state() -> &'static Mutex<StubAgentState> {
-    STUB_STATE.get_or_init(|| Mutex::new(StubAgentState::default()))
 }
 
 #[derive(Default)]
 struct PatchSubscribers {
     next_id: u64,
     listeners: Vec<(u64, Callback<JsUiPatchBatch>)>,
+    signal: Option<Arc<DirtySignal>>,
+    pump_task: Option<Spawned<()>>,
 }
 
 thread_local! {
     static PATCH_SUBSCRIBERS: RefCell<PatchSubscribers> = RefCell::new(PatchSubscribers::default());
 }
 
-fn test_connectivity_sync(model: Option<String>) -> JsConnectivityResult {
-    let state = stub_state()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let chosen_model = model
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| state.settings.provider.primary_model.clone());
-    let used_proxy =
-        !state.settings.provider.force_direct && state.settings.provider.proxy_url.is_some();
+fn ensure_patch_pump_started(cx: CallCx<'_>) {
+    let signal_to_pump = PATCH_SUBSCRIBERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.signal.is_some() {
+            return None;
+        }
+        let signal = Arc::new(DirtySignal::new());
+        agent_host::install_patch_signal(Arc::clone(&signal));
+        if agent_host::shared_coalescer()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_op_count()
+            > 0
+        {
+            signal.notify();
+        }
+        state.signal = Some(Arc::clone(&signal));
+        Some(signal)
+    });
 
-    if !state.secret_status.has_key {
-        return JsConnectivityResult {
-            ok: false,
-            provider_id: state.settings.provider.provider_id.clone(),
-            model: chosen_model,
-            latency_ms: 0,
-            endpoint: state.settings.provider.api_base_url.clone(),
-            used_proxy,
-            error_kind: Some(TurnFailureKind::AuthError.as_str().to_owned()),
-            message: "API key is not configured".to_owned(),
-        };
-    }
+    if let Some(signal) = signal_to_pump {
+        // `cx.start` completes immediately after spawning the engine-thread delivery task so
+        // `Core::async_calls_pending()` stays false and headless `nsh test` remains idle.
+        cx.start(async move {
+            let sig_for_loop = Arc::clone(&signal);
+            let task = spawn(async move {
+                while sig_for_loop.wait().await {
+                    let batch = {
+                        let coalescer = agent_host::shared_coalescer();
+                        let mut guard = coalescer.lock().unwrap_or_else(|p| p.into_inner());
+                        guard
+                            .flush(agent_host::now_unix_ms())
+                            .map(JsUiPatchBatch::from)
+                    };
+                    if let Some(batch) = batch {
+                        PATCH_SUBSCRIBERS.with(|cell| {
+                            let callbacks: Vec<Callback<JsUiPatchBatch>> = cell
+                                .borrow()
+                                .listeners
+                                .iter()
+                                .map(|(_, cb)| cb.clone())
+                                .collect();
+                            for cb in callbacks {
+                                cb.post(batch.clone());
+                            }
+                        });
+                    }
+                }
+            });
 
-    JsConnectivityResult {
-        ok: true,
-        provider_id: state.settings.provider.provider_id.clone(),
-        model: chosen_model,
-        latency_ms: 1,
-        endpoint: state.settings.provider.api_base_url.clone(),
-        used_proxy,
-        error_kind: None,
-        message: format!(
-            "Stub connectivity probe succeeded (linked: {}, {})",
-            furifuri_storage::CRATE_NAME,
-            furifuri_agent::CRATE_NAME
-        ),
+            PATCH_SUBSCRIBERS.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.listeners.is_empty()
+                    || !state.signal.as_ref().is_some_and(|s| Arc::ptr_eq(s, &signal))
+                {
+                    signal.close();
+                    task.cancel();
+                } else {
+                    state.pump_task = Some(task);
+                }
+            });
+        });
     }
 }
 
+fn remove_patch_subscriber(id: u64) {
+    let cleanup = PATCH_SUBSCRIBERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.listeners.retain(|(existing, _)| *existing != id);
+        if state.listeners.is_empty() {
+            let signal = state.signal.take();
+            let task = state.pump_task.take();
+            Some((signal, task))
+        } else {
+            None
+        }
+    });
+
+    if let Some((signal, task)) = cleanup {
+        if let Some(sig) = signal {
+            agent_host::clear_patch_signal_if_matches(&sig);
+            sig.close();
+        }
+        if let Some(task) = task {
+            task.cancel();
+        }
+    }
+}
+
+fn teardown_patch_subscribers() {
+    let (signal, task) = PATCH_SUBSCRIBERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.listeners.clear();
+        (state.signal.take(), state.pump_task.take())
+    });
+    if let Some(sig) = signal {
+        agent_host::clear_patch_signal_if_matches(&sig);
+        sig.close();
+    }
+    if let Some(task) = task {
+        task.cancel();
+    }
+}
+
+fn build_turn_input(
+    input: JsSendTurnInput,
+    blobs: &furifuri_core::BlobStore,
+) -> Result<(Option<String>, TurnInput), JsError> {
+    let has_attachments = input
+        .attachments
+        .as_ref()
+        .is_some_and(|list| !list.is_empty());
+    if input.text.trim().is_empty() && !has_attachments {
+        return Err(JsError::Type(
+            "turn input requires non-empty text or at least one attachment".to_owned(),
+        ));
+    }
+
+    let provenance = match input.provenance.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => InputProvenance::parse(raw)
+            .ok_or_else(|| JsError::Type(format!("unknown provenance `{raw}`")))?,
+        None => InputProvenance::UserTyped,
+    };
+
+    let concurrency_policy = match input
+        .concurrency_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => ConcurrencyPolicy::parse(raw)
+            .ok_or_else(|| JsError::Type(format!("unknown concurrencyPolicy `{raw}`")))?,
+        None => ConcurrencyPolicy::Interrupt,
+    };
+
+    let mut parts = Vec::new();
+    if !input.text.trim().is_empty() {
+        parts.push(ContentPart::Text {
+            markdown: input.text,
+        });
+    }
+
+    for att in input.attachments.unwrap_or_default() {
+        match att.kind.as_str() {
+            "image_blob" => {
+                let blob_id = att
+                    .blob_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| JsError::Type("image_blob attachment requires blobId".into()))?;
+                let record = blobs
+                    .get(&blob_id)
+                    .ok_or_else(|| JsError::Error(format!("image blob not found: {blob_id}")))?;
+                let mime = att
+                    .mime
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(record.mime);
+                let byte_len = att
+                    .byte_len
+                    .filter(|&n| n > 0)
+                    .unwrap_or(record.byte_len);
+                parts.push(ContentPart::ImageBlob {
+                    blob_id,
+                    mime,
+                    width: att.width.or(record.width),
+                    height: att.height.or(record.height),
+                    byte_len,
+                });
+            }
+            "file_blob" => {
+                let blob_id = att
+                    .blob_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| JsError::Type("file_blob attachment requires blobId".into()))?;
+                let record = blobs
+                    .get(&blob_id)
+                    .ok_or_else(|| JsError::Error(format!("file blob not found: {blob_id}")))?;
+                let file_name = att
+                    .file_name
+                    .or(att.label)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        record
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| blob_id.clone());
+                let mime = att
+                    .mime
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(record.mime);
+                let byte_len = att
+                    .byte_len
+                    .filter(|&n| n > 0)
+                    .unwrap_or(record.byte_len);
+                parts.push(ContentPart::FileBlob {
+                    blob_id,
+                    file_name,
+                    mime,
+                    byte_len,
+                });
+            }
+            "audio_transcript" => {
+                let transcript = att
+                    .transcript
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        JsError::Type("audio_transcript attachment requires transcript".into())
+                    })?;
+                parts.push(ContentPart::AudioTranscript {
+                    blob_id: att.blob_id.filter(|s| !s.trim().is_empty()),
+                    transcript,
+                    duration_ms: att.duration_ms.unwrap_or(0),
+                });
+            }
+            "context_ref" => {
+                let label = att
+                    .label
+                    .or(att.file_name)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "context".to_owned());
+                parts.push(ContentPart::ContextRef {
+                    kind: "context".to_owned(),
+                    target_id: att.blob_id.unwrap_or_default(),
+                    label,
+                    span: None,
+                });
+            }
+            other => {
+                return Err(JsError::Type(format!(
+                    "unknown attachment kind `{other}`"
+                )));
+            }
+        }
+    }
+
+    let foreground = input.foreground.and_then(|fg| {
+        if fg.app_name.is_empty() && fg.window_title.is_empty() && fg.handle_token.is_empty() {
+            None
+        } else {
+            Some(ForegroundContext {
+                app_name: fg.app_name,
+                window_title: fg.window_title,
+                handle_token: fg.handle_token,
+            })
+        }
+    });
+
+    let turn_input = TurnInput {
+        intent: TurnIntent::NewTurn,
+        concurrency_policy,
+        parts,
+        provenance,
+        sensitivity: SensitivityLevel::Normal,
+        foreground,
+        client_turn_id: None,
+    };
+
+    Ok((input.conversation_id, turn_input))
+}
+
 /// Native bridge exposing Furifuri's M1 Agent, conversation, settings, and secret APIs to TSX.
-///
-/// In M1-PR0 this module provides deterministic in-memory stub behavior conforming strictly
-/// to the finalized M1 DTO contract; M1-PR4a replaces the stub backing with live storage and
-/// `furifuri-agent` runtime orchestration.
 #[module]
 pub(crate) struct AgentBridge;
 
@@ -760,20 +955,18 @@ pub(crate) struct AgentBridge;
 impl AgentBridge {
     /// Returns the current non-secret application and provider settings.
     pub(crate) fn get_settings() -> JsSettingsView {
-        let state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.settings.clone().into()
+        match agent_host::ensure_host() {
+            Ok(host) => host.get_settings().into(),
+            Err(_) => AppSettings::default().into(),
+        }
     }
 
     /// Validates and persists updated non-secret settings.
     pub(crate) fn save_settings(settings: JsSettingsView) -> Result<JsSettingsView, JsError> {
         let parsed = AppSettings::try_from(settings)?;
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.settings = parsed.clone();
-        Ok(parsed.into())
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let saved = host.save_settings(parsed).map_err(JsError::Error)?;
+        Ok(saved.into())
     }
 
     /// Stores the provider API key (never returned in plaintext) and returns its masked status.
@@ -782,136 +975,100 @@ impl AgentBridge {
         if trimmed.is_empty() {
             return Err(JsError::Type("apiKey must not be empty".to_owned()));
         }
-        let status = SecretStatus {
-            has_key: true,
-            source: SecretSource::Memory,
-            masked_hint: mask_secret_hint(trimmed),
-        };
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.secret_status = status.clone();
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let status = host.set_api_key(trimmed).map_err(JsError::Error)?;
         Ok(status.into())
     }
 
     /// Clears the stored provider API key and returns the updated masked status.
     pub(crate) fn clear_api_key() -> JsSecretStatusView {
-        let status = SecretStatus {
-            has_key: false,
-            source: SecretSource::None,
-            masked_hint: None,
-        };
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.secret_status = status.clone();
-        status.into()
+        match agent_host::ensure_host() {
+            Ok(host) => host.clear_api_key().into(),
+            Err(_) => SecretStatus::default().into(),
+        }
     }
 
     /// Returns masked status (`hasKey`, `source`, `maskedHint`) without ever exposing plaintext.
     pub(crate) fn get_secret_status() -> JsSecretStatusView {
-        let state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.secret_status.clone().into()
+        match agent_host::ensure_host() {
+            Ok(host) => host.get_secret_status().into(),
+            Err(_) => SecretStatus::default().into(),
+        }
     }
 
-    /// Deterministic connectivity check stub validating settings + secret readiness.
-    ///
-    /// Exposed as `async fn` (`Promise<JsConnectivityResult>` in TypeScript) so M1-PR4a
-    /// can perform real network probes off the QuickJS/UI thread without breaking M1-PR3.
+    /// Executes an asynchronous provider connectivity probe off the QuickJS/UI thread.
     pub(crate) async fn test_connectivity(model: Option<String>) -> JsConnectivityResult {
-        test_connectivity_sync(model)
+        match agent_host::ensure_host() {
+            Ok(host) => host.test_connectivity_async(model).await.into(),
+            Err(err) => {
+                let defaults = AppSettings::default().provider;
+                JsConnectivityResult {
+                    ok: false,
+                    provider_id: defaults.provider_id,
+                    model: model
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or(defaults.primary_model),
+                    latency_ms: 0,
+                    endpoint: defaults.api_base_url,
+                    used_proxy: false,
+                    error_kind: Some(TurnFailureKind::Internal.as_str().to_owned()),
+                    message: err,
+                }
+            }
+        }
     }
 
     /// Lists conversations sorted by most recently updated first.
     pub(crate) fn list_conversations(
         include_archived: Option<bool>,
     ) -> Vec<JsConversationSummary> {
-        let include = include_archived.unwrap_or(false);
-        let state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .conversations
-            .iter()
-            .filter(|c| include || !c.archived)
-            .cloned()
-            .map(Into::into)
-            .collect()
+        match agent_host::ensure_host() {
+            Ok(host) => host
+                .list_conversations(include_archived.unwrap_or(false))
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
-    /// Creates a new conversation and returns its summary.
+    /// Creates a new conversation, activates it, and returns its summary.
     pub(crate) fn create_conversation(title: Option<String>) -> JsConversationSummary {
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.next_conv_seq += 1;
-        let seq = state.next_conv_seq;
-        let id = format!("conv-{seq}");
-        let resolved_title = title
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "New Chat".to_owned());
-        let ts = 1_700_000_000_000 + seq * 1_000;
-        let summary = ConversationSummary {
-            id: id.clone(),
-            title: resolved_title,
-            archived: false,
-            created_at_ms: ts,
-            updated_at_ms: ts,
-            turn_count: 0,
-            preview_text: None,
-        };
-        state.conversations.insert(0, summary.clone());
-        state.active_conversation_id = id.clone();
-        state.settings.active_conversation_id = Some(id);
-        summary.into()
+        match agent_host::ensure_host().and_then(|host| host.create_conversation(title)) {
+            Ok(summary) => summary.into(),
+            Err(_) => {
+                let ts = agent_host::now_unix_ms();
+                ConversationSummary {
+                    id: format!("conv-fallback-{ts}"),
+                    title: "New Chat".to_owned(),
+                    archived: false,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                    turn_count: 0,
+                    preview_text: None,
+                }
+                .into()
+            }
+        }
     }
 
-    /// Switches active conversation, increments epoch, and returns the hydrated projection.
+    /// Switches active conversation, increments epoch, hydrates shared projection, and returns it.
     pub(crate) fn switch_conversation(
         conversation_id: String,
     ) -> Result<JsSessionProjection, JsError> {
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !state.conversations.iter().any(|c| c.id == conversation_id) {
-            return Err(JsError::Error(format!(
-                "conversation not found: {conversation_id}"
-            )));
-        }
-        state.active_conversation_id = conversation_id.clone();
-        state.active_turn_id = None;
-        state.settings.active_conversation_id = Some(conversation_id.clone());
-        state.epoch += 1;
-        let projection = SessionProjection {
-            conversation_id,
-            epoch: state.epoch,
-            companion_phase: CompanionPhase::Idle,
-            ..SessionProjection::default()
-        };
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let projection = host
+            .switch_conversation(&conversation_id)
+            .map_err(JsError::Error)?;
         Ok(projection.into())
     }
 
     /// Deletes a conversation by ID, returning `true` when it existed.
     pub(crate) fn delete_conversation(conversation_id: String) -> bool {
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = state.conversations.len();
-        state.conversations.retain(|c| c.id != conversation_id);
-        let removed = state.conversations.len() < before;
-        if removed && state.active_conversation_id == conversation_id {
-            if let Some(first_id) = state.conversations.first().map(|c| c.id.clone()) {
-                state.active_conversation_id = first_id.clone();
-                state.settings.active_conversation_id = Some(first_id);
-            } else {
-                state.active_conversation_id.clear();
-                state.settings.active_conversation_id = None;
-            }
+        match agent_host::ensure_host() {
+            Ok(host) => host.delete_conversation(&conversation_id),
+            Err(_) => false,
         }
-        removed
     }
 
     /// Renames a conversation and returns the updated summary.
@@ -923,87 +1080,56 @@ impl AgentBridge {
         if trimmed.is_empty() {
             return Err(JsError::Type("conversation title must not be empty".to_owned()));
         }
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(conv) = state
-            .conversations
-            .iter_mut()
-            .find(|c| c.id == conversation_id)
-        else {
-            return Err(JsError::Error(format!(
-                "conversation not found: {conversation_id}"
-            )));
-        };
-        conv.title = trimmed.to_owned();
-        conv.updated_at_ms += 1;
-        Ok(conv.clone().into())
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let updated = host
+            .rename_conversation(&conversation_id, trimmed)
+            .map_err(JsError::Error)?;
+        Ok(updated.into())
     }
 
-    /// Accepts a multimodal user turn and returns its deterministic turn acknowledgement.
+    /// Accepts a multimodal user turn and submits it to the live `AgentRuntime`.
     pub(crate) fn send_turn(input: JsSendTurnInput) -> Result<JsSendTurnAck, JsError> {
-        let has_attachments = input
-            .attachments
-            .as_ref()
-            .is_some_and(|list| !list.is_empty());
-        if input.text.trim().is_empty() && !has_attachments {
-            return Err(JsError::Type(
-                "turn input requires non-empty text or at least one attachment".to_owned(),
-            ));
-        }
-
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let conv_id = input
-            .conversation_id
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| state.active_conversation_id.clone());
-        let turn_seq = state.next_turn_seq;
-        state.next_turn_seq += 1;
-        let turn_id = format!("turn-{turn_seq}");
-        state.active_turn_id = Some(turn_id.clone());
-
-        if let Some(conv) = state.conversations.iter_mut().find(|c| c.id == conv_id) {
-            conv.turn_count += 1;
-            conv.updated_at_ms += 1;
-            if !input.text.trim().is_empty() {
-                conv.preview_text = Some(input.text.trim().to_owned());
-            }
-        }
-
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let (requested_conv_id, turn_input) = build_turn_input(input, host.blobs())?;
+        let (conversation_id, turn_id, epoch) = host
+            .send_turn(requested_conv_id, turn_input)
+            .map_err(JsError::Error)?;
         Ok(JsSendTurnAck {
-            conversation_id: conv_id,
+            conversation_id,
             turn_id,
-            epoch: state.epoch,
+            epoch,
             accepted: true,
         })
     }
 
     /// Interrupts the active (or specified) turn and reports transactional closure counters.
     pub(crate) fn interrupt_turn(input: Option<JsInterruptTurnInput>) -> JsInterruptTurnResult {
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let requested = input.and_then(|i| i.turn_id);
-        let active = state.active_turn_id.take();
-        let interrupted_id = match (requested, active) {
-            (Some(req), Some(act)) if req == act => Some(act),
-            (Some(req), Some(act)) => {
-                // Keep active if caller targeted a different turn ID.
-                state.active_turn_id = Some(act);
-                let _ = req;
-                None
-            }
-            (None, Some(act)) => Some(act),
-            _ => None,
+        let Ok(host) = agent_host::ensure_host() else {
+            return JsInterruptTurnResult {
+                interrupted: false,
+                turn_id: None,
+                synthetic_tool_results: 0,
+                closed_approvals: 0,
+            };
         };
-
+        let (conversation_id, turn_id, reason) = match input {
+            Some(i) => {
+                let reason = i
+                    .reason
+                    .as_deref()
+                    .and_then(InterruptReason::parse)
+                    .unwrap_or(InterruptReason::UserBargeIn);
+                (i.conversation_id, i.turn_id, reason)
+            }
+            None => (None, None, InterruptReason::UserBargeIn),
+        };
+        let summary = host.interrupt_turn(conversation_id, turn_id, reason);
         JsInterruptTurnResult {
-            interrupted: interrupted_id.is_some(),
-            turn_id: interrupted_id,
-            synthetic_tool_results: 0,
-            closed_approvals: 0,
+            interrupted: summary.interrupted,
+            turn_id: summary.turn_id,
+            synthetic_tool_results: u32::try_from(summary.synthetic_tool_results)
+                .unwrap_or(u32::MAX),
+            closed_approvals: u32::try_from(summary.closed_approvals).unwrap_or(u32::MAX),
         }
     }
 
@@ -1014,90 +1140,197 @@ impl AgentBridge {
         if input.request_id.trim().is_empty() {
             return Err(JsError::Type("requestId must not be empty".to_owned()));
         }
-        let status = if input.approved {
-            ApprovalStatus::Approved
-        } else {
-            ApprovalStatus::Denied
-        };
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let resolution = host
+            .resolve_approval(&input.request_id, input.approved, input.reason)
+            .map_err(|err| JsError::Error(err.to_string()))?;
         Ok(JsApprovalDecisionResult {
-            request_id: input.request_id,
-            status: status.as_str().to_owned(),
-            applied: true,
+            request_id: resolution.request_id,
+            status: resolution.status.as_str().to_owned(),
+            applied: resolution.applied,
         })
     }
 
     /// Subscribes to 16–33ms coalesced [`JsUiPatchBatch`] notifications on the NSH engine thread.
     ///
-    /// Returns a [`Stop`] cleanup handle that unregisters the listener cleanly without holding
-    /// pending async ops open during headless tests.
+    /// Driven by a capacity-1 coalescing [`DirtySignal`] (`Waker + spawn`) with zero polling
+    /// timers while idle. Releasing all returned [`Stop`] handles (or calling [`Self::shutdown`])
+    /// immediately closes and cancels the engine delivery task so headless `nsh test` never hangs.
     pub(crate) fn subscribe_patches(
         #[args(batch)] listener: Callback<JsUiPatchBatch>,
-        _cx: CallCx<'_>,
+        cx: CallCx<'_>,
     ) -> Stop {
         let id = PATCH_SUBSCRIBERS.with(|cell| {
             let mut subs = cell.borrow_mut();
             let id = subs.next_id;
-            subs.next_id += 1;
+            subs.next_id = id.wrapping_add(1);
             subs.listeners.push((id, listener));
             id
         });
 
-        Stop::new(move || {
-            PATCH_SUBSCRIBERS.with(|cell| {
-                cell.borrow_mut()
-                    .listeners
-                    .retain(|(existing, _)| *existing != id);
-            });
-        })
+        ensure_patch_pump_started(cx);
+        Stop::new(move || remove_patch_subscriber(id))
     }
 
-    /// Gracefully shuts down active agent tasks and clears engine-thread patch subscribers.
+    /// Gracefully shuts down active agent tasks, SQLite writer, Tokio runtime, and engine-thread
+    /// patch subscribers within the `<= 150ms` exit budget. Idempotent and panic-free.
     pub(crate) fn shutdown() -> bool {
-        PATCH_SUBSCRIBERS.with(|cell| {
-            cell.borrow_mut().listeners.clear();
-        });
-        let mut state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.active_turn_id = None;
-        true
+        teardown_patch_subscribers();
+        agent_host::shutdown_global_host()
+    }
+
+    /// Debug-only hook allowing headless `nsh test` suites to install an isolated `data_dir`,
+    /// `InMemorySecretStore`, and scripted `MockLlmProvider` without touching the real user
+    /// data directory, OS Keychain, or network.
+    ///
+    /// Always returns an error in release builds (`#[cfg(not(debug_assertions))]`).
+    pub(crate) fn configure_test_mock_runtime(config_json: String) -> Result<bool, JsError> {
+        #[cfg(debug_assertions)]
+        {
+            agent_host::configure_test_mock_runtime_from_json(&config_json).map_err(JsError::Error)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = config_json;
+            Err(JsError::Error(
+                "test mock runtime is disabled in release builds".to_owned(),
+            ))
+        }
+    }
+
+    /// Debug-only hook resetting any active test mock runtime and shared stores.
+    ///
+    /// Returns `false` in release builds (`#[cfg(not(debug_assertions))]`).
+    pub(crate) fn reset_test_runtime() -> bool {
+        #[cfg(debug_assertions)]
+        {
+            teardown_patch_subscribers();
+            agent_host::reset_test_runtime_state()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use furifuri_agent::{
+        LlmTurnRequest, MockLlmProvider, MockStep, MockStreamChunk, ToolRegistry,
+        build_gemini_request_body,
+    };
+    use furifuri_core::{
+        ApprovalStatus, ConversationItem, ConversationStore, InterruptReason, ItemContent,
+        ItemRole, SessionProjection, TurnRecord, TurnStatus, apply_patch_batch,
+    };
+    use furifuri_storage::{InMemorySecretStore, SqliteConversationStore};
+    use serde_json::json;
+
     use super::*;
+    use crate::agent_host::{BLOB_GC_STAGING_GRACE, install_test_host, test_bridge_lock};
+    use crate::bridge_ui::UiBridge;
+
+    static TEST_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDataDir {
+        path: PathBuf,
+    }
+
+    impl TempDataDir {
+        fn new(label: &str) -> Self {
+            let nonce = TEST_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "furifuri-native-e2e-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test data dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDataDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xb6, 0x0d, 0x24,
+        ]
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
 
     #[test]
-    fn agent_bridge_stub_lifecycle_and_secret_masking() {
+    fn agent_bridge_lifecycle_settings_secrets_and_mock_config_json() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("lifecycle");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "steps": [
+                {
+                    "chunks": [
+                        { "type": "text", "text": "Hello from JSON mock!" }
+                    ]
+                }
+            ],
+            "connectivity": {
+                "ok": true,
+                "provider_id": "mock",
+                "model": "gemini-2.5-flash",
+                "latency_ms": 7,
+                "endpoint": "https://mock.local",
+                "used_proxy": false,
+                "message": "Mock JSON connectivity ok"
+            }
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
         // Secret status never exposes plaintext.
         let status = AgentBridge::set_api_key("AIzaSyD-unit-test-key-9xQp".to_owned()).unwrap();
         assert!(status.has_key);
+        assert_eq!(status.source, "memory");
         assert_eq!(status.masked_hint.as_deref(), Some("AIza...9xQp"));
         assert_eq!(AgentBridge::get_secret_status(), status);
 
-        let conn = test_connectivity_sync(None);
-        assert!(conn.ok);
-
         let cleared = AgentBridge::clear_api_key();
         assert!(!cleared.has_key);
+        assert_eq!(cleared.source, "none");
         assert_eq!(cleared.masked_hint, None);
-        let conn_missing = test_connectivity_sync(None);
-        assert!(!conn_missing.ok);
-        assert_eq!(conn_missing.error_kind.as_deref(), Some("auth_error"));
 
-        // Settings save/get roundtrip.
+        // Settings save/get persistence via JsonSettingsStore.
         let mut settings = AgentBridge::get_settings();
         settings.show_l0_badge = true;
         settings.output_safety_mode = "silent".to_owned();
         let saved = AgentBridge::save_settings(settings.clone()).unwrap();
         assert_eq!(saved, settings);
+        assert_eq!(AgentBridge::get_settings(), settings);
 
-        // Conversation CRUD & turn ack/interrupt.
+        // Conversation CRUD & turn completion.
         let created = AgentBridge::create_conversation(Some("M1 Check".to_owned()));
         assert_eq!(created.title, "M1 Check");
-        let renamed = AgentBridge::rename_conversation(created.id.clone(), "M1 Renamed".to_owned())
-            .unwrap();
+        let renamed =
+            AgentBridge::rename_conversation(created.id.clone(), "M1 Renamed".to_owned()).unwrap();
         assert_eq!(renamed.title, "M1 Renamed");
 
         let hydrated = AgentBridge::switch_conversation(created.id.clone()).unwrap();
@@ -1112,20 +1345,28 @@ mod tests {
         .unwrap();
         assert!(ack.accepted);
 
-        let interrupted = AgentBridge::interrupt_turn(None);
-        assert!(interrupted.interrupted);
-        assert_eq!(interrupted.turn_id, Some(ack.turn_id));
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = UiBridge::get_snapshot();
+            snap.blocks
+                .iter()
+                .any(|b| b.content.contains("Hello from JSON mock!") && b.completed)
+        }));
 
-        let approval = AgentBridge::resolve_approval(JsApprovalDecisionInput {
-            request_id: "req-1".to_owned(),
-            approved: true,
-            reason: None,
-        })
-        .unwrap();
-        assert_eq!(approval.status, "approved");
+        // Async connectivity check executes cleanly on background Tokio runtime.
+        let host = agent_host::ensure_host().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let conn: JsConnectivityResult = rt
+            .block_on(host.test_connectivity_async(None))
+            .into();
+        assert!(conn.ok);
+        assert_eq!(conn.latency_ms, 7);
+        assert_eq!(conn.message, "Mock JSON connectivity ok");
 
         assert!(AgentBridge::delete_conversation(created.id));
-        assert!(AgentBridge::shutdown());
+        assert!(AgentBridge::reset_test_runtime());
     }
 
     #[test]
@@ -1166,5 +1407,772 @@ mod tests {
         let js_meta: JsBlockMeta = core_meta.clone().into();
         assert_eq!(js_meta.meta_type, "tool_call");
         assert_eq!(js_meta.into_core().unwrap(), core_meta);
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Rust Headless E2E Integration Tests (100% offline, zero Keychain)
+    // -------------------------------------------------------------------------
+
+    /// 1. UiBridge stores PNG -> AgentBridge::send_turn shares the exact same BlobStore ->
+    ///    MockLlmProvider receives ImageRef (inlineData readable from BlobStore) & SQLite
+    ///    persists `blob_refs`.
+    #[test]
+    fn e2e_1_shared_blob_store_between_ui_bridge_agent_runtime_and_sqlite_refs() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("shared-blob");
+        let mock = Arc::new(MockLlmProvider::new());
+        mock.push_text_reply("I see your 2x2 PNG image!");
+
+        let host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let stored = UiBridge::store_blob(tiny_png_bytes(), "image/png".to_owned()).unwrap();
+        assert_eq!(stored.width, Some(2));
+        assert_eq!(stored.height, Some(2));
+        assert!(
+            PathBuf::from(&stored.path).starts_with(dir.path.join("blobs")),
+            "UiBridge blob must live inside `${{dataDir}}/blobs`, got {}",
+            stored.path
+        );
+
+        let ack = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: None,
+            text: "Describe this image".to_owned(),
+            attachments: Some(vec![JsAttachmentPartInput {
+                kind: "image_blob".to_owned(),
+                blob_id: Some(stored.blob_id.clone()),
+                ..JsAttachmentPartInput::default()
+            }]),
+            provenance: Some("user_paste".to_owned()),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.store()
+                .get_turn(&ack.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+
+        // Verify MockLlmProvider observed the ImageRef item and Gemini request encoding can read
+        // the exact bytes from the shared BlobStore.
+        let reqs = mock.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let has_image = reqs[0].items.iter().any(|item| {
+            matches!(
+                item.decode_content(),
+                Ok(ItemContent::ImageRef { ref blob_id, ref mime, width: Some(2), height: Some(2), .. })
+                if blob_id == &stored.blob_id && mime == "image/png"
+            )
+        });
+        assert!(has_image, "MockLlmProvider must receive ImageRef item");
+
+        let body = build_gemini_request_body(
+            &LlmTurnRequest {
+                conversation_id: ack.conversation_id.clone(),
+                turn_id: ack.turn_id.clone(),
+                model: None,
+                system_instruction: None,
+                items: reqs[0].items.clone(),
+                tools: Vec::new(),
+                config: ProviderConfig::default(),
+                api_key: None,
+                blob_store: Some(Arc::clone(host.blobs())),
+            },
+            None,
+        )
+        .expect("shared BlobStore must encode inlineData cleanly");
+        assert!(body.to_string().contains("\"inlineData\""));
+        assert!(body.to_string().contains("\"image/png\""));
+
+        // Verify SQLite persisted `blob_refs`.
+        let refs = host.store().list_referenced_blob_ids().unwrap();
+        assert!(refs.contains(&stored.blob_id));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 2. Streaming text + reasoning + built-in tools (`get_current_time` + `NeedsUserConfirm`
+    ///    approval approve & deny) through shared `UiPatchCoalescer` producing valid 30Hz
+    ///    `UiPatchBatch` and authoritative snapshot.
+    #[test]
+    fn e2e_2_streaming_thought_tools_approvals_and_coalesced_patch_projection() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("stream-tools-approval");
+        let mock = Arc::new(MockLlmProvider::new());
+
+        // Turn 1: Thought + get_current_time -> read_environment_summary (NeedsUserConfirm) -> streamed text
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::Thought {
+                text: "Let me check current time first.".to_owned(),
+                thought_signature: Some("sig-thought-1".to_owned()),
+            },
+            MockStreamChunk::function_call(
+                "call-time-1",
+                "get_current_time",
+                json!({ "label": "e2e" }),
+                Some("sig-call-1".to_owned()),
+            ),
+        ]));
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "call-env-1",
+            "read_environment_summary",
+            json!({ "section": "platform" }),
+            None,
+        )]));
+        mock.push_step(MockStep::text(["Approved ", "summary ", "complete."]));
+
+        // Turn 2: read_environment_summary denied by user -> model responds acknowledging denial.
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "call-env-2",
+            "read_environment_summary",
+            json!({ "section": "runtime" }),
+            None,
+        )]));
+        mock.push_step(MockStep::text(["Understood, skipping environment check."]));
+
+        let host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        // Capture initial baseline snapshot for client-side patch replay verification.
+        let mut client_proj: SessionProjection = agent_host::shared_coalescer()
+            .lock()
+            .unwrap()
+            .get_snapshot();
+        let mut collected_batches = Vec::new();
+
+        let ack1 = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Check time and host info".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        // Wait for NeedsUserConfirm approval card to arrive in shared projection.
+        let mut pending_req_id = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            if let Some(batch) = agent_host::shared_coalescer()
+                .lock()
+                .unwrap()
+                .flush(agent_host::now_unix_ms())
+            {
+                apply_patch_batch(&mut client_proj, &batch).expect("client patch replay");
+                collected_batches.push(batch);
+            }
+            for block in &client_proj.blocks {
+                if let Some(BlockMeta::Approval {
+                    request_id,
+                    status: ApprovalStatus::Pending,
+                    ..
+                }) = &block.meta
+                {
+                    pending_req_id = Some(request_id.clone());
+                    return true;
+                }
+            }
+            false
+        }));
+
+        // Approve the request.
+        let req_id = pending_req_id.expect("pending approval request id");
+        let resolved = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+            request_id: req_id,
+            approved: true,
+            reason: Some("looks safe".to_owned()),
+        })
+        .unwrap();
+        assert!(resolved.applied);
+        assert_eq!(resolved.status, "approved");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            if let Some(batch) = agent_host::shared_coalescer()
+                .lock()
+                .unwrap()
+                .flush(agent_host::now_unix_ms())
+            {
+                apply_patch_batch(&mut client_proj, &batch).expect("client patch replay");
+                collected_batches.push(batch);
+            }
+            host.store()
+                .get_turn(&ack1.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+                && client_proj
+                    .blocks
+                    .iter()
+                    .any(|b| b.content == "Approved summary complete." && b.completed)
+        }));
+
+        // Drain any remaining patch batch and verify client replay matches authoritative snapshot.
+        if let Some(batch) = agent_host::shared_coalescer()
+            .lock()
+            .unwrap()
+            .flush(agent_host::now_unix_ms())
+        {
+            apply_patch_batch(&mut client_proj, &batch).expect("final client patch replay");
+            collected_batches.push(batch);
+        }
+        assert!(!collected_batches.is_empty());
+
+        let auth_snap = agent_host::shared_coalescer().lock().unwrap().get_snapshot();
+        assert_eq!(client_proj, auth_snap);
+        assert!(auth_snap.blocks.iter().any(|b| {
+            matches!(
+                &b.meta,
+                Some(BlockMeta::Reasoning { thought_signature: Some(sig), .. })
+                if sig == "sig-thought-1"
+            )
+        }));
+        assert!(auth_snap.blocks.iter().any(|b| {
+            matches!(
+                &b.meta,
+                Some(BlockMeta::ToolCall { name, status: ToolCallStatus::Succeeded, .. })
+                if name == "get_current_time"
+            )
+        }));
+        assert!(auth_snap.blocks.iter().any(|b| {
+            matches!(
+                &b.meta,
+                Some(BlockMeta::Approval { tool_name, status: ApprovalStatus::Approved, .. })
+                if tool_name == "read_environment_summary"
+            )
+        }));
+
+        // Turn 2: Deny approval and verify clean completion.
+        let ack2 = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Check runtime section".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        let mut deny_req_id = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = UiBridge::get_snapshot();
+            for b in &snap.blocks {
+                if b.turn_id == ack2.turn_id
+                    && let Some(meta) = &b.meta
+                    && meta.meta_type == "approval"
+                    && meta.status.as_deref() == Some("pending")
+                {
+                    deny_req_id = meta.request_id.clone();
+                    return true;
+                }
+            }
+            false
+        }));
+
+        let denied = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+            request_id: deny_req_id.unwrap(),
+            approved: false,
+            reason: Some("no thanks".to_owned()),
+        })
+        .unwrap();
+        assert!(denied.applied);
+        assert_eq!(denied.status, "denied");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = UiBridge::get_snapshot();
+            snap.blocks.iter().any(|b| {
+                b.turn_id == ack2.turn_id
+                    && b.content == "Understood, skipping environment check."
+                    && b.completed
+            })
+        }));
+
+        let final_snap = UiBridge::get_snapshot();
+        assert!(final_snap.blocks.iter().any(|b| {
+            b.turn_id == ack2.turn_id
+                && b.meta
+                    .as_ref()
+                    .is_some_and(|m| m.meta_type == "approval" && m.status.as_deref() == Some("denied"))
+        }));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 3. Barge-in `interrupt_turn` respects `turn_id`, returns real `synthetic_tool_results`
+    ///    and `closed_approvals` counts, and immediately allows a follow-up turn without deadlock.
+    #[test]
+    fn e2e_3_barge_in_interrupt_respects_turn_id_and_allows_immediate_followup() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("barge-in");
+        let mock = Arc::new(MockLlmProvider::new());
+
+        // Turn 1 suspends on NeedsUserConfirm approval (1 unresponded tool call + 1 pending approval).
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "call-approve-interrupt",
+            "read_environment_summary",
+            json!({ "section": "all" }),
+            None,
+        )]));
+        // Turn 2 succeeds cleanly right after barge-in.
+        mock.push_text_reply("Follow-up turn succeeded after barge-in!");
+
+        let host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let ack1 = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Run guarded tool".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        // Wait until Turn 1 is suspended on approval.
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = UiBridge::get_snapshot();
+            snap.blocks.iter().any(|b| {
+                b.turn_id == ack1.turn_id
+                    && b.meta
+                        .as_ref()
+                        .is_some_and(|m| m.meta_type == "approval" && m.status.as_deref() == Some("pending"))
+            })
+        }));
+
+        // Mismatched turn_id MUST NOT interrupt the active turn.
+        let wrong = AgentBridge::interrupt_turn(Some(JsInterruptTurnInput {
+            conversation_id: Some(ack1.conversation_id.clone()),
+            turn_id: Some("unrelated-turn-id".to_owned()),
+            reason: Some("user_barge_in".to_owned()),
+        }));
+        assert!(!wrong.interrupted);
+        assert_eq!(wrong.turn_id, None);
+        assert_eq!(wrong.synthetic_tool_results, 0);
+        assert_eq!(wrong.closed_approvals, 0);
+        assert_eq!(
+            host.store().get_turn(&ack1.turn_id).unwrap().unwrap().status,
+            TurnStatus::Running
+        );
+
+        // Matching turn_id interrupts atomically and reports closure counts.
+        let closed = AgentBridge::interrupt_turn(Some(JsInterruptTurnInput {
+            conversation_id: Some(ack1.conversation_id.clone()),
+            turn_id: Some(ack1.turn_id.clone()),
+            reason: Some("user_barge_in".to_owned()),
+        }));
+        assert!(closed.interrupted);
+        assert_eq!(closed.turn_id.as_deref(), Some(ack1.turn_id.as_str()));
+        assert_eq!(closed.synthetic_tool_results, 1);
+        assert_eq!(closed.closed_approvals, 1);
+        assert_eq!(
+            host.store().get_turn(&ack1.turn_id).unwrap().unwrap().status,
+            TurnStatus::Interrupted
+        );
+
+        // Immediately submit Turn 2 and confirm clean completion.
+        let ack2 = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(ack1.conversation_id.clone()),
+            text: "Actually just say hello".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = UiBridge::get_snapshot();
+            snap.blocks.iter().any(|b| {
+                b.turn_id == ack2.turn_id
+                    && b.content == "Follow-up turn succeeded after barge-in!"
+                    && b.completed
+            })
+        }));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 4. Crash recovery & cross-instance restart persistence in the same `data_dir`.
+    #[test]
+    fn e2e_4_crash_recovery_and_restart_hydration_in_same_data_dir() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("restart-recovery");
+        let mock1 = Arc::new(MockLlmProvider::new());
+        mock1.push_text_reply("Persisted reply before crash.");
+
+        let host1 = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock1) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let conv = AgentBridge::create_conversation(Some("Persistent Thread".to_owned()));
+        let blob = UiBridge::store_blob(tiny_png_bytes(), "image/png".to_owned()).unwrap();
+
+        let ack1 = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            text: "Remember this image".to_owned(),
+            attachments: Some(vec![JsAttachmentPartInput {
+                kind: "image_blob".to_owned(),
+                blob_id: Some(blob.blob_id.clone()),
+                ..JsAttachmentPartInput::default()
+            }]),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            host1
+                .store()
+                .get_turn(&ack1.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+
+        // Simulate a hard crash: insert an in-flight Running turn with an unclosed tool call
+        // and pending approval directly into SQLite before shutting down instance 1.
+        let crashed_turn_id = "turn-crashed-in-flight".to_owned();
+        let now_ms = agent_host::now_unix_ms();
+        host1
+            .store()
+            .start_turn(&TurnRecord {
+                id: crashed_turn_id.clone(),
+                conversation_id: conv.id.clone(),
+                ord: 99,
+                status: TurnStatus::Running,
+                started_at_ms: now_ms,
+                finished_at_ms: None,
+                interrupted: None,
+                usage: None,
+                failure_kind: None,
+                failure_message: None,
+            })
+            .unwrap();
+        let fc_item = ConversationItem::from_content(
+            "crashed-fc-1",
+            &crashed_turn_id,
+            1,
+            ItemRole::Model,
+            &ItemContent::FunctionCall {
+                call_id: "crashed-call-1".to_owned(),
+                name: "read_environment_summary".to_owned(),
+                args_json: "{}".to_owned(),
+                cancel_policy: CancelPolicy::NeedsUserConfirm,
+            },
+            None,
+            None,
+            now_ms,
+        )
+        .unwrap();
+        let apr_item = ConversationItem::from_content(
+            "crashed-apr-1",
+            &crashed_turn_id,
+            2,
+            ItemRole::System,
+            &ItemContent::ApprovalRequest {
+                request_id: "crashed-req-1".to_owned(),
+                tool_name: "read_environment_summary".to_owned(),
+                summary: "Crashed pending approval".to_owned(),
+                args_json: "{}".to_owned(),
+                block_id: Some("crashed-apr-block".to_owned()),
+            },
+            None,
+            None,
+            now_ms,
+        )
+        .unwrap();
+        host1.store().append_items(&[fc_item, apr_item]).unwrap();
+
+        // Shut down instance 1 cleanly.
+        assert!(AgentBridge::shutdown());
+
+        // Reconstruct instance 2 in the EXACT SAME `data_dir` (zero grace for GC to prove
+        // referenced blobs are retained while unreferenced orphans would be collected).
+        let mock2 = Arc::new(MockLlmProvider::new());
+        let host2 = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock2) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            Duration::ZERO,
+        )
+        .unwrap();
+
+        // Startup crash recovery must have closed the crashed Running turn atomically.
+        let recovered_turn = host2
+            .store()
+            .get_turn(&crashed_turn_id)
+            .unwrap()
+            .expect("crashed turn record exists");
+        assert_eq!(recovered_turn.status, TurnStatus::Interrupted);
+        assert_eq!(
+            recovered_turn.interrupted.as_ref().map(|i| i.reason),
+            Some(InterruptReason::Crash)
+        );
+        let recovered_items = host2.store().list_turn_items(&crashed_turn_id).unwrap();
+        assert!(recovered_items.iter().any(|i| matches!(
+            i.decode_content(),
+            Ok(ItemContent::FunctionResponse { ref call_id, cancelled: true, .. })
+            if call_id == "crashed-call-1"
+        )));
+        assert!(recovered_items.iter().any(|i| matches!(
+            i.decode_content(),
+            Ok(ItemContent::ApprovalDecision { ref request_id, status: ApprovalStatus::Expired, .. })
+            if request_id == "crashed-req-1"
+        )));
+
+        // Referenced blob must survive restart + GC and be recoverable via UiBridge cold-start lookup.
+        let restored_blob = UiBridge::get_blob_meta(blob.blob_id.clone())
+            .expect("persisted blob must recover across cold start");
+        assert_eq!(restored_blob.path, blob.path);
+        assert_eq!(restored_blob.width, Some(2));
+        assert_eq!(restored_blob.height, Some(2));
+        assert!(PathBuf::from(&restored_blob.path).exists());
+
+        // switch_conversation must hydrate full persisted history into the shared coalescer.
+        let hydrated = AgentBridge::switch_conversation(conv.id.clone()).unwrap();
+        assert_eq!(hydrated.conversation_id.as_deref(), Some(conv.id.as_str()));
+        assert!(hydrated.blocks.iter().any(|b| b.content == "Remember this image"));
+        assert!(hydrated.blocks.iter().any(|b| b.content == "Persisted reply before crash."));
+        assert!(hydrated.blocks.iter().any(|b| {
+            b.meta
+                .as_ref()
+                .is_some_and(|m| m.meta_type == "image" && m.blob_id.as_deref() == Some(blob.blob_id.as_str()))
+        }));
+        assert!(hydrated.blocks.iter().any(|b| {
+            b.meta
+                .as_ref()
+                .is_some_and(|m| m.meta_type == "approval" && m.status.as_deref() == Some("expired"))
+        }));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 5. Multi-session switch isolates late async events from the previous conversation.
+    #[test]
+    fn e2e_5_multi_session_switch_isolates_old_conversation_events() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("multi-session");
+        let mock = Arc::new(MockLlmProvider::new());
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::Delay(Duration::from_millis(60)),
+            MockStreamChunk::Text("Late delta from Conversation A".to_owned()),
+        ]));
+
+        let host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let conv_a = AgentBridge::create_conversation(Some("Conv A".to_owned()));
+        let conv_b = AgentBridge::create_conversation(Some("Conv B".to_owned()));
+
+        AgentBridge::switch_conversation(conv_a.id.clone()).unwrap();
+        let ack_a = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(conv_a.id.clone()),
+            text: "Start slow reply in A".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        // Immediately switch active conversation to B while A is still streaming.
+        let snap_b = AgentBridge::switch_conversation(conv_b.id.clone()).unwrap();
+        assert_eq!(snap_b.conversation_id.as_deref(), Some(conv_b.id.as_str()));
+        assert!(snap_b.blocks.is_empty());
+
+        // Wait until A's background turn finishes persisting to SQLite.
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.store()
+                .get_turn(&ack_a.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+        // Give the event pump a brief moment to process and filter out A's late events.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Conversation B projection MUST remain completely unpolluted.
+        let current_b = UiBridge::get_snapshot();
+        assert_eq!(current_b.conversation_id.as_deref(), Some(conv_b.id.as_str()));
+        assert!(
+            current_b.blocks.is_empty(),
+            "Conversation B must have zero blocks from A, got {:?}",
+            current_b.blocks
+        );
+        assert!(UiBridge::flush_patches(None).is_none());
+
+        // Switching back to A hydrates A's completed turn cleanly from SQLite.
+        let restored_a = AgentBridge::switch_conversation(conv_a.id.clone()).unwrap();
+        assert_eq!(restored_a.conversation_id.as_deref(), Some(conv_a.id.as_str()));
+        assert!(restored_a
+            .blocks
+            .iter()
+            .any(|b| b.content == "Late delta from Conversation A"));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 6. Calling `shutdown()` mid-stream finishes strictly `< 150ms` and persists `Interrupted`.
+    #[test]
+    fn e2e_6_shutdown_mid_stream_completes_under_150ms_and_persists_interrupted() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("shutdown-budget");
+        let mock = Arc::new(MockLlmProvider::new());
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::Text("Partial streaming output".to_owned()),
+            MockStreamChunk::Delay(Duration::from_secs(5)),
+            MockStreamChunk::Text("Should never arrive".to_owned()),
+        ]));
+
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(33),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let ack = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Start long stream".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        // Wait until streaming has visibly started before shutting down.
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = UiBridge::get_snapshot();
+            snap.blocks
+                .iter()
+                .any(|b| b.turn_id == ack.turn_id && b.content.contains("Partial streaming output"))
+        }));
+
+        let start = Instant::now();
+        assert!(AgentBridge::shutdown());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "shutdown() exceeded 150ms budget: took {:?}",
+            elapsed
+        );
+
+        // Second shutdown call must be fast, idempotent, and panic-free.
+        assert!(AgentBridge::shutdown());
+
+        // Reopen SQLite directly to verify the turn was atomically persisted as Interrupted.
+        let store = SqliteConversationStore::open(dir.path.join("furifuri.sqlite")).unwrap();
+        let persisted = store
+            .get_turn(&ack.turn_id)
+            .unwrap()
+            .expect("interrupted turn persisted");
+        assert_eq!(persisted.status, TurnStatus::Interrupted);
+        assert_eq!(
+            persisted.interrupted.as_ref().map(|i| i.reason),
+            Some(InterruptReason::AppQuit)
+        );
+        store.shutdown().unwrap();
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// 7. Background event pump throttles bursts (~30ms) and wakes the capacity-1 `DirtySignal`
+    ///    so engine-thread consumers flush coalesced `UiPatchBatch`es cleanly.
+    #[test]
+    fn e2e_7_event_pump_wakes_dirty_signal_and_flushes_coalesced_batches() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("dirty-signal-pump");
+        let mock = Arc::new(MockLlmProvider::new());
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::Text("chunk-1 ".to_owned()),
+            MockStreamChunk::Text("chunk-2 ".to_owned()),
+            MockStreamChunk::Text("chunk-3".to_owned()),
+        ]));
+
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(30),
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let signal = Arc::new(DirtySignal::new());
+        agent_host::install_patch_signal(Arc::clone(&signal));
+
+        let ack = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Stream coalesced chunks".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut batches = Vec::new();
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for dirty signal wake");
+                let woke = tokio::time::timeout(remaining, signal.wait())
+                    .await
+                    .expect("dirty signal must wake");
+                assert!(woke);
+
+                if let Some(batch) = UiBridge::flush_patches(None) {
+                    let completed = batch
+                        .ops
+                        .iter()
+                        .any(|op| op.op == "turn_completed" && op.turn_id == ack.turn_id);
+                    batches.push(batch);
+                    if completed {
+                        break;
+                    }
+                }
+            }
+        });
+
+        assert!(!batches.is_empty());
+        let snap = UiBridge::get_snapshot();
+        assert!(snap
+            .blocks
+            .iter()
+            .any(|b| b.content == "chunk-1 chunk-2 chunk-3" && b.completed));
+
+        agent_host::clear_patch_signal_if_matches(&signal);
+        signal.close();
+        assert!(AgentBridge::reset_test_runtime());
     }
 }

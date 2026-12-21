@@ -637,6 +637,10 @@ dependencies = [
  "furifuri-ptt",
  "furifuri-storage",
  "nsh-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
