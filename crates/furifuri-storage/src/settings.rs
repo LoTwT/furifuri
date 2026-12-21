@@ -2,9 +2,10 @@
 //!
 //! Writes to a same-directory temporary file (`.settings.<pid>.<nonce>.tmp`), calls
 //! `sync_all()`, closes the handle, and atomically replaces the target file via `fs::rename`
-//! with short backoff retries on transient `PermissionDenied` errors (e.g. Windows antivirus or
-//! search indexer locks). Missing files return [`AppSettings::default()`], omitted fields
-//! default cleanly for backward compatibility, and secrets are never stored here.
+//! with short backoff retries on transient lock errors (`PermissionDenied`, plus Windows
+//! `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` from antivirus or search indexers).
+//! Missing files return [`AppSettings::default()`], omitted fields default cleanly for
+//! backward compatibility, and secrets are never stored here.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -19,8 +20,11 @@ use furifuri_core::{
 };
 use serde::Deserialize;
 
-/// Backoff delays (in milliseconds) for retrying `fs::rename` on transient `PermissionDenied`.
+/// Backoff delays (in milliseconds) for retrying `fs::rename` on transient lock errors.
 pub const RENAME_RETRY_DELAYS_MS: [u64; 3] = [5, 15, 30];
+
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
 
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -131,11 +135,29 @@ fn next_temp_path(parent: &Path) -> PathBuf {
     parent.join(format!(".settings.{pid}.{nonce}.tmp"))
 }
 
-fn rename_with_retry(src: &Path, dst: &Path, delays_ms: &[u64]) -> io::Result<()> {
-    retry_on_permission_denied(|| fs::rename(src, dst), delays_ms)
+fn is_transient_rename_error(
+    kind: io::ErrorKind,
+    raw_os_error: Option<i32>,
+    is_windows: bool,
+) -> bool {
+    if kind == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    if is_windows {
+        matches!(
+            raw_os_error,
+            Some(WINDOWS_ERROR_SHARING_VIOLATION | WINDOWS_ERROR_LOCK_VIOLATION)
+        )
+    } else {
+        false
+    }
 }
 
-fn retry_on_permission_denied<F>(mut op: F, delays_ms: &[u64]) -> io::Result<()>
+fn rename_with_retry(src: &Path, dst: &Path, delays_ms: &[u64]) -> io::Result<()> {
+    retry_transient_rename(|| fs::rename(src, dst), delays_ms, cfg!(target_os = "windows"))
+}
+
+fn retry_transient_rename<F>(mut op: F, delays_ms: &[u64], is_windows: bool) -> io::Result<()>
 where
     F: FnMut() -> io::Result<()>,
 {
@@ -143,7 +165,10 @@ where
     loop {
         match op() {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < delays_ms.len() => {
+            Err(err)
+                if is_transient_rename_error(err.kind(), err.raw_os_error(), is_windows)
+                    && attempt < delays_ms.len() =>
+            {
                 thread::sleep(Duration::from_millis(delays_ms[attempt]));
                 attempt += 1;
             }
@@ -396,10 +421,67 @@ mod tests {
     }
 
     #[test]
-    fn retry_on_permission_denied_retries_three_times_and_stops_immediately_on_other_errors() {
-        // Succeeds on the 4th attempt (initial + 3 retries).
+    fn is_transient_rename_error_covers_permission_denied_and_windows_sharing_lock_codes() {
+        // PermissionDenied is always transient on every platform.
+        assert!(is_transient_rename_error(
+            io::ErrorKind::PermissionDenied,
+            None,
+            false
+        ));
+        assert!(is_transient_rename_error(
+            io::ErrorKind::PermissionDenied,
+            Some(5),
+            true
+        ));
+
+        // Windows ERROR_SHARING_VIOLATION (32) & ERROR_LOCK_VIOLATION (33) are transient on Windows.
+        assert!(is_transient_rename_error(
+            io::ErrorKind::Other,
+            Some(WINDOWS_ERROR_SHARING_VIOLATION),
+            true
+        ));
+        assert!(is_transient_rename_error(
+            io::ErrorKind::Other,
+            Some(WINDOWS_ERROR_LOCK_VIOLATION),
+            true
+        ));
+
+        // POSIX does not treat raw OS errors 32/33 as Windows sharing/lock violations.
+        assert!(!is_transient_rename_error(
+            io::ErrorKind::BrokenPipe,
+            Some(WINDOWS_ERROR_SHARING_VIOLATION),
+            false
+        ));
+        assert!(!is_transient_rename_error(
+            io::ErrorKind::Other,
+            Some(WINDOWS_ERROR_LOCK_VIOLATION),
+            false
+        ));
+
+        // Unrelated errors are never transient on any platform.
+        assert!(!is_transient_rename_error(
+            io::ErrorKind::NotFound,
+            Some(2),
+            true
+        ));
+        assert!(!is_transient_rename_error(
+            io::ErrorKind::AlreadyExists,
+            Some(183),
+            true
+        ));
+        assert!(!is_transient_rename_error(
+            io::ErrorKind::Other,
+            Some(34),
+            true
+        ));
+    }
+
+    #[test]
+    fn retry_transient_rename_retries_permission_denied_and_windows_32_33_and_stops_on_other_errors()
+    {
+        // Succeeds on the 4th attempt (initial + 3 retries) for PermissionDenied.
         let mut attempts = 0usize;
-        retry_on_permission_denied(
+        retry_transient_rename(
             || {
                 attempts += 1;
                 if attempts <= 3 {
@@ -409,31 +491,66 @@ mod tests {
                 }
             },
             &[0, 0, 0],
+            false,
         )
         .expect("should succeed on 3rd retry");
         assert_eq!(attempts, 4);
 
+        // Windows ERROR_SHARING_VIOLATION (32) & ERROR_LOCK_VIOLATION (33) retry up to 3 times.
+        let mut win_attempts = 0usize;
+        retry_transient_rename(
+            || {
+                win_attempts += 1;
+                match win_attempts {
+                    1 => Err(io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION)),
+                    2 => Err(io::Error::from_raw_os_error(WINDOWS_ERROR_LOCK_VIOLATION)),
+                    3 => Err(io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION)),
+                    _ => Ok(()),
+                }
+            },
+            &[0, 0, 0],
+            true,
+        )
+        .expect("should succeed after Windows sharing/lock retries");
+        assert_eq!(win_attempts, 4);
+
+        // On non-Windows, raw error 32/33 does NOT retry.
+        let mut posix_32_attempts = 0usize;
+        let err = retry_transient_rename(
+            || {
+                posix_32_attempts += 1;
+                Err(io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION))
+            },
+            &[0, 0, 0],
+            false,
+        )
+        .expect_err("non-Windows must not retry raw errno 32");
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_SHARING_VIOLATION));
+        assert_eq!(posix_32_attempts, 1);
+
         // Fails after exhausting all 3 retries.
         let mut attempts_fail = 0usize;
-        let err = retry_on_permission_denied(
+        let err = retry_transient_rename(
             || {
                 attempts_fail += 1;
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
             },
             &[0, 0, 0],
+            true,
         )
         .expect_err("should fail after 3 retries");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(attempts_fail, 4);
 
-        // Non-PermissionDenied error does not retry.
+        // Non-transient error does not retry.
         let mut attempts_other = 0usize;
-        let err = retry_on_permission_denied(
+        let err = retry_transient_rename(
             || {
                 attempts_other += 1;
                 Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
             },
             &[0, 0, 0],
+            true,
         )
         .expect_err("should fail immediately on NotFound");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);

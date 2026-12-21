@@ -1,4 +1,4 @@
-import { createAnimatedValue, effect, platform, Text, View } from "nsh";
+import { createAnimatedValue, effect, platform, Text, untracked, View } from "nsh";
 import { displays, Window } from "nsh/desktop";
 import { CapsuleView } from "../components/CapsuleView";
 import {
@@ -95,7 +95,7 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
       defaultSize={CAPSULE_WINDOW_SIZE}
       defaultPosition={placementOrigin()}
       onOpenChange={({ open }) => {
-        if (!open) closeCapsule();
+        if (!open && untracked(isCapsuleVisible)) closeCapsule();
       }}
     >
       <View

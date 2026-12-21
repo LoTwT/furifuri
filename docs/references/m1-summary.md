@@ -91,7 +91,7 @@ M1 已将 [architecture.md](../architecture.md) 中的底座设计转化为可�
 
 - [ ] **（待人工抽测）真实 Gemini 多模态、工具审批与 Barge-in 闭环**：配置真实 Gemini API Key（Google AI Ultra Credits 或 `FURIFURI_GEMINI_API_KEY`），发起图文多模态对话，实测流式 Markdown/思考块展示、工具调用审批卡片放行/拒绝以及流中 Barge-in 打断后的历史一致性与续聊（无 API 400 死锁）。
 - [ ] **（待人工抽测）macOS Keychain 首次授权与 `EnvOverride` 免弹窗体验**：在 macOS `nsh dev` 中验证首次通过设置面板写入/读取真实 Keychain 凭据的授权提示，并验证配置 `FURIFURI_GEMINI_API_KEY` 后以 `EnvOverride` 来源直接联调且免重复钥匙串弹窗、不回写钥匙串。
-- [ ] **（待人工抽测）桌面真实窗口交互抽检**：在 macOS / Windows 实机桌面验证 L0 托盘 3 档输出安全阀（`自动` / `静音` / `语音优先`）切换与状态持久化、`QuickAsk` 失焦收起与前台焦点归还，以及 `Main` 窗口跨重启历史图片水合（当前预期为带 `file:///.../blobs/...` 路径与尺寸/MIME 的元数据占位卡片，原生 `<Image>` 缩略图渲染随 **F-08** 落地后一并验收）与安全外链（`https` / `http` / `mailto`）打开。
+- [ ] **（待人工抽测）桌面真实窗口交互抽检**：在 macOS / Windows 实机桌面验证 L0 托盘 3 档输出安全阀（`自动` / `静音` / `语音优先`）切换与状态持久化、`QuickAsk` 失焦收起与前台焦点归还，以及 `Main` 窗口跨重启历史图片水合与安全外链（`https` / `http` / `mailto`）打开。说明：`M1-Cleanup-PR1`（**F-08**）已对经 `UiBridge.getBlobMeta` 返回且通过路径穿越与 `/blobs/<blobId>` 纵深校验的受控 `file://` URL 放行原生 `<Image>`，无头 `nsh test` 已验证其渲染 `<Image>` 节点且拒绝非权威/越界路径；但无头 mock 目录位于临时路径（不在 `${dataDir}/blobs` 权限根内），**真实本地图片解码与缩略图视觉展示须在 macOS / Windows 桌面实机验收**。
 
 > 注：M0 遗留的语音/外设/干净 TCC 人工实机签收项仍集中跟踪于 [m0-summary.md](m0-summary.md#5-人工实机签收清单manual-sign-off)，将在进入 M2 语音闭环前后一并收口。
 
@@ -103,13 +103,16 @@ M1 已将 [architecture.md](../architecture.md) 中的底座设计转化为可�
 
 ### 5.1 存储与原生宿主加固
 
-| 编号 | 事项 | 来源 | 问题与建议动作 | 建议吸收时机 |
+| 编号 | 事项 | 来源 | 状态与落地 / 建议动作 | 归属阶段 |
 |---|---|---|---|---|
-| **F-01** | Windows `ERROR_SHARING_VIOLATION (32/33)` `rename` 重试扩展 | `#10` | `JsonSettingsStore` 当前仅针对 `io::ErrorKind::PermissionDenied` 做退避重试；Windows 杀软/索引占用常返回 raw OS error `32`（`ERROR_SHARING_VIOLATION`）或 `33`（`ERROR_LOCK_VIOLATION`），建议一并纳入退避重试判定 | M1 轻量清理 / M2 前置 |
-| **F-02** | SQLite `get_conversation` `BEGIN DEFERRED` 只读事务 | `#10` | `get_conversation` 跨 `conversations` / `turns` / `items` 多条查询当前未包裹在单一读事务内；建议使用 `BEGIN DEFERRED` 保证高并发写入期间读取一致快照 | M1 轻量清理 / M2 前置 |
-| **F-03** | SQLite 连接初始化 `busy_timeout` 顺序调整 | `#10` | 将 `PRAGMA busy_timeout` 提前到 `PRAGMA journal_mode = WAL` 与 schema 迁移之前设置，降低多连接同时建库/迁移瞬间触发 `SQLITE_BUSY` 的概率 | M1 轻量清理 / M2 前置 |
-| **F-04** | Windows NTFS 下 `shutdown()` WAL checkpoint 预算加固 | `#13` / Windows 回归 | 针对 `e2e_6_shutdown_mid_stream_completes_under_150ms_and_persists_interrupted` 在 Windows 偶发 `204.3ms` 抖动，评估退出路径避免同步阻塞式 `wal_checkpoint(PASSIVE)` 或改按脏页阈值/异步收口，稳守 `<= 150ms` 预算 | M2 前置加固 |
-| **F-05** | `agent_host` 原生测试临时目录自动回收 | `#13` / `#15` | 为 `agent_host.rs` 在 `std::env::temp_dir()` 下创建的测试目录增加 RAII 清理守卫，避免多次执行 `cargo test -p furifuri-native` 在系统临时目录累积残留文件 | M1 轻量清理 |
+| **F-01** | Windows `ERROR_SHARING_VIOLATION (32/33)` `rename` 重试扩展 | `#10` | **已闭合（`M1-Cleanup-PR1`）**：抽取跨平台可测纯函数 `is_transient_rename_error`，保留原有 3 次短退避（`5/15/30ms`），在接受 `PermissionDenied` 基础上于 Windows 同步接受 `32`（`ERROR_SHARING_VIOLATION`）与 `33`（`ERROR_LOCK_VIOLATION`），并在 macOS 单测直接覆盖 | `M1-Cleanup-PR1`（已闭合） |
+| **F-02** | SQLite `get_conversation` `BEGIN DEFERRED` 只读事务 | `#10` | **已闭合（`M1-Cleanup-PR1`）**：`query_get_conversation` 将 `conversations` / `turns` / `items` 三段查询包裹在 `unchecked_transaction()` 只读事务中并显式结束；`PooledReader::drop` 增加 `conn.is_autocommit()` 守卫，异常未闭合事务的连接直接关闭不放回连接池 | `M1-Cleanup-PR1`（已闭合） |
+| **F-03** | SQLite 连接初始化 `busy_timeout` 顺序调整 | `#10` | **已闭合（`M1-Cleanup-PR1`）**：`configure_writer_pragmas` 将 `PRAGMA busy_timeout = 5000` 移至 `PRAGMA journal_mode = WAL` 之前，并对文件模式通过 `pragma_update_and_check` 强校验 `"wal"`（`:memory:` 保留正确分流） | `M1-Cleanup-PR1`（已闭合） |
+| **F-04** | Windows NTFS 下 `shutdown()` WAL checkpoint 预算加固 | `#13` / Windows 回归 | **已闭合（`M1-Cleanup-PR1`）**：SQLite 文件读写连接启用 `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` 并移除退出路径显式 `wal_checkpoint(PASSIVE)`，改为启动打开文件库时执行 `PRAGMA wal_checkpoint(TRUNCATE)` 回收历史 WAL（手动离线备份须连带 `-wal` / `-shm`，见 [development.md](../development.md#4-常用命令与快反馈策略)）；`AgentHost::shutdown()` 改为基于共享 `150ms` deadline 动态分配 4 阶段剩余预算并记录分段耗时诊断 | `M1-Cleanup-PR1`（已闭合） |
+| **F-05** | `agent_host` 原生测试临时目录自动回收 | `#13` / `#15` | **已闭合（`M1-Cleanup-PR1`）**：`OVERRIDE_DATA_DIR` 增加 `cleanup_owned` 标记（仅 `configure_test_mock_runtime` 置 `true`），`reset_test_runtime_state()` 先关闭宿主释放 SQLite 句柄，再按严格白名单（绝对路径、非符号链接/reparse point、规范化父目录精确匹配 `temp_dir()` 或 Unix `/tmp`、目录名前缀 `furifuri-test-` / `furifuri-mock-data-`）删除并在 Windows 做 `3 × 20ms` 重试；同步移除 `test-helpers.ts` 无效的 JS `removeDirRecursive` | `M1-Cleanup-PR1`（已闭合） |
+| **F-10** | 无原生 `data_dir` 进程兜底目录 `furifuri-data-<pid>` 清理策略 | `M1-Cleanup-PR1` 评审 | **低优先 Follow-up**：`CACHED_DATA_DIR` 在无原生 `data_dir` 场景下的兜底目录 `furifuri-data-<pid>` 刻意不被 `reset_test_runtime_state()` 删除，避免影响同进程共享状态；后续按需评估独立生命周期回收或测试显式隔离 | M2+ 低优先 Follow-up |
+
+> 注：`M1-Cleanup-PR1` 同时补齐了 `extract_item_blob_id` 对 `ItemContent` 全变体穷尽匹配与解码报错、`SqliteConversationStore::shutdown` 暴露 writer 线程断开/panic 错误、`OsKeyringSecretStore::with_service` Release 非 mock 后端断言下沉，以及关闭/重开 `Main` 时的 NSH `warn a signal was written in an effect` 调试告警清零。
 
 ### 5.2 Agent 运行时演进
 
@@ -120,9 +123,9 @@ M1 已将 [architecture.md](../architecture.md) 中的底座设计转化为可�
 
 ### 5.3 前端组件与交互打磨
 
-| 编号 | 事项 | 来源 | 问题与建议动作 | 建议吸收时机 |
+| 编号 | 事项 | 来源 | 状态与落地 / 建议动作 | 归属阶段 |
 |---|---|---|---|---|
-| **F-08** | `FrozenMarkdownStream` 对受控 `file://` 路径放行原生 `<Image>` | `#11` / `#14` | `nsh.json` 已收口放行 `fs.read: ["${dataDir}/blobs"]`，后续可在 `FrozenMarkdownStream` 中针对落在受控 `${dataDir}/blobs` 前缀内的 `file://` 图片安全放行原生 `<Image>` 渲染，同时继续拦截任意外部或越权本地路径 | 组件打磨 / M2 初期 |
+| **F-08** | `FrozenMarkdownStream` 对受控 `file://` 路径放行原生 `<Image>` | `#11` / `#14` | **已闭合（`M1-Cleanup-PR1`）**：按来源确立信任边界——仅允许权威 `resolveImageUrl` 回调（`UiBridge.getBlobMeta(blobId)?.fileUrl`）且通过 `decodeURIComponent`、无 `..`/控制字符与 `/blobs/<meta.blobId>` 尾段校验的 `file://` URL 渲染原生 `<Image>`；`block.content` 兜底路径与普通 Markdown 超链接 `isSafeLinkHref` 继续严格拒绝 `file://` | `M1-Cleanup-PR1`（已闭合） |
 | **F-09** | `CapsuleView` 正交状态轴派生优先级与多轴叠加梳理 | `#11` / `#14` | 当前 `CapsuleView` 侧通过 `deriveCompanionPhaseFromAxes` 镜像 Rust `derive_companion_phase`；M2 接入真实语音采集/播报/追问状态轴后，进一步收敛单源权威派生并细化 `Speaking` + `ToolRunning` / `FollowUp` 并发态视觉优先级 | M2 语音接线 |
 
 ---
@@ -136,5 +139,5 @@ M1 规划的全部核心能力——纯 Rust 多模态协议与正交状态轴�
 ### 推进 M2 的前置与伴随项
 
 1. **优先安排 Gate C 人工抽测**：在 M2 接入语音流前完成第 4 节 3 项人工抽测（真实 Gemini 图文与审批/Barge-in、macOS Keychain / `EnvOverride`、桌面窗口与历史图片/外链交互），并在 M2 语音联调初期同步关闭 [m0-summary.md](m0-summary.md#5-人工实机签收清单manual-sign-off) 中的音频与 PTT 真机签收项。
-2. **顺手吸收存储与退出预算加固项**：在 M2 启动前后的轻量清理或首批 PR 中优先处理 **F-01 ~ F-04**（尤其是 Windows NTFS `shutdown()` 预算加固与 SQLite 读事务/`busy_timeout` 顺序），为 M2 并发语音与长任务提供稳定底座。
+2. **顺手吸收存储与退出预算加固项**：**F-01 ~ F-05** 与 **F-08** 已在 `M1-Cleanup-PR1` 提前闭合；剩余 **F-06 / F-07 / F-09** 按原计划在 M2 语音与后台长任务阶段推进，**F-10**（`furifuri-data-<pid>`）按低优先 Follow-up 跟踪。
 3. **延续分级 Windows 验证策略**：M2 日常纯 Rust / TSX PR 继续以 macOS 全量验证 + `cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked` 为准；涉及音频驱动、PTT 钩子或 Windows FFI 的 PR 按需在 `LO-WINDOWS` Session 1 单跑，并在 M2 收口执行统一双平台真机回归（详见 [development.md](../development.md#5-m1-跨平台-windows-验证策略)）。

@@ -8,6 +8,7 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
 } from "nsh";
 import { Input } from "nsh/base";
@@ -36,7 +37,6 @@ import {
   createConversation,
   deleteConversation,
   devPanelOpen,
-  hydrateFromNative,
   interruptActiveTurn,
   isActiveTurnRunning,
   isCapsuleVisible,
@@ -111,13 +111,6 @@ export function MainWindow(props: MainWindowProps) {
   const renameDraft = signal("");
 
   const turnActive = () => isActiveTurnRunning(sessionProjection());
-
-  // Re-hydrate authoritative projection, conversations, and settings whenever Main opens/reopens.
-  effect(() => {
-    if (props.open()) {
-      void Promise.resolve().then(() => hydrateFromNative());
-    }
-  });
 
   cleanup(() => {
     for (const item of attachments()) {
@@ -236,7 +229,7 @@ export function MainWindow(props: MainWindowProps) {
       closeOnPress={false}
       onClosePress={props.onRequestHide}
       onOpenChange={({ open }) => {
-        if (!open) props.onRequestHide();
+        if (!open && untracked(props.open)) props.onRequestHide();
       }}
       defaultSize={{ width: 1020, height: 720 }}
     >

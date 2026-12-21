@@ -1,4 +1,4 @@
-import { cleanup, effect, mount, signal } from "nsh";
+import { cleanup, effect, mount, signal, untracked } from "nsh";
 import { Application, Tray, Window } from "nsh/desktop";
 import { AgentBridge } from "furifuri-native";
 import {
@@ -25,8 +25,13 @@ function App() {
   const openMain = () => {
     mainOpen.set(true);
     Window.get("main")?.focus();
+    void hydrateFromNative();
   };
-  const hideMain = () => mainOpen.set(false);
+  const hideMain = () => {
+    if (untracked(mainOpen)) {
+      mainOpen.set(false);
+    }
+  };
   const toggleMain = () =>
     toggleMainWindow({
       isOpen: mainOpen,

@@ -288,11 +288,6 @@ impl OsKeyringSecretStore {
     /// In release builds (`not(debug_assertions)`), panics if `keyring` resolved to the mock
     /// backend rather than a native OS credential store.
     pub fn new() -> Self {
-        #[cfg(not(debug_assertions))]
-        assert!(
-            is_native_keyring_backend(),
-            "release builds of furifuri-storage must use a native OS keyring backend, never mock"
-        );
         Self::with_service(KEYRING_SERVICE_NAME)
     }
 
@@ -303,7 +298,15 @@ impl OsKeyringSecretStore {
     }
 
     /// Creates a store targeting a custom keyring service name (e.g. `"dev.eruoo.furifuri.probe"`).
+    ///
+    /// In release builds (`not(debug_assertions)`), panics if `keyring` resolved to the mock
+    /// backend rather than a native OS credential store.
     pub fn with_service(service_name: impl Into<String>) -> Self {
+        #[cfg(not(debug_assertions))]
+        assert!(
+            is_native_keyring_backend(),
+            "release builds of furifuri-storage must use a native OS keyring backend, never mock"
+        );
         Self {
             service_name: service_name.into(),
             account_suffix: None,

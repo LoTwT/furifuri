@@ -6,6 +6,7 @@ import {
   linkedSignal,
   signal,
   Text,
+  untracked,
   View,
 } from "nsh";
 import { Input } from "nsh/base";
@@ -202,7 +203,7 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
       defaultSize={{ width: 560, height: 236 }}
       defaultPosition="center"
       onOpenChange={({ open, reason }) => {
-        if (!open) {
+        if (!open && untracked(quickAskOpen)) {
           void closeQuickAsk(reason);
         }
       }}

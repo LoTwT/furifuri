@@ -17,7 +17,10 @@ use furifuri_core::{
     StorageError, TurnFailureKind, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
     close_interrupted_turn_from_items,
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, config::DbConfig,
+    params,
+};
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -152,7 +155,10 @@ impl<'a> PooledReader<'a> {
 
 impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
+        // Never return a connection with an open transaction to the pool, or it would pin a
+        // WAL read snapshot and block future checkpoints.
         if let Some(conn) = self.conn.take()
+            && conn.is_autocommit()
             && !self.store.closed.load(Ordering::Acquire)
             && let Ok(mut pool) = self.store.read_pool.lock()
             && pool.len() < MAX_IDLE_READERS
@@ -214,7 +220,7 @@ impl SqliteConversationStore {
                         return;
                     }
                 };
-                writer_loop(conn, cmd_rx, matches!(thread_mode, StoreMode::File(_)));
+                writer_loop(conn, cmd_rx);
             })
             .map_err(|err| {
                 StorageError::Backend(format!("failed to spawn sqlite writer thread: {err}"))
@@ -276,14 +282,16 @@ impl SqliteConversationStore {
         self.recover_in_flight_turns(now_ms)
     }
 
-    /// Gracefully drains all queued writes, runs a non-blocking passive WAL checkpoint,
-    /// closes read and write connections, and joins the dedicated writer thread.
+    /// Gracefully drains all queued writes, closes read and write connections (skipping
+    /// exit-time WAL checkpoint via `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` to stay within the
+    /// NSH 150ms quit budget), and joins the dedicated writer thread.
     ///
-    /// Safe to call multiple times (idempotent). Also invoked automatically on [`Drop`].
+    /// Returns [`StorageError::Backend`] if the writer thread exited prematurely or panicked;
+    /// subsequent calls are idempotent no-ops returning `Ok(())`. Also invoked on [`Drop`].
     pub fn shutdown(&self) -> Result<(), StorageError> {
         self.closed.store(true, Ordering::Release);
 
-        // Drain idle read-only connections first so passive checkpoint can advance cleanly.
+        // Drain idle read-only connections first before shutting down the writer.
         if let Ok(mut pool) = self.read_pool.lock() {
             pool.clear();
         }
@@ -306,14 +314,22 @@ impl SqliteConversationStore {
             .send(WriteCommand::Shutdown { reply: reply_tx });
         drop(handle.tx);
 
-        let result = if send_res.is_ok() {
-            reply_rx.recv().unwrap_or(Ok(()))
-        } else {
-            Ok(())
+        let reply_result = match send_res {
+            Ok(()) => reply_rx.recv().map_err(|_| {
+                StorageError::Backend(
+                    "sqlite writer thread terminated before acknowledging shutdown".to_owned(),
+                )
+            })?,
+            Err(_) => Err(StorageError::Backend(
+                "sqlite writer thread channel closed before shutdown".to_owned(),
+            )),
         };
 
-        let _ = handle.join.join();
-        result
+        let join_result = handle.join.join().map_err(|_| {
+            StorageError::Backend("sqlite writer thread panicked during shutdown".to_owned())
+        });
+
+        reply_result.and(join_result)
     }
 
     fn send_write<T>(
@@ -628,6 +644,7 @@ impl ConversationStore for SqliteConversationStore {
 }
 
 fn open_writer_connection(mode: &StoreMode) -> Result<Connection, StorageError> {
+    let is_file_backed = matches!(mode, StoreMode::File(_));
     let mut conn = match mode {
         StoreMode::File(path) => Connection::open_with_flags(
             path,
@@ -639,8 +656,20 @@ fn open_writer_connection(mode: &StoreMode) -> Result<Connection, StorageError> 
         StoreMode::InMemory => Connection::open_in_memory().map_err(map_sqlite_err)?,
     };
 
-    configure_writer_pragmas(&conn)?;
+    if is_file_backed {
+        // Avoid exit-time synchronous checkpoint / Windows winDelete retry spikes;
+        // WAL is reclaimed on next startup below (and via default wal_autocheckpoint=1000).
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(map_sqlite_err)?;
+    }
+
+    configure_writer_pragmas(&conn, is_file_backed)?;
     migrate_schema(&mut conn)?;
+
+    if is_file_backed {
+        // Reclaim any WAL frames left by a previous `NO_CKPT_ON_CLOSE` exit off the quit path.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     Ok(conn)
 }
 
@@ -651,6 +680,9 @@ fn open_reader_connection(path: &Path) -> Result<Connection, StorageError> {
     )
     .map_err(map_sqlite_err)?;
 
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(map_sqlite_err)?;
+
     conn.execute_batch(&format!(
         "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
          PRAGMA foreign_keys = ON;
@@ -660,14 +692,33 @@ fn open_reader_connection(path: &Path) -> Result<Connection, StorageError> {
     Ok(conn)
 }
 
-fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
+fn configure_writer_pragmas(conn: &Connection, is_file_backed: bool) -> Result<(), StorageError> {
+    // Configure busy_timeout BEFORE switching journal_mode to WAL so concurrent startup
+    // connections wait cleanly instead of failing immediately with SQLITE_BUSY.
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};"
+        "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
+         PRAGMA foreign_keys = ON;"
     ))
-    .map_err(map_sqlite_err)
+    .map_err(map_sqlite_err)?;
+
+    if is_file_backed {
+        let mut actual_mode: Option<String> = None;
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
+            actual_mode = Some(row.get::<_, String>(0)?);
+            Ok(())
+        })
+        .map_err(map_sqlite_err)?;
+
+        let observed = actual_mode.unwrap_or_default();
+        if !observed.eq_ignore_ascii_case("wal") {
+            return Err(StorageError::Backend(format!(
+                "failed to enable SQLite WAL journal mode: expected `wal`, got `{observed}`"
+            )));
+        }
+    }
+
+    conn.execute_batch("PRAGMA synchronous = NORMAL;")
+        .map_err(map_sqlite_err)
 }
 
 fn migrate_schema(conn: &mut Connection) -> Result<(), StorageError> {
@@ -766,7 +817,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_blob_refs_unique
     ON blob_refs (blob_id, conversation_id, turn_id, COALESCE(item_id, ''));
 "#;
 
-fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>, is_file_backed: bool) {
+fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WriteCommand::CreateConversation {
@@ -881,9 +932,6 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>, is_file_b
                 let _ = reply.send(query_journal_mode(&conn));
             }
             WriteCommand::Shutdown { reply } => {
-                if is_file_backed {
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                }
                 let close_res = conn
                     .close()
                     .map_err(|(_, err)| map_sqlite_err(err));
@@ -893,9 +941,6 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>, is_file_b
         }
     }
 
-    if is_file_backed {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-    }
     let _ = conn.close();
 }
 
@@ -1135,6 +1180,8 @@ fn insert_items_in_tx(
             return Err(StorageError::NotFound(format!("turn `{}`", item.turn_id)));
         };
 
+        let blob_id = extract_item_blob_id(item)?;
+
         tx.execute(
             "INSERT INTO items (
                 id, turn_id, ord, role, kind, content_json,
@@ -1154,7 +1201,7 @@ fn insert_items_in_tx(
         )
         .map_err(map_sqlite_err)?;
 
-        if let Some(blob_id) = extract_item_blob_id(item) {
+        if let Some(blob_id) = blob_id {
             tx.execute(
                 "INSERT OR IGNORE INTO blob_refs (
                     blob_id, conversation_id, turn_id, item_id, created_at_ms
@@ -1175,18 +1222,26 @@ fn insert_items_in_tx(
     Ok(())
 }
 
-fn extract_item_blob_id(item: &ConversationItem) -> Option<String> {
-    let decoded = item.decode_content().ok()?;
+fn extract_item_blob_id(item: &ConversationItem) -> Result<Option<String>, StorageError> {
+    let decoded = item.decode_content().map_err(|err| {
+        StorageError::Serialization(format!(
+            "failed to decode item `{}` content_json: {err}",
+            item.id
+        ))
+    })?;
     let candidate = match decoded {
         ItemContent::ImageRef { blob_id, .. } => Some(blob_id),
         ItemContent::AudioTranscript { blob_id, .. } => blob_id,
-        _ => None,
-    }?;
-    if candidate.trim().is_empty() {
-        None
-    } else {
-        Some(candidate)
-    }
+        ItemContent::Text { .. }
+        | ItemContent::Thought { .. }
+        | ItemContent::FunctionCall { .. }
+        | ItemContent::FunctionResponse { .. }
+        | ItemContent::ApprovalRequest { .. }
+        | ItemContent::ApprovalDecision { .. }
+        | ItemContent::ErrorNotice { .. }
+        | ItemContent::SystemNotice { .. } => None,
+    };
+    Ok(candidate.filter(|id| !id.trim().is_empty()))
 }
 
 fn exec_add_blob_refs(conn: &mut Connection, refs: &[BlobRefRecord]) -> Result<(), StorageError> {
@@ -1427,50 +1482,63 @@ fn query_get_conversation(
     conn: &Connection,
     conversation_id: &str,
 ) -> Result<Option<ConversationRecord>, StorageError> {
-    let header: Option<(String, String, bool, u64, u64)> = conn
-        .query_row(
-            "SELECT id, title, archived, created_at_ms, updated_at_ms
-             FROM conversations
-             WHERE id = ?1",
-            params![conversation_id],
-            |row| {
-                let id: String = row.get(0)?;
-                let title: String = row.get(1)?;
-                let archived_i: i64 = row.get(2)?;
-                let created_i: i64 = row.get(3)?;
-                let updated_i: i64 = row.get(4)?;
-                Ok((id, title, archived_i != 0, created_i, updated_i))
-            },
-        )
-        .optional()
-        .map_err(map_sqlite_err)?
-        .map(|(id, title, archived, created_i, updated_i)| {
-            Ok::<_, StorageError>((
-                id,
-                title,
-                archived,
-                i64_to_u64(created_i, "created_at_ms")?,
-                i64_to_u64(updated_i, "updated_at_ms")?,
-            ))
-        })
-        .transpose()?;
+    // Wrap the three SELECTs in a single `BEGIN DEFERRED` read transaction so concurrent
+    // writes cannot produce a torn header/turns/items snapshot.
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    let query_result = (|| -> Result<Option<ConversationRecord>, StorageError> {
+        let header: Option<(String, String, bool, u64, u64)> = tx
+            .query_row(
+                "SELECT id, title, archived, created_at_ms, updated_at_ms
+                 FROM conversations
+                 WHERE id = ?1",
+                params![conversation_id],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let archived_i: i64 = row.get(2)?;
+                    let created_i: i64 = row.get(3)?;
+                    let updated_i: i64 = row.get(4)?;
+                    Ok((id, title, archived_i != 0, created_i, updated_i))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .map(|(id, title, archived, created_i, updated_i)| {
+                Ok::<_, StorageError>((
+                    id,
+                    title,
+                    archived,
+                    i64_to_u64(created_i, "created_at_ms")?,
+                    i64_to_u64(updated_i, "updated_at_ms")?,
+                ))
+            })
+            .transpose()?;
 
-    let Some((id, title, archived, created_at_ms, updated_at_ms)) = header else {
-        return Ok(None);
-    };
+        let Some((id, title, archived, created_at_ms, updated_at_ms)) = header else {
+            return Ok(None);
+        };
 
-    let turns = query_list_turns(conn, conversation_id)?;
-    let items = query_list_items(conn, conversation_id)?;
+        let turns = query_list_turns(&tx, conversation_id)?;
+        let items = query_list_items(&tx, conversation_id)?;
 
-    Ok(Some(ConversationRecord {
-        id,
-        title,
-        archived,
-        created_at_ms,
-        updated_at_ms,
-        turns,
-        items,
-    }))
+        Ok(Some(ConversationRecord {
+            id,
+            title,
+            archived,
+            created_at_ms,
+            updated_at_ms,
+            turns,
+            items,
+        }))
+    })();
+
+    // Explicitly close the read transaction so the WAL snapshot is never left open.
+    let finish_result = tx.finish().map_err(map_sqlite_err);
+    match (query_result, finish_result) {
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+        (Ok(record), Ok(())) => Ok(record),
+    }
 }
 
 fn query_get_turn(conn: &Connection, turn_id: &str) -> Result<Option<TurnRecord>, StorageError> {
@@ -2338,5 +2406,214 @@ mod tests {
         assert!(blobs.get(&rec1.blob_id).is_some());
         assert!(blobs.get(&rec3.blob_id).is_some());
         assert!(blobs.get(&rec2.blob_id).is_none());
+    }
+
+    #[test]
+    fn pooled_reader_drops_non_autocommit_connection_instead_of_returning_to_pool() {
+        let dir = TempDir::new("pooled-reader-autocommit");
+        let db_path = dir.path.join("reader-guard.db");
+        let store = SqliteConversationStore::open(&db_path).expect("open wal db");
+        store.create_conversation("c1", "Guard", 10).unwrap();
+
+        // Normal read via get_conversation closes its BEGIN DEFERRED transaction and returns
+        // a clean autocommit reader to the pool.
+        assert!(store.get_conversation("c1").unwrap().is_some());
+        assert!(store.get_conversation("missing").unwrap().is_none());
+        assert_eq!(store.read_pool.lock().unwrap().len(), 1);
+
+        // Simulate a reader whose transaction was left open (is_autocommit() == false).
+        {
+            let reader = store.checkout_reader().expect("checkout reader");
+            assert_eq!(store.read_pool.lock().unwrap().len(), 0);
+            reader
+                .conn()
+                .execute_batch("BEGIN DEFERRED;")
+                .expect("start unclosed read transaction");
+            assert!(!reader.conn().is_autocommit());
+        }
+
+        // PooledReader::drop MUST discard the dirty connection rather than returning it to pool.
+        assert_eq!(
+            store.read_pool.lock().unwrap().len(),
+            0,
+            "connection with unclosed transaction must not be returned to read pool"
+        );
+
+        // Subsequent reads allocate a fresh healthy reader and succeed cleanly.
+        assert!(store.get_conversation("c1").unwrap().is_some());
+        assert_eq!(store.read_pool.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn append_item_rejects_corrupted_content_json_without_inserting_row() {
+        let store = SqliteConversationStore::open_in_memory().expect("open in-memory db");
+        store.create_conversation("c1", "Malformed", 10).unwrap();
+        store
+            .start_turn(&sample_turn("t1", "c1", 0, TurnStatus::Running, 20))
+            .unwrap();
+
+        let bad_item = ConversationItem {
+            id: "bad-1".to_owned(),
+            turn_id: "t1".to_owned(),
+            ord: 0,
+            role: ItemRole::User,
+            kind: ItemKind::ImageRef,
+            content_json: "{not valid json".to_owned(),
+            provider_raw_json: None,
+            thought_signature: None,
+            created_at_ms: 21,
+        };
+
+        let err = store
+            .append_item(&bad_item)
+            .expect_err("malformed content_json must fail loudly");
+        assert!(matches!(err, StorageError::Serialization(_)));
+        assert!(store.list_turn_items("t1").unwrap().is_empty());
+        assert!(store.referenced_blob_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shutdown_reports_writer_disconnect_error_and_remains_idempotent_afterward() {
+        let (dead_tx, dead_rx) = mpsc::channel::<WriteCommand>();
+        drop(dead_rx);
+        let join = thread::spawn(|| {});
+        let broken_store = SqliteConversationStore {
+            mode: StoreMode::InMemory,
+            writer: Mutex::new(Some(WriterHandle { tx: dead_tx, join })),
+            read_pool: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        };
+
+        let err = broken_store
+            .shutdown()
+            .expect_err("disconnected writer channel must surface Backend error");
+        assert!(matches!(err, StorageError::Backend(_)));
+        // Second call is idempotent Ok(()).
+        broken_store
+            .shutdown()
+            .expect("second shutdown after failure must be idempotent Ok");
+
+        // Also cover writer thread panicking while handling Shutdown (dropping reply channel).
+        let (panic_tx, panic_rx) = mpsc::channel::<WriteCommand>();
+        let panic_join = thread::spawn(move || {
+            if let Ok(WriteCommand::Shutdown { reply }) = panic_rx.recv() {
+                drop(reply);
+                panic!("simulated writer panic during shutdown");
+            }
+        });
+        let panicking_store = SqliteConversationStore {
+            mode: StoreMode::InMemory,
+            writer: Mutex::new(Some(WriterHandle {
+                tx: panic_tx,
+                join: panic_join,
+            })),
+            read_pool: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        };
+        let err = panicking_store
+            .shutdown()
+            .expect_err("writer panic during shutdown must surface Backend error");
+        assert!(matches!(err, StorageError::Backend(_)));
+        panicking_store
+            .shutdown()
+            .expect("idempotent second shutdown returns Ok");
+    }
+
+    #[test]
+    fn no_ckpt_on_close_replays_and_truncates_wal_losslessly_on_reopen() {
+        let dir = TempDir::new("no-ckpt-reopen");
+        let db_path = dir.path.join("furifuri.sqlite");
+        let wal_path = dir.path.join("furifuri.sqlite-wal");
+
+        {
+            let store = SqliteConversationStore::open(&db_path).expect("open wal db");
+            store
+                .create_conversation("c-wal", "NoCkptOnClose", 100)
+                .unwrap();
+            store
+                .start_turn(&sample_turn("t-wal", "c-wal", 0, TurnStatus::Running, 110))
+                .unwrap();
+            let item = ConversationItem::from_content(
+                "item-wal",
+                "t-wal",
+                0,
+                ItemRole::Model,
+                &ItemContent::Text {
+                    markdown: "Persisted via WAL without exit checkpoint.".into(),
+                },
+                None,
+                None,
+                120,
+            )
+            .unwrap();
+            store.append_item(&item).unwrap();
+            store
+                .update_turn_status(
+                    "t-wal",
+                    &TurnStatusUpdate {
+                        status: TurnStatus::Completed,
+                        finished_at_ms: Some(130),
+                        interrupted: None,
+                        usage: None,
+                        failure_kind: None,
+                        failure_message: None,
+                    },
+                )
+                .unwrap();
+            store.shutdown().expect("fast NO_CKPT_ON_CLOSE shutdown");
+        }
+
+        // With SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, WAL frames remain on disk until next open.
+        assert!(
+            wal_path.exists() && fs::metadata(&wal_path).unwrap().len() > 0,
+            "expected non-empty WAL file after NO_CKPT_ON_CLOSE shutdown"
+        );
+
+        // Reopen replays WAL and runs startup `PRAGMA wal_checkpoint(TRUNCATE)`.
+        {
+            let reopened = SqliteConversationStore::open(&db_path).expect("reopen wal db");
+            assert_eq!(reopened.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+            let conv = reopened
+                .get_conversation("c-wal")
+                .unwrap()
+                .expect("conversation must survive NO_CKPT_ON_CLOSE");
+            assert_eq!(conv.turns.len(), 1);
+            assert_eq!(conv.turns[0].status, TurnStatus::Completed);
+            assert_eq!(conv.items.len(), 1);
+            assert_eq!(
+                conv.items[0].decode_content().unwrap(),
+                ItemContent::Text {
+                    markdown: "Persisted via WAL without exit checkpoint.".into()
+                }
+            );
+            // Startup TRUNCATE checkpoint should have reclaimed the WAL file back to 0 bytes.
+            let wal_len_after_open = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(
+                wal_len_after_open, 0,
+                "startup wal_checkpoint(TRUNCATE) must reclaim previous WAL frames"
+            );
+            reopened.shutdown().expect("second shutdown");
+        }
+
+        // Third open confirms main DB file holds all checkpointed frames cleanly.
+        let verified = SqliteConversationStore::open(&db_path).expect("third open");
+        let conv = verified.get_conversation("c-wal").unwrap().unwrap();
+        assert_eq!(conv.items.len(), 1);
+        verified.shutdown().unwrap();
+    }
+
+    #[test]
+    fn configure_writer_pragmas_rejects_non_wal_on_file_backed_flag() {
+        let mem = Connection::open_in_memory().unwrap();
+        // Calling configure_writer_pragmas with is_file_backed = true on an in-memory DB
+        // leaves journal_mode as "memory", which must fail the WAL verification check.
+        let err = configure_writer_pragmas(&mem, true)
+            .expect_err("file-backed WAL check must reject non-WAL journal_mode");
+        assert!(
+            matches!(err, StorageError::Backend(ref msg) if msg.contains("WAL")),
+            "expected clear WAL Backend error, got {err:?}"
+        );
+        // With is_file_backed = false, in-memory succeeds cleanly.
+        configure_writer_pragmas(&mem, false).expect("in-memory pragmas succeed");
     }
 }

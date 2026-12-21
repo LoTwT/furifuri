@@ -2098,14 +2098,27 @@ mod tests {
         let start = Instant::now();
         assert!(AgentBridge::shutdown());
         let elapsed = start.elapsed();
+        let timings = agent_host::last_shutdown_timings().unwrap_or_default();
         assert!(
             elapsed < Duration::from_millis(150),
-            "shutdown() exceeded 150ms budget: took {:?}",
-            elapsed
+            "shutdown() exceeded 150ms budget: elapsed={:?} (turn_ms={:.2}, pump_ms={:.2}, store_ms={:.2}, tokio_ms={:.2}, host_total_ms={:.2})",
+            elapsed,
+            timings.turn_ms,
+            timings.pump_ms,
+            timings.store_ms,
+            timings.tokio_ms,
+            timings.total_ms
         );
 
-        // Second shutdown call must be fast, idempotent, and panic-free.
+        // Second shutdown call must be near-instant (< 10ms), idempotent, and panic-free.
+        let second_start = Instant::now();
         assert!(AgentBridge::shutdown());
+        let second_elapsed = second_start.elapsed();
+        assert!(
+            second_elapsed < Duration::from_millis(10),
+            "second idempotent shutdown() exceeded 10ms budget: took {:?}",
+            second_elapsed
+        );
 
         // Reopen SQLite directly to verify the turn was atomically persisted as Interrupted.
         let store = SqliteConversationStore::open(dir.path.join("furifuri.sqlite")).unwrap();
