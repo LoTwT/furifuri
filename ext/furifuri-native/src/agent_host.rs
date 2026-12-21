@@ -42,8 +42,8 @@ use furifuri_core::{
     ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
     IngestResult, InputAxis, InputProvenance, InterruptReason, OutputSafetyMode, RunAxis,
     SecretKey, SecretStatus, SecretStore, SensitivityLevel, SessionProjection, SettingsStore,
-    SpeechAxis, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput, TurnIntent,
-    UiPatchCoalescer, project_agent_event, project_items_to_blocks,
+    SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput,
+    TurnIntent, UiPatchCoalescer, project_agent_event, project_items_to_blocks,
 };
 use furifuri_ptt::{PttConfig, PttEvent, PttRuntime};
 use furifuri_storage::{
@@ -62,6 +62,7 @@ use furifuri_voice::orchestrator::{
 use furifuri_voice::os_tts::OsNativeTtsProvider;
 use furifuri_voice::router::TurnSpeechContext;
 use furifuri_voice::traits::{SystemVoiceClock, TtsProvider};
+use furifuri_voice::types::HotwordSet;
 #[cfg(debug_assertions)]
 use furifuri_voice::types::TranscriptEvent;
 #[cfg(debug_assertions)]
@@ -71,7 +72,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::voice_adapters::{
     AgentTailSummarizer, AudioPlaybackSink, CachedAudioMediaProbe, DynamicTtsProvider,
-    build_filtered_hotword_set,
+    build_filtered_hotword_set, collect_host_secrets,
 };
 #[cfg(debug_assertions)]
 use crate::voice_adapters::{
@@ -451,6 +452,11 @@ pub(crate) fn shutdown_global_host() -> bool {
                 .unwrap_or_else(|p| p.into_inner()) = Some(timings);
         }
         let _ = timings;
+        // Hand final `Arc<AgentHost>` drop off to a detached background thread so a stalled
+        // OS audio driver inside `AudioEngine::drop` can never breach the <= 150ms exit budget.
+        let _ = std::thread::Builder::new()
+            .name("furifuri-host-drop".to_owned())
+            .spawn(move || drop(host));
     }
     *FALLBACK_AUDIO.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *FALLBACK_PTT.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -468,7 +474,102 @@ struct ProjectionRoutingState {
     active_conversation_id: String,
     turn_to_conversation: HashMap<String, String>,
     voice_eligible_turns: HashSet<String>,
+    active_speech_turn_id: Option<String>,
     seq_cursor: u64,
+}
+
+/// O(1) in-memory hotword snapshot refreshed on settings/secret/conversation mutations so
+/// `PttEvent::Started` performs zero disk, SQLite, or OS Keychain I/O on the hotkey thread.
+struct CachedHotwordContext {
+    hotwords_enabled: bool,
+    active_conversation_title: Option<String>,
+    secrets: Vec<String>,
+    hotwords: HotwordSet,
+}
+
+impl CachedHotwordContext {
+    fn new(
+        hotwords_enabled: bool,
+        active_conversation_title: Option<String>,
+        secrets: Vec<String>,
+    ) -> Self {
+        let mut ctx = Self {
+            hotwords_enabled,
+            active_conversation_title,
+            secrets,
+            hotwords: HotwordSet::empty(),
+        };
+        ctx.rebuild();
+        ctx
+    }
+
+    fn rebuild(&mut self) {
+        let secret_refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        self.hotwords = build_filtered_hotword_set(
+            self.hotwords_enabled,
+            self.active_conversation_title.as_deref(),
+            None,
+            &[],
+            &secret_refs,
+        );
+    }
+
+    fn update_settings_and_secrets(&mut self, hotwords_enabled: bool, secrets: Vec<String>) {
+        self.hotwords_enabled = hotwords_enabled;
+        self.secrets = secrets;
+        self.rebuild();
+    }
+
+    fn update_title(&mut self, title: Option<String>) {
+        self.active_conversation_title = title;
+        self.rebuild();
+    }
+
+    fn snapshot_hotwords(&self) -> HotwordSet {
+        self.hotwords.clone()
+    }
+}
+
+fn stop_speech_sync_dedup(
+    voice: &VoiceOrchestrator,
+    skip_counter: &Mutex<usize>,
+    routing: &Mutex<ProjectionRoutingState>,
+) -> Option<SpeechInterruptionReport> {
+    let report = {
+        let mut skips = skip_counter.lock().unwrap_or_else(|p| p.into_inner());
+        let rep = voice.stop_speech();
+        if rep.is_some() {
+            *skips = skips.saturating_add(1);
+        }
+        rep
+    };
+    routing
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_speech_turn_id = None;
+    report
+}
+
+fn ptt_press_sync_dedup(
+    voice: &VoiceOrchestrator,
+    skip_counter: &Mutex<usize>,
+    routing: &Mutex<ProjectionRoutingState>,
+    hotwords: HotwordSet,
+    language_hint: Option<String>,
+) -> Option<SpeechInterruptionReport> {
+    let report = {
+        let mut skips = skip_counter.lock().unwrap_or_else(|p| p.into_inner());
+        let rep = voice.on_ptt_press(hotwords, language_hint);
+        if rep.is_some() {
+            *skips = skips.saturating_add(1);
+        }
+        rep
+    };
+    routing
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_speech_turn_id = None;
+    report
 }
 
 #[derive(Debug, Clone)]
@@ -542,6 +643,8 @@ pub(crate) struct AgentHost {
     mock_transports: Mutex<Option<Vec<MockAudioTransportEntry>>>,
     #[allow(dead_code)]
     voice_notices: Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
+    hotword_cache: Arc<Mutex<CachedHotwordContext>>,
+    sync_speech_interrupt_skips: Arc<Mutex<usize>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
     shutdown_token: CancellationToken,
     rt_handle: tokio::runtime::Handle,
@@ -727,10 +830,31 @@ impl AgentHost {
             })));
         }
 
+        let initial_active_title = if active_conversation_id.is_empty() {
+            None
+        } else {
+            store
+                .list_conversations(true)
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|c| c.id == active_conversation_id)
+                        .map(|c| c.title)
+                })
+        };
+        let initial_secrets = collect_host_secrets(&settings, secrets.as_ref());
+        let hotword_cache = Arc::new(Mutex::new(CachedHotwordContext::new(
+            settings.voice.hotwords_enabled,
+            initial_active_title,
+            initial_secrets,
+        )));
+        let sync_speech_interrupt_skips = Arc::new(Mutex::new(0usize));
+
         let routing = Arc::new(Mutex::new(ProjectionRoutingState {
             active_conversation_id,
             turn_to_conversation: HashMap::new(),
             voice_eligible_turns: HashSet::new(),
+            active_speech_turn_id: None,
             seq_cursor: 0,
         }));
 
@@ -742,50 +866,33 @@ impl AgentHost {
         let (ptt_cmd_tx, ptt_cmd_rx) = tokio_mpsc::unbounded_channel();
         let ptt_cmd_tx_slot = Arc::new(Mutex::new(ptt_cmd_tx));
 
-        // Wire PttRuntime events synchronously (O(1) clear_playback + conservative report)
-        // and enqueue ordered async control commands for record_speech_interruption / capture.
+        // Wire PttRuntime events with strictly O(1) in-memory hotword snapshot lookup
+        // (zero disk, SQLite, or OS Keychain I/O on the OS hotkey thread).
         let ptt_sub_id = {
             let voice_slot_for_ptt = Arc::clone(&voice_slot);
             let rt_for_ptt = rt_handle.clone();
             let cmd_tx_slot = Arc::clone(&ptt_cmd_tx_slot);
-            let settings_for_ptt = Arc::clone(&settings_store);
-            let secrets_for_ptt = Arc::clone(&secrets);
+            let hotword_cache_for_ptt = Arc::clone(&hotword_cache);
+            let skips_for_ptt = Arc::clone(&sync_speech_interrupt_skips);
             let routing_for_ptt = Arc::clone(&routing);
-            let store_for_ptt = Arc::clone(&store);
             ptt.subscribe(Arc::new(move |event| match event {
                 PttEvent::Started { .. } => {
                     let active_voice = voice_slot_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone();
-                    let current_settings = settings_for_ptt.load_settings().unwrap_or_default();
-                    let secret_values = collect_host_secrets(&current_settings, secrets_for_ptt.as_ref());
-                    let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-                    let active_title = {
-                        let cid = routing_for_ptt
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .active_conversation_id
-                            .clone();
-                        if cid.is_empty() {
-                            None
-                        } else {
-                            store_for_ptt
-                                .get_conversation(&cid)
-                                .ok()
-                                .flatten()
-                                .map(|c| c.title)
-                        }
-                    };
-                    let hotwords = build_filtered_hotword_set(
-                        current_settings.voice.hotwords_enabled,
-                        active_title.as_deref(),
-                        None,
-                        &[],
-                        &secret_refs,
-                    );
+                    let hotwords = hotword_cache_for_ptt
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .snapshot_hotwords();
                     let _enter = rt_for_ptt.enter();
-                    let report = active_voice.on_ptt_press(hotwords, None);
+                    let report = ptt_press_sync_dedup(
+                        &active_voice,
+                        &skips_for_ptt,
+                        &routing_for_ptt,
+                        hotwords,
+                        None,
+                    );
                     if let Ok(tx) = cmd_tx_slot.lock() {
                         let _ = tx.send(PttBridgeCmd::Started { report });
                     }
@@ -841,6 +948,9 @@ impl AgentHost {
             settings: Arc::clone(&settings_store),
             secrets: Arc::clone(&secrets),
             audio: Arc::clone(&audio),
+            coalescer: Arc::clone(&coalescer),
+            hotword_cache: Arc::clone(&hotword_cache),
+            sync_speech_interrupt_skips: Arc::clone(&sync_speech_interrupt_skips),
             routing: Arc::clone(&routing),
             voice_mock_mode: Arc::clone(&voice_mock_mode),
             voice_notices: Arc::clone(&voice_notices),
@@ -870,6 +980,8 @@ impl AgentHost {
             #[cfg(debug_assertions)]
             mock_transports: Mutex::new(None),
             voice_notices,
+            hotword_cache,
+            sync_speech_interrupt_skips,
             routing,
             shutdown_token,
             rt_handle,
@@ -955,6 +1067,42 @@ impl AgentHost {
         loaded
     }
 
+    fn stop_speech_sync(&self) -> Option<SpeechInterruptionReport> {
+        let voice = self.voice();
+        stop_speech_sync_dedup(&voice, &self.sync_speech_interrupt_skips, &self.routing)
+    }
+
+    fn has_active_assistant_speech(&self) -> bool {
+        self.routing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_speech_turn_id
+            .is_some()
+    }
+
+    fn refresh_hotword_cache_from_settings(&self, settings: &AppSettings) {
+        let secret_values = collect_host_secrets(settings, self.secrets.as_ref());
+        self.hotword_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .update_settings_and_secrets(settings.voice.hotwords_enabled, secret_values);
+    }
+
+    fn update_hotword_cache_title(&self, title: Option<String>) {
+        self.hotword_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .update_title(title);
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn cached_hotwords_snapshot(&self) -> HotwordSet {
+        self.hotword_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshot_hotwords()
+    }
+
     pub(crate) fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {
         self.settings
             .save_settings(&settings)
@@ -969,6 +1117,7 @@ impl AgentHost {
             .ok()
             .flatten();
         voice.update_provider_credentials(settings.provider.clone(), api_key);
+        self.refresh_hotword_cache_from_settings(&settings);
         self.refresh_voice_transports();
         Ok(settings)
     }
@@ -980,7 +1129,8 @@ impl AgentHost {
             .map_err(|err| redact_secrets(&err.to_string(), &[api_key]))?;
         let settings = self.get_settings();
         self.voice()
-            .update_provider_credentials(settings.provider, Some(api_key.to_owned()));
+            .update_provider_credentials(settings.provider.clone(), Some(api_key.to_owned()));
+        self.refresh_hotword_cache_from_settings(&settings);
         Ok(status)
     }
 
@@ -988,7 +1138,8 @@ impl AgentHost {
         let _ = self.secrets.clear_secret(SecretKey::GeminiApiKey);
         let settings = self.get_settings();
         self.voice()
-            .update_provider_credentials(settings.provider, None);
+            .update_provider_credentials(settings.provider.clone(), None);
+        self.refresh_hotword_cache_from_settings(&settings);
         self.get_secret_status()
     }
 
@@ -1046,15 +1197,9 @@ impl AgentHost {
         match rx.await {
             Ok(Ok(report)) => report,
             Ok(Err(err)) => {
-                let api_key = self
-                    .secrets
-                    .get_secret(SecretKey::GeminiApiKey)
-                    .ok()
-                    .flatten();
-                let sanitized = match api_key.as_deref() {
-                    Some(secret) => redact_secrets(&err.to_string(), &[secret]),
-                    None => err.to_string(),
-                };
+                let secret_values = collect_host_secrets(&settings, self.secrets.as_ref());
+                let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+                let sanitized = redact_secrets(&err.to_string(), &secret_refs);
                 ConnectivityReport {
                     ok: false,
                     provider_id: fallback_provider,
@@ -1097,8 +1242,13 @@ impl AgentHost {
             .create_conversation(&id, &resolved_title, now_ms)
             .map_err(|err| format!("failed to create conversation: {err}"))?;
 
+        if let Some(report) = self.stop_speech_sync() {
+            self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
+        }
+
         self.hydrate_active_conversation(&id, Vec::new());
         self.persist_active_conversation_id(Some(id));
+        self.update_hotword_cache_title(Some(resolved_title));
         Ok(summary)
     }
 
@@ -1109,9 +1259,20 @@ impl AgentHost {
     ) -> Result<ConversationSummary, String> {
         let trimmed = title.trim();
         let now_ms = now_unix_ms();
-        self.store
+        let updated = self
+            .store
             .rename_conversation(conversation_id, trimmed, now_ms)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let is_active = self
+            .routing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_conversation_id
+            == conversation_id;
+        if is_active {
+            self.update_hotword_cache_title(Some(updated.title.clone()));
+        }
+        Ok(updated)
     }
 
     pub(crate) fn switch_conversation(
@@ -1126,19 +1287,20 @@ impl AgentHost {
             return Err(format!("conversation not found: {conversation_id}"));
         };
 
-        if let Some(report) = self.voice().stop_speech() {
+        if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
 
         let blocks = project_items_to_blocks(&record.items);
         let projection = self.hydrate_active_conversation(conversation_id, blocks);
         self.persist_active_conversation_id(Some(conversation_id.to_owned()));
+        self.update_hotword_cache_title(Some(record.title));
         Ok(projection)
     }
 
     pub(crate) fn delete_conversation(&self, conversation_id: &str) -> bool {
         // Stop any active speech + foreground turn in the target conversation before deleting it.
-        if let Some(report) = self.voice().stop_speech() {
+        if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
         if self.runtime.active_turn_id(conversation_id).is_some() {
@@ -1175,9 +1337,11 @@ impl AgentHost {
                 let blocks = project_items_to_blocks(&items);
                 self.hydrate_active_conversation(&next.id, blocks);
                 self.persist_active_conversation_id(Some(next.id.clone()));
+                self.update_hotword_cache_title(Some(next.title.clone()));
             } else {
                 self.hydrate_active_conversation("", Vec::new());
                 self.persist_active_conversation_id(None);
+                self.update_hotword_cache_title(None);
             }
         }
 
@@ -1227,10 +1391,16 @@ impl AgentHost {
             }
         };
 
+        let settings = self.get_settings();
+        let is_voice_turn = input.provenance == InputProvenance::UserVoice
+            || settings.output_safety_mode == OutputSafetyMode::VoiceFirst;
+
         // Hard M2-PR4 F1 ordering: stop active TTS and record spoken truncation BEFORE
-        // superseding an active turn or starting a new turn.
+        // superseding an active turn or starting a new turn. Silent text turns only stop
+        // active `AssistantTurn` speech and leave isolated manual `speak_block` undisturbed.
         if input.concurrency_policy == ConcurrencyPolicy::Interrupt
-            && let Some(report) = self.voice().stop_speech()
+            && (is_voice_turn || self.has_active_assistant_speech())
+            && let Some(report) = self.stop_speech_sync()
         {
             self.record_speech_interruption_sync(&report, InterruptReason::UserBargeIn);
         }
@@ -1251,19 +1421,28 @@ impl AgentHost {
         }
 
         // Arm VoiceOrchestrator before `TurnStarted` when input is voice or VoiceFirst mode is active.
+        // Populate `user_prompt_text` and `has_attachments` so `ProgressiveSpeechRouter` can
+        // pre-classify into `FastTrack` vs `Guarded` accurately.
         // Silent text turns (`Auto`/`Silent` + non-voice) stay unregistered so they never disturb
         // manual `speak_block` playback or consume router resources.
-        let settings = self.get_settings();
-        if input.provenance == InputProvenance::UserVoice
-            || settings.output_safety_mode == OutputSafetyMode::VoiceFirst
-        {
-            self.routing
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .voice_eligible_turns
-                .insert(turn_id.clone());
+        if is_voice_turn {
+            let has_attachments = input.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentPart::ImageBlob { .. }
+                        | ContentPart::FileBlob { .. }
+                        | ContentPart::ContextRef { .. }
+                )
+            });
+            {
+                let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
+                r.voice_eligible_turns.insert(turn_id.clone());
+                r.active_speech_turn_id = Some(turn_id.clone());
+            }
             let _enter = self.rt_handle.enter();
-            let ctx = TurnSpeechContext::new(turn_id.clone(), input.provenance);
+            let mut ctx = TurnSpeechContext::new(turn_id.clone(), input.provenance);
+            ctx.user_prompt_text = input.primary_text();
+            ctx.has_attachments = has_attachments;
             self.voice().begin_turn_with_context(ctx, None);
         }
 
@@ -1284,6 +1463,9 @@ impl AgentHost {
                 let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
                 r.turn_to_conversation.remove(&turn_id);
                 r.voice_eligible_turns.remove(&turn_id);
+                if r.active_speech_turn_id.as_deref() == Some(turn_id.as_str()) {
+                    r.active_speech_turn_id = None;
+                }
                 Err(err.to_string())
             }
         }
@@ -1323,7 +1505,37 @@ impl AgentHost {
         let active_turn = self.runtime.active_turn_id(&conv_id);
         match (requested.as_deref(), active_turn.as_deref()) {
             (Some(req), Some(act)) if req == act => {}
-            (Some(_), _) => {
+            (Some(req), None) => {
+                // LLM turn already reached `TurnCompleted`, but tail TTS for `req` may still be
+                // actively speaking: stop speech and record conservative `spoken_until` / `text`.
+                let matches_active_speech = self
+                    .routing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .active_speech_turn_id
+                    .as_deref()
+                    == Some(req);
+                if matches_active_speech
+                    && let Some(report) = self.stop_speech_sync()
+                {
+                    self.record_speech_interruption_sync(&report, reason);
+                    return InterruptSummary {
+                        interrupted: true,
+                        turn_id: Some(report.turn_id),
+                        synthetic_tool_results: 0,
+                        closed_approvals: 0,
+                        closure: None,
+                    };
+                }
+                return InterruptSummary {
+                    interrupted: false,
+                    turn_id: None,
+                    synthetic_tool_results: 0,
+                    closed_approvals: 0,
+                    closure: None,
+                };
+            }
+            (Some(_), Some(_)) => {
                 // Strict guard: never interrupt a different active turn when a specific
                 // `turn_id` was requested and does not match.
                 return InterruptSummary {
@@ -1338,7 +1550,7 @@ impl AgentHost {
             (None, None) => {
                 // No active foreground turn; still stop lingering post-completion TTS and record
                 // its audible interruption report if an AssistantTurn was speaking.
-                if let Some(report) = self.voice().stop_speech() {
+                if let Some(report) = self.stop_speech_sync() {
                     self.record_speech_interruption_sync(&report, reason);
                 }
                 return InterruptSummary {
@@ -1351,9 +1563,9 @@ impl AgentHost {
             }
         }
 
-        // Hard M2-PR4 F1 ordering: stop speech FIRST to capture conservative spoken_until/text,
-        // then record it atomically into AgentRuntime BEFORE or AS PART OF turn interruption.
-        let speech_report = self.voice().stop_speech();
+        // Hard M2-PR4 F1 ordering: stop speech FIRST (deduplicated against the async voice actor
+        // so `reason` is never raced/overwritten), then record it atomically into AgentRuntime.
+        let speech_report = self.stop_speech_sync();
         let runtime = self.runtime.clone();
 
         if let Some(report) = speech_report {
@@ -1437,12 +1649,18 @@ impl AgentHost {
 
     pub(crate) fn speak_block(&self, block_id: String, text: String) -> VoiceActionResult {
         let _enter = self.rt_handle.enter();
-        self.voice().speak_block(block_id, text)
+        let res = self.voice().speak_block(block_id, text);
+        if res.accepted {
+            self.routing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_speech_turn_id = None;
+        }
+        res
     }
 
     pub(crate) fn stop_speech(&self) -> VoiceActionResult {
-        let report = self.voice().stop_speech();
-        if let Some(report) = report {
+        if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserBargeIn);
         }
         VoiceActionResult::accepted()
@@ -1818,21 +2036,6 @@ fn resolve_or_create_active_conversation(
     Ok(initial_id)
 }
 
-fn collect_host_secrets(settings: &AppSettings, secrets: &dyn SecretStore) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(Some(key)) = secrets.get_secret(SecretKey::GeminiApiKey)
-        && !key.trim().is_empty()
-    {
-        out.push(key);
-    }
-    if let Some(proxy) = settings.provider.proxy_url.as_deref()
-        && !proxy.trim().is_empty()
-    {
-        out.push(proxy.to_owned());
-    }
-    out
-}
-
 fn is_immediate_flush_event(ev: &AgentEvent) -> bool {
     matches!(
         ev,
@@ -2060,6 +2263,9 @@ struct VoiceActorCtx {
     settings: Arc<JsonSettingsStore>,
     secrets: Arc<dyn SecretStore>,
     audio: Arc<AudioEngine>,
+    coalescer: Arc<Mutex<UiPatchCoalescer>>,
+    hotword_cache: Arc<Mutex<CachedHotwordContext>>,
+    sync_speech_interrupt_skips: Arc<Mutex<usize>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
     voice_mock_mode: Arc<AtomicBool>,
     voice_notices: Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
@@ -2335,8 +2541,26 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 .create_conversation(&new_id, "New Chat", now_unix_ms())
                                 .is_ok()
                             {
-                                let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
-                                r.active_conversation_id = new_id.clone();
+                                let mut axes = ctx.runtime.state_axes();
+                                axes.run = RunAxis::Idle;
+                                {
+                                    // Preserve lock order: `routing` BEFORE `coalescer`.
+                                    let mut r =
+                                        ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
+                                    r.active_conversation_id = new_id.clone();
+                                    r.seq_cursor = 0;
+                                    let mut c =
+                                        ctx.coalescer.lock().unwrap_or_else(|p| p.into_inner());
+                                    c.hydrate_conversation(new_id.clone(), Vec::new(), axes);
+                                }
+                                let mut persisted = ctx.settings.load_settings().unwrap_or_default();
+                                persisted.active_conversation_id = Some(new_id.clone());
+                                let _ = ctx.settings.save_settings(&persisted);
+                                ctx.hotword_cache
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .update_title(Some("New Chat".to_owned()));
+                                notify_patch_signal();
                                 new_id
                             } else {
                                 current
@@ -2365,7 +2589,11 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                     }
 
                     // Ensure any lingering TTS is stopped & recorded before submitting the voice turn.
-                    if let Some(report) = ctx.voice.stop_speech() {
+                    if let Some(report) = stop_speech_sync_dedup(
+                        &ctx.voice,
+                        &ctx.sync_speech_interrupt_skips,
+                        &ctx.routing,
+                    ) {
                         let rep_conv =
                             resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &report.turn_id);
                         if !rep_conv.is_empty() {
@@ -2393,10 +2621,15 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         r.turn_to_conversation
                             .insert(turn_id.clone(), conv_id.clone());
                         r.voice_eligible_turns.insert(turn_id.clone());
+                        r.active_speech_turn_id = Some(turn_id.clone());
                     }
 
-                    // Arm VoiceOrchestrator for this voice turn BEFORE submitting to AgentRuntime.
-                    ctx.voice.begin_voice_turn(turn_id.clone(), None);
+                    // Arm VoiceOrchestrator with `user_prompt_text` BEFORE submitting to AgentRuntime
+                    // so `ProgressiveSpeechRouter` pre-classifies `FastTrack` vs `Guarded` accurately.
+                    let mut speech_ctx =
+                        TurnSpeechContext::new(turn_id.clone(), InputProvenance::UserVoice);
+                    speech_ctx.user_prompt_text = text.clone();
+                    ctx.voice.begin_turn_with_context(speech_ctx, None);
 
                     let turn_input = TurnInput {
                         intent: TurnIntent::NewTurn,
@@ -2412,6 +2645,9 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
                         r.turn_to_conversation.remove(&turn_id);
                         r.voice_eligible_turns.remove(&turn_id);
+                        if r.active_speech_turn_id.as_deref() == Some(turn_id.as_str()) {
+                            r.active_speech_turn_id = None;
+                        }
                         push_redacted_voice_notice(
                             &ctx.voice_notices,
                             &ctx.settings,
@@ -2501,6 +2737,27 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                     }
                 }
                 VoiceOrchestratorEvent::SpeechInterrupted(report) => {
+                    let already_handled_sync = {
+                        let mut skips = ctx
+                            .sync_speech_interrupt_skips
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if *skips > 0 {
+                            *skips -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if already_handled_sync {
+                        continue;
+                    }
+                    {
+                        let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
+                        if r.active_speech_turn_id.as_deref() == Some(report.turn_id.as_str()) {
+                            r.active_speech_turn_id = None;
+                        }
+                    }
                     let rep_conv =
                         resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &report.turn_id);
                     if !rep_conv.is_empty() {
@@ -2554,6 +2811,12 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                     }
                 }
                 VoiceOrchestratorEvent::StatusChanged(status) => {
+                    if !status.tts_active && status.speech_mode == SpeechMode::Silent {
+                        ctx.routing
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .active_speech_turn_id = None;
+                    }
                     let active_conv = ctx
                         .routing
                         .lock()
@@ -3278,6 +3541,14 @@ impl AgentHost {
         ];
 
         self.voice_mock_mode.store(true, Ordering::Release);
+        *self
+            .sync_speech_interrupt_skips
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = 0;
+        self.routing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_speech_turn_id = None;
         *self.mock_playback.lock().unwrap_or_else(|p| p.into_inner()) = Some(playback);
         *self
             .mock_transports
@@ -3311,6 +3582,9 @@ impl AgentHost {
             settings: Arc::clone(&self.settings),
             secrets: Arc::clone(&self.secrets),
             audio: Arc::clone(&self.audio),
+            coalescer: Arc::clone(&self.coalescer),
+            hotword_cache: Arc::clone(&self.hotword_cache),
+            sync_speech_interrupt_skips: Arc::clone(&self.sync_speech_interrupt_skips),
             routing: Arc::clone(&self.routing),
             voice_mock_mode: Arc::clone(&self.voice_mock_mode),
             voice_notices: Arc::clone(&self.voice_notices),

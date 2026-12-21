@@ -234,6 +234,42 @@ fn remove_engine_listener(id: u64) {
     }
 }
 
+/// Synchronizes thread-local PTT JS listeners with the currently active `PttRuntime`.
+///
+/// When `AgentHost` is replaced (e.g. via `configure_test_mock_runtime` or
+/// `configure_test_voice_runtime`), immediately unsubscribes from the superseded
+/// `PttRuntime` so the old runtime cannot leak, and—when active JS listeners exist—
+/// re-subscribes the live `NotifyQueue` onto the new `PttRuntime` without needing a new `CallCx`.
+#[cfg(debug_assertions)]
+pub(crate) fn sync_engine_listeners_with_current_runtime() {
+    let current_rt = shared_runtime();
+    let old_sub = ENGINE_LISTENERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let same_runtime = state
+            .runtime
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &current_rt));
+        if same_runtime {
+            return None;
+        }
+        let stale = (state.runtime.take(), state.runtime_sub_id.take());
+        let has_live_listeners = !state.callbacks.is_empty() || state.queue.is_some();
+        if has_live_listeners && let Some(queue) = state.queue.clone() {
+            let queue_for_rt = Arc::clone(&queue);
+            let new_sub_id = current_rt.subscribe(Arc::new(move |event| {
+                queue_for_rt.push(event_to_payload(&event));
+            }));
+            state.runtime = Some(Arc::clone(&current_rt));
+            state.runtime_sub_id = Some(new_sub_id);
+        }
+        Some(stale)
+    });
+
+    if let Some((Some(old_rt), Some(old_sub_id))) = old_sub {
+        old_rt.unsubscribe(old_sub_id);
+    }
+}
+
 /// Tears down any thread-local PTT JS event listeners during host shutdown or test reset.
 pub(crate) fn teardown_engine_listeners() {
     let (rt, sub_id, queue, task) = ENGINE_LISTENERS.with(|cell| {
@@ -709,5 +745,77 @@ mod tests {
         assert_eq!(payload.state, "idle");
         assert_eq!(payload.mode, "none");
         assert_eq!(payload.code.as_deref(), Some("PTT_HOTKEY_CONFLICT"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn r4_sync_engine_listeners_rebinds_across_host_swap_without_leaking_old_runtime() {
+        let _lock = agent_host::test_bridge_lock();
+        let pid = std::process::id();
+        let dir1 = std::env::temp_dir().join(format!("furifuri-test-ptt-sync-a-{pid}"));
+        let dir2 = std::env::temp_dir().join(format!("furifuri-test-ptt-sync-b-{pid}"));
+
+        let cfg1 = serde_json::json!({
+            "data_dir": dir1.to_string_lossy(),
+            "steps": []
+        });
+        assert!(
+            crate::bridge_agent::AgentBridge::configure_test_mock_runtime(cfg1.to_string())
+                .unwrap()
+        );
+
+        let old_rt = shared_runtime();
+        let queue = Arc::new(NotifyQueue::<PttEventPayload>::new());
+        let queue_for_rt = Arc::clone(&queue);
+        let old_sub_id = old_rt.subscribe(Arc::new(move |ev| {
+            queue_for_rt.push(event_to_payload(&ev));
+        }));
+        ENGINE_LISTENERS.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.queue = Some(Arc::clone(&queue));
+            state.runtime = Some(Arc::clone(&old_rt));
+            state.runtime_sub_id = Some(old_sub_id);
+        });
+
+        // Swap the host cleanly via configure_test_mock_runtime -> must sync ENGINE_LISTENERS!
+        let cfg2 = serde_json::json!({
+            "data_dir": dir2.to_string_lossy(),
+            "steps": []
+        });
+        assert!(
+            crate::bridge_agent::AgentBridge::configure_test_mock_runtime(cfg2.to_string())
+                .unwrap()
+        );
+
+        let new_rt = shared_runtime();
+        assert!(
+            !Arc::ptr_eq(&old_rt, &new_rt),
+            "host replacement must install a fresh PttRuntime"
+        );
+
+        // Old PttRuntime must have been unsubscribed cleanly.
+        let _ = old_rt.simulate_key_down();
+        {
+            let state = queue.inner.lock().unwrap();
+            assert!(
+                state.items.is_empty(),
+                "superseded PttRuntime must not push events into synced listener queue"
+            );
+        }
+
+        // New PttRuntime must deliver events directly into the existing NotifyQueue!
+        let _ = Ptt::simulate_key_down();
+        {
+            let mut state = queue.inner.lock().unwrap();
+            let first = state
+                .items
+                .pop_front()
+                .expect("new PttRuntime must emit into synced listener queue");
+            assert_eq!(first.kind, "started");
+        }
+
+        assert!(crate::bridge_agent::AgentBridge::reset_test_runtime());
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

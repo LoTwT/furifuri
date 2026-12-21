@@ -14,7 +14,8 @@ use furifuri_audio::{AudioEngine, AudioError};
 #[cfg(debug_assertions)]
 use furifuri_core::AudioTransport;
 use furifuri_core::{
-    ForegroundContext, MediaActivity, SensitivityLevel, TtsBackendKind, TurnFailureKind,
+    AppSettings, ForegroundContext, MediaActivity, SecretKey, SecretStore, SensitivityLevel,
+    TtsBackendKind, TurnFailureKind,
 };
 use furifuri_voice::error::VoiceError;
 use furifuri_voice::gemini_tts::GeminiTtsProvider;
@@ -304,6 +305,126 @@ impl TtsProvider for DynamicTtsProvider {
 }
 
 // ============================================================================
+// Secret Extraction (API Key + Proxy URL / Env Credentials)
+// ============================================================================
+
+const PROXY_ENV_VARS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn push_unique_secret(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Extracts credential substrings (`user`, `pass`, `user:pass`, percent-decoded variants,
+/// and the credential-bearing URL itself) from a proxy URL.
+///
+/// Credential-less proxy URLs (e.g. `http://127.0.0.1:7897`) contribute zero entries so they
+/// never pollute secret redaction or hotword filtering.
+pub(crate) fn extract_proxy_url_credentials(raw_url: &str, out: &mut Vec<String>) {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let after_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return;
+    };
+    let userinfo = &authority[..at_pos];
+    if userinfo.is_empty() {
+        return;
+    }
+
+    push_unique_secret(out, trimmed);
+    push_unique_secret(out, userinfo);
+    let decoded_info = percent_decode_lossy(userinfo);
+    push_unique_secret(out, &decoded_info);
+
+    if let Some((user, pass)) = userinfo.split_once(':') {
+        if !user.is_empty() {
+            push_unique_secret(out, user);
+            push_unique_secret(out, &percent_decode_lossy(user));
+        }
+        if !pass.is_empty() {
+            push_unique_secret(out, pass);
+            push_unique_secret(out, &percent_decode_lossy(pass));
+        }
+    }
+}
+
+/// Collects all active host secrets (provider API key + proxy credentials from settings and,
+/// unless `force_direct` is enabled, standard proxy environment variables).
+pub(crate) fn collect_host_secrets_with_env(
+    settings: &AppSettings,
+    secrets: &dyn SecretStore,
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(Some(key)) = secrets.get_secret(SecretKey::GeminiApiKey) {
+        push_unique_secret(&mut out, &key);
+    }
+    if let Some(proxy_url) = settings.provider.proxy_url.as_deref() {
+        extract_proxy_url_credentials(proxy_url, &mut out);
+    }
+    if !settings.provider.force_direct {
+        for var in PROXY_ENV_VARS {
+            if let Some(val) = env_lookup(var) {
+                extract_proxy_url_credentials(&val, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Collects all active host secrets using the process environment for proxy variables.
+pub(crate) fn collect_host_secrets(settings: &AppSettings, secrets: &dyn SecretStore) -> Vec<String> {
+    collect_host_secrets_with_env(settings, secrets, |var| std::env::var(var).ok())
+}
+
+// ============================================================================
 // Sensitivity-Filtered HotwordSet Builder
 // ============================================================================
 
@@ -411,9 +532,19 @@ fn is_safe_hotword_term(term: &str, active_secrets: &[&str]) -> bool {
     if !(2..=48).contains(&char_len) {
         return false;
     }
+    let trimmed_lower = trimmed.to_ascii_lowercase();
     for secret in active_secrets {
         let s = secret.trim();
-        if !s.is_empty() && (trimmed.contains(s) || s.contains(trimmed)) {
+        if s.is_empty() {
+            continue;
+        }
+        let secret_lower = s.to_ascii_lowercase();
+        if trimmed_lower.contains(&secret_lower) {
+            return false;
+        }
+        // Only apply reverse-substring matching for >= 6-char candidates so short legitimate
+        // technical terms ("AI", "UI", "Go") are never falsely rejected by an API key prefix.
+        if char_len >= 6 && secret_lower.contains(&trimmed_lower) {
             return false;
         }
     }
@@ -876,5 +1007,96 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err2, VoiceError::Cancelled);
         });
+    }
+
+    #[test]
+    fn r3_proxy_secret_extraction_and_short_hotword_preservation() {
+        use furifuri_agent::redact_secrets;
+        use furifuri_storage::InMemorySecretStore;
+
+        let secrets = InMemorySecretStore::new();
+        secrets
+            .set_secret(SecretKey::GeminiApiKey, "AIzaSyD-RealApiKey9999")
+            .unwrap();
+
+        // 1. Credential-less proxy URL contributes zero entries.
+        let mut plain_settings = AppSettings::default();
+        plain_settings.provider.proxy_url = Some("http://127.0.0.1:7897".to_owned());
+        plain_settings.provider.force_direct = true;
+        let plain_secrets = collect_host_secrets_with_env(&plain_settings, &secrets, |_| None);
+        assert_eq!(plain_secrets, vec!["AIzaSyD-RealApiKey9999".to_owned()]);
+
+        // 2. Credential-bearing proxy URL + env proxy (when !force_direct) extract user/pass/decoded variants.
+        let mut cred_settings = AppSettings::default();
+        cred_settings.provider.proxy_url =
+            Some("http://proxyUser:s%40cretPass@proxy.corp:8080".to_owned());
+        cred_settings.provider.force_direct = false;
+        let env_secrets = collect_host_secrets_with_env(&cred_settings, &secrets, |var| {
+            if var == "HTTPS_PROXY" {
+                Some("socks5h://envUser:envPass123@10.0.0.1:1080".to_owned())
+            } else {
+                None
+            }
+        });
+        let secret_refs: Vec<&str> = env_secrets.iter().map(String::as_str).collect();
+        assert!(secret_refs.contains(&"AIzaSyD-RealApiKey9999"));
+        assert!(secret_refs.contains(&"proxyUser"));
+        assert!(secret_refs.contains(&"s%40cretPass"));
+        assert!(secret_refs.contains(&"s@cretPass"));
+        assert!(secret_refs.contains(&"envUser"));
+        assert!(secret_refs.contains(&"envPass123"));
+
+        let raw_err = "proxy http://proxyUser:s%40cretPass@proxy.corp:8080 failed (decoded s@cretPass, env envPass123, key AIzaSyD-RealApiKey9999)";
+        let redacted = redact_secrets(raw_err, &secret_refs);
+        for leak in [
+            "proxyUser",
+            "s%40cretPass",
+            "s@cretPass",
+            "envPass123",
+            "AIzaSyD-RealApiKey9999",
+        ] {
+            assert!(
+                !redacted.contains(leak),
+                "secret `{leak}` leaked in redacted output: {redacted}"
+            );
+        }
+
+        // 3. When force_direct == true, env proxy vars are ignored.
+        cred_settings.provider.force_direct = true;
+        let direct_secrets = collect_host_secrets_with_env(&cred_settings, &secrets, |var| {
+            if var == "HTTPS_PROXY" {
+                Some("socks5h://envUser:envPass123@10.0.0.1:1080".to_owned())
+            } else {
+                None
+            }
+        });
+        assert!(!direct_secrets.iter().any(|s| s == "envPass123"));
+
+        // 4. Short legitimate acronyms ("AI", "UI", "Go") survive even with AIza* key & plain proxy,
+        //    while case-insensitive secret matches and >= 6-char secret substrings are still blocked.
+        let hw = build_filtered_hotword_set(
+            true,
+            Some("AI UI Go Architecture"),
+            None,
+            &[
+                "aizasy".to_owned(),
+                "S@CRETPASS".to_owned(),
+                "proxyuser".to_owned(),
+                "realapikey".to_owned(),
+            ],
+            &secret_refs,
+        );
+        assert!(hw.terms().iter().any(|t| t == "AI"), "AI must not be over-filtered: {:?}", hw.terms());
+        assert!(hw.terms().iter().any(|t| t == "UI"), "UI must not be over-filtered: {:?}", hw.terms());
+        assert!(hw.terms().iter().any(|t| t == "Go"), "Go must not be over-filtered: {:?}", hw.terms());
+        for blocked in ["aizasy", "s@cretpass", "proxyuser", "realapikey"] {
+            assert!(
+                !hw.terms()
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(blocked)),
+                "secret variant `{blocked}` leaked into hotwords: {:?}",
+                hw.terms()
+            );
+        }
     }
 }
