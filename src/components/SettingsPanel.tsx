@@ -1,4 +1,4 @@
-import { type Accessor, computed, linkedSignal, Scroll, signal, Text, View } from "nsh";
+import { type Accessor, cleanup, computed, linkedSignal, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import type {
   JsConnectivityResult,
@@ -101,25 +101,68 @@ export interface SettingsPanelProps {
  * - Async connectivity probe (`Promise<JsConnectivityResult>`) with loading, latency, and error states
  */
 export function SettingsPanel(props: SettingsPanelProps) {
+  let disposed = false;
+  let probeSeq = 0;
+
   const draft = linkedSignal<JsSettingsView>(() => cloneSettings(readMaybe(props.settings)));
   const secretView = linkedSignal<JsSecretStatusView>(() => ({
     ...readMaybe(props.secretStatus),
   }));
 
-  // Local transient input only: cleared immediately after submission and never populated from stored status.
-  const apiKeyDraft = signal("");
+  const envOverride = computed(() => isEnvOverrideSource(secretView().source));
+
+  // Local transient input only: cleared on submit, unmount, or entering EnvOverride.
+  const apiKeyDraft = linkedSignal<string>(() => {
+    envOverride();
+    return "";
+  });
   const keyActionNotice = signal<string | null>(null);
   const keyActionBusy = signal(false);
 
   const saveBusy = signal(false);
   const saveNotice = signal<string | null>(null);
 
-  const connectivity = signal<ConnectivityState>({ phase: "idle" });
+  // Invalidate any in-flight connectivity probe whenever parent settings or secretStatus change.
+  const connectivity = linkedSignal<ConnectivityState>(() => {
+    readMaybe(props.settings);
+    readMaybe(props.secretStatus);
+    probeSeq += 1;
+    return { phase: "idle" };
+  });
 
-  const envOverride = computed(() => isEnvOverrideSource(secretView().source));
+  cleanup(() => {
+    disposed = true;
+    probeSeq += 1;
+    apiKeyDraft.set("");
+  });
+
+  const invalidateConnectivityProbe = () => {
+    probeSeq += 1;
+    connectivity.set({ phase: "idle" });
+  };
+
+  const providerFieldsChanged = (
+    prev: JsSettingsView["provider"],
+    next: JsSettingsView["provider"],
+  ): boolean =>
+    prev.providerId !== next.providerId ||
+    prev.apiBaseUrl !== next.apiBaseUrl ||
+    prev.primaryModel !== next.primaryModel ||
+    prev.liteModel !== next.liteModel ||
+    prev.proxyUrl !== next.proxyUrl ||
+    prev.forceDirect !== next.forceDirect ||
+    prev.requestTimeoutMs !== next.requestTimeoutMs;
 
   const updateDraft = (updater: (prev: JsSettingsView) => JsSettingsView) => {
-    draft.update((prev) => updater(cloneSettings(prev)));
+    let providerChanged = false;
+    draft.update((prev) => {
+      const next = updater(cloneSettings(prev));
+      providerChanged = providerFieldsChanged(prev.provider, next.provider);
+      return next;
+    });
+    if (providerChanged) {
+      invalidateConnectivityProbe();
+    }
     saveNotice.set(null);
   };
 
@@ -136,16 +179,21 @@ export function SettingsPanel(props: SettingsPanelProps) {
     keyActionNotice.set(null);
     try {
       const updated = await Promise.resolve(props.onSaveApiKey(raw));
+      if (disposed) return;
       // Immediately scrub plaintext draft from memory/input.
       apiKeyDraft.set("");
       if (updated) {
         secretView.set(updated);
       }
+      invalidateConnectivityProbe();
       keyActionNotice.set("API key saved securely.");
     } catch (err) {
+      if (disposed) return;
       keyActionNotice.set(`Failed to save API key: ${String(err)}`);
     } finally {
-      keyActionBusy.set(false);
+      if (!disposed) {
+        keyActionBusy.set(false);
+      }
     }
   };
 
@@ -157,15 +205,20 @@ export function SettingsPanel(props: SettingsPanelProps) {
     keyActionNotice.set(null);
     try {
       const updated = await Promise.resolve(props.onClearApiKey());
+      if (disposed) return;
       apiKeyDraft.set("");
       if (updated) {
         secretView.set(updated);
       }
+      invalidateConnectivityProbe();
       keyActionNotice.set("API key cleared.");
     } catch (err) {
+      if (disposed) return;
       keyActionNotice.set(`Failed to clear API key: ${String(err)}`);
     } finally {
-      keyActionBusy.set(false);
+      if (!disposed) {
+        keyActionBusy.set(false);
+      }
     }
   };
 
@@ -179,23 +232,29 @@ export function SettingsPanel(props: SettingsPanelProps) {
       payload.provider.primaryModel = payload.provider.primaryModel.trim();
       payload.provider.liteModel = payload.provider.liteModel.trim();
       const saved = await Promise.resolve(props.onSaveSettings(payload));
+      if (disposed) return;
       if (saved) {
         draft.set(cloneSettings(saved));
       }
       saveNotice.set("Settings saved.");
     } catch (err) {
+      if (disposed) return;
       saveNotice.set(`Failed to save settings: ${String(err)}`);
     } finally {
-      saveBusy.set(false);
+      if (!disposed) {
+        saveBusy.set(false);
+      }
     }
   };
 
   const handleTestConnectivity = async () => {
     if (connectivity().phase === "testing" || !props.onTestConnectivity) return;
+    const seq = ++probeSeq;
     connectivity.set({ phase: "testing" });
     try {
       const model = draft().provider.primaryModel.trim() || null;
       const result = await props.onTestConnectivity(model);
+      if (disposed || seq !== probeSeq) return;
       if (result.ok) {
         connectivity.set({ phase: "success", result });
       } else {
@@ -207,6 +266,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         });
       }
     } catch (err) {
+      if (disposed || seq !== probeSeq) return;
       connectivity.set({
         phase: "error",
         message: err instanceof Error ? err.message : String(err),

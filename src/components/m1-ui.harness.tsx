@@ -341,7 +341,7 @@ function ToolScenario() {
         argsJson: '{"cmd":"sleep 30"}',
         status: "cancelled",
         cancelPolicy: "needs_user_confirm",
-        isError: false,
+        isError: true,
       },
     },
     {
@@ -376,6 +376,8 @@ function ToolScenario() {
 
 function ApprovalScenario() {
   const decisionLog = signal("none");
+  const deferredCalls = signal(0);
+  const emptyReqCalls = signal(0);
   const block = signal<JsBlockSnapshot>({
     blockId: "ap-1",
     turnId: "t1",
@@ -392,10 +394,44 @@ function ApprovalScenario() {
       status: "pending",
     },
   });
+  const deferredBlock = signal<JsBlockSnapshot>({
+    blockId: "ap-deferred",
+    turnId: "t1",
+    kind: "artifact_card",
+    content: "Restart background worker",
+    completed: false,
+    lastSeq: 2,
+    meta: {
+      metaType: "approval",
+      requestId: "req-deferred-9",
+      toolName: "restart_worker",
+      summary: "Restart background worker",
+      argsJson: "{}",
+      status: "pending",
+    },
+  });
+  const emptyReqBlock: JsBlockSnapshot = {
+    blockId: "ap-empty-req",
+    turnId: "t1",
+    kind: "artifact_card",
+    content: "Missing request id action",
+    completed: false,
+    lastSeq: 3,
+    meta: {
+      metaType: "approval",
+      requestId: "   ",
+      toolName: "noop_tool",
+      summary: "Missing request id action",
+      argsJson: "{}",
+      status: "pending",
+    },
+  };
 
   return (
     <View testID="harness-approval-root" class="flex-1 p-3 gap-2 bg-background">
       <Text testID="approval-decision-log" class="text-xs">{`decision:${decisionLog()}`}</Text>
+      <Text testID="approval-deferred-log" class="text-xs">{`deferredCalls:${deferredCalls()}`}</Text>
+      <Text testID="approval-empty-req-log" class="text-xs">{`emptyReqCalls:${emptyReqCalls()}`}</Text>
       <View
         testID="btn-approval-expire"
         class="px-2 py-1 bg-secondary rounded"
@@ -424,6 +460,21 @@ function ApprovalScenario() {
           }));
         }}
       />
+      <ApprovalCard
+        block={deferredBlock}
+        testID="test-approval-deferred"
+        onResolve={() => {
+          // Intentionally does NOT immediately mutate meta.status (simulating 16-33ms coalescing gap).
+          deferredCalls.update((c) => c + 1);
+        }}
+      />
+      <ApprovalCard
+        block={emptyReqBlock}
+        testID="test-approval-empty-req"
+        onResolve={() => {
+          emptyReqCalls.update((c) => c + 1);
+        }}
+      />
     </View>
   );
 }
@@ -441,16 +492,17 @@ function SettingsScenario(params: Record<string, unknown>) {
   const connectivityMode = signal<"ok" | "fail">(
     params.connectivityFail ? "fail" : "ok",
   );
-  let resolveProbe: ((res: JsConnectivityResult) => void) | null = null;
+  const pendingProbes: Array<(res: JsConnectivityResult) => void> = [];
 
   return (
     <View testID="harness-settings-root" class="flex-1 p-3 gap-2 bg-background">
-      <View class="flex-row gap-2">
+      <View class="flex-row flex-wrap gap-2">
         <View
           testID="btn-resolve-probe-ok"
           class="px-2 py-1 bg-secondary rounded"
           onPress={() => {
-            resolveProbe?.({
+            const resolver = pendingProbes.pop();
+            resolver?.({
               ok: true,
               providerId: "gemini",
               model: settings().provider.primaryModel,
@@ -460,7 +512,6 @@ function SettingsScenario(params: Record<string, unknown>) {
               errorKind: null,
               message: "Healthy response from Gemini",
             });
-            resolveProbe = null;
           }}
         >
           <Text class="text-xs">ResolveProbeOk</Text>
@@ -469,7 +520,8 @@ function SettingsScenario(params: Record<string, unknown>) {
           testID="btn-resolve-probe-err"
           class="px-2 py-1 bg-secondary rounded"
           onPress={() => {
-            resolveProbe?.({
+            const resolver = pendingProbes.pop();
+            resolver?.({
               ok: false,
               providerId: "gemini",
               model: settings().provider.primaryModel,
@@ -479,10 +531,28 @@ function SettingsScenario(params: Record<string, unknown>) {
               errorKind: "auth_error",
               message: "Invalid API key",
             });
-            resolveProbe = null;
           }}
         >
           <Text class="text-xs">ResolveProbeErr</Text>
+        </View>
+        <View
+          testID="btn-resolve-stale-first-probe"
+          class="px-2 py-1 bg-secondary rounded"
+          onPress={() => {
+            const oldest = pendingProbes.shift();
+            oldest?.({
+              ok: false,
+              providerId: "gemini",
+              model: "stale-model",
+              latencyMs: 999,
+              endpoint: settings().provider.apiBaseUrl,
+              usedProxy: false,
+              errorKind: "network_error",
+              message: "STALE_PROBE_SHOULD_NOT_APPLY",
+            });
+          }}
+        >
+          <Text class="text-xs">ResolveStaleFirst</Text>
         </View>
         <View
           testID="btn-toggle-env-override"
@@ -496,6 +566,19 @@ function SettingsScenario(params: Record<string, unknown>) {
           }}
         >
           <Text class="text-xs">EnableEnvOverride</Text>
+        </View>
+        <View
+          testID="btn-disable-env-override"
+          class="px-2 py-1 bg-secondary rounded"
+          onPress={() => {
+            secretStatus.set({
+              hasKey: false,
+              source: "none",
+              maskedHint: null,
+            });
+          }}
+        >
+          <Text class="text-xs">DisableEnvOverride</Text>
         </View>
       </View>
 
@@ -532,7 +615,7 @@ function SettingsScenario(params: Record<string, unknown>) {
         onTestConnectivity={() =>
           new Promise<JsConnectivityResult>((resolve) => {
             if (params.manualProbe) {
-              resolveProbe = resolve;
+              pendingProbes.push(resolve);
               return;
             }
             if (connectivityMode() === "fail") {

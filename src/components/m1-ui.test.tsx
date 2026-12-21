@@ -91,6 +91,24 @@ test("parseMarkdownSegments parses tables, ordered lists, headings, code fences,
     { type: "link", label: "https://example.com/path", href: "https://example.com/path" },
     { type: "text", text: ". Ignore [xss](javascript:alert(1))." },
   ]);
+
+  // Unsafe schemes, protocol-relative URLs, whitespace, and control chars must degrade to plain text.
+  const rejected = parseInlineMarkdown(
+    "[local](file:///etc/passwd) [proto](//evil.com/x) [data](data:text/html,hi) [sp](https://example.com/a b) [ctrl](https://example.com/\u0007x)",
+  );
+  expect(rejected.every((t) => t.type === "text")).toBe(true);
+
+  // Allowed safe targets: https, http, mailto, #anchor, single-slash relative path.
+  const allowed = parseInlineMarkdown(
+    "[m](mailto:a@b.com) [h](#sec) [r](/docs/guide) [dot](./a) [up](../b)",
+  );
+  expect(allowed.filter((t) => t.type === "link")).toEqual([
+    { type: "link", label: "m", href: "mailto:a@b.com" },
+    { type: "link", label: "h", href: "#sec" },
+    { type: "link", label: "r", href: "/docs/guide" },
+    { type: "link", label: "dot", href: "./a" },
+    { type: "link", label: "up", href: "../b" },
+  ]);
 });
 
 test("partitionBlocks preserves contiguous frozen prefix and chronological multi-active tail", () => {
@@ -180,7 +198,11 @@ test("FrozenBlockCache, ReasoningBlock, ToolCallCard, SettingsPanel, and Capsule
   expect(summarizeReasoningText("\n  First thought line  \nSecond line")).toBe("First thought line");
 
   expect(resolveToolStatus({ metaType: "tool_call", status: "succeeded" }, true).normalized).toBe("completed");
-  expect(resolveToolStatus({ metaType: "tool_call", status: "cancelled" }, true).normalized).toBe("cancelled");
+  // furifuri-core emits both `status: "cancelled"` and `isError: true` on synthetic barge-in cancellations.
+  expect(resolveToolStatus({ metaType: "tool_call", status: "cancelled", isError: true }, true)).toMatchObject({
+    normalized: "cancelled",
+    label: "Cancelled",
+  });
   expect(resolveToolStatus({ metaType: "tool_call", status: "failed", isError: true }, true).normalized).toBe("failed");
   expect(formatCancelPolicyLabel("must_complete")).toBe("Must Finish");
   expect(formatCancelPolicyLabel("needs_user_confirm")).toBe("Ask User");
@@ -329,6 +351,9 @@ test("ToolCallCard displays tool name, args, status badges, CancelPolicy tags, d
 
   expect(texts.some((t) => t.includes("Cancelled"))).toBe(true);
   expect(texts.some((t) => t.includes("Ask User"))).toBe(true);
+  // tc-cancel has status="cancelled" + isError=true: must render Cancelled, not Failed.
+  expect(texts.filter((t) => t === "Cancelled").length).toBe(1);
+  expect(texts.filter((t) => t === "Failed").length).toBe(1);
 
   expect(texts.some((t) => t.includes("Failed"))).toBe(true);
   expect(texts.some((t) => t.includes("DNS resolution failed"))).toBe(true);
@@ -354,6 +379,18 @@ test("ApprovalCard invokes approval callback and transitions to read-only resolv
 
   await app.press("id:btn-approval-expire");
   expect(app.texts().some((t) => t.includes("Expired — no action taken"))).toBe(true);
+
+  // Coalescing-window re-entrancy guard: pressing Approve then Deny while meta.status
+  // has not yet transitioned must invoke onResolve at most once.
+  await app.press("id:test-approval-deferred-approve");
+  await app.press("id:test-approval-deferred-deny");
+  await app.press("id:test-approval-deferred-approve");
+  expect(app.texts().some((t) => t.includes("deferredCalls:1"))).toBe(true);
+
+  // Missing / blank requestId must never invoke onResolve.
+  await app.press("id:test-approval-empty-req-approve");
+  await app.press("id:test-approval-empty-req-deny");
+  expect(app.texts().some((t) => t.includes("emptyReqCalls:0"))).toBe(true);
 });
 
 test("SettingsPanel saves masked API keys without echoing plaintext, handles EnvOverride badge, updates settings, and drives async testConnectivity state machine", async () => {
@@ -411,11 +448,30 @@ test("SettingsPanel saves masked API keys without echoing plaintext, handles Env
   expect(app.texts().some((t) => t.includes("auth_error"))).toBe(true);
   expect(app.texts().some((t) => t.includes("Invalid API key"))).toBe(true);
 
-  // EnvOverride source switches to read-only badge and removes mutable key input
+  // Race guard: start Probe 1, edit provider config (invalidates Probe 1), start Probe 2;
+  // late resolution of Probe 1 must NOT overwrite Probe 2's loading or final state.
+  await app.press("id:settings-test-connectivity-button");
+  expect(app.shows("id:settings-connectivity-loading")).toBe(true);
+  await app.press("id:settings-force-direct-toggle");
+  expect(app.shows("id:settings-connectivity-loading")).toBe(false);
+  await app.press("id:settings-test-connectivity-button");
+  expect(app.shows("id:settings-connectivity-loading")).toBe(true);
+  await app.press("id:btn-resolve-stale-first-probe");
+  expect(app.shows("id:settings-connectivity-loading")).toBe(true);
+  expect(app.texts().some((t) => t.includes("STALE_PROBE_SHOULD_NOT_APPLY"))).toBe(false);
+  await app.press("id:btn-resolve-probe-ok");
+  await app.waitFor("id:settings-connectivity-result");
+  expect(app.texts().some((t) => t.includes("142ms"))).toBe(true);
+
+  // Entering EnvOverride clears any typed apiKeyDraft and removes mutable key input
+  await app.type("id:settings-api-key-input", "AIzaSyD-TempDraft-ClearMe-1234");
   await app.press("id:btn-toggle-env-override");
   expect(app.shows("id:settings-env-override-badge")).toBe(true);
   expect(app.shows("id:settings-api-key-input")).toBe(false);
   expect(app.texts().some((t) => t.includes("EnvOverride"))).toBe(true);
+  await app.press("id:btn-disable-env-override");
+  expect(app.shows("id:settings-api-key-input")).toBe(true);
+  expect(app.value("id:settings-api-key-input")).toBe("");
 });
 
 test("CapsuleView derives status from orthogonal state axes, toggles expanded details, opens Main, and fires Barge-in interrupt", async () => {

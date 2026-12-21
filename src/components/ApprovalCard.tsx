@@ -82,43 +82,50 @@ export interface ApprovalCardProps {
 export function ApprovalCard(props: ApprovalCardProps) {
   const readBlock = () => readMaybe(props.block);
 
-  const requestId = computed(() => {
-    const b = readBlock();
-    return b.meta?.requestId || b.blockId;
-  });
+  const rawRequestId = computed(() => readBlock().meta?.requestId?.trim() ?? "");
 
-  // Reset submitting guard whenever this card swaps to a different approval request.
-  const submitting = linkedSignal(() => {
-    requestId();
+  const displayRequestId = computed(() => rawRequestId() || readBlock().blockId);
+
+  const statusInfo = computed(() => resolveApprovalStatus(readBlock().meta?.status));
+
+  // Stay locked after a non-failing submit across the 16-33ms coalescing window
+  // until status leaves "pending" or requestId changes.
+  const submitted = linkedSignal(() => {
+    rawRequestId();
+    statusInfo().status;
     return false;
   });
 
   const isBusy = computed(() => {
     const externalBusy = props.busy !== undefined ? readMaybe(props.busy) : false;
-    return externalBusy || submitting();
+    return externalBusy || submitted();
   });
 
-  const statusInfo = computed(() => resolveApprovalStatus(readBlock().meta?.status));
+  const canSubmit = computed(
+    () => rawRequestId().length > 0 && statusInfo().status === "pending" && !isBusy(),
+  );
 
-  const rootTestID = () => props.testID ?? `approval-card-${requestId()}`;
+  const rootTestID = () => props.testID ?? `approval-card-${displayRequestId()}`;
 
   const submitDecision = (approved: boolean) => {
-    if (statusInfo().status !== "pending" || isBusy()) return;
+    const reqId = rawRequestId();
+    if (!reqId || statusInfo().status !== "pending" || isBusy()) return;
     if (!props.onResolve) return;
 
-    const reqId = requestId();
-    submitting.set(true);
+    submitted.set(true);
     try {
       const maybePromise = props.onResolve({ requestId: reqId, approved });
       if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
-        void (maybePromise as Promise<void>).finally(() => {
-          submitting.set(false);
+        void (maybePromise as Promise<void>).catch(() => {
+          if (rawRequestId() === reqId && statusInfo().status === "pending") {
+            submitted.set(false);
+          }
         });
-      } else {
-        submitting.set(false);
       }
     } catch {
-      submitting.set(false);
+      if (rawRequestId() === reqId && statusInfo().status === "pending") {
+        submitted.set(false);
+      }
     }
   };
 
@@ -140,7 +147,7 @@ export function ApprovalCard(props: ApprovalCardProps) {
             testID={`${rootTestID()}-request-id`}
             class="text-muted-foreground text-[11px] font-mono"
           >
-            {`#${requestId()}`}
+            {`#${displayRequestId()}`}
           </Text>
         </View>
         <View
@@ -183,9 +190,9 @@ export function ApprovalCard(props: ApprovalCardProps) {
               <View
                 testID={`${rootTestID()}-approve`}
                 class={
-                  isBusy()
-                    ? "px-3 py-1.5 rounded-md bg-primary/50"
-                    : "px-3 py-1.5 rounded-md bg-primary"
+                  canSubmit()
+                    ? "px-3 py-1.5 rounded-md bg-primary"
+                    : "px-3 py-1.5 rounded-md bg-primary/50"
                 }
                 onPress={() => submitDecision(true)}
               >
@@ -196,9 +203,9 @@ export function ApprovalCard(props: ApprovalCardProps) {
               <View
                 testID={`${rootTestID()}-deny`}
                 class={
-                  isBusy()
-                    ? "px-3 py-1.5 rounded-md bg-destructive/50"
-                    : "px-3 py-1.5 rounded-md bg-destructive"
+                  canSubmit()
+                    ? "px-3 py-1.5 rounded-md bg-destructive"
+                    : "px-3 py-1.5 rounded-md bg-destructive/50"
                 }
                 onPress={() => submitDecision(false)}
               >

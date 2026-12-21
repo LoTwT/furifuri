@@ -221,21 +221,23 @@ export class FrozenBlockSource implements ReadonlyListSource<JsBlockSnapshot> {
 function isSafeLinkHref(href: string): boolean {
   const trimmed = href.trim();
   if (!trimmed) return false;
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return false;
   const lower = trimmed.toLowerCase();
   if (
     lower.startsWith("https://") ||
     lower.startsWith("http://") ||
-    lower.startsWith("mailto:") ||
-    lower.startsWith("file://")
+    lower.startsWith("mailto:")
   ) {
     return true;
   }
-  return (
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("./") ||
-    trimmed.startsWith("../") ||
-    trimmed.startsWith("#")
-  );
+  if (trimmed.startsWith("#")) {
+    return true;
+  }
+  // Allow single-slash relative paths, rejecting protocol-relative `//...`.
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return true;
+  }
+  return trimmed.startsWith("./") || trimmed.startsWith("../");
 }
 
 /**
@@ -283,6 +285,10 @@ export function parseInlineMarkdown(text: string): InlineMarkdownToken[] {
             i = closeParen + 1;
             continue;
           }
+          // Rejected link syntax degrades as literal plain text without re-scanning inner href as bare URL.
+          plainBuffer += text.slice(i, closeParen + 1);
+          i = closeParen + 1;
+          continue;
         }
       }
     }
@@ -293,7 +299,7 @@ export function parseInlineMarkdown(text: string): InlineMarkdownToken[] {
       (i === 0 || /[\s(]/.test(text[i - 1]))
     ) {
       let end = i;
-      while (end < text.length && !/[\s<>"]/.test(text[end])) {
+      while (end < text.length && !/[\s<>"\u0000-\u001f\u007f]/.test(text[end])) {
         end += 1;
       }
       let url = text.slice(i, end);

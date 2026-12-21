@@ -20,20 +20,22 @@ export function resolveToolStatus(
   completed?: boolean,
 ): ToolStatusPresentation {
   const raw = (meta?.status ?? (completed ? "succeeded" : "running")).toLowerCase();
-  if (raw === "failed" || meta?.isError) {
-    return {
-      normalized: "failed",
-      label: "Failed",
-      badgeClass: "bg-destructive/15 border border-destructive/40",
-      textClass: "text-destructive",
-    };
-  }
+  // Check cancelled before `meta.isError` because furifuri-core marks synthetic
+  // barge-in cancelled tool results with both `status: "cancelled"` and `isError: true`.
   if (raw === "cancelled" || raw === "canceled") {
     return {
       normalized: "cancelled",
       label: "Cancelled",
       badgeClass: "bg-muted border border-border",
       textClass: "text-muted-foreground",
+    };
+  }
+  if (raw === "failed" || meta?.isError) {
+    return {
+      normalized: "failed",
+      label: "Failed",
+      badgeClass: "bg-destructive/15 border border-destructive/40",
+      textClass: "text-destructive",
     };
   }
   if (raw === "succeeded" || raw === "completed") {
@@ -197,7 +199,7 @@ export function ToolCallCard(props: ToolCallCardProps) {
         const previewRaw = b.meta?.resultJson ?? (b.content.trim() ? b.content : null);
         if (!previewRaw) return null;
 
-        const isErrorView = status.normalized === "failed" || Boolean(b.meta?.isError);
+        const isErrorView = status.normalized === "failed";
         return (
           <View
             testID={`${rootTestID()}-result`}
