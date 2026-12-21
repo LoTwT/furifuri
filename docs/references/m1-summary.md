@@ -91,7 +91,7 @@ M1 已将 [architecture.md](../architecture.md) 中的底座设计转化为可�
 
 - [ ] **（待人工抽测）真实 Gemini 多模态、工具审批与 Barge-in 闭环**：配置真实 Gemini API Key（Google AI Ultra Credits 或 `FURIFURI_GEMINI_API_KEY`），发起图文多模态对话，实测流式 Markdown/思考块展示、工具调用审批卡片放行/拒绝以及流中 Barge-in 打断后的历史一致性与续聊（无 API 400 死锁）。
 - [ ] **（待人工抽测）macOS Keychain 首次授权与 `EnvOverride` 免弹窗体验**：在 macOS `nsh dev` 中验证首次通过设置面板写入/读取真实 Keychain 凭据的授权提示，并验证配置 `FURIFURI_GEMINI_API_KEY` 后以 `EnvOverride` 来源直接联调且免重复钥匙串弹窗、不回写钥匙串。
-- [ ] **（待人工抽测）桌面真实窗口交互抽检**：在 macOS / Windows 实机桌面验证 L0 托盘 3 档输出安全阀（`自动` / `静音` / `语音优先`）切换与状态持久化、`QuickAsk` 失焦收起与前台焦点归还，以及 `Main` 窗口跨重启历史图片渲染（`${dataDir}/blobs`）与安全外链（`https` / `http` / `mailto`）打开。
+- [ ] **（待人工抽测）桌面真实窗口交互抽检**：在 macOS / Windows 实机桌面验证 L0 托盘 3 档输出安全阀（`自动` / `静音` / `语音优先`）切换与状态持久化、`QuickAsk` 失焦收起与前台焦点归还，以及 `Main` 窗口跨重启历史图片水合（当前预期为带 `file:///.../blobs/...` 路径与尺寸/MIME 的元数据占位卡片，原生 `<Image>` 缩略图渲染随 **F-08** 落地后一并验收）与安全外链（`https` / `http` / `mailto`）打开。
 
 > 注：M0 遗留的语音/外设/干净 TCC 人工实机签收项仍集中跟踪于 [m0-summary.md](m0-summary.md#5-人工实机签收清单manual-sign-off)，将在进入 M2 语音闭环前后一并收口。
 

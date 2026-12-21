@@ -116,7 +116,7 @@ nsh dev
 
 ### 密钥联调与 OS 凭据探针约定
 
-- **免钥匙串弹窗联调（`EnvOverride`）**：`OsKeyringSecretStore` 按优先级 `FURIFURI_GEMINI_API_KEY` > `GEMINI_API_KEY` 读取环境变量，命中时以 `SecretSource::EnvOverride` 覆盖钥匙串读取且**永不落盘或写入 OS 钥匙串**。macOS 本地高频启动 `nsh dev` 时建议直接通过进程级环境变量传入，避免反复触发 Keychain 授权弹窗：
+- **免钥匙串弹窗联调（`EnvOverride`）**：`OsKeyringSecretStore` 按优先级 `FURIFURI_GEMINI_API_KEY` > `GEMINI_API_KEY` 读取环境变量，命中时以 `SecretSource::EnvVar`（跨 DTO 序列化为 `"env_var"`，前端 `SettingsPanel` 展示为 `EnvOverride` 只读徽标）覆盖钥匙串读取且**永不落盘或写入 OS 钥匙串**。macOS 本地高频启动 `nsh dev` 时建议直接通过进程级环境变量传入，避免反复触发 Keychain 授权弹窗：
 
 ```sh
 FURIFURI_GEMINI_API_KEY="AIza..." nsh dev
