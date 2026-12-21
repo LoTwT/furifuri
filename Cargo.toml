@@ -2,8 +2,10 @@
 resolver = "3"
 members = [
     "crates/furifuri-core",
+    "crates/furifuri-net",
     "crates/furifuri-storage",
     "crates/furifuri-agent",
+    "crates/furifuri-voice",
     "crates/furifuri-ptt",
     "crates/furifuri-audio",
     "ext/furifuri-native",

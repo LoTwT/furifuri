@@ -16,6 +16,7 @@ use crate::patch_coalescer::{BlockKind, StreamEvent};
 use crate::protocol::{CancelPolicy, InputProvenance};
 use crate::state_axes::{StateAxesSnapshot, TaskSummary};
 use crate::storage::{InterruptedTurnInfo, UsageStats};
+use crate::voice::{SpeechCaptionSnapshot, SpeechMode, SpeechSegment};
 
 /// Structured failure taxonomy for agent turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +327,18 @@ pub enum AgentEvent {
         seq: u64,
         axes: StateAxesSnapshot,
     },
+    SpeechPlanUpdated {
+        turn_id: String,
+        seq: u64,
+        mode: SpeechMode,
+        reason: Option<String>,
+    },
+    SpeechSegmentReady {
+        turn_id: String,
+        seq: u64,
+        segment: SpeechSegment,
+        mode: SpeechMode,
+    },
     SpeechPlayback {
         turn_id: String,
         seq: u64,
@@ -343,6 +356,13 @@ pub enum AgentEvent {
         task: TaskSummary,
         completed: bool,
     },
+}
+
+/// Conversation-scoped envelope carrying a control-plane [`AgentEvent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationAgentEvent {
+    pub conversation_id: String,
+    pub event: AgentEvent,
 }
 
 impl AgentEvent {
@@ -365,6 +385,8 @@ impl AgentEvent {
             | Self::ApprovalRequested { turn_id, .. }
             | Self::ApprovalResolved { turn_id, .. }
             | Self::StateAxesChanged { turn_id, .. }
+            | Self::SpeechPlanUpdated { turn_id, .. }
+            | Self::SpeechSegmentReady { turn_id, .. }
             | Self::SpeechPlayback { turn_id, .. }
             | Self::SpeechStopped { turn_id, .. }
             | Self::TaskUpdated { turn_id, .. } => turn_id,
@@ -390,6 +412,8 @@ impl AgentEvent {
             | Self::ApprovalRequested { seq, .. }
             | Self::ApprovalResolved { seq, .. }
             | Self::StateAxesChanged { seq, .. }
+            | Self::SpeechPlanUpdated { seq, .. }
+            | Self::SpeechSegmentReady { seq, .. }
             | Self::SpeechPlayback { seq, .. }
             | Self::SpeechStopped { seq, .. }
             | Self::TaskUpdated { seq, .. } => *seq,
@@ -693,11 +717,48 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             seq: projected_seq_base(seq_cursor, *seq),
             axes: axes.clone(),
         }],
-        // Speech playback progress and background task summaries update state axes
-        // via `StateAxesChanged` rather than mutating display blocks directly.
-        AgentEvent::SpeechPlayback { .. }
-        | AgentEvent::SpeechStopped { .. }
-        | AgentEvent::TaskUpdated { .. } => Vec::new(),
+        AgentEvent::SpeechPlanUpdated {
+            turn_id, seq, mode, ..
+        } => {
+            if *mode == SpeechMode::Silent {
+                vec![StreamEvent::SpeechCaptionCleared {
+                    turn_id: turn_id.clone(),
+                    seq: projected_seq_base(seq_cursor, *seq),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        AgentEvent::SpeechSegmentReady {
+            turn_id,
+            seq,
+            segment,
+            mode,
+        } => {
+            let caption_turn_id = if segment.turn_id.is_empty() {
+                turn_id.clone()
+            } else {
+                segment.turn_id.clone()
+            };
+            vec![StreamEvent::SpeechCaptionUpdated {
+                turn_id: turn_id.clone(),
+                seq: projected_seq_base(seq_cursor, *seq),
+                caption: SpeechCaptionSnapshot {
+                    turn_id: caption_turn_id,
+                    segment_id: segment.segment_id.clone(),
+                    text: segment.spoken_text.clone(),
+                    kind: segment.kind,
+                    mode: *mode,
+                },
+            }]
+        }
+        AgentEvent::SpeechStopped { turn_id, seq } => vec![StreamEvent::SpeechCaptionCleared {
+            turn_id: turn_id.clone(),
+            seq: projected_seq_base(seq_cursor, *seq),
+        }],
+        // High-frequency speech playback progress (`played_ms`) and background task summaries
+        // are intentionally excluded from `SessionProjection` / `UiPatchCoalescer`.
+        AgentEvent::SpeechPlayback { .. } | AgentEvent::TaskUpdated { .. } => Vec::new(),
     }
 }
 
@@ -883,5 +944,103 @@ mod tests {
         assert_eq!(snap.dropped_stale_events, 0);
         assert_eq!(snap.blocks.len(), 3);
         assert!(snap.blocks.iter().all(|b| b.completed));
+    }
+
+    #[test]
+    fn project_agent_event_handles_speech_captions_without_high_freq_playback() {
+        use crate::patch_coalescer::apply_patch_batch;
+        use crate::voice::{SegmentKind, SpeechMode, SpeechSegment};
+
+        let mut coalescer = UiPatchCoalescer::default();
+        let mut client = coalescer.get_snapshot();
+        let mut cursor = 0u64;
+
+        // Progressive plan does not emit a caption yet; segment ready does; playback is ignored.
+        let plan_events = project_agent_event(
+            &AgentEvent::SpeechPlanUpdated {
+                turn_id: "t1".into(),
+                seq: 1,
+                mode: SpeechMode::Progressive,
+                reason: Some("voice_input".into()),
+            },
+            &mut cursor,
+        );
+        assert!(plan_events.is_empty());
+
+        let seg_events = project_agent_event(
+            &AgentEvent::SpeechSegmentReady {
+                turn_id: "t1".into(),
+                seq: 2,
+                segment: SpeechSegment {
+                    segment_id: "seg-1".into(),
+                    turn_id: "t1".into(),
+                    kind: SegmentKind::Verbatim,
+                    source: Some(0..12),
+                    spoken_text: "先说结论。".into(),
+                    anchors: vec![(0, 0), (400, 12)],
+                },
+                mode: SpeechMode::Progressive,
+            },
+            &mut cursor,
+        );
+        assert_eq!(seg_events.len(), 1);
+        assert_eq!(seg_events[0].seq(), 5);
+        assert!(matches!(
+            coalescer.ingest(seg_events.into_iter().next().unwrap(), 10),
+            IngestResult::Accepted { .. }
+        ));
+
+        // High-frequency SpeechPlayback MUST NOT enter SessionProjection / UiPatchCoalescer.
+        let playback_events = project_agent_event(
+            &AgentEvent::SpeechPlayback {
+                turn_id: "t1".into(),
+                seq: 3,
+                segment_id: "seg-1".into(),
+                played_ms: 250,
+                spoken_offset: Some(6),
+            },
+            &mut cursor,
+        );
+        assert!(playback_events.is_empty());
+
+        let batch1 = coalescer.flush(50).expect("caption update batch");
+        apply_patch_batch(&mut client, &batch1).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        let cap = client.speech_caption.as_ref().expect("caption must be present");
+        assert_eq!(cap.segment_id, "seg-1");
+        assert_eq!(cap.text, "先说结论。");
+        assert_eq!(cap.kind, SegmentKind::Verbatim);
+        assert_eq!(cap.mode, SpeechMode::Progressive);
+
+        // SpeechStopped clears the caption while preserving PROJECTED_SEQ_STRIDE = 4.
+        let stop_events = project_agent_event(
+            &AgentEvent::SpeechStopped {
+                turn_id: "t1".into(),
+                seq: 4,
+            },
+            &mut cursor,
+        );
+        assert_eq!(stop_events.len(), 1);
+        assert_eq!(stop_events[0].seq(), 13);
+        assert!(matches!(
+            coalescer.ingest(stop_events.into_iter().next().unwrap(), 60),
+            IngestResult::Accepted { .. }
+        ));
+        let batch2 = coalescer.flush(100).expect("caption cleared batch");
+        apply_patch_batch(&mut client, &batch2).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert!(client.speech_caption.is_none());
+
+        // ConversationAgentEvent roundtrip.
+        let envelope = ConversationAgentEvent {
+            conversation_id: "conv-1".into(),
+            event: AgentEvent::SpeechStopped {
+                turn_id: "t1".into(),
+                seq: 5,
+            },
+        };
+        let encoded = serde_json::to_string(&envelope).unwrap();
+        let decoded: ConversationAgentEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, envelope);
     }
 }

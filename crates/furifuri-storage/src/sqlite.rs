@@ -2143,6 +2143,8 @@ mod tests {
                 generated: "partial".into(),
                 spoken_until: Some(4),
                 reason: InterruptReason::UserBargeIn,
+                spoken_text: None,
+                spoken_extras: Vec::new(),
             }),
             usage: None,
             failure_kind: None,

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use furifuri_core::{
     AppSettings, OutputSafetyMode, ProviderConfig, PttKeySetting, SettingsStore, StorageError,
+    TtsBackendKind, VoiceSettings,
 };
 use serde::Deserialize;
 
@@ -252,6 +253,75 @@ impl BackwardCompatiblePttKeySetting {
     }
 }
 
+/// Backward-tolerant mirror of [`VoiceSettings`] supplying defaults for omitted fields.
+///
+/// Uses `f64` for `near_field_rms_ratio` during JSON deserialization so hand-edited out-of-range
+/// values (such as `1e100`) normalize cleanly back to defaults rather than failing to load.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BackwardCompatibleVoiceSettings {
+    stt_model: String,
+    tts_model: String,
+    tts_voice: String,
+    tts_backend: TtsBackendKind,
+    input_device_id: Option<String>,
+    follow_up_enabled: bool,
+    follow_up_window_ms: u64,
+    disable_follow_up_on_bluetooth: bool,
+    near_field_rms_ratio: f64,
+    ptt_chime_enabled: bool,
+    first_sentence_min_chars: usize,
+    speech_budget_chars: usize,
+    hotwords_enabled: bool,
+}
+
+impl Default for BackwardCompatibleVoiceSettings {
+    fn default() -> Self {
+        let d = VoiceSettings::default();
+        Self {
+            stt_model: d.stt_model,
+            tts_model: d.tts_model,
+            tts_voice: d.tts_voice,
+            tts_backend: d.tts_backend,
+            input_device_id: d.input_device_id,
+            follow_up_enabled: d.follow_up_enabled,
+            follow_up_window_ms: d.follow_up_window_ms,
+            disable_follow_up_on_bluetooth: d.disable_follow_up_on_bluetooth,
+            near_field_rms_ratio: f64::from(d.near_field_rms_ratio),
+            ptt_chime_enabled: d.ptt_chime_enabled,
+            first_sentence_min_chars: d.first_sentence_min_chars,
+            speech_budget_chars: d.speech_budget_chars,
+            hotwords_enabled: d.hotwords_enabled,
+        }
+    }
+}
+
+impl BackwardCompatibleVoiceSettings {
+    fn into_voice_settings(self) -> VoiceSettings {
+        let ratio_f32 = if self.near_field_rms_ratio.is_finite() {
+            self.near_field_rms_ratio as f32
+        } else {
+            f32::NAN
+        };
+        VoiceSettings {
+            stt_model: self.stt_model,
+            tts_model: self.tts_model,
+            tts_voice: self.tts_voice,
+            tts_backend: self.tts_backend,
+            input_device_id: self.input_device_id,
+            follow_up_enabled: self.follow_up_enabled,
+            follow_up_window_ms: self.follow_up_window_ms,
+            disable_follow_up_on_bluetooth: self.disable_follow_up_on_bluetooth,
+            near_field_rms_ratio: ratio_f32,
+            ptt_chime_enabled: self.ptt_chime_enabled,
+            first_sentence_min_chars: self.first_sentence_min_chars,
+            speech_budget_chars: self.speech_budget_chars,
+            hotwords_enabled: self.hotwords_enabled,
+        }
+        .normalized()
+    }
+}
+
 /// Backward-tolerant mirror of [`AppSettings`] supplying defaults for any missing fields
 /// while silently ignoring unknown future fields (and never deserializing/storing secrets).
 #[derive(Debug, Deserialize)]
@@ -263,6 +333,7 @@ struct BackwardCompatibleAppSettings {
     show_l0_badge: bool,
     quick_ask_shortcut: String,
     active_conversation_id: Option<String>,
+    voice: BackwardCompatibleVoiceSettings,
 }
 
 impl Default for BackwardCompatibleAppSettings {
@@ -275,6 +346,7 @@ impl Default for BackwardCompatibleAppSettings {
             show_l0_badge: d.show_l0_badge,
             quick_ask_shortcut: d.quick_ask_shortcut,
             active_conversation_id: d.active_conversation_id,
+            voice: BackwardCompatibleVoiceSettings::default(),
         }
     }
 }
@@ -288,6 +360,7 @@ impl BackwardCompatibleAppSettings {
             show_l0_badge: self.show_l0_badge,
             quick_ask_shortcut: self.quick_ask_shortcut,
             active_conversation_id: self.active_conversation_id,
+            voice: self.voice.into_voice_settings(),
         }
     }
 }
@@ -389,6 +462,75 @@ mod tests {
         assert_eq!(loaded.output_safety_mode, defaults.output_safety_mode);
         assert_eq!(loaded.quick_ask_shortcut, defaults.quick_ask_shortcut);
         assert_eq!(loaded.ptt_binding, defaults.ptt_binding);
+        assert_eq!(loaded.voice, defaults.voice);
+
+        // Partial `voice` object from an upgraded M1/M2 settings.json fills omitted voice fields.
+        fs::write(
+            &path,
+            r#"{
+                "voice": {
+                    "tts_backend": "os_native",
+                    "follow_up_window_ms": 8000,
+                    "input_device_id": "BuiltInMic",
+                    "unknown_voice_field": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let partial_voice = store.load_settings().expect("load partial voice settings");
+        assert_eq!(partial_voice.voice.tts_backend, TtsBackendKind::OsNative);
+        assert_eq!(partial_voice.voice.follow_up_window_ms, 8_000);
+        assert_eq!(
+            partial_voice.voice.input_device_id.as_deref(),
+            Some("BuiltInMic")
+        );
+        assert_eq!(partial_voice.voice.stt_model, defaults.voice.stt_model);
+        assert_eq!(partial_voice.voice.tts_model, defaults.voice.tts_model);
+        assert_eq!(partial_voice.voice.tts_voice, defaults.voice.tts_voice);
+        assert_eq!(
+            partial_voice.voice.first_sentence_min_chars,
+            defaults.voice.first_sentence_min_chars
+        );
+        assert_eq!(
+            partial_voice.voice.speech_budget_chars,
+            defaults.voice.speech_budget_chars
+        );
+
+        // Hand-edited out-of-range / overflow (`1e100`) / blank voice fields normalize safely.
+        fs::write(
+            &path,
+            r#"{
+                "voice": {
+                    "stt_model": "   ",
+                    "tts_model": "",
+                    "tts_voice": "  ",
+                    "input_device_id": "   ",
+                    "follow_up_window_ms": 999999,
+                    "near_field_rms_ratio": 1e100,
+                    "first_sentence_min_chars": 24,
+                    "speech_budget_chars": 8
+                }
+            }"#,
+        )
+        .unwrap();
+        let normalized = store
+            .load_settings()
+            .expect("hand-edited out-of-range voice JSON should normalize cleanly");
+        assert!(normalized.voice.validate().is_ok());
+        assert_eq!(normalized.voice.stt_model, defaults.voice.stt_model);
+        assert_eq!(normalized.voice.tts_model, defaults.voice.tts_model);
+        assert_eq!(normalized.voice.tts_voice, defaults.voice.tts_voice);
+        assert_eq!(normalized.voice.input_device_id, None);
+        assert_eq!(
+            normalized.voice.follow_up_window_ms,
+            furifuri_core::MAX_FOLLOW_UP_WINDOW_MS
+        );
+        assert!(
+            (normalized.voice.near_field_rms_ratio - defaults.voice.near_field_rms_ratio).abs()
+                < f32::EPSILON
+        );
+        assert_eq!(normalized.voice.first_sentence_min_chars, 24);
+        assert_eq!(normalized.voice.speech_budget_chars, 24);
 
         // Empty JSON object `{}` resolves cleanly to full defaults.
         fs::write(&path, "{}").unwrap();

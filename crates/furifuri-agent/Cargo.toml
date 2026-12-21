@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 furifuri-core = { path = "../furifuri-core" }
+furifuri-net = { path = "../furifuri-net" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "socks", "charset", "http2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

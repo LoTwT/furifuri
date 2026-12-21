@@ -1,0 +1,13 @@
+[package]
+name = "furifuri-net"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+furifuri-core = { path = "../furifuri-core" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "socks", "charset", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+thiserror.workspace = true

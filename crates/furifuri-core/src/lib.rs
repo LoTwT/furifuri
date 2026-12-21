@@ -13,20 +13,21 @@ pub mod patch_coalescer;
 pub mod protocol;
 pub mod state_axes;
 pub mod storage;
+pub mod voice;
 
 pub use barge_in::{
     ClosedApproval, GoldenReplayReport, GoldenTrace, GoldenTraceHeader, GoldenTraceRecord,
     InFlightTurnState, InterruptedTurnClosure, PendingApproval, PendingToolCall,
     SyntheticToolResult, close_interrupted_turn, close_interrupted_turn_from_items,
-    replay_golden_trace,
+    floor_char_boundary, replay_golden_trace,
 };
 pub use blob_store::{
     BlobGcReport, BlobRecord, BlobStore, BlobStoreError, DEFAULT_MAX_BLOB_BYTES, decode_file_uri,
     decode_file_uri_for_target, infer_mime_from_path,
 };
 pub use events::{
-    AgentEvent, ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind,
-    project_agent_event,
+    AgentEvent, ApprovalStatus, BlockMeta, BlockRole, ConversationAgentEvent, ToolCallStatus,
+    TurnFailureKind, project_agent_event,
 };
 pub use foreground::{ForegroundContext, ForegroundToken};
 pub use patch_coalescer::{
@@ -45,12 +46,20 @@ pub use state_axes::{
 };
 pub use storage::{
     AppSettings, BlobRefRecord, ConversationItem, ConversationRecord, ConversationStore,
-    ConversationSummary, CrashRecoveryReport, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_LITE_MODEL,
-    DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT, DEFAULT_REQUEST_TIMEOUT_MS,
-    InterruptReason, InterruptedTurnInfo, ItemContent, ItemKind, ItemRole, ProviderConfig,
-    PttKeySetting, SecretKey, SecretSource, SecretStatus, SecretStore, SettingsStore,
-    StorageError, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats, mask_secret_hint,
+    ConversationSummary, CrashRecoveryReport, DEFAULT_FIRST_SENTENCE_MIN_CHARS,
+    DEFAULT_FOLLOW_UP_WINDOW_MS, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_LITE_MODEL,
+    DEFAULT_NEAR_FIELD_RMS_RATIO, DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT,
+    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPEECH_BUDGET_CHARS, DEFAULT_STT_MODEL, DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE, InterruptReason, InterruptedTurnInfo, ItemContent, ItemKind, ItemRole,
+    MAX_FOLLOW_UP_WINDOW_MS, MAX_NEAR_FIELD_RMS_RATIO, MIN_FIRST_SENTENCE_MIN_CHARS,
+    MIN_FOLLOW_UP_WINDOW_MS, MIN_NEAR_FIELD_RMS_RATIO, ProviderConfig, PttKeySetting, SecretKey,
+    SecretSource, SecretStatus, SecretStore, SettingsStore, StorageError, TtsBackendKind,
+    TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats, VoiceSettings, mask_secret_hint,
     project_items_to_blocks,
+};
+pub use voice::{
+    AudioTransport, FollowUpEnvironment, MediaActivity, SegmentKind, SpeechCaptionSnapshot,
+    SpeechMode, SpeechSegment,
 };
 
 pub const CRATE_NAME: &str = "furifuri-core";

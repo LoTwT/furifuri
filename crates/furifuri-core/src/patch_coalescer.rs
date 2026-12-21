@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::{BlockMeta, BlockRole};
 use crate::state_axes::{CompanionPhase, StateAxesSnapshot, derive_companion_phase};
+use crate::voice::SpeechCaptionSnapshot;
 
 /// Minimum supported coalescing window (~60Hz).
 pub const MIN_COALESCE_WINDOW_MS: u64 = 16;
@@ -94,6 +95,8 @@ pub struct SessionProjection {
     pub companion_phase: CompanionPhase,
     pub blocks: Vec<BlockSnapshot>,
     pub draft: Option<DraftSnapshot>,
+    #[serde(default)]
+    pub speech_caption: Option<SpeechCaptionSnapshot>,
     pub max_blocks: usize,
     pub total_accepted_events: u64,
     pub dropped_stale_events: u64,
@@ -110,6 +113,7 @@ impl Default for SessionProjection {
             companion_phase: CompanionPhase::Idle,
             blocks: Vec::new(),
             draft: None,
+            speech_caption: None,
             max_blocks: DEFAULT_MAX_BLOCKS,
             total_accepted_events: 0,
             dropped_stale_events: 0,
@@ -181,6 +185,15 @@ pub enum StreamEvent {
         seq: u64,
         axes: StateAxesSnapshot,
     },
+    SpeechCaptionUpdated {
+        turn_id: String,
+        seq: u64,
+        caption: SpeechCaptionSnapshot,
+    },
+    SpeechCaptionCleared {
+        turn_id: String,
+        seq: u64,
+    },
 }
 
 impl StreamEvent {
@@ -196,7 +209,9 @@ impl StreamEvent {
             | Self::BlockCompleted { turn_id, .. }
             | Self::DraftUpdated { turn_id, .. }
             | Self::DraftCleared { turn_id, .. }
-            | Self::StateAxesUpdated { turn_id, .. } => turn_id,
+            | Self::StateAxesUpdated { turn_id, .. }
+            | Self::SpeechCaptionUpdated { turn_id, .. }
+            | Self::SpeechCaptionCleared { turn_id, .. } => turn_id,
         }
     }
 
@@ -212,7 +227,9 @@ impl StreamEvent {
             | Self::BlockCompleted { seq, .. }
             | Self::DraftUpdated { seq, .. }
             | Self::DraftCleared { seq, .. }
-            | Self::StateAxesUpdated { seq, .. } => *seq,
+            | Self::StateAxesUpdated { seq, .. }
+            | Self::SpeechCaptionUpdated { seq, .. }
+            | Self::SpeechCaptionCleared { seq, .. } => *seq,
         }
     }
 }
@@ -302,6 +319,14 @@ pub enum UiPatchOp {
         companion_phase: CompanionPhase,
         last_seq: u64,
     },
+    SpeechCaptionUpdated {
+        caption: SpeechCaptionSnapshot,
+        last_seq: u64,
+    },
+    SpeechCaptionCleared {
+        turn_id: String,
+        last_seq: u64,
+    },
 }
 
 /// A single coalesced batch spanning `(base_revision, target_revision]`.
@@ -380,7 +405,9 @@ pub struct UiPatchCoalescer {
     projection: SessionProjection,
     last_seq_by_turn: HashMap<String, u64>,
     last_axes_seq: u64,
+    last_caption_seq: u64,
     closed_turns: HashSet<String>,
+    interrupted_turns: HashSet<String>,
     seen_blocks: HashSet<(String, String)>,
     pending_ops: Vec<UiPatchOp>,
     batch_started_at_ms: Option<u64>,
@@ -412,7 +439,9 @@ impl UiPatchCoalescer {
             projection,
             last_seq_by_turn: HashMap::new(),
             last_axes_seq: 0,
+            last_caption_seq: 0,
             closed_turns: HashSet::new(),
+            interrupted_turns: HashSet::new(),
             seen_blocks: HashSet::new(),
             pending_ops: Vec::new(),
             batch_started_at_ms: None,
@@ -440,7 +469,9 @@ impl UiPatchCoalescer {
         };
         self.last_seq_by_turn.clear();
         self.last_axes_seq = 0;
+        self.last_caption_seq = 0;
         self.closed_turns.clear();
+        self.interrupted_turns.clear();
         self.seen_blocks.clear();
         self.pending_ops.clear();
         self.batch_started_at_ms = None;
@@ -468,7 +499,9 @@ impl UiPatchCoalescer {
 
         self.last_seq_by_turn.clear();
         self.last_axes_seq = 0;
+        self.last_caption_seq = 0;
         self.closed_turns.clear();
+        self.interrupted_turns.clear();
         self.seen_blocks.clear();
         self.pending_ops.clear();
         self.batch_started_at_ms = None;
@@ -498,6 +531,7 @@ impl UiPatchCoalescer {
             companion_phase,
             blocks,
             draft: None,
+            speech_caption: None,
             max_blocks: self.config.max_blocks,
             total_accepted_events: 0,
             dropped_stale_events: 0,
@@ -548,6 +582,69 @@ impl UiPatchCoalescer {
                 last_seq: seq,
             });
             return IngestResult::Accepted { revision };
+        }
+
+        // Speech captions may trail after `TurnCompleted` while TTS tail audio finishes,
+        // or be cleared with an empty `turn_id` on manual stop; late updates for an
+        // explicitly interrupted turn are still rejected as `TurnInactive`.
+        match event {
+            StreamEvent::SpeechCaptionUpdated {
+                turn_id,
+                seq,
+                caption,
+            } => {
+                if (!turn_id.is_empty() && self.interrupted_turns.contains(&turn_id))
+                    || (!caption.turn_id.is_empty()
+                        && self.interrupted_turns.contains(&caption.turn_id))
+                {
+                    return self.record_drop(StaleReason::TurnInactive);
+                }
+                if seq <= self.last_caption_seq {
+                    return self.record_drop(StaleReason::OutOfOrderSeq);
+                }
+                if self.batch_started_at_ms.is_none() {
+                    self.batch_started_at_ms = Some(now_ms);
+                    self.batch_base_revision = self.projection.revision;
+                }
+                self.last_caption_seq = seq;
+                self.projection.revision += 1;
+                self.projection.total_accepted_events += 1;
+                let revision = self.projection.revision;
+                self.projection.speech_caption = Some(caption.clone());
+                self.enqueue_coalesced(UiPatchOp::SpeechCaptionUpdated {
+                    caption,
+                    last_seq: seq,
+                });
+                return IngestResult::Accepted { revision };
+            }
+            StreamEvent::SpeechCaptionCleared { turn_id, seq } => {
+                if seq <= self.last_caption_seq {
+                    return self.record_drop(StaleReason::OutOfOrderSeq);
+                }
+                if self.batch_started_at_ms.is_none() {
+                    self.batch_started_at_ms = Some(now_ms);
+                    self.batch_base_revision = self.projection.revision;
+                }
+                self.last_caption_seq = seq;
+                self.projection.revision += 1;
+                self.projection.total_accepted_events += 1;
+                let revision = self.projection.revision;
+                if turn_id.is_empty()
+                    || self
+                        .projection
+                        .speech_caption
+                        .as_ref()
+                        .is_some_and(|c| c.turn_id == turn_id)
+                {
+                    self.projection.speech_caption = None;
+                }
+                self.enqueue_coalesced(UiPatchOp::SpeechCaptionCleared {
+                    turn_id,
+                    last_seq: seq,
+                });
+                return IngestResult::Accepted { revision };
+            }
+            _ => {}
         }
 
         if self.closed_turns.contains(&turn_id) {
@@ -627,6 +724,7 @@ impl UiPatchCoalescer {
             }
             StreamEvent::TurnInterrupted { turn_id, seq } => {
                 self.closed_turns.insert(turn_id.clone());
+                self.interrupted_turns.insert(turn_id.clone());
                 if self.projection.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     self.projection.active_turn_id = None;
                 }
@@ -637,6 +735,14 @@ impl UiPatchCoalescer {
                     .is_some_and(|d| d.turn_id == turn_id)
                 {
                     self.projection.draft = None;
+                }
+                if self
+                    .projection
+                    .speech_caption
+                    .as_ref()
+                    .is_some_and(|c| c.turn_id == turn_id)
+                {
+                    self.projection.speech_caption = None;
                 }
                 for block in &mut self.projection.blocks {
                     if block.turn_id == turn_id && !block.completed {
@@ -807,7 +913,9 @@ impl UiPatchCoalescer {
                 }
                 UiPatchOp::DraftCleared { turn_id }
             }
-            StreamEvent::StateAxesUpdated { .. } => unreachable!("handled above"),
+            StreamEvent::StateAxesUpdated { .. }
+            | StreamEvent::SpeechCaptionUpdated { .. }
+            | StreamEvent::SpeechCaptionCleared { .. } => unreachable!("handled above"),
         };
 
         self.enqueue_coalesced(op);
@@ -1012,6 +1120,20 @@ impl UiPatchCoalescer {
                     last_seq,
                 });
             }
+            UiPatchOp::SpeechCaptionUpdated { caption, last_seq } => {
+                if let Some(UiPatchOp::SpeechCaptionUpdated {
+                    caption: p_caption,
+                    last_seq: p_seq,
+                }) = self.pending_ops.last_mut()
+                {
+                    *p_caption = caption;
+                    *p_seq = last_seq;
+                    self.batch_coalesced_deltas += 1;
+                    return;
+                }
+                self.pending_ops
+                    .push(UiPatchOp::SpeechCaptionUpdated { caption, last_seq });
+            }
             other => self.pending_ops.push(other),
         }
     }
@@ -1043,8 +1165,7 @@ pub fn apply_patch_batch(
             UiPatchOp::TurnStarted { turn_id } => {
                 projection.active_turn_id = Some(turn_id.clone());
             }
-            UiPatchOp::TurnCompleted { turn_id, last_seq }
-            | UiPatchOp::TurnInterrupted { turn_id, last_seq } => {
+            UiPatchOp::TurnCompleted { turn_id, last_seq } => {
                 if projection.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     projection.active_turn_id = None;
                 }
@@ -1054,6 +1175,31 @@ pub fn apply_patch_batch(
                     .is_some_and(|d| d.turn_id == *turn_id)
                 {
                     projection.draft = None;
+                }
+                for block in &mut projection.blocks {
+                    if block.turn_id == *turn_id && !block.completed {
+                        block.completed = true;
+                        block.last_seq = block.last_seq.max(*last_seq);
+                    }
+                }
+            }
+            UiPatchOp::TurnInterrupted { turn_id, last_seq } => {
+                if projection.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                    projection.active_turn_id = None;
+                }
+                if projection
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.turn_id == *turn_id)
+                {
+                    projection.draft = None;
+                }
+                if projection
+                    .speech_caption
+                    .as_ref()
+                    .is_some_and(|c| c.turn_id == *turn_id)
+                {
+                    projection.speech_caption = None;
                 }
                 for block in &mut projection.blocks {
                     if block.turn_id == *turn_id && !block.completed {
@@ -1157,6 +1303,19 @@ pub fn apply_patch_batch(
             } => {
                 projection.axes = axes.clone();
                 projection.companion_phase = *companion_phase;
+            }
+            UiPatchOp::SpeechCaptionUpdated { caption, .. } => {
+                projection.speech_caption = Some(caption.clone());
+            }
+            UiPatchOp::SpeechCaptionCleared { turn_id, .. } => {
+                if turn_id.is_empty()
+                    || projection
+                        .speech_caption
+                        .as_ref()
+                        .is_some_and(|c| c.turn_id == *turn_id)
+                {
+                    projection.speech_caption = None;
+                }
             }
         }
     }
@@ -1916,5 +2075,137 @@ mod tests {
                 duration_ms: Some(40),
             })
         );
+    }
+
+    #[test]
+    fn speech_caption_coalesces_survives_turn_completed_and_clears_on_interrupt() {
+        use crate::voice::{SegmentKind, SpeechMode};
+
+        let mut coalescer = UiPatchCoalescer::default();
+        let mut client = coalescer.get_snapshot();
+
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            10,
+        );
+        // Two rapid caption updates coalesce into one op.
+        coalescer.ingest(
+            StreamEvent::SpeechCaptionUpdated {
+                turn_id: "t1".into(),
+                seq: 2,
+                caption: SpeechCaptionSnapshot {
+                    turn_id: "t1".into(),
+                    segment_id: "s1".into(),
+                    text: "第一句".into(),
+                    kind: SegmentKind::Verbatim,
+                    mode: SpeechMode::Progressive,
+                },
+            },
+            12,
+        );
+        coalescer.ingest(
+            StreamEvent::SpeechCaptionUpdated {
+                turn_id: "t1".into(),
+                seq: 3,
+                caption: SpeechCaptionSnapshot {
+                    turn_id: "t1".into(),
+                    segment_id: "s2".into(),
+                    text: "具体代码我放面板里了".into(),
+                    kind: SegmentKind::Bridge,
+                    mode: SpeechMode::TailSummary,
+                },
+            },
+            15,
+        );
+        // Text generation finishes while TTS tail is still speaking.
+        coalescer.ingest(
+            StreamEvent::TurnCompleted {
+                turn_id: "t1".into(),
+                seq: 4,
+            },
+            18,
+        );
+
+        let batch1 = coalescer.flush(55).unwrap();
+        assert_eq!(batch1.coalesced_delta_count, 1);
+        apply_patch_batch(&mut client, &batch1).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert_eq!(
+            client.speech_caption.as_ref().unwrap().segment_id,
+            "s2"
+        );
+
+        // Trailing SpeechCaptionCleared after TurnCompleted is accepted and clears caption.
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::SpeechCaptionCleared {
+                    turn_id: "t1".into(),
+                    seq: 5,
+                },
+                60
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        let batch2 = coalescer.flush(95).unwrap();
+        apply_patch_batch(&mut client, &batch2).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert!(client.speech_caption.is_none());
+
+        // TurnInterrupted immediately clears caption and drops late caption for that turn.
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t2".into(),
+                seq: 1,
+            },
+            100,
+        );
+        coalescer.ingest(
+            StreamEvent::SpeechCaptionUpdated {
+                turn_id: "t2".into(),
+                seq: 6,
+                caption: SpeechCaptionSnapshot {
+                    turn_id: "t2".into(),
+                    segment_id: "s3".into(),
+                    text: "正在说…".into(),
+                    kind: SegmentKind::Verbatim,
+                    mode: SpeechMode::Verbatim,
+                },
+            },
+            105,
+        );
+        coalescer.ingest(
+            StreamEvent::TurnInterrupted {
+                turn_id: "t2".into(),
+                seq: 7,
+            },
+            110,
+        );
+        assert_eq!(
+            coalescer.ingest(
+                StreamEvent::SpeechCaptionUpdated {
+                    turn_id: "t2".into(),
+                    seq: 8,
+                    caption: SpeechCaptionSnapshot {
+                        turn_id: "t2".into(),
+                        segment_id: "s4".into(),
+                        text: "late".into(),
+                        kind: SegmentKind::Verbatim,
+                        mode: SpeechMode::Verbatim,
+                    },
+                },
+                115
+            ),
+            IngestResult::DroppedStale {
+                reason: StaleReason::TurnInactive
+            }
+        );
+
+        let batch3 = coalescer.flush(150).unwrap();
+        apply_patch_batch(&mut client, &batch3).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert!(client.speech_caption.is_none());
     }
 }

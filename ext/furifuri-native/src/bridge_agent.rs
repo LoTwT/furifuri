@@ -14,12 +14,13 @@ use furifuri_core::{
     ConversationSummary, ForegroundContext, InputAxis, InputProvenance, InterruptReason,
     OutputSafetyMode, OverlayAxis, ProviderConfig, PttKeySetting, RunAxis, SecretStatus,
     SensitivityLevel, SpeechAxis, StateAxesSnapshot, TaskSummary, ToolCallStatus, TurnFailureKind,
-    TurnInput, TurnIntent, derive_companion_phase,
+    TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
 };
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
 use crate::agent_host::{self, DirtySignal};
 use crate::bridge_ui::{JsForegroundContext, JsSessionProjection, JsUiPatchBatch};
+use crate::bridge_voice::JsVoiceSettingsView;
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.module::<AgentBridge>();
@@ -500,7 +501,10 @@ impl From<JsProviderConfigView> for ProviderConfig {
 }
 
 /// Non-secret user settings view exchanged with TSX (`AgentBridge.getSettings` / `saveSettings`).
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+///
+/// `voice` is `Option` so existing M1 TSX callers omitting `voice` remain 100% compatible
+/// and automatically fall back to [`VoiceSettings::default()`].
+#[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct JsSettingsView {
     pub provider: JsProviderConfigView,
     /// `"auto" | "silent" | "voice_first"`
@@ -509,6 +513,7 @@ pub struct JsSettingsView {
     pub show_l0_badge: bool,
     pub quick_ask_shortcut: String,
     pub active_conversation_id: Option<String>,
+    pub voice: Option<JsVoiceSettingsView>,
 }
 
 impl From<AppSettings> for JsSettingsView {
@@ -520,6 +525,7 @@ impl From<AppSettings> for JsSettingsView {
             show_l0_badge: value.show_l0_badge,
             quick_ask_shortcut: value.quick_ask_shortcut,
             active_conversation_id: value.active_conversation_id,
+            voice: Some(value.voice.into()),
         }
     }
 }
@@ -536,6 +542,10 @@ impl TryFrom<JsSettingsView> for AppSettings {
                 ))
             },
         )?;
+        let voice = match value.voice {
+            Some(v) => VoiceSettings::try_from(v)?,
+            None => VoiceSettings::default(),
+        };
         Ok(Self {
             provider: value.provider.into(),
             output_safety_mode,
@@ -543,6 +553,7 @@ impl TryFrom<JsSettingsView> for AppSettings {
             show_l0_badge: value.show_l0_badge,
             quick_ask_shortcut: value.quick_ask_shortcut,
             active_conversation_id: value.active_conversation_id,
+            voice,
         })
     }
 }
@@ -982,9 +993,16 @@ impl AgentBridge {
     }
 
     /// Validates and persists updated non-secret settings.
+    ///
+    /// When `settings.voice` is `None` (legacy M1 TSX callers that do not pass `voice`),
+    /// preserves the currently persisted `VoiceSettings` instead of overwriting them with defaults.
     pub(crate) fn save_settings(settings: JsSettingsView) -> Result<JsSettingsView, JsError> {
-        let parsed = AppSettings::try_from(settings)?;
+        let voice_omitted = settings.voice.is_none();
+        let mut parsed = AppSettings::try_from(settings)?;
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        if voice_omitted {
+            parsed.voice = host.get_settings().voice;
+        }
         let saved = host.save_settings(parsed).map_err(JsError::Error)?;
         Ok(saved.into())
     }
@@ -2242,5 +2260,49 @@ mod tests {
 
         agent_host::clear_patch_signal_if_matches(&second);
         second.close();
+    }
+
+    #[test]
+    fn js_settings_view_omitting_voice_falls_back_to_default_voice_settings() {
+        let mut view = JsSettingsView::from(AppSettings::default());
+        assert!(view.voice.is_some());
+        view.voice = None;
+        let parsed = AppSettings::try_from(view).expect("omitted voice must default cleanly");
+        assert_eq!(parsed.voice, VoiceSettings::default());
+    }
+
+    #[test]
+    fn save_settings_with_omitted_voice_preserves_persisted_non_default_voice_settings() {
+        let _lock = test_bridge_lock();
+        assert!(AgentBridge::reset_test_runtime());
+
+        // First persist a non-default VoiceSettings.
+        let mut initial = AgentBridge::get_settings();
+        let custom_voice = crate::bridge_voice::JsVoiceSettingsView {
+            tts_backend: "os_native".into(),
+            tts_voice: "Aoede".into(),
+            follow_up_window_ms: 9_000,
+            input_device_id: Some("BuiltInMic".into()),
+            ..crate::bridge_voice::JsVoiceSettingsView::default()
+        };
+        initial.voice = Some(custom_voice.clone());
+        let saved_initial = AgentBridge::save_settings(initial).expect("save custom voice");
+        assert_eq!(saved_initial.voice.as_ref(), Some(&custom_voice));
+
+        // Now simulate a legacy M1 caller updating another field with `voice: None`.
+        let mut legacy_update = AgentBridge::get_settings();
+        legacy_update.show_l0_badge = true;
+        legacy_update.voice = None;
+        let saved_legacy = AgentBridge::save_settings(legacy_update)
+            .expect("legacy save without voice should succeed");
+        assert!(saved_legacy.show_l0_badge);
+        assert_eq!(saved_legacy.voice.as_ref(), Some(&custom_voice));
+
+        // Reloading confirms the non-default voice settings survived intact.
+        let reloaded = AgentBridge::get_settings();
+        assert!(reloaded.show_l0_badge);
+        assert_eq!(reloaded.voice.as_ref(), Some(&custom_voice));
+
+        assert!(AgentBridge::reset_test_runtime());
     }
 }
