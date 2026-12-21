@@ -81,8 +81,10 @@ pub struct SpeechSegment {
     pub source: Option<Range<usize>>,
     /// Sanitized speakable text sent to TTS and shown as L1 caption.
     pub spoken_text: String,
-    /// Ordered `(audio_offset_ms, byte_offset)` anchors mapping playback time to text offsets
-    /// for accurate UTF-8-safe barge-in truncation.
+    /// Ordered `(spoken_char_idx, source_byte_offset_in_generated)` anchors mapping UTF-8
+    /// character indices in `spoken_text` to **absolute UTF-8 byte offsets** in the turn's
+    /// raw generated text (never relative to `source.start`), aligned to valid UTF-8 character
+    /// boundaries for accurate barge-in truncation.
     #[serde(default)]
     pub anchors: Vec<(u32, usize)>,
 }

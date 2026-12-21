@@ -92,8 +92,16 @@ impl HotwordSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptEvent {
-    Partial { text: String },
-    Final { text: String },
+    Partial {
+        text: String,
+    },
+    Final {
+        text: String,
+        /// Optional BCP-47 language code reported by the ASR provider (e.g.
+        /// `gemini-transcribe-live-1`'s `inputTranscription.languageCode`).
+        #[serde(default)]
+        language_code: Option<String>,
+    },
     EndOfTurn,
 }
 
@@ -227,6 +235,8 @@ impl fmt::Debug for TtsSessionConfig {
 pub struct PlaybackCursor {
     pub segment_id: Option<String>,
     pub epoch: u64,
+    /// Relative milliseconds played **within the current `segment_id`** (resets to `0`
+    /// whenever playback transitions to a new segment).
     pub played_ms: u64,
     pub is_playing: bool,
 }
@@ -284,9 +294,21 @@ mod tests {
 
         let ev = TranscriptEvent::Final {
             text: "你好世界".into(),
+            language_code: Some("zh-CN".into()),
         };
         let json = serde_json::to_string(&ev).unwrap();
         let parsed: TranscriptEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, ev);
+
+        // Backward-compatible deserialization when `language_code` is omitted.
+        let legacy: TranscriptEvent =
+            serde_json::from_str(r#"{"type":"final","text":"hello"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            TranscriptEvent::Final {
+                text: "hello".into(),
+                language_code: None,
+            }
+        );
     }
 }

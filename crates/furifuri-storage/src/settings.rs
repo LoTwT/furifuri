@@ -254,6 +254,9 @@ impl BackwardCompatiblePttKeySetting {
 }
 
 /// Backward-tolerant mirror of [`VoiceSettings`] supplying defaults for omitted fields.
+///
+/// Uses `f64` for `near_field_rms_ratio` during JSON deserialization so hand-edited out-of-range
+/// values (such as `1e100`) normalize cleanly back to defaults rather than failing to load.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct BackwardCompatibleVoiceSettings {
@@ -265,7 +268,7 @@ struct BackwardCompatibleVoiceSettings {
     follow_up_enabled: bool,
     follow_up_window_ms: u64,
     disable_follow_up_on_bluetooth: bool,
-    near_field_rms_ratio: f32,
+    near_field_rms_ratio: f64,
     ptt_chime_enabled: bool,
     first_sentence_min_chars: usize,
     speech_budget_chars: usize,
@@ -284,7 +287,7 @@ impl Default for BackwardCompatibleVoiceSettings {
             follow_up_enabled: d.follow_up_enabled,
             follow_up_window_ms: d.follow_up_window_ms,
             disable_follow_up_on_bluetooth: d.disable_follow_up_on_bluetooth,
-            near_field_rms_ratio: d.near_field_rms_ratio,
+            near_field_rms_ratio: f64::from(d.near_field_rms_ratio),
             ptt_chime_enabled: d.ptt_chime_enabled,
             first_sentence_min_chars: d.first_sentence_min_chars,
             speech_budget_chars: d.speech_budget_chars,
@@ -295,6 +298,11 @@ impl Default for BackwardCompatibleVoiceSettings {
 
 impl BackwardCompatibleVoiceSettings {
     fn into_voice_settings(self) -> VoiceSettings {
+        let ratio_f32 = if self.near_field_rms_ratio.is_finite() {
+            self.near_field_rms_ratio as f32
+        } else {
+            f32::NAN
+        };
         VoiceSettings {
             stt_model: self.stt_model,
             tts_model: self.tts_model,
@@ -304,12 +312,13 @@ impl BackwardCompatibleVoiceSettings {
             follow_up_enabled: self.follow_up_enabled,
             follow_up_window_ms: self.follow_up_window_ms,
             disable_follow_up_on_bluetooth: self.disable_follow_up_on_bluetooth,
-            near_field_rms_ratio: self.near_field_rms_ratio,
+            near_field_rms_ratio: ratio_f32,
             ptt_chime_enabled: self.ptt_chime_enabled,
             first_sentence_min_chars: self.first_sentence_min_chars,
             speech_budget_chars: self.speech_budget_chars,
             hotwords_enabled: self.hotwords_enabled,
         }
+        .normalized()
     }
 }
 
@@ -486,6 +495,42 @@ mod tests {
             partial_voice.voice.speech_budget_chars,
             defaults.voice.speech_budget_chars
         );
+
+        // Hand-edited out-of-range / overflow (`1e100`) / blank voice fields normalize safely.
+        fs::write(
+            &path,
+            r#"{
+                "voice": {
+                    "stt_model": "   ",
+                    "tts_model": "",
+                    "tts_voice": "  ",
+                    "input_device_id": "   ",
+                    "follow_up_window_ms": 999999,
+                    "near_field_rms_ratio": 1e100,
+                    "first_sentence_min_chars": 24,
+                    "speech_budget_chars": 8
+                }
+            }"#,
+        )
+        .unwrap();
+        let normalized = store
+            .load_settings()
+            .expect("hand-edited out-of-range voice JSON should normalize cleanly");
+        assert!(normalized.voice.validate().is_ok());
+        assert_eq!(normalized.voice.stt_model, defaults.voice.stt_model);
+        assert_eq!(normalized.voice.tts_model, defaults.voice.tts_model);
+        assert_eq!(normalized.voice.tts_voice, defaults.voice.tts_voice);
+        assert_eq!(normalized.voice.input_device_id, None);
+        assert_eq!(
+            normalized.voice.follow_up_window_ms,
+            furifuri_core::MAX_FOLLOW_UP_WINDOW_MS
+        );
+        assert!(
+            (normalized.voice.near_field_rms_ratio - defaults.voice.near_field_rms_ratio).abs()
+                < f32::EPSILON
+        );
+        assert_eq!(normalized.voice.first_sentence_min_chars, 24);
+        assert_eq!(normalized.voice.speech_budget_chars, 24);
 
         // Empty JSON object `{}` resolves cleanly to full defaults.
         fs::write(&path, "{}").unwrap();

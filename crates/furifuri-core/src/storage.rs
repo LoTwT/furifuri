@@ -34,10 +34,20 @@ pub const DEFAULT_TTS_MODEL: &str = "gemini-3.8-flash-lite-tts";
 pub const DEFAULT_TTS_VOICE: &str = "Kore";
 /// Default post-speech follow-up listening window in milliseconds.
 pub const DEFAULT_FOLLOW_UP_WINDOW_MS: u64 = 6_000;
+/// Minimum allowed post-speech follow-up listening window in milliseconds.
+pub const MIN_FOLLOW_UP_WINDOW_MS: u64 = 1_000;
+/// Maximum allowed post-speech follow-up listening window in milliseconds.
+pub const MAX_FOLLOW_UP_WINDOW_MS: u64 = 30_000;
 /// Default near-field RMS energy ratio threshold (~ -6 dB) relative to the prior PTT turn.
 pub const DEFAULT_NEAR_FIELD_RMS_RATIO: f32 = 0.5;
+/// Minimum allowed near-field RMS energy ratio.
+pub const MIN_NEAR_FIELD_RMS_RATIO: f32 = 0.0;
+/// Maximum allowed near-field RMS energy ratio.
+pub const MAX_NEAR_FIELD_RMS_RATIO: f32 = 2.0;
 /// Default aggressive first-sentence minimum character threshold for low TTFA.
 pub const DEFAULT_FIRST_SENTENCE_MIN_CHARS: usize = 12;
+/// Minimum allowed first-sentence character threshold.
+pub const MIN_FIRST_SENTENCE_MIN_CHARS: usize = 1;
 /// Default per-turn soft spoken character budget before switching to Tail Handoff.
 pub const DEFAULT_SPEECH_BUDGET_CHARS: usize = 120;
 
@@ -1031,6 +1041,97 @@ pub struct VoiceSettings {
     pub hotwords_enabled: bool,
 }
 
+impl VoiceSettings {
+    /// Strictly validates all persisted/DTO voice settings bounds and required strings.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.stt_model.trim().is_empty() {
+            return Err("sttModel must not be empty".to_owned());
+        }
+        if self.tts_model.trim().is_empty() {
+            return Err("ttsModel must not be empty".to_owned());
+        }
+        if self.tts_voice.trim().is_empty() {
+            return Err("ttsVoice must not be empty".to_owned());
+        }
+        if !self.near_field_rms_ratio.is_finite()
+            || !(MIN_NEAR_FIELD_RMS_RATIO..=MAX_NEAR_FIELD_RMS_RATIO)
+                .contains(&self.near_field_rms_ratio)
+        {
+            return Err(format!(
+                "nearFieldRmsRatio must be finite and within {MIN_NEAR_FIELD_RMS_RATIO}..={MAX_NEAR_FIELD_RMS_RATIO}"
+            ));
+        }
+        if !(MIN_FOLLOW_UP_WINDOW_MS..=MAX_FOLLOW_UP_WINDOW_MS).contains(&self.follow_up_window_ms)
+        {
+            return Err(format!(
+                "followUpWindowMs must be within {MIN_FOLLOW_UP_WINDOW_MS}..={MAX_FOLLOW_UP_WINDOW_MS}"
+            ));
+        }
+        if self.first_sentence_min_chars < MIN_FIRST_SENTENCE_MIN_CHARS {
+            return Err(format!(
+                "firstSentenceMinChars must be at least {MIN_FIRST_SENTENCE_MIN_CHARS}"
+            ));
+        }
+        if self.speech_budget_chars < self.first_sentence_min_chars {
+            return Err(
+                "speechBudgetChars must be greater than or equal to firstSentenceMinChars"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Normalizes hand-edited or legacy deserialized voice settings into valid bounds,
+    /// replacing blank required strings or non-finite floats with defaults and clamping ranges.
+    pub fn normalized(mut self) -> Self {
+        let stt = self.stt_model.trim();
+        self.stt_model = if stt.is_empty() {
+            DEFAULT_STT_MODEL.to_owned()
+        } else {
+            stt.to_owned()
+        };
+
+        let tts = self.tts_model.trim();
+        self.tts_model = if tts.is_empty() {
+            DEFAULT_TTS_MODEL.to_owned()
+        } else {
+            tts.to_owned()
+        };
+
+        let voice = self.tts_voice.trim();
+        self.tts_voice = if voice.is_empty() {
+            DEFAULT_TTS_VOICE.to_owned()
+        } else {
+            voice.to_owned()
+        };
+
+        self.input_device_id = self
+            .input_device_id
+            .and_then(|id| {
+                let trimmed = id.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+
+        self.near_field_rms_ratio = if self.near_field_rms_ratio.is_finite() {
+            self.near_field_rms_ratio
+                .clamp(MIN_NEAR_FIELD_RMS_RATIO, MAX_NEAR_FIELD_RMS_RATIO)
+        } else {
+            DEFAULT_NEAR_FIELD_RMS_RATIO
+        };
+
+        self.follow_up_window_ms = self
+            .follow_up_window_ms
+            .clamp(MIN_FOLLOW_UP_WINDOW_MS, MAX_FOLLOW_UP_WINDOW_MS);
+        self.first_sentence_min_chars = self
+            .first_sentence_min_chars
+            .max(MIN_FIRST_SENTENCE_MIN_CHARS);
+        self.speech_budget_chars = self
+            .speech_budget_chars
+            .max(self.first_sentence_min_chars);
+        self
+    }
+}
+
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
@@ -1547,5 +1648,32 @@ mod tests {
         for kind in [TtsBackendKind::Gemini, TtsBackendKind::OsNative, TtsBackendKind::Mock] {
             assert_eq!(TtsBackendKind::parse(kind.as_str()), Some(kind));
         }
+
+        // Default settings validate cleanly; out-of-range / non-finite / blank inputs fail
+        // strict validation and normalize safely back into valid bounds.
+        assert!(VoiceSettings::default().validate().is_ok());
+
+        let broken = VoiceSettings {
+            stt_model: "   ".into(),
+            tts_model: "".into(),
+            tts_voice: "\t".into(),
+            input_device_id: Some("   ".into()),
+            near_field_rms_ratio: f32::INFINITY,
+            follow_up_window_ms: 0,
+            first_sentence_min_chars: 0,
+            speech_budget_chars: 0,
+            ..VoiceSettings::default()
+        };
+        assert!(broken.validate().is_err());
+        let fixed = broken.normalized();
+        assert!(fixed.validate().is_ok());
+        assert_eq!(fixed.stt_model, DEFAULT_STT_MODEL);
+        assert_eq!(fixed.tts_model, DEFAULT_TTS_MODEL);
+        assert_eq!(fixed.tts_voice, DEFAULT_TTS_VOICE);
+        assert_eq!(fixed.input_device_id, None);
+        assert!((fixed.near_field_rms_ratio - DEFAULT_NEAR_FIELD_RMS_RATIO).abs() < f32::EPSILON);
+        assert_eq!(fixed.follow_up_window_ms, MIN_FOLLOW_UP_WINDOW_MS);
+        assert_eq!(fixed.first_sentence_min_chars, MIN_FIRST_SENTENCE_MIN_CHARS);
+        assert_eq!(fixed.speech_budget_chars, MIN_FIRST_SENTENCE_MIN_CHARS);
     }
 }

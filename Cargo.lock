@@ -656,6 +656,7 @@ dependencies = [
  "block2",
  "cpal",
  "dispatch2",
+ "furifuri-core",
  "objc2-core-audio",
  "sonora",
  "thiserror 2.0.21",

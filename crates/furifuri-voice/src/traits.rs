@@ -43,6 +43,12 @@ pub trait SttSession: Send {
     fn cancel(&mut self) -> BoxFuture<'_, Result<(), VoiceError>>;
 
     /// Yields the next [`TranscriptEvent`], or `Ok(None)` once the session ends cleanly.
+    ///
+    /// # Cancel Safety
+    ///
+    /// Implementations MUST be driven by a background task + bounded/unbounded channel so
+    /// dropping the returned future inside `tokio::select!` never drops buffered transcript
+    /// events or tears down the underlying transport connection.
     fn next_event(&mut self) -> BoxFuture<'_, Result<Option<TranscriptEvent>, VoiceError>>;
 }
 
@@ -77,6 +83,12 @@ pub trait TtsStreamSession: Send {
     fn output_routing(&self) -> TtsOutputRouting;
 
     /// Yields the next decoded [`TtsAudioChunk`], or `Ok(None)` when synthesis completes.
+    ///
+    /// # Cancel Safety
+    ///
+    /// Implementations MUST be driven by a background task + channel so dropping the returned
+    /// future inside `tokio::select!` never drops decoded PCM chunks or terminates the
+    /// underlying synthesis stream prematurely.
     fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<TtsAudioChunk>, VoiceError>>;
 }
 
@@ -87,6 +99,12 @@ pub trait TtsStreamSession: Send {
 pub trait PlaybackSink: Send + Sync {
     /// Pushes decoded `f32` PCM samples tagged with `(segment_id, epoch)` into the playback buffer,
     /// yielding/retrying on backpressure until written or `cancel` fires.
+    ///
+    /// # Contract
+    ///
+    /// - When `samples` is empty, implementations MUST return `Ok(())` immediately without blocking.
+    /// - When `epoch` is stale (superseded by [`Self::clear_playback`]) or `cancel` is triggered,
+    ///   implementations MUST return `Err(VoiceError::Cancelled)`.
     #[allow(clippy::too_many_arguments)]
     fn push_segment_pcm<'a>(
         &'a self,
@@ -258,9 +276,10 @@ impl VoiceClock for MockVoiceClock {
                 Some(None)
             } else {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let deadline = guard
-                    .now_ms
-                    .saturating_add(duration.as_millis().min(u64::MAX as u128) as u64);
+                // Round non-zero sub-millisecond durations up to at least 1ms so virtual clock
+                // sleepers never hang or spin at a zero-ms delta.
+                let delta_ms = (duration.as_millis().min(u64::MAX as u128) as u64).max(1);
+                let deadline = guard.now_ms.saturating_add(delta_ms);
                 let (tx, rx) = oneshot::channel();
                 guard.waiters.push((deadline, tx));
                 Some(Some(rx))
@@ -322,6 +341,18 @@ mod tests {
         assert!(handle_a.await.unwrap());
         assert_eq!(clock.set_ms(2_000), 2_000);
         assert_eq!(clock.set_ms(1_500), 2_000);
+
+        // Non-zero sub-millisecond duration rounds up to 1ms and wakes on advance_ms(1).
+        let clock_sub = Arc::clone(&clock);
+        let sub_handle = tokio::spawn(async move {
+            clock_sub
+                .sleep(Duration::from_micros(250), CancellationToken::new())
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!sub_handle.is_finished());
+        assert_eq!(clock.advance_ms(1), 2_001);
+        assert!(sub_handle.await.unwrap());
     }
 
     #[test]

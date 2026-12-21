@@ -70,26 +70,40 @@ impl TryFrom<JsVoiceSettingsView> for VoiceSettings {
         let tts_backend = TtsBackendKind::parse(&value.tts_backend).ok_or_else(|| {
             JsError::Type(format!("unknown ttsBackend `{}`", value.tts_backend))
         })?;
-        if !value.near_field_rms_ratio.is_finite() || value.near_field_rms_ratio < 0.0 {
+        if !value.near_field_rms_ratio.is_finite() {
             return Err(JsError::Type(
-                "nearFieldRmsRatio must be a finite non-negative number".to_owned(),
+                "nearFieldRmsRatio must be a finite number".to_owned(),
             ));
         }
-        Ok(Self {
-            stt_model: value.stt_model,
-            tts_model: value.tts_model,
-            tts_voice: value.tts_voice,
+        let ratio_f32 = value.near_field_rms_ratio as f32;
+        if !ratio_f32.is_finite() {
+            return Err(JsError::Type(
+                "nearFieldRmsRatio overflows finite f32 range".to_owned(),
+            ));
+        }
+
+        let input_device_id = value.input_device_id.and_then(|id| {
+            let trimmed = id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+
+        let parsed = Self {
+            stt_model: value.stt_model.trim().to_owned(),
+            tts_model: value.tts_model.trim().to_owned(),
+            tts_voice: value.tts_voice.trim().to_owned(),
             tts_backend,
-            input_device_id: value.input_device_id,
+            input_device_id,
             follow_up_enabled: value.follow_up_enabled,
             follow_up_window_ms: value.follow_up_window_ms,
             disable_follow_up_on_bluetooth: value.disable_follow_up_on_bluetooth,
-            near_field_rms_ratio: value.near_field_rms_ratio as f32,
+            near_field_rms_ratio: ratio_f32,
             ptt_chime_enabled: value.ptt_chime_enabled,
             first_sentence_min_chars: value.first_sentence_min_chars as usize,
             speech_budget_chars: value.speech_budget_chars as usize,
             hotwords_enabled: value.hotwords_enabled,
-        })
+        };
+        parsed.validate().map_err(JsError::Type)?;
+        Ok(parsed)
     }
 }
 
@@ -285,5 +299,81 @@ mod tests {
         assert!(VoiceBridge::stop_speech().accepted);
         assert!(VoiceBridge::cancel_follow_up().accepted);
         assert!(VoiceBridge::list_audio_transports().is_empty());
+    }
+
+    #[test]
+    fn js_voice_settings_rejects_f32_overflow_bounds_and_blank_fields() {
+        // 1e100 is finite in f64 but overflows to +inf in f32: MUST be rejected as JsError::Type.
+        let overflow = JsVoiceSettingsView {
+            near_field_rms_ratio: 1e100,
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(overflow),
+            Err(JsError::Type(_))
+        ));
+
+        let negative = JsVoiceSettingsView {
+            near_field_rms_ratio: -0.1,
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(negative),
+            Err(JsError::Type(_))
+        ));
+
+        let too_large = JsVoiceSettingsView {
+            near_field_rms_ratio: 2.5,
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(too_large),
+            Err(JsError::Type(_))
+        ));
+
+        let low_window = JsVoiceSettingsView {
+            follow_up_window_ms: 500,
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(low_window),
+            Err(JsError::Type(_))
+        ));
+
+        let zero_min = JsVoiceSettingsView {
+            first_sentence_min_chars: 0,
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(zero_min),
+            Err(JsError::Type(_))
+        ));
+
+        let budget_lt_min = JsVoiceSettingsView {
+            first_sentence_min_chars: 20,
+            speech_budget_chars: 10,
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(budget_lt_min),
+            Err(JsError::Type(_))
+        ));
+
+        let blank_stt = JsVoiceSettingsView {
+            stt_model: "   ".into(),
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(blank_stt),
+            Err(JsError::Type(_))
+        ));
+
+        // Blank input_device_id normalizes cleanly to None.
+        let blank_device = JsVoiceSettingsView {
+            input_device_id: Some("   ".into()),
+            ..JsVoiceSettingsView::default()
+        };
+        let parsed = VoiceSettings::try_from(blank_device).unwrap();
+        assert_eq!(parsed.input_device_id, None);
     }
 }

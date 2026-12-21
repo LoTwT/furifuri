@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+furifuri-core = { path = "../furifuri-core" }
 cpal = "0.18"
 sonora = "0.3.0"
 thiserror = "2"
@@ -18,9 +19,11 @@ objc2-core-audio = { version = "0.3", features = ["AudioHardware", "block2", "di
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Com_StructuredStorage",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
 ] }
 windows-core = "0.62"
