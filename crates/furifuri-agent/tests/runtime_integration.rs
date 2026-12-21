@@ -1962,3 +1962,877 @@ async fn r5_crash_recovery_hydrate_new_runtime_resumes_with_strict_seq_and_confl
     assert_eq!(client, coalescer.get_snapshot());
     assert_eq!(client.dropped_stale_events, 0);
 }
+
+#[tokio::test]
+async fn m2_pr4_dynamic_alite_soft_prompt_respects_safety_mode_and_provenance() {
+    let store = InMemoryStore::new_with_conversation("conv-alite");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    for _ in 0..4 {
+        mock.push_text_reply("ok");
+    }
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig {
+            system_instruction: Some("You are Furifuri.".into()),
+            ..AgentRuntimeConfig::default()
+        },
+    );
+
+    // 1. Auto + UserTyped -> MUST NOT inject A-lite voice prompt.
+    let mut settings = store.load_settings().unwrap();
+    settings.output_safety_mode = furifuri_core::OutputSafetyMode::Auto;
+    store.save_settings(&settings).unwrap();
+    runtime
+        .send_turn("conv-alite", TurnInput::text("typed in auto", InputProvenance::UserTyped))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    // 2. Auto + UserVoice -> MUST inject A-lite voice prompt alongside base system instruction.
+    runtime
+        .send_turn("conv-alite", TurnInput::text("spoken in auto", InputProvenance::UserVoice))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    // 3. Silent + UserVoice -> MUST NOT inject A-lite voice prompt.
+    settings.output_safety_mode = furifuri_core::OutputSafetyMode::Silent;
+    store.save_settings(&settings).unwrap();
+    runtime
+        .send_turn("conv-alite", TurnInput::text("spoken in silent", InputProvenance::UserVoice))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    // 4. VoiceFirst + UserTyped -> MUST inject A-lite voice prompt.
+    settings.output_safety_mode = furifuri_core::OutputSafetyMode::VoiceFirst;
+    store.save_settings(&settings).unwrap();
+    runtime
+        .send_turn("conv-alite", TurnInput::text("typed in voice_first", InputProvenance::UserTyped))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 4);
+
+    assert_eq!(reqs[0].system_instruction.as_deref(), Some("You are Furifuri."));
+    assert!(!reqs[0].system_instruction.as_deref().unwrap().contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT));
+
+    let sys_auto_voice = reqs[1].system_instruction.as_deref().unwrap();
+    assert!(sys_auto_voice.contains("You are Furifuri."));
+    assert!(sys_auto_voice.contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT));
+
+    assert_eq!(reqs[2].system_instruction.as_deref(), Some("You are Furifuri."));
+    assert!(!reqs[2].system_instruction.as_deref().unwrap().contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT));
+
+    let sys_voice_first = reqs[3].system_instruction.as_deref().unwrap();
+    assert!(sys_voice_first.contains("You are Furifuri."));
+    assert!(sys_voice_first.contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT));
+}
+
+#[tokio::test]
+async fn m2_pr4_foreground_context_is_injected_for_mock_and_gemini_providers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use furifuri_core::ForegroundContext;
+
+    // --- Part A: MockLlmProvider ---
+    let store = InMemoryStore::new_with_conversation("conv-fg-mock");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_text_reply("Got foreground context.");
+    mock.push_text_reply("No foreground context.");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs.clone(),
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let mut input_with_fg = TurnInput::text("Explain this error", InputProvenance::QuickAsk);
+    input_with_fg.foreground = Some(ForegroundContext::new(
+        "VS Code",
+        "runtime.rs — furifuri",
+        "macos:pid:4242",
+    ));
+    runtime
+        .send_turn("conv-fg-mock", input_with_fg)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    // Empty app_name & window_title (only handle_token set) must NOT inject foreground text.
+    let mut input_empty_fg = TurnInput::text("Plain question", InputProvenance::UserTyped);
+    input_empty_fg.foreground = Some(ForegroundContext::new("", "", "macos:pid:1"));
+    runtime
+        .send_turn("conv-fg-mock", input_empty_fg)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let first_turn_texts: Vec<String> = reqs[0]
+        .items
+        .iter()
+        .filter_map(|i| match i.decode_content().ok() {
+            Some(ItemContent::Text { markdown }) => Some(markdown),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        first_turn_texts
+            .iter()
+            .any(|t| t.contains("VS Code") && t.contains("runtime.rs — furifuri") && !t.contains("macos:pid:4242")),
+        "MockLlmProvider must receive formatted foreground context without internal handle_token: {first_turn_texts:?}"
+    );
+    // Second turn must only have the first turn's items + "Plain question" (no second foreground marker).
+    let fg_count = reqs[1]
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.decode_content().ok(),
+                Some(ItemContent::Text { ref markdown }) if markdown.starts_with("[Foreground Context]")
+            )
+        })
+        .count();
+    assert_eq!(fg_count, 1, "handle_token-only foreground must not be injected");
+
+    // --- Part B: GeminiProvider (live loopback HTTP wire verification) ---
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let captured_body = Arc::new(Mutex::new(String::new()));
+    let captured_body_server = Arc::clone(&captured_body);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Read headers + full Content-Length body.
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if expected_total.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let header_end = pos + 4;
+                let headers = String::from_utf8_lossy(&raw[..pos]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(header_end + content_len);
+            }
+            if let Some(total) = expected_total
+                && raw.len() >= total
+            {
+                break;
+            }
+        }
+        let header_sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let body_str = String::from_utf8_lossy(&raw[header_sep..]).into_owned();
+        *captured_body_server.lock().unwrap() = body_str;
+
+        let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Seen Safari.\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let gemini_store = InMemoryStore::new_with_conversation("conv-fg-gemini");
+    let mut gemini_settings = gemini_store.load_settings().unwrap();
+    gemini_settings.provider.api_base_url = format!("http://{addr}");
+    gemini_settings.provider.force_direct = true;
+    gemini_settings.output_safety_mode = furifuri_core::OutputSafetyMode::Auto;
+    gemini_store.save_settings(&gemini_settings).unwrap();
+
+    let gemini_runtime = AgentRuntime::new(
+        gemini_store.clone(),
+        gemini_store.clone(),
+        gemini_store.clone(),
+        blobs,
+        Arc::new(furifuri_agent::GeminiProvider::new()),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let mut voice_fg_input = TurnInput::text("帮我总结当前网页", InputProvenance::UserVoice);
+    voice_fg_input.foreground = Some(ForegroundContext::new(
+        "Safari",
+        "Rust Async Book",
+        "macos:pid:77",
+    ));
+    let outcome = gemini_runtime
+        .send_turn("conv-fg-gemini", voice_fg_input)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    server.join().unwrap();
+
+    let parsed: Value = serde_json::from_str(&captured_body.lock().unwrap()).expect("valid JSON");
+    // Verify GeminiProvider received both foreground context in `contents[0].parts` AND A-lite systemInstruction!
+    let user_parts = parsed["contents"][0]["parts"].as_array().unwrap();
+    assert!(
+        user_parts.iter().any(|p| {
+            p["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Safari") && s.contains("Rust Async Book"))
+        }),
+        "Gemini wire payload must include foreground context: {parsed}"
+    );
+    assert!(
+        parsed["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT)),
+        "Gemini wire payload must include A-lite voice prompt for Auto+UserVoice: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn m2_pr4_record_speech_interruption_handles_completed_and_running_turns_plus_guard() {
+    let store = InMemoryStore::new_with_conversation("conv-speech-int");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Turn 1: finishes cleanly (with Thought + CJK Text + Usage), then TTS barge-in arrives AFTER TurnCompleted!
+    let turn1_usage = UsageStats {
+        input_tokens: 100,
+        output_tokens: 60,
+        cached_input_tokens: 20,
+        reasoning_tokens: 15,
+        total_tokens: 175,
+    };
+    mock.push_step(
+        MockStep::new(vec![
+            MockStreamChunk::Thought {
+                text: "这是一段内部思考，不应该被算入 generated。".into(),
+                thought_signature: Some("sig-t1-thought".into()),
+            },
+            MockStreamChunk::Text("你好世界，这是第一句。".into()),
+            MockStreamChunk::Text("这是尚未播报的第二句。".into()),
+        ])
+        .with_usage(turn1_usage.clone()),
+    );
+
+    // Turn 2: slow streaming turn interrupted while still Running!
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Text("正在播报的内容".into()),
+        MockStreamChunk::Delay(Duration::from_secs(5)),
+        MockStreamChunk::Text("永远不会到达".into()),
+    ]));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    // --- Part A: Retroactive interruption AFTER TurnCompleted (Phoenix P0-3) ---
+    let h1 = runtime
+        .send_turn("conv-speech-int", TurnInput::text("讲个故事", InputProvenance::UserVoice))
+        .await
+        .unwrap();
+    let t1_id = h1.turn_id.clone();
+    assert!(matches!(h1.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+
+    let completed_before = store.get_turn(&t1_id).unwrap().unwrap();
+    assert_eq!(completed_before.status, TurnStatus::Completed);
+    let original_finished_at = completed_before.finished_at_ms;
+    assert!(original_finished_at.is_some());
+
+    // Pass mid-UTF-8 byte offset `5` (splits '好' in "你好世界...") -> must align safely to 3!
+    let updated = runtime
+        .record_speech_interruption(
+            "conv-speech-int",
+            &t1_id,
+            Some(5),
+            Some("你好".into()),
+            vec!["我查一下…".into()],
+            InterruptReason::UserBargeIn,
+        )
+        .await
+        .unwrap();
+    assert!(updated);
+
+    let after = store.get_turn(&t1_id).unwrap().unwrap();
+    assert_eq!(after.status, TurnStatus::Interrupted);
+    assert_eq!(after.finished_at_ms, original_finished_at, "finished_at_ms must be preserved");
+    assert_eq!(after.usage, Some(turn1_usage), "usage must be preserved");
+    let info = after.interrupted.expect("interrupted info must be written");
+    assert_eq!(info.generated, "你好世界，这是第一句。这是尚未播报的第二句。");
+    assert!(!info.generated.contains("内部思考"), "Thought must be excluded from generated");
+    assert_eq!(info.spoken_until, Some(3), "mid-CJK byte offset 5 must floor-align to 3");
+    assert_eq!(info.spoken_text.as_deref(), Some("你好"));
+    assert_eq!(info.spoken_extras, vec!["我查一下…".to_owned()]);
+    assert_eq!(info.reason, InterruptReason::UserBargeIn);
+
+    // Second call on already-interrupted turn or wrong conversation returns Ok(false).
+    assert!(
+        !runtime
+            .record_speech_interruption(
+                "conv-speech-int",
+                &t1_id,
+                Some(6),
+                None,
+                Vec::new(),
+                InterruptReason::UserBargeIn,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !runtime
+            .record_speech_interruption(
+                "other-conv",
+                &t1_id,
+                Some(6),
+                None,
+                Vec::new(),
+                InterruptReason::UserBargeIn,
+            )
+            .await
+            .unwrap()
+    );
+
+    // --- Part B: Running turn with atomic `expected_turn_id` guard ---
+    let mut rx = runtime.subscribe_events();
+    let h2 = runtime
+        .send_turn("conv-speech-int", TurnInput::text("继续说", InputProvenance::UserVoice))
+        .await
+        .unwrap();
+    let t2_id = h2.turn_id.clone();
+
+    loop {
+        if matches!(
+            rx.recv().await.unwrap(),
+            AgentEvent::BlockStarted {
+                role: furifuri_core::BlockRole::Assistant,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    // Wrong `expected_turn_id` must NOT interrupt active `t2_id`!
+    let mismatch = runtime
+        .interrupt_turn_with_spoken_until(
+            "conv-speech-int",
+            Some(&t1_id),
+            Some(4),
+            Some("stale".into()),
+            Vec::new(),
+            InterruptReason::UserBargeIn,
+        )
+        .await
+        .unwrap();
+    assert!(!mismatch.interrupted);
+    assert_eq!(runtime.active_turn_id("conv-speech-int").as_deref(), Some(t2_id.as_str()));
+
+    // Matching `t2_id` via `record_speech_interruption` delegates atomically to running interrupt.
+    let interrupted_running = runtime
+        .record_speech_interruption(
+            "conv-speech-int",
+            &t2_id,
+            Some(7), // splits '播' in "正在播报的内容" -> floors to 6 ("正在")
+            Some("正在".into()),
+            vec!["稍等一下".into()],
+            InterruptReason::UserBargeIn,
+        )
+        .await
+        .unwrap();
+    assert!(interrupted_running);
+
+    let out2 = h2.wait().await.unwrap();
+    match out2 {
+        TurnOutcome::Interrupted { closure, .. } => {
+            assert_eq!(closure.interrupted_info.generated, "正在播报的内容");
+            assert_eq!(closure.interrupted_info.spoken_until, Some(6));
+            assert_eq!(closure.interrupted_info.spoken_text.as_deref(), Some("正在"));
+            assert_eq!(closure.interrupted_info.spoken_extras, vec!["稍等一下".to_owned()]);
+        }
+        other => panic!("expected Interrupted outcome, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn m2_pr4_history_reconstruction_preserves_thought_signature_and_appends_memory_truncation_note() {
+    let store = InMemoryStore::new_with_conversation("conv-hist-trunc");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Turn 1: Thought (with thoughtSignature) + 2 parallel FunctionCalls -> FunctionResponses -> CJK Text.
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Thought {
+            text: "先调用两个工具再总结".into(),
+            thought_signature: Some("sig-gemini-thought-1".into()),
+        },
+        MockStreamChunk::function_call(
+            "call-t1-a",
+            "get_current_time",
+            json!({ "label": "a" }),
+            Some("sig-gemini-fc-a".into()),
+        ),
+        MockStreamChunk::function_call(
+            "call-t1-b",
+            "record_turn_checkpoint",
+            json!({ "label": "b" }),
+            None,
+        ),
+    ]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::Text(
+        "第一句核心结论已经说完。第二句很长的详细分析与代码请看文字面板。".into(),
+    )]));
+    // Turn 2 reply after observing audible truncation note.
+    mock.push_text_reply("好的，我直接从第二句重点讲起。");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+
+    // Run Turn 1 to completion, then retroactively record post-completion speech barge-in with
+    // a mid-UTF-8 Chinese byte offset!
+    let h1 = runtime
+        .send_turn(
+            "conv-hist-trunc",
+            TurnInput::text("查时间并记录检查点", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap();
+    let t1_id = h1.turn_id.clone();
+    assert!(matches!(h1.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+
+    // Byte 11 splits '核' in "第一句核心结论..." (3*3=9, '核' is bytes 9..12).
+    assert!(
+        runtime
+            .record_speech_interruption(
+                "conv-hist-trunc",
+                &t1_id,
+                Some(11),
+                None,
+                vec!["我查一下…".into()],
+                InterruptReason::UserBargeIn,
+            )
+            .await
+            .unwrap()
+    );
+
+    let persisted_before_t2 = store.list_items("conv-hist-trunc").unwrap();
+
+    // Run Turn 2: history reconstruction must preserve all Model/Tool items verbatim and append
+    // an in-memory ItemRole::User audible truncation note at the end of Turn 1.
+    let h2 = runtime
+        .send_turn(
+            "conv-hist-trunc",
+            TurnInput::text("刚才没听完，继续讲重点", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(h2.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+
+    // Verify the audible truncation note was NEVER persisted into ConversationStore.
+    let persisted_all = store.list_items("conv-hist-trunc").unwrap();
+    assert!(
+        !persisted_all.iter().any(|i| i.id.contains("audible-truncation")),
+        "audible truncation note must be memory-only and never persisted"
+    );
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 3); // T1 step 1, T1 step 2, T2 step 1
+    let t2_items = &reqs[2].items;
+
+    // Every persisted Turn 1 Model item's `provider_raw_json` & `thought_signature` must be 100% intact.
+    for orig in persisted_before_t2.iter().filter(|i| i.role == ItemRole::Model) {
+        let replayed = t2_items
+            .iter()
+            .find(|i| i.id == orig.id)
+            .expect("original Model item must remain in history");
+        assert_eq!(replayed.provider_raw_json, orig.provider_raw_json);
+        assert_eq!(replayed.thought_signature, orig.thought_signature);
+        assert_eq!(replayed.content_json, orig.content_json);
+    }
+
+    // Build Gemini wire body and verify strict adjacency + thoughtSignature preservation + note placement.
+    let gemini_body = build_gemini_request_body(
+        &furifuri_agent::LlmTurnRequest {
+            conversation_id: "conv-hist-trunc".into(),
+            turn_id: reqs[2].turn_id.clone(),
+            model: None,
+            system_instruction: reqs[2].system_instruction.clone(),
+            items: t2_items.clone(),
+            tools: reqs[2].tools.clone(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let contents = gemini_body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 5);
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(contents[1]["role"], "model");
+    let model_step1_parts = contents[1]["parts"].as_array().unwrap();
+    assert_eq!(model_step1_parts.len(), 3);
+    assert_eq!(model_step1_parts[0]["thought"], true);
+    assert_eq!(model_step1_parts[0]["thoughtSignature"], "sig-gemini-thought-1");
+    assert_eq!(model_step1_parts[1]["thoughtSignature"], "sig-gemini-fc-a");
+    assert_eq!(model_step1_parts[1]["functionCall"]["name"], "get_current_time");
+    assert_eq!(model_step1_parts[2]["functionCall"]["name"], "record_turn_checkpoint");
+
+    // Adjacent `user` content holds BOTH parallel functionResponses with zero corruption.
+    assert_eq!(contents[2]["role"], "user");
+    let fr_parts = contents[2]["parts"].as_array().unwrap();
+    assert_eq!(fr_parts.len(), 2);
+    assert_eq!(fr_parts[0]["functionResponse"]["name"], "get_current_time");
+    assert_eq!(fr_parts[1]["functionResponse"]["name"], "record_turn_checkpoint");
+
+    // Turn 1 final model text remains untouched.
+    assert_eq!(contents[3]["role"], "model");
+    assert_eq!(
+        contents[3]["parts"][0]["text"],
+        "第一句核心结论已经说完。第二句很长的详细分析与代码请看文字面板。"
+    );
+
+    // Turn 2 `user` content begins with the in-memory audible truncation note (safely floored to "第一句")
+    // followed by Turn 2's actual user prompt!
+    assert_eq!(contents[4]["role"], "user");
+    let final_user_parts = contents[4]["parts"].as_array().unwrap();
+    assert_eq!(final_user_parts.len(), 2);
+    let note_text = final_user_parts[0]["text"].as_str().unwrap();
+    assert!(note_text.contains("「第一句」"), "expected safe CJK slice in note: {note_text}");
+    assert!(note_text.contains("我查一下…"));
+    assert!(note_text.contains("请勿假定用户已听完全文"));
+    assert_eq!(final_user_parts[1]["text"], "刚才没听完，继续讲重点");
+}
+
+#[tokio::test]
+async fn m2_pr4_conversation_envelope_shared_monotonic_seq_and_atomic_mutate_axes() {
+    use furifuri_core::{OverlayAxis, SegmentKind, SpeechMode, SpeechSegment};
+
+    let store = InMemoryStore::new_with_conversation("conv-a");
+    store.create_conversation("conv-b", "Chat B", 1_001).unwrap();
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_text_reply("Reply A");
+    mock.push_text_reply("Reply B");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut legacy_rx = runtime.subscribe_events();
+    let mut env_rx = runtime.subscribe_conversation_events();
+
+    // 1. VoiceOrchestrator-style Draft* events via `emit_conversation_event` share the SAME
+    //    monotonic seq as `send_turn` and trailing Speech* events on `conv-a`.
+    let draft_turn_id = "turn-voice-a";
+    let ev1 = runtime.emit_conversation_event("conv-a", |seq| AgentEvent::DraftStarted {
+        turn_id: draft_turn_id.into(),
+        seq,
+        provenance: InputProvenance::UserVoice,
+    });
+    let ev2 = runtime.emit_conversation_event("conv-a", |seq| {
+        AgentEvent::DraftTranscriptUpdated {
+            turn_id: draft_turn_id.into(),
+            seq,
+            stable_text: "你好".into(),
+            provisional_text: "世界".into(),
+        }
+    });
+    let ev3 = runtime.emit_conversation_event("conv-a", |seq| AgentEvent::DraftCommitted {
+        turn_id: draft_turn_id.into(),
+        seq,
+    });
+    assert_eq!((ev1.seq(), ev2.seq(), ev3.seq()), (1, 2, 3));
+
+    // Interleave a turn on `conv-a` and a turn on `conv-b`.
+    let mut input_a = TurnInput::text("你好世界", InputProvenance::UserVoice);
+    input_a.client_turn_id = Some(draft_turn_id.into());
+    let ha = runtime.send_turn("conv-a", input_a).await.unwrap();
+    let hb = runtime
+        .send_turn("conv-b", TurnInput::text("Hello B", InputProvenance::UserTyped))
+        .await
+        .unwrap();
+    assert!(matches!(ha.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+    assert!(matches!(hb.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+
+    // Emit trailing SpeechSegmentReady + SpeechStopped after TurnCompleted on `conv-a`.
+    runtime.emit_conversation_event("conv-a", |seq| AgentEvent::SpeechSegmentReady {
+        turn_id: draft_turn_id.into(),
+        seq,
+        segment: SpeechSegment {
+            segment_id: "seg-1".into(),
+            turn_id: draft_turn_id.into(),
+            kind: SegmentKind::Verbatim,
+            source: Some(0..7),
+            spoken_text: "Reply A".into(),
+            anchors: vec![(0, 0)],
+        },
+        mode: SpeechMode::Verbatim,
+    });
+    runtime.emit_conversation_event("conv-a", |seq| AgentEvent::SpeechStopped {
+        turn_id: draft_turn_id.into(),
+        seq,
+    });
+
+    // Collect from both channels and verify 1:1 parity + authoritative conversation_id routing.
+    let legacy_events = collect_events(&mut legacy_rx);
+    let mut envelopes = Vec::new();
+    while let Ok(env) = env_rx.try_recv() {
+        envelopes.push(env);
+    }
+    assert_eq!(envelopes.len(), legacy_events.len());
+    for (env, leg) in envelopes.iter().zip(legacy_events.iter()) {
+        assert_eq!(&env.event, leg);
+    }
+
+    let conv_a_events: Vec<AgentEvent> = envelopes
+        .iter()
+        .filter(|e| e.conversation_id == "conv-a")
+        .map(|e| e.event.clone())
+        .collect();
+    let conv_b_events: Vec<AgentEvent> = envelopes
+        .iter()
+        .filter(|e| e.conversation_id == "conv-b")
+        .map(|e| e.event.clone())
+        .collect();
+
+    assert!(!conv_a_events.is_empty());
+    assert!(!conv_b_events.is_empty());
+    // Every `conv-a` event (Draft* + Turn* + Block* + Speech*) projects with ZERO drops!
+    verify_monotonic_events_and_projection("conv-a", &conv_a_events);
+    verify_monotonic_events_and_projection("conv-b", &conv_b_events);
+
+    // 2. Concurrent `mutate_axes` across all 4 orthogonal axes must never clobber or reorder seq.
+    let mut axes_env_rx = runtime.subscribe_conversation_events();
+    let rt1 = runtime.clone();
+    let rt2 = runtime.clone();
+    let rt3 = runtime.clone();
+    let rt4 = runtime.clone();
+
+    let (s1, s2, s3, s4) = tokio::join!(
+        tokio::spawn(async move {
+            rt1.mutate_axes("conv-a", "t-axes", |axes| {
+                axes.input = InputAxis::PttListening;
+            })
+        }),
+        tokio::spawn(async move {
+            rt2.mutate_axes("conv-a", "t-axes", |axes| {
+                axes.run = RunAxis::Streaming;
+            })
+        }),
+        tokio::spawn(async move {
+            rt3.mutate_axes("conv-a", "t-axes", |axes| {
+                axes.speech = SpeechAxis::Speaking {
+                    segment_id: "seg-atomic".into(),
+                    played_ms: 120,
+                };
+            })
+        }),
+        tokio::spawn(async move {
+            rt4.mutate_axes("conv-a", "t-axes", |axes| {
+                axes.overlay = OverlayAxis::CapsuleVisible;
+            })
+        }),
+    );
+    let _ = (s1.unwrap(), s2.unwrap(), s3.unwrap(), s4.unwrap());
+
+    let final_axes = runtime.state_axes();
+    assert_eq!(final_axes.input, InputAxis::PttListening);
+    assert_eq!(final_axes.run, RunAxis::Streaming);
+    assert_eq!(
+        final_axes.speech,
+        SpeechAxis::Speaking {
+            segment_id: "seg-atomic".into(),
+            played_ms: 120,
+        }
+    );
+    assert_eq!(final_axes.overlay, OverlayAxis::CapsuleVisible);
+
+    let mut axes_seqs = Vec::new();
+    let mut last_emitted_axes = None;
+    while let Ok(env) = axes_env_rx.try_recv() {
+        assert_eq!(env.conversation_id, "conv-a");
+        if let AgentEvent::StateAxesChanged { seq, axes, .. } = env.event {
+            axes_seqs.push(seq);
+            last_emitted_axes = Some(axes);
+        }
+    }
+    assert_eq!(axes_seqs.len(), 4);
+    assert!(axes_seqs.windows(2).all(|w| w[0] < w[1]), "StateAxesChanged seqs must strictly increase: {axes_seqs:?}");
+    assert_eq!(last_emitted_axes, Some(final_axes), "final broadcast axes must match authoritative state");
+}
+
+#[tokio::test]
+async fn m2_pr4_summarize_tail_uses_lite_model_handles_cancel_truncation_and_zero_db_pollution() {
+    let store = InMemoryStore::new_with_conversation("conv-tail");
+    let mut settings = store.load_settings().unwrap();
+    settings.provider.primary_model = "gemini-2.5-pro".into();
+    settings.provider.lite_model = "gemini-2.5-flash-lite".into();
+    store.save_settings(&settings).unwrap();
+
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Call 1: normal lite-model summary (with ThoughtDelta ignored + multi-chunk TextDelta).
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Thought {
+            text: "不应该被读出来的内部推理".into(),
+            thought_signature: None,
+        },
+        MockStreamChunk::Text("另外两项配置和完整代码".into()),
+        MockStreamChunk::Text("我都放在面板里了，你可以直接复制。".into()),
+    ]));
+    // Call 2: overlong CJK response -> must be safely truncated to <= max_chars.
+    mock.push_text_reply("第一句已经概括好了。后面还有特别特别长的一段详细列表和说明文字不应该全部念出来。");
+    // Call 3: slow stream -> cancelled mid-flight.
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Text("前半句".into()),
+        MockStreamChunk::Delay(Duration::from_secs(5)),
+        MockStreamChunk::Text("后半句".into()),
+    ]));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // 1. Happy path.
+    let summary = runtime
+        .summarize_tail(
+            "我已经帮你定位到核心报错了。",
+            "详细原因如下：1. 缺少依赖；2. 端口冲突；```rust\nfn main() {}\n```",
+            60,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("summarize_tail succeeds");
+    assert_eq!(summary, "另外两项配置和完整代码我都放在面板里了，你可以直接复制。");
+
+    // 2. Overlong response truncation protection (max_chars = 15 -> snaps to sentence boundary <= 15).
+    let truncated = runtime
+        .summarize_tail("前面已经说完结论。", "很长的剩余内容...", 15, CancellationToken::new())
+        .await
+        .expect("truncated summarize_tail succeeds");
+    assert!(truncated.chars().count() <= 15, "got {} chars: {truncated}", truncated.chars().count());
+    assert_eq!(truncated, "第一句已经概括好了。");
+
+    // 3. Mid-stream cancellation returns AgentError::Cancelled.
+    let cancel_mid = CancellationToken::new();
+    let trigger = cancel_mid.clone();
+    let rt_cancel = runtime.clone();
+    let task = tokio::spawn(async move {
+        rt_cancel
+            .summarize_tail("已播内容", "剩余内容", 50, cancel_mid)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    trigger.cancel();
+    let err = task.await.unwrap().unwrap_err();
+    assert!(matches!(err, AgentError::Cancelled));
+
+    // 4. Pre-cancelled token & empty remaining / zero budget fast paths do NOT invoke provider.
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert!(matches!(
+        runtime.summarize_tail("a", "b", 20, pre_cancelled).await,
+        Err(AgentError::Cancelled)
+    ));
+    assert_eq!(
+        runtime
+            .summarize_tail("a", "   ", 20, CancellationToken::new())
+            .await
+            .unwrap(),
+        ""
+    );
+    assert_eq!(
+        runtime
+            .summarize_tail("a", "non-empty", 0, CancellationToken::new())
+            .await
+            .unwrap(),
+        ""
+    );
+
+    // Verify recorded requests used `lite_model`, zero tools, passed `already_spoken`, and
+    // caused ZERO database or event-bus pollution.
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 3);
+    for req in &reqs {
+        assert_eq!(req.model, "gemini-2.5-flash-lite");
+        assert!(req.tools.is_empty());
+    }
+    let prompt_text = match reqs[0].items[0].decode_content().unwrap() {
+        ItemContent::Text { markdown } => markdown,
+        other => panic!("expected Text prompt, got {other:?}"),
+    };
+    assert!(prompt_text.contains("我已经帮你定位到核心报错了。"));
+    assert!(prompt_text.contains("严禁复读"));
+    assert!(store.list_turns("conv-tail").unwrap().is_empty(), "summarize_tail must not pollute DB");
+    assert!(store.list_items("conv-tail").unwrap().is_empty(), "summarize_tail must not pollute DB");
+    assert!(collect_events(&mut rx).is_empty(), "summarize_tail must not emit conversation events");
+}
