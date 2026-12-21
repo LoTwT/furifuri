@@ -256,6 +256,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, mpsc};
     use std::thread::{self, JoinHandle};
 
@@ -311,12 +312,14 @@ mod platform {
             pwstrdeviceid: &PCWSTR,
             dwnewstate: DEVICE_STATE,
         ) -> WinResult<()> {
-            // When the sole active endpoint is unplugged or disabled, Windows may raise
-            // `OnDeviceStateChanged` without a subsequent `OnDefaultDeviceChanged`.
-            if dwnewstate != DEVICE_STATE_ACTIVE {
-                let kind = resolve_endpoint_kind(pwstrdeviceid);
-                (self.on_event)(DeviceMonitorEvent::DevicesChanged(kind));
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                // When the sole active endpoint is unplugged or disabled, Windows may raise
+                // `OnDeviceStateChanged` without a subsequent `OnDefaultDeviceChanged`.
+                if dwnewstate != DEVICE_STATE_ACTIVE {
+                    let kind = resolve_endpoint_kind(pwstrdeviceid);
+                    (self.on_event)(DeviceMonitorEvent::DevicesChanged(kind));
+                }
+            }));
             Ok(())
         }
 
@@ -325,8 +328,10 @@ mod platform {
         }
 
         fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> WinResult<()> {
-            let kind = resolve_endpoint_kind(pwstrdeviceid);
-            (self.on_event)(DeviceMonitorEvent::DevicesChanged(kind));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let kind = resolve_endpoint_kind(pwstrdeviceid);
+                (self.on_event)(DeviceMonitorEvent::DevicesChanged(kind));
+            }));
             Ok(())
         }
 
@@ -336,13 +341,15 @@ mod platform {
             role: ERole,
             _pwstrdefaultdeviceid: &PCWSTR,
         ) -> WinResult<()> {
-            if role == eConsole {
-                if flow == eCapture {
-                    (self.on_event)(DeviceMonitorEvent::DefaultChanged(AudioDeviceKind::Input));
-                } else if flow == eRender {
-                    (self.on_event)(DeviceMonitorEvent::DefaultChanged(AudioDeviceKind::Output));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if role == eConsole {
+                    if flow == eCapture {
+                        (self.on_event)(DeviceMonitorEvent::DefaultChanged(AudioDeviceKind::Input));
+                    } else if flow == eRender {
+                        (self.on_event)(DeviceMonitorEvent::DefaultChanged(AudioDeviceKind::Output));
+                    }
                 }
-            }
+            }));
             Ok(())
         }
 

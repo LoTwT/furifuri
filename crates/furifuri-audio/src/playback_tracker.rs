@@ -87,7 +87,12 @@ impl SegmentPlaybackTracker {
     }
 
     /// Resets all tracked spans and completed segments for a new playback `epoch`.
+    ///
+    /// Enforces strict monotonicity: stale epochs (`epoch < self.tracked_epoch`) are ignored.
     pub fn reset_for_epoch(&mut self, epoch: u64) {
+        if epoch < self.tracked_epoch {
+            return;
+        }
         self.tracked_epoch = epoch;
         self.spans.clear();
         self.completed_segment_ids.clear();
@@ -98,8 +103,14 @@ impl SegmentPlaybackTracker {
     /// replacing the underlying playback ring buffer (e.g., idle output release or
     /// default-device hot-swap), then clears remaining sample-space spans because the
     /// next ring starts back at cursor `0`.
+    ///
+    /// Enforces strict monotonicity: stale epochs (`current_epoch < self.tracked_epoch`)
+    /// are ignored without rolling back or wiping newer state.
     pub fn sync_and_reset_ring(&mut self, current_epoch: u64, final_read_cursor: u64) {
-        if self.tracked_epoch != current_epoch {
+        if current_epoch < self.tracked_epoch {
+            return;
+        }
+        if current_epoch > self.tracked_epoch {
             self.reset_for_epoch(current_epoch);
             return;
         }
@@ -188,13 +199,25 @@ impl SegmentPlaybackTracker {
 
     /// Resolves the current consumer-side [`PlaybackCursor`] from `current_epoch`,
     /// `effective_read_cursor`, and `is_playing`.
+    ///
+    /// Enforces strict monotonicity: a stale `current_epoch < self.tracked_epoch` never
+    /// downgrades `tracked_epoch` or clears newer segments, returning an empty cursor.
     pub fn resolve(
         &mut self,
         current_epoch: u64,
         effective_read_cursor: u64,
         is_playing: bool,
     ) -> PlaybackCursor {
-        if self.tracked_epoch != current_epoch {
+        if current_epoch < self.tracked_epoch {
+            return PlaybackCursor {
+                epoch: current_epoch,
+                segment_id: None,
+                played_ms: 0,
+                is_playing: false,
+                completed_segment_ids: Vec::new(),
+            };
+        }
+        if current_epoch > self.tracked_epoch {
             self.reset_for_epoch(current_epoch);
             return PlaybackCursor {
                 epoch: current_epoch,
@@ -468,6 +491,42 @@ mod tests {
         assert_eq!(after_clear.segment_id, None);
         assert_eq!(after_clear.played_ms, 0);
         assert!(after_clear.completed_segment_ids.is_empty());
+    }
+
+    #[test]
+    fn tracker_epoch_is_strictly_monotonic_against_stale_resolve_and_sync() {
+        let rate = 48_000u32;
+        let mut tracker = SegmentPlaybackTracker::new();
+
+        // Record active span in epoch 5.
+        tracker.record_span(
+            &PlaybackTag::Speech {
+                segment_id: "seg-new".to_owned(),
+            },
+            5,
+            0,
+            48_000,
+            rate,
+        );
+
+        // Stale resolve from older epoch 4 must NOT downgrade `tracked_epoch` or erase epoch 5!
+        let stale = tracker.resolve(4, 24_000, true);
+        assert_eq!(stale.epoch, 4);
+        assert_eq!(stale.segment_id, None);
+        assert_eq!(stale.played_ms, 0);
+        assert!(!stale.is_playing);
+        assert!(stale.completed_segment_ids.is_empty());
+
+        // Stale `sync_and_reset_ring` and `reset_for_epoch` for older epoch 4 must also be no-ops.
+        tracker.sync_and_reset_ring(4, 48_000);
+        tracker.reset_for_epoch(4);
+
+        // Epoch 5 state must remain completely intact!
+        let current = tracker.resolve(5, 12_000, true);
+        assert_eq!(current.epoch, 5);
+        assert_eq!(current.segment_id.as_deref(), Some("seg-new"));
+        assert_eq!(current.played_ms, 250);
+        assert!(current.completed_segment_ids.is_empty());
     }
 
     #[test]
