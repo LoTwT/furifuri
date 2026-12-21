@@ -1,0 +1,442 @@
+//! Atomic JSON implementation of [`furifuri_core::SettingsStore`].
+//!
+//! Writes to a same-directory temporary file (`.settings.<pid>.<nonce>.tmp`), calls
+//! `sync_all()`, closes the handle, and atomically replaces the target file via `fs::rename`
+//! with short backoff retries on transient `PermissionDenied` errors (e.g. Windows antivirus or
+//! search indexer locks). Missing files return [`AppSettings::default()`], omitted fields
+//! default cleanly for backward compatibility, and secrets are never stored here.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use furifuri_core::{
+    AppSettings, OutputSafetyMode, ProviderConfig, PttKeySetting, SettingsStore, StorageError,
+};
+use serde::Deserialize;
+
+/// Backoff delays (in milliseconds) for retrying `fs::rename` on transient `PermissionDenied`.
+pub const RENAME_RETRY_DELAYS_MS: [u64; 3] = [5, 15, 30];
+
+static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Atomic JSON settings store implementing [`furifuri_core::SettingsStore`].
+#[derive(Debug)]
+pub struct JsonSettingsStore {
+    path: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl JsonSettingsStore {
+    /// Creates a settings store targeting `path` (e.g. `${dataDir}/settings.json`).
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Returns the target JSON settings file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl SettingsStore for JsonSettingsStore {
+    fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(AppSettings::default());
+            }
+            Err(err) => {
+                return Err(StorageError::Backend(format!(
+                    "failed to read settings file `{}`: {err}",
+                    self.path.display()
+                )));
+            }
+        };
+
+        let parsed: BackwardCompatibleAppSettings = serde_json::from_str(&raw).map_err(|err| {
+            StorageError::Serialization(format!(
+                "corrupted or invalid settings JSON at `{}`: {err}",
+                self.path.display()
+            ))
+        })?;
+
+        Ok(parsed.into_app_settings())
+    }
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| StorageError::Backend("settings store mutex poisoned".to_owned()))?;
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|err| {
+            StorageError::Backend(format!(
+                "failed to create settings parent directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+
+        let mut payload = serde_json::to_vec_pretty(settings)
+            .map_err(|err| StorageError::Serialization(err.to_string()))?;
+        payload.push(b'\n');
+
+        let tmp_path = next_temp_path(parent);
+        let write_result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            // File handle is dropped here before rename (required on Windows).
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::Backend(format!(
+                "failed to write temporary settings file `{}`: {err}",
+                tmp_path.display()
+            )));
+        }
+
+        if let Err(err) = rename_with_retry(&tmp_path, &self.path, &RENAME_RETRY_DELAYS_MS) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::Backend(format!(
+                "failed to atomically replace settings file `{}`: {err}",
+                self.path.display()
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+fn next_temp_path(parent: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".settings.{pid}.{nonce}.tmp"))
+}
+
+fn rename_with_retry(src: &Path, dst: &Path, delays_ms: &[u64]) -> io::Result<()> {
+    retry_on_permission_denied(|| fs::rename(src, dst), delays_ms)
+}
+
+fn retry_on_permission_denied<F>(mut op: F, delays_ms: &[u64]) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < delays_ms.len() => {
+                thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Backward-tolerant mirror of [`ProviderConfig`] supplying defaults for omitted fields.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BackwardCompatibleProviderConfig {
+    provider_id: String,
+    api_base_url: String,
+    primary_model: String,
+    lite_model: String,
+    proxy_url: Option<String>,
+    force_direct: bool,
+    request_timeout_ms: u64,
+}
+
+impl Default for BackwardCompatibleProviderConfig {
+    fn default() -> Self {
+        let d = ProviderConfig::default();
+        Self {
+            provider_id: d.provider_id,
+            api_base_url: d.api_base_url,
+            primary_model: d.primary_model,
+            lite_model: d.lite_model,
+            proxy_url: d.proxy_url,
+            force_direct: d.force_direct,
+            request_timeout_ms: d.request_timeout_ms,
+        }
+    }
+}
+
+impl BackwardCompatibleProviderConfig {
+    fn into_provider_config(self) -> ProviderConfig {
+        ProviderConfig {
+            provider_id: self.provider_id,
+            api_base_url: self.api_base_url,
+            primary_model: self.primary_model,
+            lite_model: self.lite_model,
+            proxy_url: self.proxy_url,
+            force_direct: self.force_direct,
+            request_timeout_ms: self.request_timeout_ms,
+        }
+    }
+}
+
+/// Backward-tolerant mirror of [`PttKeySetting`] supplying defaults for omitted fields.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BackwardCompatiblePttKeySetting {
+    kind: String,
+    modifier: Option<String>,
+    modifiers: Vec<String>,
+    key: Option<String>,
+}
+
+impl Default for BackwardCompatiblePttKeySetting {
+    fn default() -> Self {
+        let d = PttKeySetting::default();
+        Self {
+            kind: d.kind,
+            modifier: d.modifier,
+            modifiers: d.modifiers,
+            key: d.key,
+        }
+    }
+}
+
+impl BackwardCompatiblePttKeySetting {
+    fn into_ptt_key_setting(self) -> PttKeySetting {
+        PttKeySetting {
+            kind: self.kind,
+            modifier: self.modifier,
+            modifiers: self.modifiers,
+            key: self.key,
+        }
+    }
+}
+
+/// Backward-tolerant mirror of [`AppSettings`] supplying defaults for any missing fields
+/// while silently ignoring unknown future fields (and never deserializing/storing secrets).
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BackwardCompatibleAppSettings {
+    provider: BackwardCompatibleProviderConfig,
+    output_safety_mode: OutputSafetyMode,
+    ptt_binding: BackwardCompatiblePttKeySetting,
+    show_l0_badge: bool,
+    quick_ask_shortcut: String,
+    active_conversation_id: Option<String>,
+}
+
+impl Default for BackwardCompatibleAppSettings {
+    fn default() -> Self {
+        let d = AppSettings::default();
+        Self {
+            provider: BackwardCompatibleProviderConfig::default(),
+            output_safety_mode: d.output_safety_mode,
+            ptt_binding: BackwardCompatiblePttKeySetting::default(),
+            show_l0_badge: d.show_l0_badge,
+            quick_ask_shortcut: d.quick_ask_shortcut,
+            active_conversation_id: d.active_conversation_id,
+        }
+    }
+}
+
+impl BackwardCompatibleAppSettings {
+    fn into_app_settings(self) -> AppSettings {
+        AppSettings {
+            provider: self.provider.into_provider_config(),
+            output_safety_mode: self.output_safety_mode,
+            ptt_binding: self.ptt_binding.into_ptt_key_setting(),
+            show_l0_badge: self.show_l0_badge,
+            quick_ask_shortcut: self.quick_ask_shortcut,
+            active_conversation_id: self.active_conversation_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SETTINGS_TEST_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nonce = SETTINGS_TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "furifuri-settings-{label}-{}-{nonce}-{ts}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn missing_file_returns_defaults_and_atomic_save_roundtrips_without_leftover_tmp() {
+        let dir = TempDir::new("roundtrip");
+        let path = dir.path.join("nested").join("settings.json");
+        let store = JsonSettingsStore::new(&path);
+
+        assert_eq!(store.load_settings().unwrap(), AppSettings::default());
+
+        let mut custom = AppSettings {
+            show_l0_badge: true,
+            output_safety_mode: OutputSafetyMode::VoiceFirst,
+            provider: ProviderConfig {
+                primary_model: "gemini-2.5-pro".to_owned(),
+                proxy_url: Some("http://127.0.0.1:7890".to_owned()),
+                force_direct: true,
+                ..ProviderConfig::default()
+            },
+            active_conversation_id: Some("conv-99".to_owned()),
+            ..AppSettings::default()
+        };
+
+        store.save_settings(&custom).expect("save settings");
+        assert_eq!(store.load_settings().unwrap(), custom);
+
+        // Overwrite again atomically and verify no leftover `.settings.*.tmp` files exist.
+        custom.show_l0_badge = false;
+        store.save_settings(&custom).expect("overwrite settings");
+        assert_eq!(store.load_settings().unwrap(), custom);
+
+        let entries: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["settings.json".to_owned()]);
+    }
+
+    #[test]
+    fn partial_and_forward_compat_json_defaults_missing_fields_and_ignores_unknown_keys() {
+        let dir = TempDir::new("partial");
+        let path = dir.path.join("settings.json");
+
+        // Partial JSON with omitted nested fields and extra unknown key.
+        fs::write(
+            &path,
+            r#"{
+                "provider": { "primary_model": "gemini-4-pro" },
+                "show_l0_badge": true,
+                "future_experimental_flag": 42,
+                "api_key": "must-be-ignored"
+            }"#,
+        )
+        .unwrap();
+
+        let store = JsonSettingsStore::new(&path);
+        let loaded = store.load_settings().expect("load partial settings");
+        let defaults = AppSettings::default();
+        assert_eq!(loaded.provider.primary_model, "gemini-4-pro");
+        assert_eq!(loaded.provider.lite_model, defaults.provider.lite_model);
+        assert_eq!(loaded.provider.api_base_url, defaults.provider.api_base_url);
+        assert!(loaded.show_l0_badge);
+        assert_eq!(loaded.output_safety_mode, defaults.output_safety_mode);
+        assert_eq!(loaded.quick_ask_shortcut, defaults.quick_ask_shortcut);
+        assert_eq!(loaded.ptt_binding, defaults.ptt_binding);
+
+        // Empty JSON object `{}` resolves cleanly to full defaults.
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(store.load_settings().unwrap(), defaults);
+    }
+
+    #[test]
+    fn corrupted_or_wrong_type_json_returns_serialization_error() {
+        let dir = TempDir::new("corrupted");
+        let path = dir.path.join("settings.json");
+        let store = JsonSettingsStore::new(&path);
+
+        fs::write(&path, "{ not valid json").unwrap();
+        assert!(matches!(
+            store.load_settings(),
+            Err(StorageError::Serialization(_))
+        ));
+
+        fs::write(&path, "").unwrap();
+        assert!(matches!(
+            store.load_settings(),
+            Err(StorageError::Serialization(_))
+        ));
+
+        fs::write(&path, r#"{"show_l0_badge": "not-a-boolean"}"#).unwrap();
+        assert!(matches!(
+            store.load_settings(),
+            Err(StorageError::Serialization(_))
+        ));
+    }
+
+    #[test]
+    fn retry_on_permission_denied_retries_three_times_and_stops_immediately_on_other_errors() {
+        // Succeeds on the 4th attempt (initial + 3 retries).
+        let mut attempts = 0usize;
+        retry_on_permission_denied(
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "av lock"))
+                } else {
+                    Ok(())
+                }
+            },
+            &[0, 0, 0],
+        )
+        .expect("should succeed on 3rd retry");
+        assert_eq!(attempts, 4);
+
+        // Fails after exhausting all 3 retries.
+        let mut attempts_fail = 0usize;
+        let err = retry_on_permission_denied(
+            || {
+                attempts_fail += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            },
+            &[0, 0, 0],
+        )
+        .expect_err("should fail after 3 retries");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts_fail, 4);
+
+        // Non-PermissionDenied error does not retry.
+        let mut attempts_other = 0usize;
+        let err = retry_on_permission_denied(
+            || {
+                attempts_other += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            &[0, 0, 0],
+        )
+        .expect_err("should fail immediately on NotFound");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(attempts_other, 1);
+    }
+}
