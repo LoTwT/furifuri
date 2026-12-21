@@ -1,12 +1,12 @@
 //! Async headless `AgentRuntime` orchestrating multi-step LLM streaming, parallel tool
 //! execution, approval gating, 3 `CancelPolicy` behaviors, `Steer` injection at tool step
-//! boundaries, monotonic `AgentEvent` sequencing, orthogonal state axes, and atomic
-//! barge-in / exit interruption closure.
+//! boundaries, monotonic `AgentEvent` sequencing, orthogonal state axes, background task
+//! execution, and atomic barge-in / exit interruption closure.
 //!
 //! Strictly collaborates with persistence via `furifuri-core` traits (`ConversationStore`,
 //! `SettingsStore`, `SecretStore`, `BlobStore`) — zero dependency on `furifuri-storage`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,8 +16,8 @@ use furifuri_core::{
     CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, ConversationItem,
     ConversationStore, InFlightTurnState, InputAxis, InterruptReason, InterruptedTurnClosure,
     ItemContent, ItemRole, OverlayAxis, PendingApproval, PendingToolCall, RunAxis, SecretKey,
-    SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TurnFailureKind,
-    TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
+    SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSummary,
+    TurnFailureKind, TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
     close_interrupted_turn,
 };
 use futures_util::StreamExt;
@@ -45,7 +45,7 @@ pub struct AgentRuntimeConfig {
     pub event_channel_capacity: usize,
     /// Optional default system instruction injected into every LLM request.
     pub system_instruction: Option<String>,
-    /// Grace window allowing in-flight `MustComplete` tools to finish during interruption.
+    /// Grace window applied to in-flight `MustComplete` tools *only after* turn cancellation.
     pub must_complete_grace: Duration,
 }
 
@@ -121,11 +121,34 @@ struct PendingApprovalChannel {
     sender: oneshot::Sender<ApprovalDecisionPayload>,
 }
 
+#[derive(Clone)]
 struct ActiveTurnControl {
     turn_id: String,
     cancel_token: CancellationToken,
     interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
     steer_queue: Arc<Mutex<VecDeque<TurnInput>>>,
+    closed_rx: watch::Receiver<Option<InterruptSummary>>,
+}
+
+struct QueuedTurnEntry {
+    control: ActiveTurnControl,
+    start_tx: oneshot::Sender<()>,
+}
+
+/// Single lock owning foreground turn activity, per-conversation FIFO queues, and reserved IDs
+/// so transitions between turns are atomic and free of thundering-herd races.
+#[derive(Default)]
+struct ForegroundScheduler {
+    active: HashMap<String, ActiveTurnControl>,
+    queues: HashMap<String, VecDeque<QueuedTurnEntry>>,
+    reserved_turn_ids: HashSet<String>,
+}
+
+struct BackgroundTaskControl {
+    conversation_id: String,
+    summary: TaskSummary,
+    cancel_token: CancellationToken,
+    interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
     closed_rx: watch::Receiver<Option<InterruptSummary>>,
 }
 
@@ -140,8 +163,11 @@ struct RuntimeInner {
     event_tx: broadcast::Sender<AgentEvent>,
     axes: Mutex<StateAxesSnapshot>,
     conversation_seqs: Mutex<HashMap<String, u64>>,
-    active_turns: Mutex<HashMap<String, ActiveTurnControl>>,
+    scheduler: Mutex<ForegroundScheduler>,
+    background_tasks: Mutex<HashMap<String, BackgroundTaskControl>>,
+    background_order: Mutex<Vec<String>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalChannel>>,
+    turn_alloc_lock: Mutex<()>,
     next_id_nonce: AtomicU64,
 }
 
@@ -150,12 +176,43 @@ impl RuntimeInner {
         self.next_id_nonce.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Returns the next strictly monotonic sequence number for `conversation_id`.
+    ///
+    /// On the first access to an unregistered conversation (not explicitly reset via
+    /// [`AgentRuntime::reset_conversation_epoch`]), seeds the baseline from persisted item
+    /// history so emitted `seq` stays strictly greater than any hydrated `BlockSnapshot::last_seq`
+    /// (`item.ord + 1`) across restarts.
     fn next_seq(&self, conversation_id: &str) -> u64 {
+        {
+            let mut map = self
+                .conversation_seqs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = map.get_mut(conversation_id) {
+                *entry += 1;
+                return *entry;
+            }
+        }
+
+        let baseline = self
+            .store
+            .list_items(conversation_id)
+            .ok()
+            .map(|items| {
+                let max_block_seq = items
+                    .iter()
+                    .map(|i| i.ord.saturating_add(1))
+                    .max()
+                    .unwrap_or(0);
+                max_block_seq.max(items.len() as u64)
+            })
+            .unwrap_or(0);
+
         let mut map = self
             .conversation_seqs
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let entry = map.entry(conversation_id.to_owned()).or_insert(0);
+        let entry = map.entry(conversation_id.to_owned()).or_insert(baseline);
         *entry += 1;
         *entry
     }
@@ -185,10 +242,138 @@ impl RuntimeInner {
             axes: snapshot,
         });
     }
+
+    /// Atomically allocates `turn_ord = max(existing.ord) + 1`, verifies `turn_id` does not
+    /// already exist, and inserts `TurnRecord { status: Running, .. }`.
+    fn allocate_and_start_turn(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnRecord, AgentError> {
+        let _guard = self
+            .turn_alloc_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        if self.store.get_turn(turn_id)?.is_some() {
+            return Err(AgentError::Storage(StorageError::Conflict(format!(
+                "turn `{turn_id}` already exists"
+            ))));
+        }
+
+        let existing_turns = self.store.list_turns(conversation_id)?;
+        let turn_ord = existing_turns
+            .iter()
+            .map(|t| t.ord)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let now_ms = now_unix_ms();
+
+        let record = TurnRecord {
+            id: turn_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            ord: turn_ord,
+            status: TurnStatus::Running,
+            started_at_ms: now_ms,
+            finished_at_ms: None,
+            interrupted: None,
+            usage: None,
+            failure_kind: None,
+            failure_message: None,
+        };
+        self.store.start_turn(&record)?;
+        Ok(record)
+    }
+
+    fn sync_background_overlay(&self, conversation_id: &str, turn_id: &str) {
+        let tasks: Vec<TaskSummary> = {
+            let order = self
+                .background_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let map = self
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order
+                .iter()
+                .filter_map(|id| map.get(id).map(|c| c.summary.clone()))
+                .collect()
+        };
+
+        let snapshot = {
+            let mut axes = self.axes.lock().unwrap_or_else(|p| p.into_inner());
+            if tasks.is_empty() {
+                if matches!(axes.overlay, OverlayAxis::BackgroundTasks { .. }) {
+                    axes.overlay = OverlayAxis::None;
+                }
+            } else {
+                axes.overlay = OverlayAxis::BackgroundTasks { tasks };
+            }
+            axes.clone()
+        };
+
+        let seq = self.next_seq(conversation_id);
+        self.emit(AgentEvent::StateAxesChanged {
+            turn_id: turn_id.to_owned(),
+            seq,
+            axes: snapshot,
+        });
+    }
+
+    fn update_background_progress(
+        &self,
+        task_id: &str,
+        conversation_id: &str,
+        progress: Option<u8>,
+    ) {
+        let updated = {
+            let mut map = self
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(ctrl) = map.get_mut(task_id) else {
+                return;
+            };
+            ctrl.summary.progress = progress;
+            ctrl.summary.clone()
+        };
+        let seq = self.next_seq(conversation_id);
+        self.emit(AgentEvent::TaskUpdated {
+            turn_id: task_id.to_owned(),
+            seq,
+            task: updated,
+            completed: false,
+        });
+        self.sync_background_overlay(conversation_id, task_id);
+    }
+
+    fn finish_background_registration(&self, task_id: &str) -> Option<(String, TaskSummary)> {
+        let removed = {
+            let mut map = self
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.remove(task_id)
+        };
+        {
+            let mut order = self
+                .background_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.retain(|id| id != task_id);
+        }
+        {
+            let mut sched = self.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+            sched.reserved_turn_ids.remove(task_id);
+        }
+        removed.map(|ctrl| (ctrl.conversation_id, ctrl.summary))
+    }
 }
 
 /// Headless async Agent runtime coordinating LLM streaming, tools, approvals, steering,
-/// orthogonal state axes, and atomic barge-in closure.
+/// orthogonal state axes, background tasks, and atomic barge-in closure.
 #[derive(Clone)]
 pub struct AgentRuntime {
     inner: Arc<RuntimeInner>,
@@ -218,8 +403,11 @@ impl AgentRuntime {
                 event_tx,
                 axes: Mutex::new(StateAxesSnapshot::default()),
                 conversation_seqs: Mutex::new(HashMap::new()),
-                active_turns: Mutex::new(HashMap::new()),
+                scheduler: Mutex::new(ForegroundScheduler::default()),
+                background_tasks: Mutex::new(HashMap::new()),
+                background_order: Mutex::new(Vec::new()),
                 pending_approvals: Mutex::new(HashMap::new()),
+                turn_alloc_lock: Mutex::new(()),
                 next_id_nonce: AtomicU64::new(1),
             }),
         }
@@ -285,28 +473,38 @@ impl AgentRuntime {
     }
 
     /// Resets the monotonic `seq` counter for a conversation (called when switching or hydrating
-    /// a conversation epoch in `UiPatchCoalescer`).
+    /// a fresh conversation epoch in `UiPatchCoalescer`).
     pub fn reset_conversation_epoch(&self, conversation_id: &str) {
         self.inner.reset_seq(conversation_id);
     }
 
-    /// Returns the currently active `turn_id` for `conversation_id`, if any.
+    /// Returns the currently active foreground `turn_id` for `conversation_id`, if any.
     pub fn active_turn_id(&self, conversation_id: &str) -> Option<String> {
         self.inner
-            .active_turns
+            .scheduler
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .active
             .get(conversation_id)
             .map(|c| c.turn_id.clone())
     }
 
+    /// Returns all currently active background task/turn IDs.
+    pub fn active_background_task_ids(&self) -> Vec<String> {
+        self.inner
+            .background_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Submits a normalized [`TurnInput`] to `conversation_id`.
     ///
-    /// - `TurnIntent::Steer { turn_id }` queues steering input for the next tool step boundary
-    ///   (use [`Self::steer_turn`] when you don't need a new [`TurnHandle`]).
-    /// - `TurnIntent::NewTurn` starts a new turn; if another turn is active in the same
-    ///   conversation and `concurrency_policy == ConcurrencyPolicy::Interrupt`, the active turn
-    ///   is atomically interrupted with `InterruptReason::Superseded` first.
+    /// - `ConcurrencyPolicy::Interrupt`: atomically supersedes any active foreground turn first.
+    /// - `ConcurrencyPolicy::Queue`: enqueues in a strict per-conversation FIFO queue.
+    /// - `ConcurrencyPolicy::Background`: runs concurrently without clobbering foreground
+    ///   `active_turns`, `RunAxis`, or foreground tool-call history adjacency, while maintaining
+    ///   `OverlayAxis::BackgroundTasks` and `AgentEvent::TaskUpdated`.
     pub async fn send_turn(
         &self,
         conversation_id: impl Into<String>,
@@ -354,123 +552,221 @@ impl AgentRuntime {
             ));
         }
 
-        // Handle an already-running turn in this conversation.
-        let existing_rx = {
-            let map = self
-                .inner
-                .active_turns
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            map.get(&conversation_id).map(|ctrl| ctrl.closed_rx.clone())
-        };
-        if let Some(mut rx) = existing_rx {
-            match input.concurrency_policy {
-                ConcurrencyPolicy::Interrupt => {
-                    let _ = self
-                        .interrupt_turn(&conversation_id, InterruptReason::Superseded)
-                        .await?;
-                }
-                ConcurrencyPolicy::Queue => {
-                    while rx.borrow().is_none() {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                ConcurrencyPolicy::Background => {
-                    // Reject starting a conflicting foreground turn on the same conversation.
-                    return Err(AgentError::InvalidInput(format!(
-                        "conversation `{conversation_id}` already has an active turn"
-                    )));
-                }
-            }
-        }
-
         let now_ms = now_unix_ms();
-        let existing_turns = self.inner.store.list_turns(&conversation_id)?;
-        let turn_ord = existing_turns.len() as u64 + 1;
         let turn_id = input
             .client_turn_id
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("turn-{}-{}", now_ms, self.inner.next_nonce()));
 
-        let turn_record = TurnRecord {
-            id: turn_id.clone(),
-            conversation_id: conversation_id.clone(),
-            ord: turn_ord,
-            status: TurnStatus::Running,
-            started_at_ms: now_ms,
-            finished_at_ms: None,
-            interrupted: None,
-            usage: None,
-            failure_kind: None,
-            failure_message: None,
-        };
-        self.inner.store.start_turn(&turn_record)?;
+        // Guard against duplicate turn_id in persisted store or active/queued in-flight slots.
+        if self.inner.store.get_turn(&turn_id)?.is_some() {
+            return Err(AgentError::Storage(StorageError::Conflict(format!(
+                "turn `{turn_id}` already exists"
+            ))));
+        }
+
+        if input.concurrency_policy == ConcurrencyPolicy::Background {
+            return self.spawn_background_turn(conversation_id, turn_id, input);
+        }
 
         let cancel_token = CancellationToken::new();
         let interrupt_reason = Arc::new(Mutex::new(None));
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
         let (closed_tx, closed_rx) = watch::channel(None);
 
-        {
-            let mut active = self
+        let control = ActiveTurnControl {
+            turn_id: turn_id.clone(),
+            cancel_token: cancel_token.clone(),
+            interrupt_reason: interrupt_reason.clone(),
+            steer_queue: steer_queue.clone(),
+            closed_rx,
+        };
+
+        // Atomically claim foreground execution or register in strict FIFO queue.
+        let (wait_start_rx, interrupt_target) = {
+            let mut sched = self
                 .inner
-                .active_turns
+                .scheduler
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            active.insert(
-                conversation_id.clone(),
-                ActiveTurnControl {
-                    turn_id: turn_id.clone(),
-                    cancel_token: cancel_token.clone(),
-                    interrupt_reason: interrupt_reason.clone(),
-                    steer_queue: steer_queue.clone(),
-                    closed_rx,
-                },
-            );
+            if !sched.reserved_turn_ids.insert(turn_id.clone()) {
+                return Err(AgentError::Storage(StorageError::Conflict(format!(
+                    "turn `{turn_id}` is already active or queued"
+                ))));
+            }
+
+            let has_active = sched.active.contains_key(&conversation_id);
+            if !has_active {
+                sched
+                    .active
+                    .insert(conversation_id.clone(), control.clone());
+                (None, None)
+            } else {
+                let (start_tx, start_rx) = oneshot::channel();
+                let entry = QueuedTurnEntry {
+                    control: control.clone(),
+                    start_tx,
+                };
+                match input.concurrency_policy {
+                    ConcurrencyPolicy::Queue => {
+                        sched
+                            .queues
+                            .entry(conversation_id.clone())
+                            .or_default()
+                            .push_back(entry);
+                        (Some(start_rx), None)
+                    }
+                    ConcurrencyPolicy::Interrupt => {
+                        // Place superseding turn at the front of the queue BEFORE signalling
+                        // cancellation so the active turn hands foreground directly to us with
+                        // zero window for another queued turn to sneak in.
+                        sched
+                            .queues
+                            .entry(conversation_id.clone())
+                            .or_default()
+                            .push_front(entry);
+                        let target = sched.active.get(&conversation_id).map(|c| {
+                            (
+                                c.cancel_token.clone(),
+                                c.interrupt_reason.clone(),
+                                c.closed_rx.clone(),
+                            )
+                        });
+                        (Some(start_rx), target)
+                    }
+                    ConcurrencyPolicy::Background => unreachable!(),
+                }
+            }
+        };
+
+        // If superseding an active turn, cancel it and await its atomic closure before returning.
+        if let Some((old_cancel, old_reason, mut old_closed_rx)) = interrupt_target {
+            {
+                let mut slot = old_reason.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.is_none() {
+                    *slot = Some(InterruptReason::Superseded);
+                }
+            }
+            old_cancel.cancel();
+            while old_closed_rx.borrow().is_none() {
+                if old_closed_rx.changed().await.is_err() {
+                    break;
+                }
+            }
         }
+
+        // If we already hold foreground immediately (not waiting in queue), allocate and start the
+        // TurnRecord synchronously before returning TurnHandle so callers see the Running record.
+        let prestarted_record = if wait_start_rx.is_none() {
+            match self
+                .inner
+                .allocate_and_start_turn(&conversation_id, &turn_id)
+            {
+                Ok(rec) => Some(rec),
+                Err(err) => {
+                    release_foreground_slot(
+                        &self.inner,
+                        &conversation_id,
+                        &turn_id,
+                        &closed_tx,
+                        None,
+                    );
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
         let inner = self.inner.clone();
         let conv_id_task = conversation_id.clone();
         let turn_id_task = turn_id.clone();
 
         let join_handle = tokio::spawn(async move {
-            let result = execute_turn_loop(
+            // If queued, wait strictly in FIFO order for our start signal (or cancellation).
+            if let Some(start_rx) = wait_start_rx {
+                let cancelled_while_queued = tokio::select! {
+                    _ = cancel_token.cancelled() => true,
+                    res = start_rx => res.is_err(),
+                };
+                if cancelled_while_queued || cancel_token.is_cancelled() {
+                    let reason = interrupt_reason
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or(InterruptReason::UserCancel);
+                    let closure = close_interrupted_turn(InFlightTurnState {
+                        turn_id: turn_id_task.clone(),
+                        generated: String::new(),
+                        spoken_until: None,
+                        reason,
+                        tool_calls: Vec::new(),
+                        approvals: Vec::new(),
+                        next_item_ord: 0,
+                        now_ms: now_unix_ms(),
+                    });
+                    let summary = InterruptSummary {
+                        interrupted: true,
+                        turn_id: Some(turn_id_task.clone()),
+                        synthetic_tool_results: 0,
+                        closed_approvals: 0,
+                        closure: Some(closure.clone()),
+                    };
+                    release_foreground_slot(
+                        &inner,
+                        &conv_id_task,
+                        &turn_id_task,
+                        &closed_tx,
+                        Some(summary),
+                    );
+                    return Ok(TurnOutcome::Interrupted {
+                        turn_id: turn_id_task,
+                        closure,
+                    });
+                }
+            }
+
+            let turn_record = match prestarted_record {
+                Some(rec) => rec,
+                None => match inner.allocate_and_start_turn(&conv_id_task, &turn_id_task) {
+                    Ok(rec) => rec,
+                    Err(err) => {
+                        release_foreground_slot(&inner, &conv_id_task, &turn_id_task, &closed_tx, None);
+                        return Err(err);
+                    }
+                },
+            };
+
+            let result = execute_foreground_turn(
                 inner.clone(),
                 conv_id_task.clone(),
-                turn_id_task.clone(),
+                turn_record,
                 input,
                 cancel_token,
                 interrupt_reason,
                 steer_queue,
-                closed_tx.clone(),
             )
             .await;
 
-            // Ensure active turn entry is always cleaned up and any waiting interrupters wake.
-            {
-                let mut active = inner
-                    .active_turns
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if active
-                    .get(&conv_id_task)
-                    .is_some_and(|c| c.turn_id == turn_id_task)
-                {
-                    active.remove(&conv_id_task);
-                }
-            }
-            if closed_tx.borrow().is_none() {
-                let _ = closed_tx.send(Some(InterruptSummary {
-                    interrupted: false,
-                    turn_id: Some(turn_id_task),
-                    synthetic_tool_results: 0,
-                    closed_approvals: 0,
-                    closure: None,
-                }));
-            }
+            // Build summary from outcome, remove from `active_turns` + hand off next FIFO waiter
+            // FIRST, and ONLY THEN notify `closed_tx` (R2 ordering invariant).
+            let summary = match &result {
+                Ok(TurnOutcome::Interrupted { turn_id, closure }) => Some(InterruptSummary {
+                    interrupted: true,
+                    turn_id: Some(turn_id.clone()),
+                    synthetic_tool_results: closure.synthetic_tool_results.len(),
+                    closed_approvals: closure.closed_approvals.len(),
+                    closure: Some(closure.clone()),
+                }),
+                _ => None,
+            };
+            release_foreground_slot(
+                &inner,
+                &conv_id_task,
+                &turn_id_task,
+                &closed_tx,
+                summary,
+            );
 
             result
         });
@@ -482,8 +778,156 @@ impl AgentRuntime {
         })
     }
 
-    /// Queues a `Steer` input on an active turn so it takes effect at the next tool step
-    /// boundary before the following LLM step.
+    fn spawn_background_turn(
+        &self,
+        conversation_id: String,
+        turn_id: String,
+        input: TurnInput,
+    ) -> Result<TurnHandle, AgentError> {
+        {
+            let mut sched = self
+                .inner
+                .scheduler
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !sched.reserved_turn_ids.insert(turn_id.clone()) {
+                return Err(AgentError::Storage(StorageError::Conflict(format!(
+                    "turn `{turn_id}` is already active or queued"
+                ))));
+            }
+        }
+
+        let turn_record = match self
+            .inner
+            .allocate_and_start_turn(&conversation_id, &turn_id)
+        {
+            Ok(rec) => rec,
+            Err(err) => {
+                self.inner
+                    .scheduler
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reserved_turn_ids
+                    .remove(&turn_id);
+                return Err(err);
+            }
+        };
+
+        let label = {
+            let text = input.primary_text();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                format!("Background task ({turn_id})")
+            } else {
+                trimmed.chars().take(48).collect()
+            }
+        };
+        let initial_summary = TaskSummary {
+            task_id: turn_id.clone(),
+            label,
+            progress: Some(0),
+        };
+
+        let cancel_token = CancellationToken::new();
+        let interrupt_reason = Arc::new(Mutex::new(None));
+        let (closed_tx, closed_rx) = watch::channel(None);
+
+        {
+            let mut map = self
+                .inner
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                turn_id.clone(),
+                BackgroundTaskControl {
+                    conversation_id: conversation_id.clone(),
+                    summary: initial_summary.clone(),
+                    cancel_token: cancel_token.clone(),
+                    interrupt_reason: interrupt_reason.clone(),
+                    closed_rx,
+                },
+            );
+        }
+        {
+            let mut order = self
+                .inner
+                .background_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.push(turn_id.clone());
+        }
+
+        let seq = self.inner.next_seq(&conversation_id);
+        self.inner.emit(AgentEvent::TaskUpdated {
+            turn_id: turn_id.clone(),
+            seq,
+            task: initial_summary,
+            completed: false,
+        });
+        self.inner.sync_background_overlay(&conversation_id, &turn_id);
+
+        let inner = self.inner.clone();
+        let conv_id_task = conversation_id.clone();
+        let turn_id_task = turn_id.clone();
+
+        let join_handle = tokio::spawn(async move {
+            let result = execute_background_turn(
+                inner.clone(),
+                conv_id_task.clone(),
+                turn_record,
+                input,
+                cancel_token,
+                interrupt_reason,
+            )
+            .await;
+
+            // Remove background task registration & update OverlayAxis BEFORE sending `closed_tx`.
+            if let Some((conv_id, mut summary)) = inner.finish_background_registration(&turn_id_task)
+            {
+                if matches!(result, Ok(TurnOutcome::Completed { .. })) {
+                    summary.progress = Some(100);
+                }
+                let seq = inner.next_seq(&conv_id);
+                inner.emit(AgentEvent::TaskUpdated {
+                    turn_id: turn_id_task.clone(),
+                    seq,
+                    task: summary,
+                    completed: true,
+                });
+                inner.sync_background_overlay(&conv_id, &turn_id_task);
+            }
+
+            let close_summary = match &result {
+                Ok(TurnOutcome::Interrupted { turn_id, closure }) => InterruptSummary {
+                    interrupted: true,
+                    turn_id: Some(turn_id.clone()),
+                    synthetic_tool_results: closure.synthetic_tool_results.len(),
+                    closed_approvals: closure.closed_approvals.len(),
+                    closure: Some(closure.clone()),
+                },
+                _ => InterruptSummary {
+                    interrupted: false,
+                    turn_id: Some(turn_id_task),
+                    synthetic_tool_results: 0,
+                    closed_approvals: 0,
+                    closure: None,
+                },
+            };
+            let _ = closed_tx.send(Some(close_summary));
+
+            result
+        });
+
+        Ok(TurnHandle {
+            conversation_id,
+            turn_id,
+            join_handle,
+        })
+    }
+
+    /// Queues a `Steer` input on an active foreground turn so it takes effect at the next tool
+    /// step boundary before the following LLM step.
     pub fn steer_turn(
         &self,
         conversation_id: &str,
@@ -491,12 +935,13 @@ impl AgentRuntime {
         input: TurnInput,
     ) -> Result<(), AgentError> {
         let queue = {
-            let active = self
+            let sched = self
                 .inner
-                .active_turns
+                .scheduler
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let ctrl = active
+            let ctrl = sched
+                .active
                 .get(conversation_id)
                 .filter(|c| c.turn_id == turn_id)
                 .ok_or_else(|| AgentError::TurnNotActive(turn_id.to_owned()))?;
@@ -543,21 +988,20 @@ impl AgentRuntime {
         })
     }
 
-    /// Interrupts the active turn in `conversation_id` (barge-in, user cancel, app quit, or
-    /// superseding turn) and awaits full atomic transactional closure (`close_interrupted_turn`
-    /// + `store.complete_interrupted_turn`).
+    /// Interrupts the active foreground turn in `conversation_id` (barge-in, user cancel, app
+    /// quit, or superseding turn) and awaits full atomic transactional closure.
     pub async fn interrupt_turn(
         &self,
         conversation_id: &str,
         reason: InterruptReason,
     ) -> Result<InterruptSummary, AgentError> {
         let maybe_ctrl = {
-            let active = self
+            let sched = self
                 .inner
-                .active_turns
+                .scheduler
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            active.get(conversation_id).map(|c| {
+            sched.active.get(conversation_id).map(|c| {
                 (
                     c.turn_id.clone(),
                     c.cancel_token.clone(),
@@ -601,24 +1045,135 @@ impl AgentRuntime {
         }
     }
 
-    /// Atomically closes all in-flight turns across all conversations with
-    /// [`InterruptReason::AppQuit`].
-    pub async fn shutdown(&self) -> Result<Vec<InterruptSummary>, AgentError> {
-        let conv_ids: Vec<String> = {
-            let active = self
+    /// Cancels a single active background task by `task_id` (`turn_id`) and awaits its closure.
+    pub async fn cancel_background_task(
+        &self,
+        task_id: &str,
+        reason: InterruptReason,
+    ) -> Result<InterruptSummary, AgentError> {
+        let maybe_ctrl = {
+            let map = self
                 .inner
-                .active_turns
+                .background_tasks
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            active.keys().cloned().collect()
+            map.get(task_id).map(|c| {
+                (
+                    c.cancel_token.clone(),
+                    c.interrupt_reason.clone(),
+                    c.closed_rx.clone(),
+                )
+            })
         };
-        let mut summaries = Vec::with_capacity(conv_ids.len());
-        for conv_id in conv_ids {
+
+        let Some((cancel_token, reason_slot, mut closed_rx)) = maybe_ctrl else {
+            return Ok(InterruptSummary {
+                interrupted: false,
+                turn_id: None,
+                synthetic_tool_results: 0,
+                closed_approvals: 0,
+                closure: None,
+            });
+        };
+
+        {
+            let mut slot = reason_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
+        cancel_token.cancel();
+
+        loop {
+            if let Some(summary) = closed_rx.borrow().clone() {
+                return Ok(summary);
+            }
+            if closed_rx.changed().await.is_err() {
+                return Ok(InterruptSummary {
+                    interrupted: false,
+                    turn_id: Some(task_id.to_owned()),
+                    synthetic_tool_results: 0,
+                    closed_approvals: 0,
+                    closure: None,
+                });
+            }
+        }
+    }
+
+    /// Atomically closes all queued foreground turns, active foreground turns, and active
+    /// background tasks across all conversations with [`InterruptReason::AppQuit`].
+    pub async fn shutdown(&self) -> Result<Vec<InterruptSummary>, AgentError> {
+        // 1. Drain and cancel any queued foreground turns first so closing active turns won't
+        //    promote queued turns during shutdown.
+        let mut queued_waiters = Vec::new();
+        {
+            let mut sched = self
+                .inner
+                .scheduler
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (_conv_id, mut q) in sched.queues.drain() {
+                while let Some(entry) = q.pop_front() {
+                    {
+                        let mut slot = entry
+                            .control
+                            .interrupt_reason
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(InterruptReason::AppQuit);
+                        }
+                    }
+                    entry.control.cancel_token.cancel();
+                    queued_waiters.push(entry.control.closed_rx);
+                }
+            }
+        }
+
+        // 2. Interrupt all active foreground turns.
+        let fg_conv_ids: Vec<String> = {
+            let sched = self
+                .inner
+                .scheduler
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            sched.active.keys().cloned().collect()
+        };
+        let mut summaries = Vec::new();
+        for conv_id in fg_conv_ids {
             summaries.push(
                 self.interrupt_turn(&conv_id, InterruptReason::AppQuit)
                     .await?,
             );
         }
+
+        // 3. Cancel and await all active background tasks.
+        let bg_task_ids: Vec<String> = {
+            let order = self
+                .inner
+                .background_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.clone()
+        };
+        for task_id in bg_task_ids {
+            let summary = self
+                .cancel_background_task(&task_id, InterruptReason::AppQuit)
+                .await?;
+            if summary.turn_id.is_some() {
+                summaries.push(summary);
+            }
+        }
+
+        // 4. Wait for any cancelled queued turns to finish cleanup.
+        for mut rx in queued_waiters {
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+
         Ok(summaries)
     }
 
@@ -643,6 +1198,109 @@ impl AgentRuntime {
             )
             .await
     }
+}
+
+/// Releases foreground ownership for `(conversation_id, turn_id)`, promotes the next non-cancelled
+/// FIFO waiter (if any), and ONLY THEN broadcasts `closed_tx` so waiting callers never observe
+/// stale `active_turns` entries.
+fn release_foreground_slot(
+    inner: &RuntimeInner,
+    conversation_id: &str,
+    turn_id: &str,
+    closed_tx: &watch::Sender<Option<InterruptSummary>>,
+    summary: Option<InterruptSummary>,
+) {
+    let next_start_tx = {
+        let mut sched = inner.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+        sched.reserved_turn_ids.remove(turn_id);
+        let was_active = sched
+            .active
+            .get(conversation_id)
+            .is_some_and(|c| c.turn_id == turn_id);
+        if was_active {
+            sched.active.remove(conversation_id);
+        }
+
+        if was_active || !sched.active.contains_key(conversation_id) {
+            let mut promoted = None;
+            if let Some(queue) = sched.queues.get_mut(conversation_id) {
+                while let Some(entry) = queue.pop_front() {
+                    if !entry.control.cancel_token.is_cancelled() {
+                        promoted = Some(entry);
+                        break;
+                    }
+                    // Cancelled queued entry already exiting on its own.
+                }
+                if queue.is_empty() {
+                    sched.queues.remove(conversation_id);
+                }
+            }
+            if let Some(entry) = promoted {
+                sched
+                    .active
+                    .insert(conversation_id.to_owned(), entry.control);
+                Some(entry.start_tx)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let final_summary = summary.unwrap_or_else(|| InterruptSummary {
+        interrupted: false,
+        turn_id: Some(turn_id.to_owned()),
+        synthetic_tool_results: 0,
+        closed_approvals: 0,
+        closure: None,
+    });
+    let _ = closed_tx.send(Some(final_summary));
+
+    if let Some(tx) = next_start_tx {
+        let _ = tx.send(());
+    }
+}
+
+/// Loads conversation history for `turn_record` in strict `(turn.ord ASC, item.ord ASC)` order,
+/// including only prior non-running turns (`t.ord < turn_record.ord && t.status != Running`)
+/// followed by `turn_record`'s own items.
+///
+/// This guarantees concurrent `ConcurrencyPolicy::Background` tasks and foreground turns NEVER
+/// interleave items or break `model(functionCall) -> user(functionResponse)` adjacency regardless
+/// of `ConversationStore` implementation ordering.
+fn load_isolated_turn_history(
+    store: &dyn ConversationStore,
+    conversation_id: &str,
+    turn_record: &TurnRecord,
+) -> Result<Vec<ConversationItem>, AgentError> {
+    let mut turns = store.list_turns(conversation_id)?;
+    turns.sort_by_key(|t| t.ord);
+
+    let all_items = store.list_items(conversation_id)?;
+    let mut by_turn: HashMap<String, Vec<ConversationItem>> = HashMap::new();
+    for item in all_items {
+        by_turn.entry(item.turn_id.clone()).or_default().push(item);
+    }
+    for list in by_turn.values_mut() {
+        list.sort_by_key(|i| i.ord);
+    }
+
+    let mut ordered = Vec::new();
+    for t in &turns {
+        if t.id == turn_record.id {
+            continue;
+        }
+        if t.ord < turn_record.ord && t.status != TurnStatus::Running
+            && let Some(items) = by_turn.remove(&t.id)
+        {
+            ordered.extend(items);
+        }
+    }
+    if let Some(own_items) = by_turn.remove(&turn_record.id) {
+        ordered.extend(own_items);
+    }
+    Ok(ordered)
 }
 
 struct StreamingBlockState {
@@ -702,6 +1360,7 @@ struct TrackedApproval {
 struct TurnExecutionTracker {
     conversation_id: String,
     turn_id: String,
+    is_background: bool,
     next_item_ord: u64,
     generated_text: String,
     accumulated_usage: Option<UsageStats>,
@@ -710,10 +1369,11 @@ struct TurnExecutionTracker {
 }
 
 impl TurnExecutionTracker {
-    fn new(conversation_id: String, turn_id: String) -> Self {
+    fn new(conversation_id: String, turn_id: String, is_background: bool) -> Self {
         Self {
             conversation_id,
             turn_id,
+            is_background,
             next_item_ord: 0,
             generated_text: String::new(),
             accumulated_usage: None,
@@ -766,42 +1426,128 @@ impl TurnExecutionTracker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_turn_loop(
+async fn execute_foreground_turn(
     inner: Arc<RuntimeInner>,
     conversation_id: String,
-    turn_id: String,
+    turn_record: TurnRecord,
     initial_input: TurnInput,
     cancel_token: CancellationToken,
     interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
     steer_queue: Arc<Mutex<VecDeque<TurnInput>>>,
-    closed_tx: watch::Sender<Option<InterruptSummary>>,
 ) -> Result<TurnOutcome, AgentError> {
-    let mut tracker = TurnExecutionTracker::new(conversation_id.clone(), turn_id.clone());
+    let mut tracker = TurnExecutionTracker::new(conversation_id.clone(), turn_record.id.clone(), false);
 
     let seq = inner.next_seq(&conversation_id);
     inner.emit(AgentEvent::TurnStarted {
-        turn_id: turn_id.clone(),
+        turn_id: turn_record.id.clone(),
         seq,
     });
 
-    persist_and_emit_user_input(&inner, &mut tracker, &initial_input)?;
-    inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
+    match run_turn_body(
+        &inner,
+        &mut tracker,
+        &turn_record,
+        &initial_input,
+        &cancel_token,
+        &interrupt_reason,
+        Some(&steer_queue),
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if cancel_token.is_cancelled() || err.failure_kind() == TurnFailureKind::Cancelled {
+                Ok(finalize_interrupted_best_effort(
+                    &inner,
+                    &mut tracker,
+                    &interrupt_reason,
+                ))
+            } else {
+                Ok(finalize_failed_best_effort(&inner, &mut tracker, err))
+            }
+        }
+    }
+}
+
+async fn execute_background_turn(
+    inner: Arc<RuntimeInner>,
+    conversation_id: String,
+    turn_record: TurnRecord,
+    initial_input: TurnInput,
+    cancel_token: CancellationToken,
+    interrupt_reason: Arc<Mutex<Option<InterruptReason>>>,
+) -> Result<TurnOutcome, AgentError> {
+    let mut tracker = TurnExecutionTracker::new(conversation_id, turn_record.id.clone(), true);
+
+    match run_turn_body(
+        &inner,
+        &mut tracker,
+        &turn_record,
+        &initial_input,
+        &cancel_token,
+        &interrupt_reason,
+        None,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if cancel_token.is_cancelled() || err.failure_kind() == TurnFailureKind::Cancelled {
+                Ok(finalize_interrupted_best_effort(
+                    &inner,
+                    &mut tracker,
+                    &interrupt_reason,
+                ))
+            } else {
+                Ok(finalize_failed_best_effort(&inner, &mut tracker, err))
+            }
+        }
+    }
+}
+
+enum SlotToolResult {
+    Immediate(ToolOutput),
+    PendingRun,
+    Aborted,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn_body(
+    inner: &RuntimeInner,
+    tracker: &mut TurnExecutionTracker,
+    turn_record: &TurnRecord,
+    initial_input: &TurnInput,
+    cancel_token: &CancellationToken,
+    interrupt_reason: &Arc<Mutex<Option<InterruptReason>>>,
+    steer_queue: Option<&Arc<Mutex<VecDeque<TurnInput>>>>,
+) -> Result<TurnOutcome, AgentError> {
+    let conversation_id = tracker.conversation_id.clone();
+    let turn_id = tracker.turn_id.clone();
+
+    persist_and_emit_user_input(inner, tracker, initial_input)?;
+    if !tracker.is_background {
+        inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
+    }
 
     let max_steps = inner.config.max_tool_steps.max(1);
-    for _step in 0..max_steps {
+    for step in 0..max_steps {
         if cancel_token.is_cancelled() {
-            return finalize_interrupted(
-                &inner,
-                &mut tracker,
-                &interrupt_reason,
-                &closed_tx,
-            );
+            return Ok(finalize_interrupted_best_effort(
+                inner,
+                tracker,
+                interrupt_reason,
+            ));
+        }
+
+        if tracker.is_background {
+            let pct = ((step * 80) / max_steps).min(80) as u8;
+            inner.update_background_progress(&turn_id, &conversation_id, Some(pct.max(10)));
         }
 
         let settings = inner.settings.load_settings()?;
         let api_key = inner.secrets.get_secret(SecretKey::GeminiApiKey)?;
-        let history_items = inner.store.list_items(&conversation_id)?;
+        let history_items =
+            load_isolated_turn_history(inner.store.as_ref(), &conversation_id, turn_record)?;
 
         let request = LlmTurnRequest {
             conversation_id: conversation_id.clone(),
@@ -815,25 +1561,10 @@ async fn execute_turn_loop(
             blob_store: Some(inner.blobs.clone()),
         };
 
-        let stream_res = inner
+        let mut stream = inner
             .provider
             .stream_turn(request, cancel_token.clone())
-            .await;
-
-        let mut stream = match stream_res {
-            Ok(s) => s,
-            Err(err) => {
-                if cancel_token.is_cancelled() || err.failure_kind() == TurnFailureKind::Cancelled {
-                    return finalize_interrupted(
-                        &inner,
-                        &mut tracker,
-                        &interrupt_reason,
-                        &closed_tx,
-                    );
-                }
-                return finalize_failed(&inner, &mut tracker, err);
-            }
-        };
+            .await?;
 
         let mut active_block: Option<StreamingBlockState> = None;
         let mut step_calls: Vec<(ProviderFunctionCall, String, CancelPolicy)> = Vec::new();
@@ -842,13 +1573,12 @@ async fn execute_turn_loop(
         loop {
             let next_ev = tokio::select! {
                 _ = cancel_token.cancelled() => {
-                    close_and_persist_streaming_block(&inner, &mut tracker, active_block.take())?;
-                    return finalize_interrupted(
-                        &inner,
-                        &mut tracker,
-                        &interrupt_reason,
-                        &closed_tx,
-                    );
+                    let _ = close_and_persist_streaming_block(inner, tracker, active_block.take());
+                    return Ok(finalize_interrupted_best_effort(
+                        inner,
+                        tracker,
+                        interrupt_reason,
+                    ));
                 }
                 ev = stream.next() => ev,
             };
@@ -864,29 +1594,27 @@ async fn execute_turn_loop(
                     thought_signature,
                 }) => {
                     if active_block.as_ref().is_some_and(|b| !b.is_thought) {
-                        close_and_persist_streaming_block(
-                            &inner,
-                            &mut tracker,
-                            active_block.take(),
-                        )?;
+                        close_and_persist_streaming_block(inner, tracker, active_block.take())?;
                     }
                     match active_block.as_mut() {
                         None => {
                             let block_id = format!("{}-thought-{}", turn_id, inner.next_nonce());
-                            let seq = inner.next_seq(&conversation_id);
-                            inner.emit(AgentEvent::BlockStarted {
-                                turn_id: turn_id.clone(),
-                                seq,
-                                block_id: block_id.clone(),
-                                role: BlockRole::Assistant,
-                                kind: BlockKind::Reasoning,
-                                initial_text: text.clone(),
-                                meta: Some(BlockMeta::Reasoning {
-                                    collapsed: true,
-                                    thought_signature: thought_signature.clone(),
-                                    duration_ms: None,
-                                }),
-                            });
+                            if !tracker.is_background {
+                                let seq = inner.next_seq(&conversation_id);
+                                inner.emit(AgentEvent::BlockStarted {
+                                    turn_id: turn_id.clone(),
+                                    seq,
+                                    block_id: block_id.clone(),
+                                    role: BlockRole::Assistant,
+                                    kind: BlockKind::Reasoning,
+                                    initial_text: text.clone(),
+                                    meta: Some(BlockMeta::Reasoning {
+                                        collapsed: true,
+                                        thought_signature: thought_signature.clone(),
+                                        duration_ms: None,
+                                    }),
+                                });
+                            }
                             let mut raw_parts = Vec::new();
                             if let Some(raw) = provider_raw_json {
                                 raw_parts.push(raw);
@@ -903,30 +1631,34 @@ async fn execute_turn_loop(
                         Some(block) => {
                             if !text.is_empty() {
                                 block.text.push_str(&text);
-                                let seq = inner.next_seq(&conversation_id);
-                                inner.emit(AgentEvent::BlockDelta {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: block.block_id.clone(),
-                                    delta: text,
-                                });
+                                if !tracker.is_background {
+                                    let seq = inner.next_seq(&conversation_id);
+                                    inner.emit(AgentEvent::BlockDelta {
+                                        turn_id: turn_id.clone(),
+                                        seq,
+                                        block_id: block.block_id.clone(),
+                                        delta: text,
+                                    });
+                                }
                             }
                             if let Some(raw) = provider_raw_json {
                                 block.raw_parts.push(raw);
                             }
                             if let Some(sig) = thought_signature {
                                 block.thought_signature = Some(sig.clone());
-                                let seq = inner.next_seq(&conversation_id);
-                                inner.emit(AgentEvent::BlockMetaUpdated {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: block.block_id.clone(),
-                                    meta: BlockMeta::Reasoning {
-                                        collapsed: true,
-                                        thought_signature: Some(sig),
-                                        duration_ms: None,
-                                    },
-                                });
+                                if !tracker.is_background {
+                                    let seq = inner.next_seq(&conversation_id);
+                                    inner.emit(AgentEvent::BlockMetaUpdated {
+                                        turn_id: turn_id.clone(),
+                                        seq,
+                                        block_id: block.block_id.clone(),
+                                        meta: BlockMeta::Reasoning {
+                                            collapsed: true,
+                                            thought_signature: Some(sig),
+                                            duration_ms: None,
+                                        },
+                                    });
+                                }
                             }
                         }
                     }
@@ -937,34 +1669,34 @@ async fn execute_turn_loop(
                     thought_signature,
                 }) => {
                     if active_block.as_ref().is_some_and(|b| b.is_thought) {
-                        close_and_persist_streaming_block(
-                            &inner,
-                            &mut tracker,
-                            active_block.take(),
-                        )?;
+                        close_and_persist_streaming_block(inner, tracker, active_block.take())?;
                     }
-                    let is_streaming = matches!(
-                        inner.axes.lock().unwrap_or_else(|p| p.into_inner()).run,
-                        RunAxis::Streaming
-                    );
-                    if !is_streaming {
-                        inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Streaming);
+                    if !tracker.is_background {
+                        let is_streaming = matches!(
+                            inner.axes.lock().unwrap_or_else(|p| p.into_inner()).run,
+                            RunAxis::Streaming
+                        );
+                        if !is_streaming {
+                            inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Streaming);
+                        }
                     }
                     tracker.generated_text.push_str(&text);
 
                     match active_block.as_mut() {
                         None => {
                             let block_id = format!("{}-text-{}", turn_id, inner.next_nonce());
-                            let seq = inner.next_seq(&conversation_id);
-                            inner.emit(AgentEvent::BlockStarted {
-                                turn_id: turn_id.clone(),
-                                seq,
-                                block_id: block_id.clone(),
-                                role: BlockRole::Assistant,
-                                kind: BlockKind::Markdown,
-                                initial_text: text.clone(),
-                                meta: None,
-                            });
+                            if !tracker.is_background {
+                                let seq = inner.next_seq(&conversation_id);
+                                inner.emit(AgentEvent::BlockStarted {
+                                    turn_id: turn_id.clone(),
+                                    seq,
+                                    block_id: block_id.clone(),
+                                    role: BlockRole::Assistant,
+                                    kind: BlockKind::Markdown,
+                                    initial_text: text.clone(),
+                                    meta: None,
+                                });
+                            }
                             let mut raw_parts = Vec::new();
                             if let Some(raw) = provider_raw_json {
                                 raw_parts.push(raw);
@@ -981,13 +1713,15 @@ async fn execute_turn_loop(
                         Some(block) => {
                             if !text.is_empty() {
                                 block.text.push_str(&text);
-                                let seq = inner.next_seq(&conversation_id);
-                                inner.emit(AgentEvent::BlockDelta {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: block.block_id.clone(),
-                                    delta: text,
-                                });
+                                if !tracker.is_background {
+                                    let seq = inner.next_seq(&conversation_id);
+                                    inner.emit(AgentEvent::BlockDelta {
+                                        turn_id: turn_id.clone(),
+                                        seq,
+                                        block_id: block.block_id.clone(),
+                                        delta: text,
+                                    });
+                                }
                             }
                             if let Some(raw) = provider_raw_json {
                                 block.raw_parts.push(raw);
@@ -999,9 +1733,7 @@ async fn execute_turn_loop(
                     }
                 }
                 Ok(ProviderStreamEvent::FunctionCall(fc)) => {
-                    // Close any open thought/text block first so persisted model parts preserve
-                    // exact Gemini 3/4 wire order (`thought` -> `text` -> `functionCall`s).
-                    close_and_persist_streaming_block(&inner, &mut tracker, active_block.take())?;
+                    close_and_persist_streaming_block(inner, tracker, active_block.take())?;
 
                     let cancel_policy = inner
                         .tools
@@ -1029,17 +1761,19 @@ async fn execute_turn_loop(
                     )?;
                     inner.store.append_item(&item)?;
 
-                    let seq = inner.next_seq(&conversation_id);
-                    inner.emit(AgentEvent::ToolCallRequested {
-                        turn_id: turn_id.clone(),
-                        seq,
-                        block_id: block_id.clone(),
-                        call_id: fc.call_id.clone(),
-                        name: fc.name.clone(),
-                        args_json: args_json.clone(),
-                        cancel_policy,
-                        thought_signature: fc.thought_signature.clone(),
-                    });
+                    if !tracker.is_background {
+                        let seq = inner.next_seq(&conversation_id);
+                        inner.emit(AgentEvent::ToolCallRequested {
+                            turn_id: turn_id.clone(),
+                            seq,
+                            block_id: block_id.clone(),
+                            call_id: fc.call_id.clone(),
+                            name: fc.name.clone(),
+                            args_json: args_json.clone(),
+                            cancel_policy,
+                            thought_signature: fc.thought_signature.clone(),
+                        });
+                    }
 
                     tracker.tracked_calls.push(TrackedToolCall {
                         block_id: block_id.clone(),
@@ -1059,44 +1793,40 @@ async fn execute_turn_loop(
                     if let Some(u) = usage {
                         step_usage = Some(u);
                     }
-                    close_and_persist_streaming_block(&inner, &mut tracker, active_block.take())?;
+                    close_and_persist_streaming_block(inner, tracker, active_block.take())?;
                 }
                 Err(err) => {
-                    close_and_persist_streaming_block(&inner, &mut tracker, active_block.take())?;
-                    if cancel_token.is_cancelled()
-                        || err.failure_kind() == TurnFailureKind::Cancelled
-                    {
-                        return finalize_interrupted(
-                            &inner,
-                            &mut tracker,
-                            &interrupt_reason,
-                            &closed_tx,
-                        );
-                    }
-                    return finalize_failed(&inner, &mut tracker, err);
+                    let _ = close_and_persist_streaming_block(inner, tracker, active_block.take());
+                    return Err(err);
                 }
             }
         }
 
-        close_and_persist_streaming_block(&inner, &mut tracker, active_block.take())?;
+        close_and_persist_streaming_block(inner, tracker, active_block.take())?;
         if let Some(u) = step_usage {
             tracker.add_usage(u);
         }
 
         if cancel_token.is_cancelled() {
-            return finalize_interrupted(&inner, &mut tracker, &interrupt_reason, &closed_tx);
+            return Ok(finalize_interrupted_best_effort(
+                inner,
+                tracker,
+                interrupt_reason,
+            ));
         }
 
-        // If the model emitted no tool calls, check whether a Steer arrived while streaming;
-        // otherwise finish the turn cleanly.
         if step_calls.is_empty() {
-            let pending_steers = drain_steer_queue(&steer_queue);
-            if !pending_steers.is_empty() {
-                for steer_input in pending_steers {
-                    persist_and_emit_user_input(&inner, &mut tracker, &steer_input)?;
+            if let Some(q) = steer_queue {
+                let pending_steers = drain_steer_queue(q);
+                if !pending_steers.is_empty() {
+                    for steer_input in pending_steers {
+                        persist_and_emit_user_input(inner, tracker, &steer_input)?;
+                    }
+                    if !tracker.is_background {
+                        inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
+                    }
+                    continue;
                 }
-                inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
-                continue;
             }
 
             let now = now_unix_ms();
@@ -1110,39 +1840,38 @@ async fn execute_turn_loop(
             };
             inner.store.update_turn_status(&turn_id, &update)?;
 
-            let seq = inner.next_seq(&conversation_id);
-            inner.emit(AgentEvent::TurnCompleted {
-                turn_id: turn_id.clone(),
-                seq,
-                usage: tracker.accumulated_usage.clone(),
-            });
-            inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Idle);
+            if !tracker.is_background {
+                let seq = inner.next_seq(&conversation_id);
+                inner.emit(AgentEvent::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    usage: tracker.accumulated_usage.clone(),
+                });
+                inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Idle);
+            }
             return Ok(TurnOutcome::Completed {
                 turn_id,
-                usage: tracker.accumulated_usage,
+                usage: tracker.accumulated_usage.clone(),
             });
         }
 
-        // Execute all tool calls emitted in this step (approvals first for NeedsUserConfirm,
-        // then parallel execution honoring Abortable vs MustComplete cancel policies).
-        let mut ready_to_run: Vec<(ProviderFunctionCall, String, Arc<dyn AgentTool>)> = Vec::new();
+        // [R1] Collect unknown tools, approval decisions, and parallel tool execution outcomes
+        // into index-aligned slots matching `step_calls` declaration order, then persist and emit
+        // all `FunctionResponse` items in strict original order.
+        let mut slot_results: Vec<Option<SlotToolResult>> =
+            (0..step_calls.len()).map(|_| None).collect();
+        let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
 
-        for (fc, block_id, cancel_policy) in step_calls {
+        for (idx, (fc, _block_id, cancel_policy)) in step_calls.iter().enumerate() {
             let Some(tool) = inner.tools.get(&fc.name) else {
-                let err_out = ToolOutput::err(format!("unknown tool `{}`", fc.name));
-                persist_and_emit_tool_result(
-                    &inner,
-                    &mut tracker,
-                    &fc,
-                    &block_id,
-                    cancel_policy,
-                    err_out,
-                    false,
-                )?;
+                slot_results[idx] = Some(SlotToolResult::Immediate(ToolOutput::err(format!(
+                    "unknown tool `{}`",
+                    fc.name
+                ))));
                 continue;
             };
 
-            if cancel_policy == CancelPolicy::NeedsUserConfirm {
+            if *cancel_policy == CancelPolicy::NeedsUserConfirm {
                 let request_id = format!("{}-apr-{}", turn_id, inner.next_nonce());
                 let approval_block_id = format!("{}-apr-card-{}", turn_id, inner.next_nonce());
                 let summary = tool.approval_summary(&fc.args);
@@ -1185,23 +1914,25 @@ async fn execute_turn_loop(
                     map.insert(request_id.clone(), PendingApprovalChannel { sender: tx });
                 }
 
-                let seq = inner.next_seq(&conversation_id);
-                inner.emit(AgentEvent::ApprovalRequested {
-                    turn_id: turn_id.clone(),
-                    seq,
-                    block_id: approval_block_id.clone(),
-                    request_id: request_id.clone(),
-                    tool_name: fc.name.clone(),
-                    summary: summary.clone(),
-                    args_json: args_json.clone(),
-                });
-                inner.update_run_axis(
-                    &conversation_id,
-                    &turn_id,
-                    RunAxis::AwaitingApproval {
+                if !tracker.is_background {
+                    let seq = inner.next_seq(&conversation_id);
+                    inner.emit(AgentEvent::ApprovalRequested {
+                        turn_id: turn_id.clone(),
+                        seq,
+                        block_id: approval_block_id.clone(),
                         request_id: request_id.clone(),
-                    },
-                );
+                        tool_name: fc.name.clone(),
+                        summary: summary.clone(),
+                        args_json: args_json.clone(),
+                    });
+                    inner.update_run_axis(
+                        &conversation_id,
+                        &turn_id,
+                        RunAxis::AwaitingApproval {
+                            request_id: request_id.clone(),
+                        },
+                    );
+                }
 
                 let decision = tokio::select! {
                     _ = cancel_token.cancelled() => {
@@ -1210,12 +1941,11 @@ async fn execute_turn_loop(
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&request_id);
-                        return finalize_interrupted(
-                            &inner,
-                            &mut tracker,
-                            &interrupt_reason,
-                            &closed_tx,
-                        );
+                        return Ok(finalize_interrupted_best_effort(
+                            inner,
+                            tracker,
+                            interrupt_reason,
+                        ));
                     }
                     res = rx => res,
                 };
@@ -1244,19 +1974,22 @@ async fn execute_turn_loop(
                         )?;
                         inner.store.append_item(&dec_item)?;
 
-                        let seq = inner.next_seq(&conversation_id);
-                        inner.emit(AgentEvent::ApprovalResolved {
-                            turn_id: turn_id.clone(),
-                            seq,
-                            block_id: approval_block_id,
-                            request_id,
-                            tool_name: fc.name.clone(),
-                            summary,
-                            args_json,
-                            status: ApprovalStatus::Approved,
-                            reason,
-                        });
-                        ready_to_run.push((fc, block_id, tool));
+                        if !tracker.is_background {
+                            let seq = inner.next_seq(&conversation_id);
+                            inner.emit(AgentEvent::ApprovalResolved {
+                                turn_id: turn_id.clone(),
+                                seq,
+                                block_id: approval_block_id,
+                                request_id,
+                                tool_name: fc.name.clone(),
+                                summary,
+                                args_json,
+                                status: ApprovalStatus::Approved,
+                                reason,
+                            });
+                        }
+                        slot_results[idx] = Some(SlotToolResult::PendingRun);
+                        ready_to_run.push((idx, tool));
                     }
                     Ok(ApprovalDecisionPayload {
                         approved: false,
@@ -1281,18 +2014,20 @@ async fn execute_turn_loop(
                         )?;
                         inner.store.append_item(&dec_item)?;
 
-                        let seq = inner.next_seq(&conversation_id);
-                        inner.emit(AgentEvent::ApprovalResolved {
-                            turn_id: turn_id.clone(),
-                            seq,
-                            block_id: approval_block_id,
-                            request_id,
-                            tool_name: fc.name.clone(),
-                            summary,
-                            args_json,
-                            status: ApprovalStatus::Denied,
-                            reason: reason.clone(),
-                        });
+                        if !tracker.is_background {
+                            let seq = inner.next_seq(&conversation_id);
+                            inner.emit(AgentEvent::ApprovalResolved {
+                                turn_id: turn_id.clone(),
+                                seq,
+                                block_id: approval_block_id,
+                                request_id,
+                                tool_name: fc.name.clone(),
+                                summary,
+                                args_json,
+                                status: ApprovalStatus::Denied,
+                                reason: reason.clone(),
+                            });
+                        }
 
                         let denied_out = ToolOutput {
                             response: json!({
@@ -1302,49 +2037,39 @@ async fn execute_turn_loop(
                             }),
                             is_error: true,
                         };
-                        persist_and_emit_tool_result(
-                            &inner,
-                            &mut tracker,
-                            &fc,
-                            &block_id,
-                            cancel_policy,
-                            denied_out,
-                            false,
-                        )?;
+                        slot_results[idx] = Some(SlotToolResult::Immediate(denied_out));
                     }
                     Err(_) => {
-                        // Channel dropped unexpectedly — treat as interrupted closure.
-                        return finalize_interrupted(
-                            &inner,
-                            &mut tracker,
-                            &interrupt_reason,
-                            &closed_tx,
-                        );
+                        return Ok(finalize_interrupted_best_effort(
+                            inner,
+                            tracker,
+                            interrupt_reason,
+                        ));
                     }
                 }
             } else {
-                ready_to_run.push((fc, block_id, tool));
+                slot_results[idx] = Some(SlotToolResult::PendingRun);
+                ready_to_run.push((idx, tool));
             }
         }
 
         if !ready_to_run.is_empty() {
-            let tool_ids: Vec<String> = ready_to_run
-                .iter()
-                .map(|(fc, _, _)| fc.call_id.clone())
-                .collect();
-            inner.update_run_axis(
-                &conversation_id,
-                &turn_id,
-                RunAxis::ToolRunning { tool_ids },
-            );
-
-            enum ExecOutcome {
-                Completed(ToolOutput),
-                Aborted,
+            if !tracker.is_background {
+                let tool_ids: Vec<String> = ready_to_run
+                    .iter()
+                    .map(|(idx, _)| step_calls[*idx].0.call_id.clone())
+                    .collect();
+                inner.update_run_axis(
+                    &conversation_id,
+                    &turn_id,
+                    RunAxis::ToolRunning { tool_ids },
+                );
             }
 
             let grace = inner.config.must_complete_grace;
-            let futs = ready_to_run.iter().map(|(fc, _block_id, tool)| {
+            let futs = ready_to_run.iter().map(|(idx, tool)| {
+                let idx = *idx;
+                let fc = &step_calls[idx].0;
                 let policy = tool.cancel_policy();
                 let args = fc.args.clone();
                 let conv_id = conversation_id.clone();
@@ -1354,19 +2079,28 @@ async fn execute_turn_loop(
                 let tool = tool.clone();
 
                 async move {
-                    if policy == CancelPolicy::MustComplete {
-                        // MustComplete tools run to completion even if the turn is cancelled,
-                        // persisting their real FunctionResponse before interruption closure.
+                    let outcome = if policy == CancelPolicy::MustComplete {
+                        // [R3] Normal execution has NO grace timeout; `must_complete_grace` is
+                        // applied ONLY after `turn_cancel.cancelled()` fires.
                         let ctx = ToolContext {
                             conversation_id: conv_id,
                             turn_id: t_id,
                             call_id: c_id,
                             cancel_token: CancellationToken::new(),
                         };
-                        match tokio::time::timeout(grace, tool.execute(args, ctx)).await {
-                            Ok(Ok(output)) => ExecOutcome::Completed(output),
-                            Ok(Err(err)) => ExecOutcome::Completed(ToolOutput::err(err.to_string())),
-                            Err(_) => ExecOutcome::Aborted,
+                        let mut tool_fut = tool.execute(args, ctx);
+                        tokio::select! {
+                            res = &mut tool_fut => match res {
+                                Ok(output) => SlotToolResult::Immediate(output),
+                                Err(err) => SlotToolResult::Immediate(ToolOutput::err(err.to_string())),
+                            },
+                            _ = turn_cancel.cancelled() => {
+                                match tokio::time::timeout(grace, tool_fut).await {
+                                    Ok(Ok(output)) => SlotToolResult::Immediate(output),
+                                    Ok(Err(err)) => SlotToolResult::Immediate(ToolOutput::err(err.to_string())),
+                                    Err(_) => SlotToolResult::Aborted,
+                                }
+                            }
                         }
                     } else {
                         let ctx = ToolContext {
@@ -1376,60 +2110,81 @@ async fn execute_turn_loop(
                             cancel_token: turn_cancel.child_token(),
                         };
                         tokio::select! {
-                            _ = turn_cancel.cancelled() => ExecOutcome::Aborted,
+                            _ = turn_cancel.cancelled() => SlotToolResult::Aborted,
                             res = tool.execute(args, ctx) => match res {
-                                Ok(output) => ExecOutcome::Completed(output),
-                                Err(AgentError::Cancelled) => ExecOutcome::Aborted,
-                                Err(err) => ExecOutcome::Completed(ToolOutput::err(err.to_string())),
+                                Ok(output) => SlotToolResult::Immediate(output),
+                                // [R3] Only treat `AgentError::Cancelled` as aborted when the turn
+                                // itself is actually cancelled; otherwise close with an error result.
+                                Err(AgentError::Cancelled) if turn_cancel.is_cancelled() => SlotToolResult::Aborted,
+                                Err(err) => SlotToolResult::Immediate(ToolOutput::err(err.to_string())),
                             }
                         }
-                    }
+                    };
+                    (idx, outcome)
                 }
             });
 
-            let outcomes = join_all(futs).await;
+            for (idx, outcome) in join_all(futs).await {
+                slot_results[idx] = Some(outcome);
+            }
+        }
 
-            // Persist all completed tool outputs (including MustComplete tools that finished
-            // during cancellation) in deterministic call order before checking cancellation.
-            for ((fc, block_id, tool), outcome) in ready_to_run.into_iter().zip(outcomes) {
-                match outcome {
-                    ExecOutcome::Completed(output) => {
+        // [R1 + R3] Persist and broadcast all tool results strictly in `step_calls` order.
+        let turn_cancelled = cancel_token.is_cancelled();
+        for ((fc, block_id, cancel_policy), slot) in step_calls.into_iter().zip(slot_results) {
+            match slot {
+                Some(SlotToolResult::Immediate(output)) => {
+                    persist_and_emit_tool_result(
+                        inner,
+                        tracker,
+                        &fc,
+                        &block_id,
+                        cancel_policy,
+                        output,
+                        false,
+                    )?;
+                }
+                Some(SlotToolResult::Aborted) | Some(SlotToolResult::PendingRun) | None => {
+                    if !turn_cancelled {
                         persist_and_emit_tool_result(
-                            &inner,
-                            &mut tracker,
+                            inner,
+                            tracker,
                             &fc,
                             &block_id,
-                            tool.cancel_policy(),
-                            output,
+                            cancel_policy,
+                            ToolOutput::err("tool execution did not produce a result"),
                             false,
                         )?;
                     }
-                    ExecOutcome::Aborted => {
-                        // Left unresponded so `close_interrupted_turn` synthesizes its cancelled
-                        // FunctionResponse atomically.
-                    }
+                    // When `turn_cancelled`, leave unresponded so `finalize_interrupted_best_effort`
+                    // synthesizes its cancelled FunctionResponse atomically.
                 }
             }
         }
 
         if cancel_token.is_cancelled() {
-            return finalize_interrupted(&inner, &mut tracker, &interrupt_reason, &closed_tx);
+            return Ok(finalize_interrupted_best_effort(
+                inner,
+                tracker,
+                interrupt_reason,
+            ));
         }
 
         // Apply any queued Steer inputs at the tool step boundary before the next LLM call.
-        let pending_steers = drain_steer_queue(&steer_queue);
-        for steer_input in pending_steers {
-            persist_and_emit_user_input(&inner, &mut tracker, &steer_input)?;
+        if let Some(q) = steer_queue {
+            for steer_input in drain_steer_queue(q) {
+                persist_and_emit_user_input(inner, tracker, &steer_input)?;
+            }
         }
 
-        inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
+        if !tracker.is_background {
+            inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
+        }
     }
 
-    let err = AgentError::Internal(format!(
-        "turn `{}` exceeded maximum tool loop steps ({max_steps})",
-        tracker.turn_id
-    ));
-    finalize_failed(&inner, &mut tracker, err)
+    Err(AgentError::Internal(format!(
+        "turn `{turn_id}` exceeded maximum tool loop steps ({max_steps})"
+    )))
 }
 
 fn drain_steer_queue(queue: &Arc<Mutex<VecDeque<TurnInput>>>) -> Vec<TurnInput> {
@@ -1464,16 +2219,18 @@ fn persist_and_emit_user_input(
                     now,
                 )?;
                 inner.store.append_item(&item)?;
-                emit_completed_block(
-                    inner,
-                    &tracker.conversation_id,
-                    &tracker.turn_id,
-                    item_id,
-                    BlockRole::User,
-                    BlockKind::Markdown,
-                    markdown.clone(),
-                    None,
-                );
+                if !tracker.is_background {
+                    emit_completed_block(
+                        inner,
+                        &tracker.conversation_id,
+                        &tracker.turn_id,
+                        item_id,
+                        BlockRole::User,
+                        BlockKind::Markdown,
+                        markdown.clone(),
+                        None,
+                    );
+                }
             }
             ContentPart::ImageBlob {
                 blob_id,
@@ -1507,23 +2264,25 @@ fn persist_and_emit_user_input(
                     item_id: Some(item_id.clone()),
                     created_at_ms: now,
                 });
-                emit_completed_block(
-                    inner,
-                    &tracker.conversation_id,
-                    &tracker.turn_id,
-                    item_id,
-                    BlockRole::User,
-                    BlockKind::Image,
-                    String::new(),
-                    Some(BlockMeta::Image {
-                        blob_id: blob_id.clone(),
-                        mime: mime.clone(),
-                        width: *width,
-                        height: *height,
-                        byte_len: *byte_len,
-                        caption: None,
-                    }),
-                );
+                if !tracker.is_background {
+                    emit_completed_block(
+                        inner,
+                        &tracker.conversation_id,
+                        &tracker.turn_id,
+                        item_id,
+                        BlockRole::User,
+                        BlockKind::Image,
+                        String::new(),
+                        Some(BlockMeta::Image {
+                            blob_id: blob_id.clone(),
+                            mime: mime.clone(),
+                            width: *width,
+                            height: *height,
+                            byte_len: *byte_len,
+                            caption: None,
+                        }),
+                    );
+                }
             }
             ContentPart::AudioTranscript {
                 blob_id,
@@ -1554,16 +2313,18 @@ fn persist_and_emit_user_input(
                         created_at_ms: now,
                     });
                 }
-                emit_completed_block(
-                    inner,
-                    &tracker.conversation_id,
-                    &tracker.turn_id,
-                    item_id,
-                    BlockRole::User,
-                    BlockKind::Markdown,
-                    transcript.clone(),
-                    None,
-                );
+                if !tracker.is_background {
+                    emit_completed_block(
+                        inner,
+                        &tracker.conversation_id,
+                        &tracker.turn_id,
+                        item_id,
+                        BlockRole::User,
+                        BlockKind::Markdown,
+                        transcript.clone(),
+                        None,
+                    );
+                }
             }
             ContentPart::ContextRef {
                 kind,
@@ -1588,16 +2349,18 @@ fn persist_and_emit_user_input(
                     now,
                 )?;
                 inner.store.append_item(&item)?;
-                emit_completed_block(
-                    inner,
-                    &tracker.conversation_id,
-                    &tracker.turn_id,
-                    item_id,
-                    BlockRole::User,
-                    BlockKind::Markdown,
-                    text,
-                    None,
-                );
+                if !tracker.is_background {
+                    emit_completed_block(
+                        inner,
+                        &tracker.conversation_id,
+                        &tracker.turn_id,
+                        item_id,
+                        BlockRole::User,
+                        BlockKind::Markdown,
+                        text,
+                        None,
+                    );
+                }
             }
             ContentPart::FileBlob {
                 blob_id,
@@ -1626,16 +2389,18 @@ fn persist_and_emit_user_input(
                     item_id: Some(item_id.clone()),
                     created_at_ms: now,
                 });
-                emit_completed_block(
-                    inner,
-                    &tracker.conversation_id,
-                    &tracker.turn_id,
-                    item_id,
-                    BlockRole::User,
-                    BlockKind::Markdown,
-                    text,
-                    None,
-                );
+                if !tracker.is_background {
+                    emit_completed_block(
+                        inner,
+                        &tracker.conversation_id,
+                        &tracker.turn_id,
+                        item_id,
+                        BlockRole::User,
+                        BlockKind::Markdown,
+                        text,
+                        None,
+                    );
+                }
             }
             _ => {}
         }
@@ -1688,26 +2453,28 @@ fn close_and_persist_streaming_block(
     let now = now_unix_ms();
     let duration_ms = now.saturating_sub(block.started_at_ms);
 
-    if block.is_thought {
-        let seq_meta = inner.next_seq(&tracker.conversation_id);
-        inner.emit(AgentEvent::BlockMetaUpdated {
+    if !tracker.is_background {
+        if block.is_thought {
+            let seq_meta = inner.next_seq(&tracker.conversation_id);
+            inner.emit(AgentEvent::BlockMetaUpdated {
+                turn_id: tracker.turn_id.clone(),
+                seq: seq_meta,
+                block_id: block.block_id.clone(),
+                meta: BlockMeta::Reasoning {
+                    collapsed: true,
+                    thought_signature: block.thought_signature.clone(),
+                    duration_ms: Some(duration_ms),
+                },
+            });
+        }
+
+        let seq_done = inner.next_seq(&tracker.conversation_id);
+        inner.emit(AgentEvent::BlockCompleted {
             turn_id: tracker.turn_id.clone(),
-            seq: seq_meta,
+            seq: seq_done,
             block_id: block.block_id.clone(),
-            meta: BlockMeta::Reasoning {
-                collapsed: true,
-                thought_signature: block.thought_signature.clone(),
-                duration_ms: Some(duration_ms),
-            },
         });
     }
-
-    let seq_done = inner.next_seq(&tracker.conversation_id);
-    inner.emit(AgentEvent::BlockCompleted {
-        turn_id: tracker.turn_id.clone(),
-        seq: seq_done,
-        block_id: block.block_id.clone(),
-    });
 
     let ord = tracker.alloc_ord();
     let content = if block.is_thought {
@@ -1751,16 +2518,6 @@ fn persist_and_emit_tool_result(
     let ord = tracker.alloc_ord();
     let now = now_unix_ms();
 
-    // M1-PR0 F1 invariant: NEVER attach thoughtSignature to functionResponse items.
-    let provider_raw_json = json!({
-        "functionResponse": {
-            "id": fc.call_id,
-            "name": fc.name,
-            "response": response_obj,
-        }
-    })
-    .to_string();
-
     let item = ConversationItem::from_content(
         format!("{}-res-{}", tracker.turn_id, inner.next_nonce()),
         tracker.turn_id.clone(),
@@ -1773,36 +2530,40 @@ fn persist_and_emit_tool_result(
             is_error: output.is_error,
             cancelled,
         },
-        Some(provider_raw_json),
+        None,
         None,
         now,
     )?;
     inner.store.append_item(&item)?;
     tracker.mark_call_responded(&fc.call_id);
 
-    let seq = inner.next_seq(&tracker.conversation_id);
-    inner.emit(AgentEvent::ToolCallCompleted {
-        turn_id: tracker.turn_id.clone(),
-        seq,
-        block_id: block_id.to_owned(),
-        call_id: fc.call_id.clone(),
-        name: fc.name.clone(),
-        args_json: fc.args.to_string(),
-        result_json,
-        cancel_policy,
-        is_error: output.is_error,
-        cancelled,
-        thought_signature: fc.thought_signature.clone(),
-    });
+    if !tracker.is_background {
+        let seq = inner.next_seq(&tracker.conversation_id);
+        inner.emit(AgentEvent::ToolCallCompleted {
+            turn_id: tracker.turn_id.clone(),
+            seq,
+            block_id: block_id.to_owned(),
+            call_id: fc.call_id.clone(),
+            name: fc.name.clone(),
+            args_json: fc.args.to_string(),
+            result_json,
+            cancel_policy,
+            is_error: output.is_error,
+            cancelled,
+            thought_signature: fc.thought_signature.clone(),
+        });
+    }
     Ok(())
 }
 
-fn finalize_interrupted(
+/// Best-effort atomic interruption closure: persists synthetic items + `TurnStatus::Interrupted`
+/// via `store.complete_interrupted_turn`, and unconditionally converges foreground events and
+/// `RunAxis::Idle`.
+fn finalize_interrupted_best_effort(
     inner: &RuntimeInner,
     tracker: &mut TurnExecutionTracker,
     interrupt_reason: &Arc<Mutex<Option<InterruptReason>>>,
-    closed_tx: &watch::Sender<Option<InterruptSummary>>,
-) -> Result<TurnOutcome, AgentError> {
+) -> TurnOutcome {
     let reason = interrupt_reason
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1852,91 +2613,86 @@ fn finalize_interrupted(
         failure_message: None,
     };
 
-    inner.store.complete_interrupted_turn(
+    let _ = inner.store.complete_interrupted_turn(
         &tracker.turn_id,
         &closure.synthetic_items,
         &update,
-    )?;
+    );
 
-    // Emit matching control-plane events for every closed approval and synthesized tool result.
-    for closed_ap in &closure.closed_approvals {
-        if let Some(tracked) = tracker
-            .tracked_approvals
-            .iter()
-            .find(|a| a.request_id == closed_ap.request_id)
-        {
-            let seq = inner.next_seq(&tracker.conversation_id);
-            inner.emit(AgentEvent::ApprovalResolved {
-                turn_id: tracker.turn_id.clone(),
-                seq,
-                block_id: tracked.block_id.clone(),
-                request_id: closed_ap.request_id.clone(),
-                tool_name: closed_ap.tool_name.clone(),
-                summary: tracked.summary.clone(),
-                args_json: tracked.args_json.clone(),
-                status: closed_ap.status,
-                reason: Some(reason.as_str().to_owned()),
-            });
+    if !tracker.is_background {
+        for closed_ap in &closure.closed_approvals {
+            if let Some(tracked) = tracker
+                .tracked_approvals
+                .iter()
+                .find(|a| a.request_id == closed_ap.request_id)
+            {
+                let seq = inner.next_seq(&tracker.conversation_id);
+                inner.emit(AgentEvent::ApprovalResolved {
+                    turn_id: tracker.turn_id.clone(),
+                    seq,
+                    block_id: tracked.block_id.clone(),
+                    request_id: closed_ap.request_id.clone(),
+                    tool_name: closed_ap.tool_name.clone(),
+                    summary: tracked.summary.clone(),
+                    args_json: tracked.args_json.clone(),
+                    status: closed_ap.status,
+                    reason: Some(reason.as_str().to_owned()),
+                });
+            }
         }
+
+        for synth in &closure.synthetic_tool_results {
+            if let Some(tracked) = tracker
+                .tracked_calls
+                .iter()
+                .find(|c| c.call_id == synth.call_id)
+            {
+                let seq = inner.next_seq(&tracker.conversation_id);
+                inner.emit(AgentEvent::ToolCallCompleted {
+                    turn_id: tracker.turn_id.clone(),
+                    seq,
+                    block_id: tracked.block_id.clone(),
+                    call_id: synth.call_id.clone(),
+                    name: synth.name.clone(),
+                    args_json: tracked.args_json.clone(),
+                    result_json: synth.response.to_string(),
+                    cancel_policy: synth.cancel_policy,
+                    is_error: true,
+                    cancelled: true,
+                    thought_signature: tracked.thought_signature.clone(),
+                });
+            }
+        }
+
+        let seq = inner.next_seq(&tracker.conversation_id);
+        inner.emit(AgentEvent::TurnInterrupted {
+            turn_id: tracker.turn_id.clone(),
+            seq,
+            info: closure.interrupted_info.clone(),
+        });
+        inner.update_run_axis(&tracker.conversation_id, &tracker.turn_id, RunAxis::Idle);
     }
 
-    for synth in &closure.synthetic_tool_results {
-        if let Some(tracked) = tracker
-            .tracked_calls
-            .iter()
-            .find(|c| c.call_id == synth.call_id)
-        {
-            let seq = inner.next_seq(&tracker.conversation_id);
-            inner.emit(AgentEvent::ToolCallCompleted {
-                turn_id: tracker.turn_id.clone(),
-                seq,
-                block_id: tracked.block_id.clone(),
-                call_id: synth.call_id.clone(),
-                name: synth.name.clone(),
-                args_json: tracked.args_json.clone(),
-                result_json: synth.response.to_string(),
-                cancel_policy: synth.cancel_policy,
-                is_error: true,
-                cancelled: true,
-                thought_signature: tracked.thought_signature.clone(),
-            });
-        }
-    }
-
-    let seq = inner.next_seq(&tracker.conversation_id);
-    inner.emit(AgentEvent::TurnInterrupted {
-        turn_id: tracker.turn_id.clone(),
-        seq,
-        info: closure.interrupted_info.clone(),
-    });
-    inner.update_run_axis(&tracker.conversation_id, &tracker.turn_id, RunAxis::Idle);
-
-    let summary = InterruptSummary {
-        interrupted: true,
-        turn_id: Some(tracker.turn_id.clone()),
-        synthetic_tool_results: closure.synthetic_tool_results.len(),
-        closed_approvals: closure.closed_approvals.len(),
-        closure: Some(closure.clone()),
-    };
-    let _ = closed_tx.send(Some(summary));
-
-    Ok(TurnOutcome::Interrupted {
+    TurnOutcome::Interrupted {
         turn_id: tracker.turn_id.clone(),
         closure,
-    })
+    }
 }
 
-fn finalize_failed(
+/// [R4] Best-effort failure convergence: persists `ErrorNotice` + `TurnStatus::Failed` when
+/// storage is available, and UNCONDITIONALLY emits `AgentEvent::TurnFailed` + `RunAxis::Error`
+/// for foreground turns so memory axes and event streams can never stay hung in `Thinking`.
+fn finalize_failed_best_effort(
     inner: &RuntimeInner,
     tracker: &mut TurnExecutionTracker,
     err: AgentError,
-) -> Result<TurnOutcome, AgentError> {
+) -> TurnOutcome {
     let kind = err.failure_kind();
     let message = err.to_string();
     let now = now_unix_ms();
 
     let ord = tracker.alloc_ord();
-    let err_item = ConversationItem::from_content(
+    if let Ok(err_item) = ConversationItem::from_content(
         format!("{}-err-{}", tracker.turn_id, inner.next_nonce()),
         tracker.turn_id.clone(),
         ord,
@@ -1949,8 +2705,9 @@ fn finalize_failed(
         None,
         None,
         now,
-    )?;
-    inner.store.append_item(&err_item)?;
+    ) {
+        let _ = inner.store.append_item(&err_item);
+    }
 
     let update = TurnStatusUpdate {
         status: TurnStatus::Failed,
@@ -1960,28 +2717,30 @@ fn finalize_failed(
         failure_kind: Some(kind.clone()),
         failure_message: Some(message.clone()),
     };
-    inner.store.update_turn_status(&tracker.turn_id, &update)?;
+    let _ = inner.store.update_turn_status(&tracker.turn_id, &update);
 
-    let seq = inner.next_seq(&tracker.conversation_id);
-    inner.emit(AgentEvent::TurnFailed {
-        turn_id: tracker.turn_id.clone(),
-        seq,
-        kind: kind.clone(),
-        message: message.clone(),
-    });
-    inner.update_run_axis(
-        &tracker.conversation_id,
-        &tracker.turn_id,
-        RunAxis::Error {
+    if !tracker.is_background {
+        let seq = inner.next_seq(&tracker.conversation_id);
+        inner.emit(AgentEvent::TurnFailed {
+            turn_id: tracker.turn_id.clone(),
+            seq,
+            kind: kind.clone(),
             message: message.clone(),
-        },
-    );
+        });
+        inner.update_run_axis(
+            &tracker.conversation_id,
+            &tracker.turn_id,
+            RunAxis::Error {
+                message: message.clone(),
+            },
+        );
+    }
 
-    Ok(TurnOutcome::Failed {
+    TurnOutcome::Failed {
         turn_id: tracker.turn_id.clone(),
         kind,
         message,
-    })
+    }
 }
 
 fn now_unix_ms() -> u64 {

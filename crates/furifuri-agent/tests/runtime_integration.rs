@@ -1229,3 +1229,736 @@ async fn multimodal_image_turn_persists_blob_refs_and_encodes_gemini_inline_data
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn r1_parallel_abortable_and_denied_needs_user_confirm_preserve_original_order() {
+    let store = InMemoryStore::new_with_conversation("conv-r1-order");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Step 1: [Abortable (slot 0), NeedsUserConfirm (slot 1)] — slot 1 is denied before slot 0 runs.
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::function_call(
+            "call-0-time",
+            "get_current_time",
+            json!({ "label": "first" }),
+            Some("sig-0".into()),
+        ),
+        MockStreamChunk::function_call(
+            "call-1-env",
+            "read_environment_summary",
+            json!({ "section": "platform" }),
+            None,
+        ),
+    ]));
+    mock.push_text_reply("Observed ordered results.");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    let handle = runtime
+        .send_turn(
+            "conv-r1-order",
+            TurnInput::text("Run both in order", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    let mut all_events = Vec::new();
+    let req_id = loop {
+        let ev = rx.recv().await.unwrap();
+        let found = match &ev {
+            AgentEvent::ApprovalRequested { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        };
+        all_events.push(ev);
+        if let Some(id) = found {
+            break id;
+        }
+    };
+    runtime
+        .resolve_approval(&req_id, false, Some("denied by user".into()))
+        .unwrap();
+
+    assert!(matches!(handle.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+    all_events.extend(collect_events(&mut rx));
+
+    // Verify ToolCallCompleted events arrived strictly in [call-0-time, call-1-env] order.
+    let completed_ids: Vec<String> = all_events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolCallCompleted { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed_ids, vec!["call-0-time", "call-1-env"]);
+
+    // Verify persisted FunctionResponse items are also in strict [call-0-time, call-1-env] order.
+    let persisted_ids: Vec<String> = store
+        .turn_items_all("conv-r1-order")
+        .iter()
+        .filter_map(|i| i.decode_content().ok())
+        .filter_map(|c| match c {
+            ItemContent::FunctionResponse { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted_ids, vec!["call-0-time", "call-1-env"]);
+
+    verify_monotonic_events_and_projection("conv-r1-order", &all_events);
+}
+
+#[tokio::test]
+async fn r2_multiple_queued_turns_execute_strictly_fifo_without_thundering_herd() {
+    let store = InMemoryStore::new_with_conversation("conv-r2-queue");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(BarrierTool {
+        name: "hold_t1".into(),
+        policy: CancelPolicy::Abortable,
+        started: started.clone(),
+        release: release.clone(),
+    }));
+
+    // T1 calls barrier tool then finishes; T2, T3, T4 each reply after a small delay.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-t1",
+        "hold_t1",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Reply 1");
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Delay(Duration::from_millis(15)),
+        MockStreamChunk::Text("Reply 2".into()),
+    ]));
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Delay(Duration::from_millis(15)),
+        MockStreamChunk::Text("Reply 3".into()),
+    ]));
+    mock.push_text_reply("Reply 4");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(registry),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    let mk_queued = |text: &str, id: &str| TurnInput {
+        intent: TurnIntent::NewTurn,
+        concurrency_policy: ConcurrencyPolicy::Queue,
+        parts: vec![ContentPart::text(text)],
+        provenance: InputProvenance::UserTyped,
+        sensitivity: Default::default(),
+        foreground: None,
+        client_turn_id: Some(id.to_owned()),
+    };
+
+    let h1 = runtime
+        .send_turn("conv-r2-queue", mk_queued("Msg 1", "t-q1"))
+        .await
+        .unwrap();
+    started.notified().await;
+
+    // Enqueue 3 turns while T1 is blocked.
+    let h2 = runtime
+        .send_turn("conv-r2-queue", mk_queued("Msg 2", "t-q2"))
+        .await
+        .unwrap();
+    let h3 = runtime
+        .send_turn("conv-r2-queue", mk_queued("Msg 3", "t-q3"))
+        .await
+        .unwrap();
+    let h4 = runtime
+        .send_turn("conv-r2-queue", mk_queued("Msg 4", "t-q4"))
+        .await
+        .unwrap();
+
+    // Release T1 and await all 4 handles.
+    release.notify_one();
+    for h in [h1, h2, h3, h4] {
+        assert!(matches!(h.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+    }
+
+    // Verify strict FIFO TurnStarted / TurnCompleted order and non-overlapping execution.
+    let events = collect_events(&mut rx);
+    let started_order: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let completed_order: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TurnCompleted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_order, vec!["t-q1", "t-q2", "t-q3", "t-q4"]);
+    assert_eq!(completed_order, vec!["t-q1", "t-q2", "t-q3", "t-q4"]);
+
+    // Verify turn_ord strictly 1, 2, 3, 4.
+    let ords: Vec<u64> = store
+        .list_turns("conv-r2-queue")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.ord)
+        .collect();
+    assert_eq!(ords, vec![1, 2, 3, 4]);
+
+    verify_monotonic_events_and_projection("conv-r2-queue", &events);
+}
+
+#[tokio::test]
+async fn r2_background_concurrency_preserves_foreground_and_shuts_down_cleanly() {
+    let store = InMemoryStore::new_with_conversation("conv-r2-bg");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    let fg_started = Arc::new(Notify::new());
+    let fg_release = Arc::new(Notify::new());
+    let bg_started = Arc::new(Notify::new());
+    let bg_release = Arc::new(Notify::new());
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(BarrierTool {
+        name: "fg_tool".into(),
+        policy: CancelPolicy::Abortable,
+        started: fg_started.clone(),
+        release: fg_release.clone(),
+    }));
+    registry.register(Arc::new(BarrierTool {
+        name: "bg_tool".into(),
+        policy: CancelPolicy::Abortable,
+        started: bg_started.clone(),
+        release: bg_release,
+    }));
+
+    // Step 1 (FG): calls fg_tool
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-fg",
+        "fg_tool",
+        json!({}),
+        Some("sig-fg".into()),
+    )]));
+    // Step 2 (BG-1): completes immediately while FG is still paused!
+    mock.push_text_reply("Background 1 finished!");
+    // Step 3 (FG step 2): finishes after fg_tool releases.
+    mock.push_text_reply("Foreground finished cleanly!");
+    // Step 4 (BG-2): blocks in bg_tool until shutdown() cancels it.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-bg-hang",
+        "bg_tool",
+        json!({}),
+        None,
+    )]));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(registry),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    let fg_handle = runtime
+        .send_turn(
+            "conv-r2-bg",
+            TurnInput {
+                intent: TurnIntent::NewTurn,
+                concurrency_policy: ConcurrencyPolicy::Interrupt,
+                parts: vec![ContentPart::text("Foreground request")],
+                provenance: InputProvenance::UserTyped,
+                sensitivity: Default::default(),
+                foreground: None,
+                client_turn_id: Some("t-fg".into()),
+            },
+        )
+        .await
+        .unwrap();
+    fg_started.notified().await;
+    assert_eq!(runtime.active_turn_id("conv-r2-bg").as_deref(), Some("t-fg"));
+    assert!(matches!(runtime.state_axes().run, RunAxis::ToolRunning { .. }));
+
+    // Launch Background turn 1 while FG is actively in ToolRunning!
+    let bg1_handle = runtime
+        .send_turn(
+            "conv-r2-bg",
+            TurnInput {
+                intent: TurnIntent::NewTurn,
+                concurrency_policy: ConcurrencyPolicy::Background,
+                parts: vec![ContentPart::text("Background summary task")],
+                provenance: InputProvenance::UserTyped,
+                sensitivity: Default::default(),
+                foreground: None,
+                client_turn_id: Some("t-bg-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Foreground active_turn_id and RunAxis MUST NOT be clobbered by Background task.
+    assert_eq!(runtime.active_turn_id("conv-r2-bg").as_deref(), Some("t-fg"));
+    assert!(matches!(runtime.state_axes().run, RunAxis::ToolRunning { .. }));
+
+    // BG-1 completes while FG is still running.
+    assert!(matches!(
+        bg1_handle.wait().await.unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(runtime.active_background_task_ids().is_empty());
+    assert_eq!(runtime.state_axes().overlay, furifuri_core::OverlayAxis::None);
+
+    // Release FG tool and verify FG step 2's history was NOT polluted or split by BG-1!
+    fg_release.notify_one();
+    assert!(matches!(
+        fg_handle.wait().await.unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+
+    let reqs = mock.recorded_requests();
+    let fg_step2 = reqs
+        .iter()
+        .rfind(|r| r.turn_id == "t-fg")
+        .expect("FG step 2 recorded");
+    assert!(
+        fg_step2.items.iter().all(|i| i.turn_id == "t-fg"),
+        "FG step 2 history must not interleave later background turn items"
+    );
+    let gemini_body = build_gemini_request_body(
+        &furifuri_agent::LlmTurnRequest {
+            conversation_id: "conv-r2-bg".into(),
+            turn_id: "t-fg".into(),
+            model: None,
+            system_instruction: None,
+            items: fg_step2.items.clone(),
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: None,
+        },
+        None,
+    )
+    .unwrap();
+    let contents = gemini_body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3);
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "fg_tool");
+
+    // Launch BG-2 that hangs in bg_tool, verify OverlayAxis::BackgroundTasks, then shutdown().
+    let bg2_handle = runtime
+        .send_turn(
+            "conv-r2-bg",
+            TurnInput {
+                intent: TurnIntent::NewTurn,
+                concurrency_policy: ConcurrencyPolicy::Background,
+                parts: vec![ContentPart::text("Long background job")],
+                provenance: InputProvenance::UserTyped,
+                sensitivity: Default::default(),
+                foreground: None,
+                client_turn_id: Some("t-bg-2".into()),
+            },
+        )
+        .await
+        .unwrap();
+    bg_started.notified().await;
+
+    assert_eq!(runtime.active_background_task_ids(), vec!["t-bg-2"]);
+    assert!(matches!(
+        runtime.state_axes().overlay,
+        furifuri_core::OverlayAxis::BackgroundTasks { ref tasks }
+            if tasks.len() == 1 && tasks[0].task_id == "t-bg-2"
+    ));
+
+    let shutdown_summaries = runtime.shutdown().await.unwrap();
+    assert_eq!(shutdown_summaries.len(), 1);
+    assert!(shutdown_summaries[0].interrupted);
+    assert_eq!(shutdown_summaries[0].turn_id.as_deref(), Some("t-bg-2"));
+    assert_eq!(shutdown_summaries[0].synthetic_tool_results, 1);
+    assert!(runtime.active_background_task_ids().is_empty());
+    assert_eq!(runtime.state_axes().overlay, furifuri_core::OverlayAxis::None);
+
+    assert!(matches!(
+        bg2_handle.wait().await.unwrap(),
+        TurnOutcome::Interrupted { .. }
+    ));
+
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TaskUpdated { turn_id, completed: false, .. } if turn_id == "t-bg-1"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TaskUpdated { turn_id, completed: true, .. } if turn_id == "t-bg-1"
+    )));
+    verify_monotonic_events_and_projection("conv-r2-bg", &events);
+}
+
+struct SpuriousCancelTool;
+
+impl AgentTool for SpuriousCancelTool {
+    fn name(&self) -> &str {
+        "spurious_cancel_tool"
+    }
+
+    fn description(&self) -> &str {
+        "Returns AgentError::Cancelled even when the turn is not cancelled"
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async { Err(AgentError::Cancelled) })
+    }
+}
+
+#[tokio::test]
+async fn r3_non_cancelled_tool_returning_cancelled_and_slow_must_complete_both_close_cleanly() {
+    let store = InMemoryStore::new_with_conversation("conv-r3");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Configure tiny `must_complete_grace` (10ms) while `RecordTurnCheckpointTool` sleeps 50ms:
+    // because the turn is NOT cancelled, MustComplete MUST NOT time out!
+    let checkpoint_tool = Arc::new(RecordTurnCheckpointTool::with_delay(Duration::from_millis(50)));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(SpuriousCancelTool));
+    registry.register(checkpoint_tool.clone());
+
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::function_call("c-spurious", "spurious_cancel_tool", json!({}), None),
+        MockStreamChunk::function_call(
+            "c-slow-must",
+            "record_turn_checkpoint",
+            json!({ "label": "normal-no-grace-timeout" }),
+            None,
+        ),
+    ]));
+    mock.push_text_reply("Recovered from spurious tool cancel and completed checkpoint.");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(registry),
+        AgentRuntimeConfig {
+            must_complete_grace: Duration::from_millis(10),
+            ..AgentRuntimeConfig::default()
+        },
+    );
+
+    let h = runtime
+        .send_turn(
+            "conv-r3",
+            TurnInput::text("Test R3", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(h.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+    assert_eq!(checkpoint_tool.checkpoints().len(), 1);
+
+    // Step 2 MUST see closed FunctionResponses for BOTH calls (zero unpaired calls).
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let responses: Vec<(String, bool, bool)> = reqs[1]
+        .items
+        .iter()
+        .filter_map(|i| i.decode_content().ok())
+        .filter_map(|c| match c {
+            ItemContent::FunctionResponse {
+                call_id,
+                is_error,
+                cancelled,
+                ..
+            } => Some((call_id, is_error, cancelled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        responses,
+        vec![
+            ("c-spurious".to_owned(), true, false),
+            ("c-slow-must".to_owned(), false, false),
+        ]
+    );
+}
+
+struct FailingSecretStore;
+
+impl SecretStore for FailingSecretStore {
+    fn get_secret(&self, _key: SecretKey) -> Result<Option<String>, StorageError> {
+        Err(StorageError::SecretUnavailable(
+            "keychain locked".to_owned(),
+        ))
+    }
+
+    fn set_secret(&self, _key: SecretKey, _value: &str) -> Result<SecretStatus, StorageError> {
+        Err(StorageError::SecretUnavailable(
+            "keychain locked".to_owned(),
+        ))
+    }
+
+    fn clear_secret(&self, _key: SecretKey) -> Result<(), StorageError> {
+        Err(StorageError::SecretUnavailable(
+            "keychain locked".to_owned(),
+        ))
+    }
+
+    fn status(&self, _key: SecretKey) -> Result<SecretStatus, StorageError> {
+        Ok(SecretStatus::default())
+    }
+}
+
+#[tokio::test]
+async fn r4_secret_store_failure_after_turn_started_converges_turn_and_run_axis_to_error() {
+    let store = InMemoryStore::new_with_conversation("conv-r4");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        Arc::new(FailingSecretStore),
+        blobs,
+        Arc::new(mock),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    let h = runtime
+        .send_turn(
+            "conv-r4",
+            TurnInput::text("Hello with locked keychain", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let tid = h.turn_id.clone();
+
+    let outcome = h.wait().await.unwrap();
+    match outcome {
+        TurnOutcome::Failed { message, .. } => {
+            assert!(message.contains("keychain locked"));
+        }
+        other => panic!("expected Failed outcome on secret store error, got {other:?}"),
+    }
+
+    // Stored turn must be converged to Failed (NOT left stuck in Running).
+    let turn = store.get_turn(&tid).unwrap().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert!(turn.failure_message.unwrap().contains("keychain locked"));
+
+    // RunAxis must be converged to Error (NOT left stuck in Thinking).
+    assert!(matches!(runtime.state_axes().run, RunAxis::Error { .. }));
+    assert_eq!(
+        derive_companion_phase(&runtime.state_axes()),
+        CompanionPhase::Error
+    );
+
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnFailed { .. })));
+    verify_monotonic_events_and_projection("conv-r4", &events);
+}
+
+#[tokio::test]
+async fn r5_crash_recovery_hydrate_new_runtime_resumes_with_strict_seq_and_conflict_guard() {
+    let store = InMemoryStore::new_with_conversation("conv-r5");
+    let blobs = Arc::new(BlobStore::default_temp());
+
+    // Simulate a previous process crashing mid-turn (with non-contiguous ord=5).
+    store
+        .start_turn(&TurnRecord {
+            id: "turn-crashed".into(),
+            conversation_id: "conv-r5".into(),
+            ord: 5,
+            status: TurnStatus::Running,
+            started_at_ms: 1_000,
+            finished_at_ms: None,
+            interrupted: None,
+            usage: None,
+            failure_kind: None,
+            failure_message: None,
+        })
+        .unwrap();
+    store
+        .append_item(
+            &ConversationItem::from_content(
+                "i-u0",
+                "turn-crashed",
+                0,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: "Before crash".into(),
+                },
+                None,
+                None,
+                1_001,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    store
+        .append_item(
+            &ConversationItem::from_content(
+                "i-fc1",
+                "turn-crashed",
+                1,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "c-crash".into(),
+                    name: "get_current_time".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                None,
+                Some("sig-crash".into()),
+                1_002,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Startup crash recovery closes turn-crashed and inserts synthetic FunctionResponse (ord=2).
+    let report = store.recover_in_flight_turns(2_000).unwrap();
+    assert_eq!(report.recovered_turns, vec!["turn-crashed"]);
+    assert_eq!(report.synthetic_tool_results_inserted, 1);
+
+    // 2. Hydrate UiPatchCoalescer from persisted items via project_items_to_blocks.
+    let persisted_items = store.list_items("conv-r5").unwrap();
+    let hydrated_blocks = furifuri_core::project_items_to_blocks(&persisted_items);
+    let max_hydrated_seq = hydrated_blocks
+        .iter()
+        .map(|b| b.last_seq)
+        .max()
+        .unwrap_or(0);
+    assert!(max_hydrated_seq >= 3);
+
+    let mut coalescer = UiPatchCoalescer::new(CoalescerConfig::clamped(16));
+    let mut client = coalescer.hydrate_conversation(
+        "conv-r5",
+        hydrated_blocks,
+        StateAxesSnapshot::default(),
+    );
+
+    // 3. Construct a brand new AgentRuntime (simulating process restart).
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Text("Resumed ".into()),
+        MockStreamChunk::Text("cleanly!".into()),
+    ]));
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // Duplicate turn_id MUST be rejected with StorageError::Conflict.
+    let dup_err = runtime
+        .send_turn(
+            "conv-r5",
+            TurnInput {
+                intent: TurnIntent::NewTurn,
+                concurrency_policy: ConcurrencyPolicy::Interrupt,
+                parts: vec![ContentPart::text("dup")],
+                provenance: InputProvenance::UserTyped,
+                sensitivity: Default::default(),
+                foreground: None,
+                client_turn_id: Some("turn-crashed".into()),
+            },
+        )
+        .await
+        .err()
+        .expect("duplicate turn_id must fail");
+    assert!(matches!(dup_err, AgentError::Storage(StorageError::Conflict(_))));
+
+    // 4. Continue chatting on the resumed conversation.
+    let h = runtime
+        .send_turn(
+            "conv-r5",
+            TurnInput::text("Continue after restart", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let new_tid = h.turn_id.clone();
+    assert!(matches!(h.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+
+    // Verify new turn_ord is max(existing.ord) + 1 == 6 (NOT turns.len() + 1 == 2).
+    let new_turn = store.get_turn(&new_tid).unwrap().unwrap();
+    assert_eq!(new_turn.ord, 6);
+
+    // 5. Feed every emitted AgentEvent into the already-hydrated UiPatchCoalescer:
+    // assert first seq > max_hydrated_seq, strictly monotonic, and ZERO OutOfOrderSeq drops.
+    let events = collect_events(&mut rx);
+    assert!(!events.is_empty());
+    assert!(
+        events[0].seq() > max_hydrated_seq,
+        "resumed seq ({}) must start strictly above hydrated last_seq ({})",
+        events[0].seq(),
+        max_hydrated_seq
+    );
+
+    let mut prev_seq = max_hydrated_seq;
+    let mut seq_cursor = max_hydrated_seq;
+    let mut ts = 3_000u64;
+    for ev in &events {
+        assert!(ev.seq() > prev_seq);
+        prev_seq = ev.seq();
+        for stream_ev in project_agent_event(ev, &mut seq_cursor) {
+            let res = coalescer.ingest(stream_ev, ts);
+            assert!(
+                matches!(res, IngestResult::Accepted { .. }),
+                "unexpected drop after restart hydration: {res:?} for {ev:?}"
+            );
+            ts += 5;
+        }
+        if let Some(batch) = coalescer.flush_if_due(ts) {
+            apply_patch_batch(&mut client, &batch).unwrap();
+        }
+    }
+    if let Some(batch) = coalescer.flush(ts + 33) {
+        apply_patch_batch(&mut client, &batch).unwrap();
+    }
+    assert_eq!(client, coalescer.get_snapshot());
+    assert_eq!(client.dropped_stale_events, 0);
+}

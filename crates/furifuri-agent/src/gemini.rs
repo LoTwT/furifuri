@@ -186,6 +186,96 @@ fn push_content_part(contents: &mut Vec<GeminiContentBuilder>, role: &'static st
     });
 }
 
+/// Tracks wire-level `id` presence and declaration order of preceding `model` `functionCall`s
+/// so corresponding `functionResponse` parts preserve exact order and only emit `"id"` when
+/// the matching wire `functionCall` actually carried an `"id"`.
+#[derive(Debug, Clone)]
+struct ModelCallWireInfo {
+    call_id: String,
+    name: String,
+    wire_id: Option<String>,
+}
+
+struct PendingToolResponse {
+    call_id: String,
+    name: String,
+    response_obj: Value,
+}
+
+fn build_function_response_part(wire_id: Option<&str>, name: String, response_obj: Value) -> Value {
+    let mut fr = Map::new();
+    if let Some(id) = wire_id.filter(|s| !s.is_empty()) {
+        fr.insert("id".to_owned(), Value::String(id.to_owned()));
+    }
+    fr.insert("name".to_owned(), Value::String(name));
+    fr.insert("response".to_owned(), response_obj);
+
+    // M1-PR0 F1 invariant: NEVER attach `thoughtSignature` to `functionResponse`.
+    let mut part = Map::new();
+    part.insert("functionResponse".to_owned(), Value::Object(fr));
+    Value::Object(part)
+}
+
+fn flush_pending_tool_responses(
+    contents: &mut Vec<GeminiContentBuilder>,
+    pending_model_calls: &mut Vec<ModelCallWireInfo>,
+    pending_tool_responses: &mut Vec<PendingToolResponse>,
+) {
+    if pending_tool_responses.is_empty() {
+        return;
+    }
+
+    let mut used = vec![false; pending_tool_responses.len()];
+
+    if !pending_model_calls.is_empty() {
+        for mc in pending_model_calls.iter() {
+            // First match by exact internal `call_id`, falling back to matching `name`.
+            let found_idx = pending_tool_responses
+                .iter()
+                .enumerate()
+                .find(|(idx, resp)| {
+                    !used[*idx] && !mc.call_id.is_empty() && resp.call_id == mc.call_id
+                })
+                .or_else(|| {
+                    pending_tool_responses
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, resp)| !used[*idx] && resp.name == mc.name)
+                })
+                .map(|(idx, _)| idx);
+
+            if let Some(idx) = found_idx {
+                used[idx] = true;
+                let resp = &pending_tool_responses[idx];
+                let part = build_function_response_part(
+                    mc.wire_id.as_deref(),
+                    resp.name.clone(),
+                    resp.response_obj.clone(),
+                );
+                push_content_part(contents, "user", part);
+            }
+        }
+    }
+
+    // Emit any remaining unmatched tool responses defensively; only include `id` if there were
+    // no preceding model calls (standalone synthetic fragment) and `call_id` is non-empty.
+    let had_model_calls = !pending_model_calls.is_empty();
+    for (idx, resp) in pending_tool_responses.drain(..).enumerate() {
+        if used[idx] {
+            continue;
+        }
+        let wire_id = if had_model_calls {
+            None
+        } else {
+            (!resp.call_id.is_empty()).then_some(resp.call_id.as_str())
+        };
+        let part = build_function_response_part(wire_id, resp.name, resp.response_obj);
+        push_content_part(contents, "user", part);
+    }
+
+    pending_model_calls.clear();
+}
+
 /// Ensures any tool response payload is serialized as a JSON Object (`Value::Object`),
 /// as required by the Gemini REST `functionResponse.response` schema.
 pub fn ensure_json_object_response(value: Value, is_error: bool) -> Value {
@@ -203,9 +293,12 @@ pub fn ensure_json_object_response(value: Value, is_error: bool) -> Value {
 /// 1. Verbatim `provider_raw_json` replay for `model` parts (preserving `thought: true` order
 ///    and `thoughtSignature`);
 /// 2. `thoughtSignature` is NEVER attached to `functionResponse` parts (M1-PR0 F1);
-/// 3. All parallel `functionResponse` parts following a `model` turn are merged into one
-///    `"role": "user"` `Content` (ignoring interleaved `ItemRole::System` UI/approval records);
-/// 4. Total raw `inlineData` image bytes are validated against [`MAX_INLINE_IMAGE_BYTES`] (14 MiB)
+/// 3. `functionResponse` includes `"id"` ONLY when the corresponding preceding `model`
+///    `functionCall` actually carried a wire `"id"`;
+/// 4. All parallel `functionResponse` parts following a `model` turn are aligned to the
+///    preceding `model` `functionCall` declaration order and merged into one `"role": "user"`
+///    `Content` (ignoring interleaved `ItemRole::System` UI/approval records);
+/// 5. Total raw `inlineData` image bytes are validated against [`MAX_INLINE_IMAGE_BYTES`] (14 MiB)
 ///    before Base64 encoding.
 pub fn build_gemini_request_body(
     request: &LlmTurnRequest,
@@ -213,6 +306,8 @@ pub fn build_gemini_request_body(
 ) -> Result<Value, AgentError> {
     let mut contents: Vec<GeminiContentBuilder> = Vec::new();
     let mut total_inline_image_bytes: usize = 0;
+    let mut pending_model_calls: Vec<ModelCallWireInfo> = Vec::new();
+    let mut pending_tool_responses: Vec<PendingToolResponse> = Vec::new();
 
     for item in &request.items {
         match item.role {
@@ -223,6 +318,13 @@ pub fn build_gemini_request_body(
                 continue;
             }
             ItemRole::User => {
+                flush_pending_tool_responses(
+                    &mut contents,
+                    &mut pending_model_calls,
+                    &mut pending_tool_responses,
+                );
+                pending_model_calls.clear();
+
                 let decoded = item.decode_content()?;
                 match decoded {
                     ItemContent::Text { markdown } => {
@@ -281,10 +383,40 @@ pub fn build_gemini_request_body(
                 }
             }
             ItemRole::Model => {
+                flush_pending_tool_responses(
+                    &mut contents,
+                    &mut pending_model_calls,
+                    &mut pending_tool_responses,
+                );
+                if contents.last().is_some_and(|c| c.role != "model") {
+                    pending_model_calls.clear();
+                }
+
                 // Priority 1: verbatim replay of persisted provider_raw_json part.
                 if let Some(raw) = item.provider_raw_json.as_deref()
                     && let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw)
                 {
+                    if let Some(fc_val) = map.get("functionCall") {
+                        let wire_id = fc_val
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let wire_name = fc_val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let (call_id, name) = match item.decode_content() {
+                            Ok(ItemContent::FunctionCall { call_id, name, .. }) => (call_id, name),
+                            _ => (wire_id.clone().unwrap_or_default(), wire_name),
+                        };
+                        pending_model_calls.push(ModelCallWireInfo {
+                            call_id,
+                            name,
+                            wire_id,
+                        });
+                    }
                     if let Some(sig) = &item.thought_signature
                         && !map.contains_key("thoughtSignature")
                         && !map.contains_key("thought_signature")
@@ -318,13 +450,19 @@ pub fn build_gemini_request_body(
                             Value::Object(map) => Value::Object(map),
                             other => json!({ "value": other }),
                         };
+                        let wire_id = (!call_id.is_empty()).then(|| call_id.clone());
                         let mut fc = Map::new();
-                        if !call_id.is_empty() {
-                            fc.insert("id".to_owned(), Value::String(call_id));
+                        if let Some(id) = &wire_id {
+                            fc.insert("id".to_owned(), Value::String(id.clone()));
                         }
-                        fc.insert("name".to_owned(), Value::String(name));
+                        fc.insert("name".to_owned(), Value::String(name.clone()));
                         fc.insert("args".to_owned(), args_obj);
                         part.insert("functionCall".to_owned(), Value::Object(fc));
+                        pending_model_calls.push(ModelCallWireInfo {
+                            call_id,
+                            name,
+                            wire_id,
+                        });
                     }
                     _ => continue,
                 }
@@ -344,21 +482,21 @@ pub fn build_gemini_request_body(
                 } = decoded
                 {
                     let response_obj = ensure_json_object_response(response, is_error);
-                    let mut fr = Map::new();
-                    if !call_id.is_empty() {
-                        fr.insert("id".to_owned(), Value::String(call_id));
-                    }
-                    fr.insert("name".to_owned(), Value::String(name));
-                    fr.insert("response".to_owned(), response_obj);
-
-                    // M1-PR0 F1 invariant: NEVER attach `thoughtSignature` to `functionResponse`.
-                    let mut part = Map::new();
-                    part.insert("functionResponse".to_owned(), Value::Object(fr));
-                    push_content_part(&mut contents, "user", Value::Object(part));
+                    pending_tool_responses.push(PendingToolResponse {
+                        call_id,
+                        name,
+                        response_obj,
+                    });
                 }
             }
         }
     }
+
+    flush_pending_tool_responses(
+        &mut contents,
+        &mut pending_model_calls,
+        &mut pending_tool_responses,
+    );
 
     let mut body = Map::new();
     let serialized_contents: Vec<Value> = contents
@@ -1427,6 +1565,150 @@ mod tests {
         assert_eq!(
             fr_parts[1]["functionResponse"]["response"],
             json!({ "recorded": true })
+        );
+    }
+
+    #[test]
+    fn r1_no_wire_id_function_call_omits_response_id_and_aligns_parallel_order() {
+        // Gemini SSE emits two parallel functionCalls WITHOUT wire `"id"`.
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
+            "{\"functionCall\":{\"name\":\"first_tool\",\"args\":{\"n\":1}}},",
+            "{\"functionCall\":{\"name\":\"second_tool\",\"args\":{\"n\":2}}}",
+            "]}},{\"finishReason\":\"STOP\"}]}\n\n"
+        )
+        .as_bytes();
+        let mut parser = GeminiSseParser::new("turn-noid");
+        let mut events = parser.push_bytes(sse).unwrap();
+        events.extend(parser.finish().unwrap());
+
+        let calls: Vec<ProviderFunctionCall> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                ProviderStreamEvent::FunctionCall(fc) => Some(fc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        // Parser assigns deterministic internal call_ids, while wire raw JSON has no `"id"`.
+        assert!(!calls[0].call_id.is_empty());
+        assert!(!calls[1].call_id.is_empty());
+        assert!(!calls[0].provider_raw_json.contains("\"id\""));
+        assert!(!calls[1].provider_raw_json.contains("\"id\""));
+
+        // Deliberately store FunctionResponses in reverse order (`second_tool` then `first_tool`)
+        // to verify `build_gemini_request_body` realigns them to model declaration order AND
+        // omits `"id"` on both functionResponse parts because the wire functionCalls had no `"id"`.
+        let items = vec![
+            ConversationItem::from_content(
+                "u0",
+                "turn-noid",
+                0,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: "run both".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "m1",
+                "turn-noid",
+                1,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: calls[0].call_id.clone(),
+                    name: calls[0].name.clone(),
+                    args_json: calls[0].args.to_string(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                Some(calls[0].provider_raw_json.clone()),
+                None,
+                2,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "m2",
+                "turn-noid",
+                2,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: calls[1].call_id.clone(),
+                    name: calls[1].name.clone(),
+                    args_json: calls[1].args.to_string(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                Some(calls[1].provider_raw_json.clone()),
+                None,
+                3,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr-second",
+                "turn-noid",
+                3,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: calls[1].call_id.clone(),
+                    name: "second_tool".into(),
+                    response: json!({ "order": 2 }),
+                    is_error: false,
+                    cancelled: false,
+                },
+                None,
+                None,
+                4,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr-first",
+                "turn-noid",
+                4,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: calls[0].call_id.clone(),
+                    name: "first_tool".into(),
+                    response: json!({ "order": 1 }),
+                    is_error: false,
+                    cancelled: false,
+                },
+                None,
+                None,
+                5,
+            )
+            .unwrap(),
+        ];
+
+        let req = LlmTurnRequest {
+            conversation_id: "c-noid".into(),
+            turn_id: "turn-noid".into(),
+            model: None,
+            system_instruction: None,
+            items,
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: None,
+        };
+
+        let body = build_gemini_request_body(&req, None).unwrap();
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        let fr_parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(fr_parts.len(), 2);
+        assert_eq!(fr_parts[0]["functionResponse"]["name"], "first_tool");
+        assert_eq!(fr_parts[0]["functionResponse"]["response"], json!({ "order": 1 }));
+        assert!(
+            fr_parts[0]["functionResponse"].get("id").is_none(),
+            "functionResponse must NOT inject synthetic `id` when model functionCall lacked wire `id`"
+        );
+        assert_eq!(fr_parts[1]["functionResponse"]["name"], "second_tool");
+        assert_eq!(fr_parts[1]["functionResponse"]["response"], json!({ "order": 2 }));
+        assert!(
+            fr_parts[1]["functionResponse"].get("id").is_none(),
+            "functionResponse must NOT inject synthetic `id` when model functionCall lacked wire `id`"
         );
     }
 
