@@ -1,0 +1,1705 @@
+//! Gemini 3/4 REST `:streamGenerateContent?alt=sse` streaming multimodal provider.
+//!
+//! Enforces Furifuri's network, security, and Gemini multi-turn invariants:
+//! - `reqwest` with `rustls` (`ring` + native roots);
+//! - Never sets total request `timeout()`, using `connect_timeout` + `read_timeout` (>= 120s);
+//! - Proxy priority: `force_direct` > `proxy_url` > `HTTPS_PROXY`/`ALL_PROXY` > system > direct,
+//!   automatically upgrading `socks5://` to remote-DNS `socks5h://`;
+//! - API key is sent strictly via `x-goog-api-key` header (never `?key=` in URLs or logs);
+//! - Byte-level SSE frame splitting before UTF-8 decoding;
+//! - Verbatim `provider_raw_json` replay for `model` parts (`thought: true` + `thoughtSignature`),
+//!   stripping `thoughtSignature` from `functionResponse` parts (M1-PR0 F1), merging all parallel
+//!   `functionResponse` parts into one `"role": "user"` `Content` with JSON-Object responses;
+//! - Enforces `<= 14 MiB` total raw `inlineData` image bytes before Base64 encoding.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use furifuri_core::{
+    BlobStore, ItemContent, ItemRole, ProviderConfig, TurnFailureKind, UsageStats,
+};
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AgentError, redact_secrets};
+use crate::provider::{
+    AgentLlmProvider, ConnectivityReport, ConnectivityRequest, LlmTurnRequest,
+    ProviderEventStream, ProviderFunctionCall, ProviderStreamEvent,
+};
+use crate::sse::{SseEvent, SseFrameDecoder};
+
+/// Maximum total raw image bytes allowed in a single Gemini REST request (14 MiB),
+/// leaving headroom under Gemini's 20 MB REST body ceiling after ~33% Base64 expansion.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 14 * 1024 * 1024;
+
+/// Default TCP/TLS connection timeout for Gemini HTTP requests.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 20;
+
+/// Minimum idle read timeout for streaming `:streamGenerateContent` responses (120s).
+/// Total `reqwest::ClientBuilder::timeout()` is intentionally NEVER configured.
+pub const MIN_STREAM_READ_TIMEOUT_MS: u64 = 120_000;
+
+/// Idle read timeout for lightweight model metadata connectivity probes.
+pub const CONNECTIVITY_READ_TIMEOUT_SECS: u64 = 30;
+
+/// Origin of an explicit proxy URL selected for an outbound HTTP client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySource {
+    Config,
+    Env,
+}
+
+/// Resolved proxy policy for a [`ProviderConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyDecision {
+    Direct,
+    Explicit { url: String, source: ProxySource },
+    SystemOrDirect,
+}
+
+impl ProxyDecision {
+    pub fn used_explicit_proxy(&self) -> bool {
+        matches!(self, Self::Explicit { .. })
+    }
+}
+
+/// Normalizes a proxy URL, upgrading `socks5://` to remote-DNS `socks5h://`.
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"socks5://"))
+    {
+        return Some(format!("socks5h://{}", &trimmed[9..]));
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Resolves proxy priority:
+/// `force_direct` > `config.proxy_url` > `HTTPS_PROXY`/`ALL_PROXY` > system proxy > direct.
+pub fn resolve_proxy_decision_with_env<F>(
+    config: &ProviderConfig,
+    env_lookup: F,
+) -> ProxyDecision
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if config.force_direct {
+        return ProxyDecision::Direct;
+    }
+    if let Some(url) = config.proxy_url.as_deref().and_then(normalize_proxy_url) {
+        return ProxyDecision::Explicit {
+            url,
+            source: ProxySource::Config,
+        };
+    }
+    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Some(raw) = env_lookup(var)
+            && let Some(url) = normalize_proxy_url(&raw)
+        {
+            return ProxyDecision::Explicit {
+                url,
+                source: ProxySource::Env,
+            };
+        }
+    }
+    ProxyDecision::SystemOrDirect
+}
+
+/// Resolves proxy policy using the current process environment.
+pub fn resolve_proxy_decision(config: &ProviderConfig) -> ProxyDecision {
+    resolve_proxy_decision_with_env(config, |key| std::env::var(key).ok())
+}
+
+fn normalize_model_segment(model: &str) -> String {
+    let trimmed = model.trim().trim_start_matches('/');
+    trimmed.strip_prefix("models/").unwrap_or(trimmed).to_owned()
+}
+
+/// Builds the Gemini streaming SSE URL (never includes `?key=`).
+pub fn build_stream_url(base_url: &str, model: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let model_seg = normalize_model_segment(model);
+    format!("{base}/v1beta/models/{model_seg}:streamGenerateContent?alt=sse")
+}
+
+/// Builds the Gemini lightweight model metadata probe URL (never includes `?key=`).
+pub fn build_model_metadata_url(base_url: &str, model: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let model_seg = normalize_model_segment(model);
+    format!("{base}/v1beta/models/{model_seg}")
+}
+
+fn build_http_client(
+    config: &ProviderConfig,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(reqwest::Client, ProxyDecision), AgentError> {
+    let decision = resolve_proxy_decision(config);
+    // Intentionally NEVER call `.timeout(...)` on streaming/long-lived clients.
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout);
+
+    match &decision {
+        ProxyDecision::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyDecision::Explicit { url, .. } => {
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|err| AgentError::InvalidProxy(err.to_string()))?;
+            builder = builder.no_proxy().proxy(proxy);
+        }
+        ProxyDecision::SystemOrDirect => {}
+    }
+
+    let client = builder
+        .build()
+        .map_err(|err| AgentError::provider(TurnFailureKind::NetworkError, err.to_string(), &[]))?;
+    Ok((client, decision))
+}
+
+struct GeminiContentBuilder {
+    role: &'static str,
+    parts: Vec<Value>,
+}
+
+fn push_content_part(contents: &mut Vec<GeminiContentBuilder>, role: &'static str, part: Value) {
+    if let Some(last) = contents.last_mut()
+        && last.role == role
+    {
+        last.parts.push(part);
+        return;
+    }
+    contents.push(GeminiContentBuilder {
+        role,
+        parts: vec![part],
+    });
+}
+
+/// Ensures any tool response payload is serialized as a JSON Object (`Value::Object`),
+/// as required by the Gemini REST `functionResponse.response` schema.
+pub fn ensure_json_object_response(value: Value, is_error: bool) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(map),
+        other if is_error => json!({ "error": other }),
+        other => json!({ "result": other }),
+    }
+}
+
+/// Assembles a Gemini REST `generateContent` / `streamGenerateContent` JSON request body
+/// from normalized [`furifuri_core::ConversationItem`]s.
+///
+/// Enforces:
+/// 1. Verbatim `provider_raw_json` replay for `model` parts (preserving `thought: true` order
+///    and `thoughtSignature`);
+/// 2. `thoughtSignature` is NEVER attached to `functionResponse` parts (M1-PR0 F1);
+/// 3. All parallel `functionResponse` parts following a `model` turn are merged into one
+///    `"role": "user"` `Content` (ignoring interleaved `ItemRole::System` UI/approval records);
+/// 4. Total raw `inlineData` image bytes are validated against [`MAX_INLINE_IMAGE_BYTES`] (14 MiB)
+///    before Base64 encoding.
+pub fn build_gemini_request_body(
+    request: &LlmTurnRequest,
+    fallback_blob_store: Option<&BlobStore>,
+) -> Result<Value, AgentError> {
+    let mut contents: Vec<GeminiContentBuilder> = Vec::new();
+    let mut total_inline_image_bytes: usize = 0;
+
+    for item in &request.items {
+        match item.role {
+            ItemRole::System => {
+                // Control/UI records (ApprovalRequest, ApprovalDecision, ErrorNotice, SystemNotice)
+                // are intentionally omitted from Gemini `contents` so they never break
+                // `model(functionCall x N)` -> `user(functionResponse x N)` adjacency.
+                continue;
+            }
+            ItemRole::User => {
+                let decoded = item.decode_content()?;
+                match decoded {
+                    ItemContent::Text { markdown } => {
+                        push_content_part(&mut contents, "user", json!({ "text": markdown }));
+                    }
+                    ItemContent::AudioTranscript { transcript, .. } => {
+                        push_content_part(&mut contents, "user", json!({ "text": transcript }));
+                    }
+                    ItemContent::ImageRef {
+                        blob_id,
+                        mime,
+                        byte_len,
+                        ..
+                    } => {
+                        let declared_len = usize::try_from(byte_len).unwrap_or(usize::MAX);
+                        let declared_total = total_inline_image_bytes.saturating_add(declared_len);
+                        if declared_total > MAX_INLINE_IMAGE_BYTES {
+                            return Err(AgentError::InlineImageLimitExceeded {
+                                total_bytes: declared_total,
+                                limit_bytes: MAX_INLINE_IMAGE_BYTES,
+                            });
+                        }
+
+                        let store = request
+                            .blob_store
+                            .as_deref()
+                            .or(fallback_blob_store)
+                            .ok_or_else(|| {
+                                AgentError::InvalidInput(format!(
+                                    "blob store is required to encode image blob `{blob_id}`"
+                                ))
+                            })?;
+                        let bytes = store.read_bytes(&blob_id)?;
+                        let actual_total = total_inline_image_bytes.saturating_add(bytes.len());
+                        if actual_total > MAX_INLINE_IMAGE_BYTES {
+                            return Err(AgentError::InlineImageLimitExceeded {
+                                total_bytes: actual_total,
+                                limit_bytes: MAX_INLINE_IMAGE_BYTES,
+                            });
+                        }
+                        total_inline_image_bytes = actual_total;
+
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        push_content_part(
+                            &mut contents,
+                            "user",
+                            json!({
+                                "inlineData": {
+                                    "mimeType": mime,
+                                    "data": encoded,
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            ItemRole::Model => {
+                // Priority 1: verbatim replay of persisted provider_raw_json part.
+                if let Some(raw) = item.provider_raw_json.as_deref()
+                    && let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw)
+                {
+                    if let Some(sig) = &item.thought_signature
+                        && !map.contains_key("thoughtSignature")
+                        && !map.contains_key("thought_signature")
+                    {
+                        map.insert("thoughtSignature".to_owned(), Value::String(sig.clone()));
+                    }
+                    push_content_part(&mut contents, "model", Value::Object(map));
+                    continue;
+                }
+
+                // Priority 2: structured fallback reconstruction preserving thoughtSignature.
+                let decoded = item.decode_content()?;
+                let mut part = Map::new();
+                match decoded {
+                    ItemContent::Thought { text, .. } => {
+                        part.insert("thought".to_owned(), Value::Bool(true));
+                        part.insert("text".to_owned(), Value::String(text));
+                    }
+                    ItemContent::Text { markdown } => {
+                        part.insert("text".to_owned(), Value::String(markdown));
+                    }
+                    ItemContent::FunctionCall {
+                        call_id,
+                        name,
+                        args_json,
+                        ..
+                    } => {
+                        let parsed_args = serde_json::from_str::<Value>(&args_json)
+                            .unwrap_or_else(|_| json!({}));
+                        let args_obj = match parsed_args {
+                            Value::Object(map) => Value::Object(map),
+                            other => json!({ "value": other }),
+                        };
+                        let mut fc = Map::new();
+                        if !call_id.is_empty() {
+                            fc.insert("id".to_owned(), Value::String(call_id));
+                        }
+                        fc.insert("name".to_owned(), Value::String(name));
+                        fc.insert("args".to_owned(), args_obj);
+                        part.insert("functionCall".to_owned(), Value::Object(fc));
+                    }
+                    _ => continue,
+                }
+                if let Some(sig) = &item.thought_signature {
+                    part.insert("thoughtSignature".to_owned(), Value::String(sig.clone()));
+                }
+                push_content_part(&mut contents, "model", Value::Object(part));
+            }
+            ItemRole::Tool => {
+                let decoded = item.decode_content()?;
+                if let ItemContent::FunctionResponse {
+                    call_id,
+                    name,
+                    response,
+                    is_error,
+                    ..
+                } = decoded
+                {
+                    let response_obj = ensure_json_object_response(response, is_error);
+                    let mut fr = Map::new();
+                    if !call_id.is_empty() {
+                        fr.insert("id".to_owned(), Value::String(call_id));
+                    }
+                    fr.insert("name".to_owned(), Value::String(name));
+                    fr.insert("response".to_owned(), response_obj);
+
+                    // M1-PR0 F1 invariant: NEVER attach `thoughtSignature` to `functionResponse`.
+                    let mut part = Map::new();
+                    part.insert("functionResponse".to_owned(), Value::Object(fr));
+                    push_content_part(&mut contents, "user", Value::Object(part));
+                }
+            }
+        }
+    }
+
+    let mut body = Map::new();
+    let serialized_contents: Vec<Value> = contents
+        .into_iter()
+        .map(|c| {
+            json!({
+                "role": c.role,
+                "parts": c.parts,
+            })
+        })
+        .collect();
+    body.insert("contents".to_owned(), Value::Array(serialized_contents));
+
+    if let Some(sys) = request
+        .system_instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert(
+            "systemInstruction".to_owned(),
+            json!({
+                "parts": [{ "text": sys }]
+            }),
+        );
+    }
+
+    if !request.tools.is_empty() {
+        let decls: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters_schema,
+                })
+            })
+            .collect();
+        body.insert(
+            "tools".to_owned(),
+            json!([{ "functionDeclarations": decls }]),
+        );
+    }
+
+    Ok(Value::Object(body))
+}
+
+/// Parses a `Retry-After` HTTP header value (integer/float seconds) or Gemini JSON error
+/// `retryDelay` (e.g. `"5s"`, `"1.5s"`) into milliseconds.
+pub fn parse_retry_after_ms(header_value: Option<&str>, body: &str) -> Option<u64> {
+    if let Some(raw) = header_value.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs.saturating_mul(1_000));
+        }
+        if let Ok(secs_f) = raw.parse::<f64>()
+            && secs_f.is_finite()
+            && secs_f >= 0.0
+        {
+            return Some((secs_f * 1_000.0).round() as u64);
+        }
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(details) = val
+            .get("error")
+            .and_then(|e| e.get("details"))
+            .and_then(Value::as_array)
+    {
+        for detail in details {
+            if let Some(delay_str) = detail.get("retryDelay").and_then(Value::as_str)
+                && let Some(secs_str) = delay_str.trim().strip_suffix('s')
+                && let Ok(secs_f) = secs_str.parse::<f64>()
+                && secs_f.is_finite()
+                && secs_f >= 0.0
+            {
+                return Some((secs_f * 1_000.0).round() as u64);
+            }
+        }
+    }
+
+    None
+}
+
+/// Maps an HTTP error status code + optional `Retry-After` header + response body to a
+/// structured [`TurnFailureKind`].
+pub fn classify_http_error(
+    status: u16,
+    retry_after_header: Option<&str>,
+    body: &str,
+) -> TurnFailureKind {
+    match status {
+        401 | 403 => TurnFailureKind::AuthError,
+        429 | 503 => TurnFailureKind::Retryable {
+            retry_after_ms: parse_retry_after_ms(retry_after_header, body),
+        },
+        408 | 500 | 502 | 504 => TurnFailureKind::Retryable {
+            retry_after_ms: parse_retry_after_ms(retry_after_header, body),
+        },
+        400 => {
+            if body.contains("API_KEY_INVALID") || body.contains("PERMISSION_DENIED") {
+                TurnFailureKind::AuthError
+            } else {
+                TurnFailureKind::Internal
+            }
+        }
+        _ => TurnFailureKind::Internal,
+    }
+}
+
+fn parse_usage_metadata(meta: &Value) -> UsageStats {
+    let input_tokens = meta
+        .get("promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = meta
+        .get("candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached_input_tokens = meta
+        .get("cachedContentTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = meta
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = meta
+        .get("totalTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens + output_tokens + reasoning_tokens);
+    UsageStats {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        reasoning_tokens,
+        total_tokens,
+    }
+}
+
+fn is_safety_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SAFETY"
+            | "RECITATION"
+            | "PROHIBITED_CONTENT"
+            | "BLOCKLIST"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+    )
+}
+
+fn is_malformed_function_call_reason(reason: &str) -> bool {
+    matches!(reason, "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL")
+}
+
+/// Stateful parser that translates raw Gemini SSE byte chunks into [`ProviderStreamEvent`]s.
+///
+/// Exposed publicly so provider-level golden byte-stream tests can feed arbitrary chunked
+/// fixtures directly without needing a live network connection.
+#[derive(Debug)]
+pub struct GeminiSseParser {
+    turn_id: String,
+    frame_decoder: SseFrameDecoder,
+    call_counter: usize,
+    saw_content_or_call: bool,
+    last_usage: Option<UsageStats>,
+    last_finish_reason: Option<String>,
+    finished: bool,
+}
+
+impl GeminiSseParser {
+    pub fn new(turn_id: impl Into<String>) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            frame_decoder: SseFrameDecoder::new(),
+            call_counter: 0,
+            saw_content_or_call: false,
+            last_usage: None,
+            last_finish_reason: None,
+            finished: false,
+        }
+    }
+
+    /// Feeds raw bytes from the HTTP response stream and returns parsed provider events.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<ProviderStreamEvent>, AgentError> {
+        let sse_events = self.frame_decoder.push(bytes).map_err(|err| {
+            AgentError::provider(TurnFailureKind::Internal, err.to_string(), &[])
+        })?;
+        let mut out = Vec::new();
+        for ev in &sse_events {
+            out.extend(self.process_sse_event(ev)?);
+        }
+        Ok(out)
+    }
+
+    /// Flushes any remaining buffered SSE frame and validates terminal candidate presence.
+    pub fn finish(&mut self) -> Result<Vec<ProviderStreamEvent>, AgentError> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        self.finished = true;
+
+        let mut out = Vec::new();
+        if let Some(ev) = self.frame_decoder.finish().map_err(|err| {
+            AgentError::provider(TurnFailureKind::Internal, err.to_string(), &[])
+        })? {
+            out.extend(self.process_sse_event(&ev)?);
+        }
+
+        if !self.saw_content_or_call {
+            return Err(AgentError::provider(
+                TurnFailureKind::EmptyCandidate,
+                "Gemini SSE stream ended without any candidate content or function call",
+                &[],
+            ));
+        }
+
+        out.push(ProviderStreamEvent::Completed {
+            finish_reason: self.last_finish_reason.clone(),
+            usage: self.last_usage.clone(),
+        });
+        Ok(out)
+    }
+
+    /// Processes a single decoded [`SseEvent`] JSON payload.
+    pub fn process_sse_event(
+        &mut self,
+        event: &SseEvent,
+    ) -> Result<Vec<ProviderStreamEvent>, AgentError> {
+        let trimmed = event.data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(Vec::new());
+        }
+
+        let payload: Value = serde_json::from_str(trimmed)?;
+        let mut out = Vec::new();
+
+        if let Some(err_obj) = payload.get("error") {
+            let code = err_obj.get("code").and_then(Value::as_u64).unwrap_or(500) as u16;
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Gemini stream returned an error payload")
+                .to_owned();
+            let kind = classify_http_error(code, None, trimmed);
+            return Err(AgentError::provider(kind, message, &[]));
+        }
+
+        if let Some(usage_meta) = payload.get("usageMetadata") {
+            let usage = parse_usage_metadata(usage_meta);
+            self.last_usage = Some(usage.clone());
+            out.push(ProviderStreamEvent::Usage(usage));
+        }
+
+        if let Some(block_reason) = payload
+            .get("promptFeedback")
+            .and_then(|pf| pf.get("blockReason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(AgentError::provider(
+                TurnFailureKind::SafetyBlocked {
+                    finish_reason: block_reason.to_owned(),
+                },
+                format!("Gemini blocked prompt: {block_reason}"),
+                &[],
+            ));
+        }
+
+        if let Some(candidates_val) = payload.get("candidates") {
+            let candidates = candidates_val.as_array().ok_or_else(|| {
+                AgentError::provider(
+                    TurnFailureKind::Internal,
+                    "Gemini `candidates` field was not an array",
+                    &[],
+                )
+            })?;
+
+            if candidates.is_empty() {
+                if !self.saw_content_or_call {
+                    return Err(AgentError::provider(
+                        TurnFailureKind::EmptyCandidate,
+                        "Gemini returned an empty candidates array",
+                        &[],
+                    ));
+                }
+                return Ok(out);
+            }
+
+            let candidate = &candidates[0];
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    let raw_part_json = serde_json::to_string(part)?;
+                    let thought_signature = part
+                        .get("thoughtSignature")
+                        .or_else(|| part.get("thought_signature"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let is_thought = part
+                        .get("thought")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    if let Some(fc) = part.get("functionCall") {
+                        let name = fc
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                AgentError::provider(
+                                    TurnFailureKind::MalformedFunctionCall,
+                                    "Gemini functionCall missing required `name`",
+                                    &[],
+                                )
+                            })?
+                            .to_owned();
+                        let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                        let call_id = fc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                self.call_counter += 1;
+                                format!("{}-fc-{}", self.turn_id, self.call_counter)
+                            });
+
+                        self.saw_content_or_call = true;
+                        out.push(ProviderStreamEvent::FunctionCall(ProviderFunctionCall {
+                            call_id,
+                            name,
+                            args,
+                            provider_raw_json: raw_part_json,
+                            thought_signature,
+                        }));
+                    } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        self.saw_content_or_call = true;
+                        if is_thought {
+                            out.push(ProviderStreamEvent::ThoughtDelta {
+                                text: text.to_owned(),
+                                provider_raw_json: Some(raw_part_json),
+                                thought_signature,
+                            });
+                        } else {
+                            out.push(ProviderStreamEvent::TextDelta {
+                                text: text.to_owned(),
+                                provider_raw_json: Some(raw_part_json),
+                                thought_signature,
+                            });
+                        }
+                    } else if thought_signature.is_some() {
+                        self.saw_content_or_call = true;
+                        if is_thought {
+                            out.push(ProviderStreamEvent::ThoughtDelta {
+                                text: String::new(),
+                                provider_raw_json: Some(raw_part_json),
+                                thought_signature,
+                            });
+                        } else {
+                            out.push(ProviderStreamEvent::TextDelta {
+                                text: String::new(),
+                                provider_raw_json: Some(raw_part_json),
+                                thought_signature,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if let Some(finish_reason) = candidate
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "FINISH_REASON_UNSPECIFIED")
+            {
+                if is_safety_finish_reason(finish_reason) {
+                    return Err(AgentError::provider(
+                        TurnFailureKind::SafetyBlocked {
+                            finish_reason: finish_reason.to_owned(),
+                        },
+                        format!("Gemini finished with safety block: {finish_reason}"),
+                        &[],
+                    ));
+                }
+                if is_malformed_function_call_reason(finish_reason) {
+                    return Err(AgentError::provider(
+                        TurnFailureKind::MalformedFunctionCall,
+                        format!("Gemini finished with {finish_reason}"),
+                        &[],
+                    ));
+                }
+                self.last_finish_reason = Some(finish_reason.to_owned());
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// Gemini 3/4 streaming multimodal REST provider.
+#[derive(Clone)]
+pub struct GeminiProvider {
+    blob_store: Option<Arc<BlobStore>>,
+    connect_timeout: Duration,
+    min_stream_read_timeout: Duration,
+    connectivity_read_timeout: Duration,
+}
+
+impl Default for GeminiProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeminiProvider {
+    /// Creates a new [`GeminiProvider`] with default connect (`20s`) and streaming read
+    /// (`>= 120s`) timeouts.
+    pub fn new() -> Self {
+        Self {
+            blob_store: None,
+            connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            min_stream_read_timeout: Duration::from_millis(MIN_STREAM_READ_TIMEOUT_MS),
+            connectivity_read_timeout: Duration::from_secs(CONNECTIVITY_READ_TIMEOUT_SECS),
+        }
+    }
+
+    /// Attaches a fallback [`BlobStore`] used when [`LlmTurnRequest::blob_store`] is `None`.
+    pub fn with_blob_store(mut self, blob_store: Arc<BlobStore>) -> Self {
+        self.blob_store = Some(blob_store);
+        self
+    }
+
+    /// Overrides timeout floors (primarily for fast deterministic tests).
+    pub fn with_timeouts(
+        mut self,
+        connect_timeout: Duration,
+        min_stream_read_timeout: Duration,
+        connectivity_read_timeout: Duration,
+    ) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.min_stream_read_timeout = min_stream_read_timeout;
+        self.connectivity_read_timeout = connectivity_read_timeout;
+        self
+    }
+
+    fn effective_stream_read_timeout(&self, config: &ProviderConfig) -> Duration {
+        let configured = Duration::from_millis(config.request_timeout_ms);
+        configured.max(self.min_stream_read_timeout)
+    }
+}
+
+impl AgentLlmProvider for GeminiProvider {
+    fn provider_id(&self) -> &str {
+        "gemini"
+    }
+
+    fn stream_turn(
+        &self,
+        request: LlmTurnRequest,
+        cancel_token: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderEventStream, AgentError>> {
+        Box::pin(async move {
+            if cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let api_key = request
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| {
+                    AgentError::provider(
+                        TurnFailureKind::AuthError,
+                        "Gemini API key is not configured",
+                        &[],
+                    )
+                })?
+                .to_owned();
+
+            let body = build_gemini_request_body(&request, self.blob_store.as_deref())?;
+            let model = request.effective_model().to_owned();
+            let url = build_stream_url(&request.config.api_base_url, &model);
+            let read_timeout = self.effective_stream_read_timeout(&request.config);
+            let (client, _proxy_decision) =
+                build_http_client(&request.config, self.connect_timeout, read_timeout)?;
+
+            let send_fut = client
+                .post(&url)
+                .header("x-goog-api-key", &api_key)
+                .header("accept", "text/event-stream")
+                .json(&body)
+                .send();
+
+            let response = tokio::select! {
+                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = send_fut => res.map_err(|err| {
+                    AgentError::provider(
+                        TurnFailureKind::NetworkError,
+                        err.to_string(),
+                        &[api_key.as_str()],
+                    )
+                })?,
+            };
+
+            let status = response.status();
+            if !status.is_success() {
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let err_body = response.text().await.unwrap_or_default();
+                let kind = classify_http_error(status.as_u16(), retry_after.as_deref(), &err_body);
+                let snippet: String = err_body.chars().take(400).collect();
+                return Err(AgentError::provider(
+                    kind,
+                    format!("Gemini HTTP {}: {}", status.as_u16(), snippet),
+                    &[api_key.as_str()],
+                ));
+            }
+
+            let byte_stream = response.bytes_stream();
+            let turn_id = request.turn_id.clone();
+
+            struct StreamState<S> {
+                byte_stream: S,
+                parser: GeminiSseParser,
+                pending: VecDeque<Result<ProviderStreamEvent, AgentError>>,
+                cancel_token: CancellationToken,
+                api_key: String,
+                done: bool,
+            }
+
+            let initial = StreamState {
+                byte_stream,
+                parser: GeminiSseParser::new(turn_id),
+                pending: VecDeque::new(),
+                cancel_token,
+                api_key,
+                done: false,
+            };
+
+            let event_stream = stream::unfold(initial, |mut state| async move {
+                loop {
+                    if let Some(next_item) = state.pending.pop_front() {
+                        if next_item.is_err() {
+                            state.done = true;
+                        }
+                        return Some((next_item, state));
+                    }
+                    if state.done {
+                        return None;
+                    }
+                    if state.cancel_token.is_cancelled() {
+                        state.done = true;
+                        return Some((Err(AgentError::Cancelled), state));
+                    }
+
+                    let next_chunk = tokio::select! {
+                        _ = state.cancel_token.cancelled() => {
+                            state.done = true;
+                            return Some((Err(AgentError::Cancelled), state));
+                        }
+                        chunk = state.byte_stream.next() => chunk,
+                    };
+
+                    match next_chunk {
+                        Some(Ok(bytes)) => match state.parser.push_bytes(&bytes) {
+                            Ok(events) => {
+                                for ev in events {
+                                    state.pending.push_back(Ok(ev));
+                                }
+                            }
+                            Err(err) => {
+                                state.done = true;
+                                return Some((
+                                    Err(redact_agent_error(err, &state.api_key)),
+                                    state,
+                                ));
+                            }
+                        },
+                        Some(Err(err)) => {
+                            state.done = true;
+                            return Some((
+                                Err(AgentError::provider(
+                                    TurnFailureKind::NetworkError,
+                                    err.to_string(),
+                                    &[state.api_key.as_str()],
+                                )),
+                                state,
+                            ));
+                        }
+                        None => {
+                            state.done = true;
+                            match state.parser.finish() {
+                                Ok(events) => {
+                                    for ev in events {
+                                        state.pending.push_back(Ok(ev));
+                                    }
+                                    if let Some(first) = state.pending.pop_front() {
+                                        return Some((first, state));
+                                    }
+                                    return None;
+                                }
+                                Err(err) => {
+                                    return Some((
+                                        Err(redact_agent_error(err, &state.api_key)),
+                                        state,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let boxed: ProviderEventStream = Box::pin(event_stream);
+            Ok(boxed)
+        })
+    }
+
+    fn test_connectivity(
+        &self,
+        request: ConnectivityRequest,
+        cancel_token: CancellationToken,
+    ) -> BoxFuture<'_, Result<ConnectivityReport, AgentError>> {
+        Box::pin(async move {
+            let model = request.effective_model().to_owned();
+            let endpoint = build_model_metadata_url(&request.config.api_base_url, &model);
+            let proxy_decision = resolve_proxy_decision(&request.config);
+            let used_proxy = proxy_decision.used_explicit_proxy();
+
+            if cancel_token.is_cancelled() {
+                return Ok(ConnectivityReport {
+                    ok: false,
+                    provider_id: self.provider_id().to_owned(),
+                    model,
+                    latency_ms: 0,
+                    endpoint,
+                    used_proxy,
+                    error_kind: Some(TurnFailureKind::Cancelled),
+                    message: "Connectivity check cancelled".to_owned(),
+                });
+            }
+
+            let Some(api_key) = request
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            else {
+                return Ok(ConnectivityReport {
+                    ok: false,
+                    provider_id: self.provider_id().to_owned(),
+                    model,
+                    latency_ms: 0,
+                    endpoint,
+                    used_proxy,
+                    error_kind: Some(TurnFailureKind::AuthError),
+                    message: "Gemini API key is not configured".to_owned(),
+                });
+            };
+
+            let (client, decision) = match build_http_client(
+                &request.config,
+                self.connect_timeout,
+                self.connectivity_read_timeout,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Ok(ConnectivityReport {
+                        ok: false,
+                        provider_id: self.provider_id().to_owned(),
+                        model,
+                        latency_ms: 0,
+                        endpoint,
+                        used_proxy,
+                        error_kind: Some(err.failure_kind()),
+                        message: redact_secrets(&err.to_string(), &[api_key]),
+                    });
+                }
+            };
+
+            let started = Instant::now();
+            let send_fut = client
+                .get(&endpoint)
+                .header("x-goog-api-key", api_key)
+                .send();
+
+            let response = tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    return Ok(ConnectivityReport {
+                        ok: false,
+                        provider_id: self.provider_id().to_owned(),
+                        model,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        endpoint,
+                        used_proxy: decision.used_explicit_proxy(),
+                        error_kind: Some(TurnFailureKind::Cancelled),
+                        message: "Connectivity check cancelled".to_owned(),
+                    });
+                }
+                res = send_fut => res,
+            };
+
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match response {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let body = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        let display_name = serde_json::from_str::<Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("displayName")
+                                    .or_else(|| v.get("name"))
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| model.clone());
+                        Ok(ConnectivityReport {
+                            ok: true,
+                            provider_id: self.provider_id().to_owned(),
+                            model,
+                            latency_ms,
+                            endpoint,
+                            used_proxy: decision.used_explicit_proxy(),
+                            error_kind: None,
+                            message: redact_secrets(
+                                &format!("Connected to Gemini model `{display_name}`"),
+                                &[api_key],
+                            ),
+                        })
+                    } else {
+                        let kind =
+                            classify_http_error(status.as_u16(), retry_after.as_deref(), &body);
+                        let snippet: String = body.chars().take(240).collect();
+                        Ok(ConnectivityReport {
+                            ok: false,
+                            provider_id: self.provider_id().to_owned(),
+                            model,
+                            latency_ms,
+                            endpoint,
+                            used_proxy: decision.used_explicit_proxy(),
+                            error_kind: Some(kind),
+                            message: redact_secrets(
+                                &format!("Gemini probe HTTP {}: {}", status.as_u16(), snippet),
+                                &[api_key],
+                            ),
+                        })
+                    }
+                }
+                Err(err) => Ok(ConnectivityReport {
+                    ok: false,
+                    provider_id: self.provider_id().to_owned(),
+                    model,
+                    latency_ms,
+                    endpoint,
+                    used_proxy: decision.used_explicit_proxy(),
+                    error_kind: Some(TurnFailureKind::NetworkError),
+                    message: redact_secrets(&err.to_string(), &[api_key]),
+                }),
+            }
+        })
+    }
+}
+
+fn redact_agent_error(err: AgentError, secret: &str) -> AgentError {
+    match err {
+        AgentError::Provider { kind, message } => AgentError::Provider {
+            kind,
+            message: redact_secrets(&message, &[secret]),
+        },
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use furifuri_core::{CancelPolicy, ConversationItem, ItemContent, ItemRole};
+
+    use super::*;
+
+    #[test]
+    fn proxy_priority_and_socks5_upgrade_to_socks5h() {
+        // 1. force_direct beats everything.
+        let mut cfg = ProviderConfig {
+            force_direct: true,
+            proxy_url: Some("socks5://127.0.0.1:1080".into()),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            resolve_proxy_decision_with_env(&cfg, |_| Some("http://env:8080".into())),
+            ProxyDecision::Direct
+        );
+
+        // 2. config.proxy_url beats env and upgrades socks5:// -> socks5h://.
+        cfg.force_direct = false;
+        assert_eq!(
+            resolve_proxy_decision_with_env(&cfg, |_| Some("http://env:8080".into())),
+            ProxyDecision::Explicit {
+                url: "socks5h://127.0.0.1:1080".into(),
+                source: ProxySource::Config,
+            }
+        );
+
+        // 3. Env HTTPS_PROXY beats ALL_PROXY and upgrades SOCKS5:// -> socks5h://.
+        cfg.proxy_url = None;
+        assert_eq!(
+            resolve_proxy_decision_with_env(&cfg, |k| match k {
+                "HTTPS_PROXY" => Some("SOCKS5://proxy.local:1081".into()),
+                "ALL_PROXY" => Some("http://fallback:8080".into()),
+                _ => None,
+            }),
+            ProxyDecision::Explicit {
+                url: "socks5h://proxy.local:1081".into(),
+                source: ProxySource::Env,
+            }
+        );
+
+        // 4. Env ALL_PROXY fallback.
+        assert_eq!(
+            resolve_proxy_decision_with_env(&cfg, |k| match k {
+                "ALL_PROXY" => Some("socks5://127.0.0.1:7890".into()),
+                _ => None,
+            }),
+            ProxyDecision::Explicit {
+                url: "socks5h://127.0.0.1:7890".into(),
+                source: ProxySource::Env,
+            }
+        );
+
+        // 5. System proxy / direct when nothing configured.
+        assert_eq!(
+            resolve_proxy_decision_with_env(&cfg, |_| None),
+            ProxyDecision::SystemOrDirect
+        );
+    }
+
+    #[test]
+    fn golden_sse_bytes_crlf_lf_cjk_split_thought_signature_and_parallel_function_calls() {
+        // Golden Gemini 3/4 SSE wire fixture mixing CRLF and LF, splitting multi-byte Chinese
+        // characters across arbitrary chunk boundaries, and emitting thought:true + thoughtSignature
+        // + two parallel functionCalls + usageMetadata.
+        let golden_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"先思考一下中文路径与工具选择\",\"thoughtSignature\":\"sig-thought-001\"}]}}]}\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"fc-1\",\"name\":\"get_current_time\",\"args\":{\"label\":\"测试\"}},\"thoughtSignature\":\"sig-call-001\"},{\"functionCall\":{\"id\":\"fc-2\",\"name\":\"record_turn_checkpoint\",\"args\":{\"label\":\"步骤一\"}}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":42,\"candidatesTokenCount\":18,\"cachedContentTokenCount\":10,\"thoughtsTokenCount\":7,\"totalTokenCount\":67}}\r\n\r\n"
+        )
+        .as_bytes();
+
+        let mut parser = GeminiSseParser::new("turn-golden");
+        let mut events = Vec::new();
+        // Split into awkward 5-byte slices to deliberately cleave multi-byte UTF-8 characters.
+        for chunk in golden_sse.chunks(5) {
+            events.extend(parser.push_bytes(chunk).expect("chunk should decode cleanly"));
+        }
+        events.extend(parser.finish().expect("finish should succeed"));
+
+        let thought = events
+            .iter()
+            .find_map(|e| match e {
+                ProviderStreamEvent::ThoughtDelta {
+                    text,
+                    provider_raw_json,
+                    thought_signature,
+                } => Some((text.clone(), provider_raw_json.clone(), thought_signature.clone())),
+                _ => None,
+            })
+            .expect("expected ThoughtDelta");
+        assert_eq!(thought.0, "先思考一下中文路径与工具选择");
+        assert_eq!(thought.2.as_deref(), Some("sig-thought-001"));
+        assert!(thought.1.as_deref().unwrap().contains("\"thought\":true"));
+
+        let calls: Vec<&ProviderFunctionCall> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProviderStreamEvent::FunctionCall(fc) => Some(fc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].call_id, "fc-1");
+        assert_eq!(calls[0].name, "get_current_time");
+        assert_eq!(calls[0].thought_signature.as_deref(), Some("sig-call-001"));
+        assert!(calls[0].provider_raw_json.contains("sig-call-001"));
+        assert_eq!(calls[1].call_id, "fc-2");
+        assert_eq!(calls[1].name, "record_turn_checkpoint");
+        assert_eq!(calls[1].thought_signature, None);
+
+        // Now roundtrip these items (plus interleaved System approval items and FunctionResponses
+        // carrying thought_signature on ConversationItem) back into Gemini `contents` JSON.
+        let items = vec![
+            ConversationItem::from_content(
+                "u1",
+                "t1",
+                0,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: "帮我查时间并记检查点".into(),
+                },
+                None,
+                None,
+                10,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "th1",
+                "t1",
+                1,
+                ItemRole::Model,
+                &ItemContent::Thought {
+                    text: thought.0,
+                    collapsed: true,
+                    duration_ms: None,
+                },
+                thought.1,
+                thought.2,
+                11,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "m-fc1",
+                "t1",
+                2,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: calls[0].call_id.clone(),
+                    name: calls[0].name.clone(),
+                    args_json: calls[0].args.to_string(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                Some(calls[0].provider_raw_json.clone()),
+                calls[0].thought_signature.clone(),
+                12,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "m-fc2",
+                "t1",
+                3,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: calls[1].call_id.clone(),
+                    name: calls[1].name.clone(),
+                    args_json: calls[1].args.to_string(),
+                    cancel_policy: CancelPolicy::MustComplete,
+                },
+                Some(calls[1].provider_raw_json.clone()),
+                calls[1].thought_signature.clone(),
+                13,
+            )
+            .unwrap(),
+            // Interleaved system approval record must NOT split model -> user(functionResponse).
+            ConversationItem::from_content(
+                "sys-ap",
+                "t1",
+                4,
+                ItemRole::System,
+                &ItemContent::SystemNotice {
+                    text: "checkpoint started".into(),
+                },
+                None,
+                None,
+                14,
+            )
+            .unwrap(),
+            // Even if ConversationItem.thought_signature is populated (e.g. from barge_in),
+            // Gemini functionResponse part MUST NOT carry thoughtSignature (M1-PR0 F1).
+            ConversationItem::from_content(
+                "fr1",
+                "t1",
+                5,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "fc-1".into(),
+                    name: "get_current_time".into(),
+                    response: json!("2026-12-21T03:00:00Z"),
+                    is_error: false,
+                    cancelled: false,
+                },
+                None,
+                Some("sig-call-001".into()),
+                15,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr2",
+                "t1",
+                6,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "fc-2".into(),
+                    name: "record_turn_checkpoint".into(),
+                    response: json!({ "recorded": true }),
+                    is_error: false,
+                    cancelled: false,
+                },
+                None,
+                None,
+                16,
+            )
+            .unwrap(),
+        ];
+
+        let req = LlmTurnRequest {
+            conversation_id: "c1".into(),
+            turn_id: "t1".into(),
+            model: None,
+            system_instruction: Some("Be concise.".into()),
+            items,
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("AIzaSy-test".into()),
+            blob_store: None,
+        };
+
+        let body = build_gemini_request_body(&req, None).expect("request body should build");
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3, "user -> model -> merged user(functionResponse x2)");
+
+        // Model turn replays exact 3 parts in order with thought:true + thoughtSignature intact.
+        assert_eq!(contents[1]["role"], "model");
+        let model_parts = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts.len(), 3);
+        assert_eq!(model_parts[0]["thought"], true);
+        assert_eq!(model_parts[0]["thoughtSignature"], "sig-thought-001");
+        assert_eq!(model_parts[1]["functionCall"]["name"], "get_current_time");
+        assert_eq!(model_parts[1]["thoughtSignature"], "sig-call-001");
+        assert_eq!(model_parts[2]["functionCall"]["name"], "record_turn_checkpoint");
+
+        // All N parallel functionResponses are merged into ONE `role: "user"` Content.
+        assert_eq!(contents[2]["role"], "user");
+        let fr_parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(fr_parts.len(), 2);
+        for part in fr_parts {
+            assert!(
+                part.get("thoughtSignature").is_none(),
+                "M1-PR0 F1: thoughtSignature must NEVER be attached to functionResponse"
+            );
+            assert!(
+                part["functionResponse"]["response"].is_object(),
+                "functionResponse.response must always be a JSON Object"
+            );
+        }
+        // Non-object response was automatically wrapped in {"result": ...}.
+        assert_eq!(
+            fr_parts[0]["functionResponse"]["response"],
+            json!({ "result": "2026-12-21T03:00:00Z" })
+        );
+        assert_eq!(
+            fr_parts[1]["functionResponse"]["response"],
+            json!({ "recorded": true })
+        );
+    }
+
+    #[test]
+    fn inline_image_gate_allows_14_mib_and_rejects_over_14_mib() {
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-agent-img-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+
+        let seven_mib = vec![0xABu8; 7 * 1024 * 1024];
+        let b1 = blobs.put(&seven_mib, "image/png").unwrap();
+
+        let one_more_byte = vec![0xCDu8; 7 * 1024 * 1024 + 1];
+        let b2 = blobs.put(&one_more_byte, "image/png").unwrap();
+
+        let item1 = ConversationItem::from_content(
+            "img-1",
+            "t1",
+            0,
+            ItemRole::User,
+            &ItemContent::ImageRef {
+                blob_id: b1.blob_id.clone(),
+                mime: "image/png".into(),
+                width: None,
+                height: None,
+                byte_len: b1.byte_len,
+                caption: None,
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+
+        // 7 MiB + 7 MiB == 14 MiB -> allowed.
+        let req_ok = LlmTurnRequest {
+            conversation_id: "c1".into(),
+            turn_id: "t1".into(),
+            model: None,
+            system_instruction: None,
+            items: vec![item1.clone(), item1.clone()],
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("AIzaSy-test".into()),
+            blob_store: Some(blobs.clone()),
+        };
+        let body = build_gemini_request_body(&req_ok, None).expect("14 MiB exact should pass");
+        assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 2);
+
+        // 7 MiB + (7 MiB + 1 byte) > 14 MiB -> rejected.
+        let item2 = ConversationItem::from_content(
+            "img-2",
+            "t1",
+            1,
+            ItemRole::User,
+            &ItemContent::ImageRef {
+                blob_id: b2.blob_id,
+                mime: "image/png".into(),
+                width: None,
+                height: None,
+                byte_len: b2.byte_len,
+                caption: None,
+            },
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+        let req_too_big = LlmTurnRequest {
+            items: vec![item1, item2],
+            ..req_ok
+        };
+        let err = build_gemini_request_body(&req_too_big, None).unwrap_err();
+        assert!(matches!(err, AgentError::InlineImageLimitExceeded { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_error_taxonomy_for_safety_malformed_empty_and_http_statuses() {
+        assert_eq!(
+            classify_http_error(429, Some("7"), ""),
+            TurnFailureKind::Retryable {
+                retry_after_ms: Some(7_000)
+            }
+        );
+        assert_eq!(
+            classify_http_error(
+                503,
+                None,
+                r#"{"error":{"details":[{"retryDelay":"2.5s"}]}}"#
+            ),
+            TurnFailureKind::Retryable {
+                retry_after_ms: Some(2_500)
+            }
+        );
+        assert_eq!(classify_http_error(401, None, ""), TurnFailureKind::AuthError);
+        assert_eq!(classify_http_error(403, None, ""), TurnFailureKind::AuthError);
+
+        for reason in ["SAFETY", "RECITATION", "PROHIBITED_CONTENT"] {
+            let mut parser = GeminiSseParser::new("t-safe");
+            let frame = format!("data: {{\"candidates\":[{{\"finishReason\":\"{reason}\"}}]}}\n\n");
+            let err = parser.push_bytes(frame.as_bytes()).unwrap_err();
+            assert_eq!(
+                err.failure_kind(),
+                TurnFailureKind::SafetyBlocked {
+                    finish_reason: reason.to_owned()
+                }
+            );
+        }
+
+        let mut parser_malformed = GeminiSseParser::new("t-mal");
+        let err = parser_malformed
+            .push_bytes(b"data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n")
+            .unwrap_err();
+        assert_eq!(err.failure_kind(), TurnFailureKind::MalformedFunctionCall);
+
+        let mut parser_empty = GeminiSseParser::new("t-empty");
+        let err = parser_empty
+            .push_bytes(b"data: {\"candidates\":[]}\n\n")
+            .unwrap_err();
+        assert_eq!(err.failure_kind(), TurnFailureKind::EmptyCandidate);
+    }
+
+    #[tokio::test]
+    async fn live_local_http_stream_and_connectivity_use_header_never_url_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // Serve 3 sequential requests:
+            // 1) GET /v1beta/models/gemini-2.5-flash -> 200 OK
+            // 2) POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse -> 200 SSE
+            // 3) POST -> 429 with Retry-After: 4
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).expect("read request");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+
+                // API key must NEVER appear in request URI (`?key=`), ONLY in `x-goog-api-key`.
+                assert!(!first_line.contains("key="), "API key leaked into URL: {first_line}");
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("x-goog-api-key: secret-test-key-xyz"),
+                    "missing x-goog-api-key header in:\n{req_str}"
+                );
+
+                match step {
+                    0 => {
+                        assert!(first_line.starts_with("GET /v1beta/models/gemini-2.5-flash "));
+                        let body = r#"{"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        assert!(first_line.starts_with(
+                            "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "
+                        ));
+                        let sse = concat!(
+                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"你好\"}]}}]}\r\n\r\n",
+                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"世界\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":3,\"totalTokenCount\":8}}\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    _ => {
+                        let body = r#"{"error":{"code":429,"message":"quota exceeded for secret-test-key-xyz"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                }
+            }
+        });
+
+        let provider = GeminiProvider::new();
+        let config = ProviderConfig {
+            api_base_url: format!("http://{addr}"),
+            force_direct: true,
+            ..ProviderConfig::default()
+        };
+
+        // 1. Connectivity probe.
+        let report = provider
+            .test_connectivity(
+                ConnectivityRequest {
+                    config: config.clone(),
+                    model: None,
+                    api_key: Some("secret-test-key-xyz".into()),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("probe should return report");
+        assert!(report.ok);
+        assert!(!report.used_proxy);
+        assert!(!report.endpoint.contains("secret-test-key-xyz"));
+        assert!(!report.message.contains("secret-test-key-xyz"));
+        assert!(report.message.contains("Gemini 2.5 Flash"));
+
+        // 2. Streaming SSE turn.
+        let req = LlmTurnRequest {
+            conversation_id: "c1".into(),
+            turn_id: "t-stream".into(),
+            model: None,
+            system_instruction: None,
+            items: vec![
+                ConversationItem::from_content(
+                    "u1",
+                    "t-stream",
+                    0,
+                    ItemRole::User,
+                    &ItemContent::Text {
+                        markdown: "hi".into(),
+                    },
+                    None,
+                    None,
+                    1,
+                )
+                .unwrap(),
+            ],
+            tools: Vec::new(),
+            config: config.clone(),
+            api_key: Some("secret-test-key-xyz".into()),
+            blob_store: None,
+        };
+        let mut stream = provider
+            .stream_turn(req.clone(), CancellationToken::new())
+            .await
+            .expect("stream should open");
+        let mut collected = String::new();
+        let mut saw_completed = false;
+        while let Some(item) = stream.next().await {
+            match item.expect("event should succeed") {
+                ProviderStreamEvent::TextDelta { text, .. } => collected.push_str(&text),
+                ProviderStreamEvent::Completed { .. } => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert_eq!(collected, "你好世界");
+        assert!(saw_completed);
+
+        // 3. 429 Retry-After mapping + secret redaction.
+        let err = provider
+            .stream_turn(req, CancellationToken::new())
+            .await
+            .err()
+            .expect("429 should error");
+        assert_eq!(
+            err.failure_kind(),
+            TurnFailureKind::Retryable {
+                retry_after_ms: Some(4_000)
+            }
+        );
+        assert!(!err.to_string().contains("secret-test-key-xyz"));
+
+        server.join().unwrap();
+    }
+}
