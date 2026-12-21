@@ -1,6 +1,6 @@
 # Furifuri 架构设计（v3）
 
-> **状态**：定稿（v3，已吸收 M0 全部实证结论并完成收口修订，作为 Phase 1 / M1+ 基准架构，详见 [M0 总览报告](references/m0-summary.md)）  
+> **状态**：定稿（v3，已吸收 M0 / M1 全部实证与落地结论，作为 Phase 1 / M2+ 基准架构，详见 [M0 总览报告](references/m0-summary.md) 与 [M1 总览报告](references/m1-summary.md)）  
 > **应用/仓库命名**：统一使用全称 `furifuri`（避免使用 `furi` 与开源项目混淆）  
 > **技术栈**：`nsh`（Native Shell `0.10.0`，`--template mixed`：TSX 表现层 + Rust 核心/原生扩展 `nshm`）  
 > **目标平台**：macOS（AppKit）+ Windows（Win32 / Direct2D）
@@ -93,7 +93,7 @@ flowchart LR
    - **开放式 `ContentPart` 联合体**（每个部件携带 `provenance` 来源与 `sensitivity` 敏感度）：
      - `TextPart { markdown: String }`（合并纯文本与富文本，v1 不维护独立富文本 AST）；
      - `ContextRefPart { kind, target_id, label, span? }`（承载 `@引用`、消息引用、链接卡、前台窗口上下文）；
-     - `ImagePart { blob_id, mime, width, height }`（粘贴/拖拽/单帧截屏由 Rust 落盘内容寻址 `BlobStore`，严禁 Base64 进 QuickJS；`nsh 0.10.0` 在启用 `capabilities` 白名单且未授予 `fs.read` 时会拒绝 `<Image src="file:///..." />`，因此 UI 缩略图预览直接使用 NSH 原生 `File` 句柄的 `URL.createObjectURL(file)` 并在卸载时 `URL.revokeObjectURL`，不扩大 `fs.read` 权限）；
+     - `ImagePart { blob_id, mime, width, height }`（粘贴/拖拽/单帧截屏由 Rust 落盘内容寻址 `BlobStore`（统一位于 `${dataDir}/blobs`），严禁 Base64 进 QuickJS；草稿附件缩略图预览仍直接使用 NSH 原生 `File` 句柄的 `URL.createObjectURL(file)` 并在卸载时 `URL.revokeObjectURL`，历史会话图片展示则由 `nsh.json` 最小范围只读白名单 `fs.read: ["${dataDir}/blobs"]` 承载，不放开全局 `fs.read`）；
      - `AudioPart { blob_id?, transcript, duration_ms }`（默认以 `transcript` 进入 LLM，原始音频按需留存不重复计费）；
      - 预留：`FilePart`、`ScreenContextPart`、`SystemEventPart`。
 
@@ -124,7 +124,7 @@ flowchart LR
 ### 2.4 Rust ↔ NSH QuickJS 同步契约
 
 - **音频数据面零跨界**：PCM 音频仅在 Rust `TtsStreamSession -> RingBuffer (cpal) -> AEC3 Reference` 内流转；UI 仅接收 **20–30Hz 降采样后的 `AudioMeterSnapshot { in_rms, out_rms, vad_active }`** 与 `SpeechPlayback`。
-- **权威投影 + 批处理补丁**：Rust 维护 `SessionProjection`（含 `revision`）；NSH TSX 在 L1/L2 打开或热重载（`<Window>` 关闭会销毁其 signals/effects）时先调用 `core.getSnapshot()` 拉取完整当前态，随后按 **16–33ms 帧窗口合并**接收 `UiPatchBatch`（合并同窗口多条 `BlockDelta` 后再跨 QuickJS 边界）。
+- **权威投影 + 批处理补丁**：Rust 维护 `SessionProjection`（含 `revision`）；NSH TSX 在 L1/L2 打开或热重载（`<Window>` 关闭会销毁其 signals/effects）时先调用 `core.getSnapshot()` 拉取完整当前态，随后按 **16–33ms 帧窗口合并**接收 `UiPatchBatch`（合并同窗口多条 `BlockDelta` 后再跨 QuickJS 边界）。M1 已由 `ext/furifuri-native` 中的 `AgentHost` 统一落地：共享同一 `${dataDir}/blobs` `BlobStore` 与 `UiPatchCoalescer`，后台异步事件经容量为 1 的 **`DirtySignal`（`dirty + closed + waker`）** 按 **~30Hz** 合并唤醒 NSH 引擎线程推送补丁（空闲零轮询定时器），应用显式退出时执行幂等 **`<= 150ms` `shutdown()`** 收口（活跃轮次中断闭环 → SQLite 写队列排空 → Tokio 运行时关闭）。
 - **块级冻结渲染**：流式 Markdown 渲染中，已完成的段落与代码块冻结并由 NSH 原生虚拟化 `<List>`（`ReadonlyListSource.spliceFrom` + `maintainVisibleContentPosition`）承载，仅当前活跃块置于独立 `footer` 槽位实时更新，彻底避免长输出 $O(n^2)$ 卡顿（macOS AppKit / Windows Direct2D 5,000 行双平台实测结论见 [m0-stream-bench.md](references/m0-stream-bench.md)）。
 
 ---
@@ -164,7 +164,7 @@ flowchart LR
 
 ### 4.2 NSH 0.10.0 源码级配置红线（不可违背）
 
-1. **`capabilities` 全量白名单反转**：一旦 `nsh.json` 出现 `"capabilities"` 字段（如启用 `windows.overlay` / `box-none`），NSH 会从默认全放行切换为严格白名单，必须按 `nsh 0.10.0` schema 显式列出 `windows`（含 `kinds`、`levels`、`overlay`）、`application`、`clipboard`、`picker`、`audio`、`notifications`、`network`（对象形式，如 `{ "hosts": [...] }`）等全部所需能力。
+1. **`capabilities` 全量白名单反转**：一旦 `nsh.json` 出现 `"capabilities"` 字段（如启用 `windows.overlay` / `box-none`），NSH 会从默认全放行切换为严格白名单，必须按 `nsh 0.10.0` schema 显式列出 `windows`（含 `kinds`、`levels`、`overlay`）、`application`、`clipboard`、`picker`、`audio`、`notifications`、`fs`（最小范围 `{ "read": ["${dataDir}/blobs"] }`）、`openUrl`（受控 `{ "schemes": ["https", "http", "mailto"] }`）、`network`（对象形式，如 `{ "hosts": [...] }`）等全部所需能力。
 2. **单实例与无窗不退出**：`nsh.json` 顶层必须设置 `"singleInstance": true`，并在 `"application"` 下设置 `{ "quitMode": "explicit" }`，防止关闭最后一个窗口直接杀死常驻进程；macOS 侧通过 `"macos": { "activationPolicy": "accessory", "infoPlist": { "NSMicrophoneUsageDescription": "..." } }` 隐藏 Dock 图标（并在托盘菜单与 `reopen` 路径提供清晰唤回入口）。
 3. **macOS 纯托盘 DisplayLink 停摆**：当 L1/L2 均隐藏时 UI 帧回调停止触发，**所有后台超时状态机（Follow-up 倒计时、心跳、连接超时）必须 100% 跑在 Rust 后台 Timer**。
 4. **内置能力边界**：NSH 内置 `GlobalShortcut` 仅回调 `Pressed`（无 `Released`，不可做 PTT）；内置 `Sound` 限 ≤5s 静态音效（仅用于 PTT 轻提示音）。PTT 热键与实时音频 I/O 统一通过 `nshm` Rust 扩展实现。
@@ -220,7 +220,7 @@ flowchart LR
 
 ## 7. 安全、隐私与离线验证基准
 
-- **密钥存储**：所有 API Key 存入 macOS Keychain / Windows Credential Manager，严禁明文写入配置文件或日志。
+- **密钥与本地持久化**：所有 API Key 存入 macOS Keychain / Windows Credential Manager（`furifuri-storage::OsKeyringSecretStore`，`Zeroizing` 内存缓存，支持 `FURIFURI_GEMINI_API_KEY` / `GEMINI_API_KEY` 环境变量覆盖而不落盘；无头测试统一隔离为 `InMemorySecretStore`），严禁明文写入配置文件或日志；会话与设置分别由 SQLite（`rusqlite` bundled + WAL，单写线程 + 读连接池）与原子写入 `JsonSettingsStore` 持久化。
 - **隐私与权限透明**：首次启动提供清晰权限引导（麦克风、按需屏幕录制）；截屏、剪贴板读取、长期记忆均提供显式总开关与可视化状态提示。
 - **离线回放测试（M1 起内置）**：将 `AgentEvent` 序列存为黄金样本（Golden Traces），离线回归测试正交状态派生、Barge-in 合成 `tool_result`、`spoken_until` 截断与 `Progressive` 语音分流。
 
@@ -236,6 +236,6 @@ flowchart LR
   5. **Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`nsh.json` 显式 `capabilities` 白名单全集 + `singleInstance: true` + `quitMode: "explicit"` + macOS `accessory` 模式（`nsh build` 零警告、`App.test.tsx` 双平台无头测试全绿）；
   6. **双平台 Go**（[m0-stream-bench.md](references/m0-stream-bench.md)）：Rust → QuickJS 30Hz 批合并补丁吞吐与 5,000 行流式 Markdown 渲染性能（macOS AppKit 115.42 fps / Windows Direct2D 137.15 fps 双平台实测通过，`spikes/stream-bench/` 作为隔离回归基准保留）；
   7. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`onPaste` 图片附件（`BlobStore` + `URL.createObjectURL`，零 Base64）+ `onFileDrop`（`file://` Rust 解码落盘）+ IME 组合态防误提交（macOS 自动化全绿；Windows 真实截图/拖放与双平台中文 IME 候选框位置待人工签收）。
-- **M1（Rust Core 底座 + 多模态图文 Agent 闭环）**：完成 `TurnInput` / 正交状态轴 / `SessionProjection` / `ConversationStore` / Gemini LLM 流式 + 黄金样本回放单测 + L0/QuickAsk/L2 视图。
+- **M1（Rust Core 底座 + 多模态图文 Agent 闭环 — 已完成，批准进入 M2，详见 [M1 总览报告](references/m1-summary.md)）**：已通过 PR `#9`–`#15` 落地多模态 `TurnInput` / 4 正交状态轴 / Barge-in 事务闭环 / `SessionProjection`、`furifuri-storage`（SQLite `rusqlite` bundled WAL + Keychain/Credential Manager + 原子设置）、`furifuri-agent`（`rustls`/`ring` `GeminiProvider` + 工具审批与 `MockLlmProvider`）、`AgentHost`（统一 `${dataDir}/blobs` + 30Hz `DirtySignal` 合并唤醒 + `<= 150ms` `shutdown()`）及 L0/L1/`QuickAsk`/L2 端到端接线，macOS 与 Windows 双平台自动化及阶段真机回归全绿（Gate C 人工抽测与非阻塞 Follow-ups 见 [m1-summary.md](references/m1-summary.md)）。
 - **M2（音频前端 + Progressive 语音闭环）**：接入 `cpal` + AEC3 + `DraftTurn` + `gemini-transcribe-live-1` + `Progressive` 语音路由（含 `Tail Handoff` & `SpeakableSanitizer`）+ `gemini-3.8-flash-lite-tts` + Barge-in + Follow-up 窗口。
 - **M3（陪伴打磨与上下文增强）**：单帧截屏上下文附带、人设与轻量长期记忆、用量与延迟看板（TTFT/TTFA/成本）、多供应商扩展（国内火山/MiniMax/CosyVoice 与本地兜底）。

@@ -4,9 +4,10 @@
 
 只收录已有的项目文档。使用相对链接并注明查阅时机。仅在项目规则明确要求操作前阅读时标记「操作前必读」。
 
-- [architecture.md](architecture.md)：全局架构、可扩展多模态底座、场景化语音流水线、NSH 0.10.0 跨平台约束与 Phase 1 / M0 演进计划（已吸收 M0 实证结论）。开展架构设计与 M1+ 开发前查阅。
-- [development.md](development.md)：本机依赖、目录与隔离边界、根 Cargo Workspace 实测结论、常用检查/压测命令、M1+ 跨平台 Windows 验证策略与 lockfile 冲突处理规则。首次配置环境、运行检查或提交 PR 前查阅。
-- [references/m0-summary.md](references/m0-summary.md)：M0 总览与 Go/No-Go 收口报告，汇总 4 份子报告双平台核心指标、人工实机签收清单、`spikes/stream-bench/` 隔离保留决定及进入 M1 的前置条件。启动 M1 或复核 M0 遗留签收项前查阅。
+- [architecture.md](architecture.md)：全局架构、可扩展多模态底座、场景化语音流水线、NSH 0.10.0 跨平台约束与 Phase 1 演进计划（已吸收 M0 / M1 实证与落地结论）。开展架构设计与功能开发前查阅。
+- [development.md](development.md)：本机依赖、目录与隔离边界、根 Cargo Workspace 实测结论、常用检查/交叉检查/压测命令、密钥联调与探针约定、跨平台 Windows 验证策略及 lockfile 冲突处理规则。首次配置环境、运行检查或提交 PR 前查阅。
+- [references/m1-summary.md](references/m1-summary.md)：M1 总览与双平台回归收口报告，汇总 M1 交付 PR 全景、macOS/Windows 实测矩阵、Gate C 人工抽测清单、非阻塞 Follow-ups 分组台账及进入 M2 的前置条件。启动 M2、认领 M1 遗留改进项或复核双平台基线数据前查阅。
+- [references/m0-summary.md](references/m0-summary.md)：M0 总览与 Go/No-Go 收口报告，汇总 4 份子报告双平台核心指标、人工实机签收清单、`spikes/stream-bench/` 隔离保留决定及进入 M1 的前置条件。复核 M0 性能/声学基线或音频/PTT 遗留签收项前查阅。
 - [references/m0-window-ui.md](references/m0-window-ui.md)：M0 窗口体系（`Capsule` / `QuickAsk` / `Main`）、托盘生命周期与粘贴/拖拽/IME 跨平台实测结论及回退方案。调整桌面窗口属性、输入交互或评估 UI 边界前查阅。
 - [references/m0-stream-bench.md](references/m0-stream-bench.md)：M0 Rust → QuickJS 30Hz 批处理补丁吞吐与长流式 Markdown 渲染性能实测结论及回退方案。设计会话投影同步或优化流式渲染前查阅。
 - [references/m0-ptt.md](references/m0-ptt.md)：M0 跨平台 PTT 热键、防卡麦看门狗与 Hold/Tap-to-Latch 双模实测结论及回退方案。实现或修改全局热键与语音触发逻辑前查阅。
