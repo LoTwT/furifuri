@@ -1,11 +1,36 @@
-import { type Accessor, type JSX, Scroll, Text, View } from "nsh";
-import type { JsBlockSnapshot } from "furifuri-native";
+import {
+  type Accessor,
+  computed,
+  Image,
+  type JSX,
+  linkedSignal,
+  List,
+  type ReadonlyListSource,
+  Text,
+  View,
+} from "nsh";
+import { Link } from "nsh/base";
+import type {
+  JsApprovalDecisionInput,
+  JsBlockMeta,
+  JsBlockSnapshot,
+} from "furifuri-native";
+import { ApprovalCard } from "./ApprovalCard";
+import { ReasoningBlock } from "./ReasoningBlock";
+import { ToolCallCard } from "./ToolCallCard";
+
+export type InlineMarkdownToken =
+  | { type: "text"; text: string }
+  | { type: "code"; code: string }
+  | { type: "link"; label: string; href: string };
 
 export type MarkdownSegment =
   | { type: "heading"; level: number; text: string }
   | { type: "code"; language: string; code: string }
   | { type: "quote"; text: string }
   | { type: "bullet"; text: string }
+  | { type: "ordered"; index: number; text: string }
+  | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "paragraph"; text: string };
 
 export interface FrozenBlockEntry {
@@ -18,14 +43,315 @@ export interface FrozenBlockEntry {
   parseCount: number;
 }
 
+export interface PartitionedBlocks {
+  /** Index of the first non-completed block (equal to `blocks.length` when all are completed). */
+  splitIdx: number;
+  /** Contiguous finalized prefix `[0..splitIdx)` fed into virtualized `<List each={...}>`. */
+  frozenPrefix: JsBlockSnapshot[];
+  /** Chronological active tail `[splitIdx..end)` rendered inside `<List footer={...}>`. */
+  activeTail: JsBlockSnapshot[];
+}
+
 /** Composite block cache key preventing cross-turn collisions when `blockId` repeats. */
 export function blockCacheKey(turnId: string, blockId: string): string {
   return `${turnId}:${blockId}`;
 }
 
 /**
+ * Splits blocks into a contiguous finalized prefix `[0..splitIdx)` and a
+ * chronological active tail `[splitIdx..end)`. Preserves exact chronological order
+ * even when multiple active blocks (e.g. reasoning + parallel tool calls + approval)
+ * run concurrently in a single turn.
+ */
+export function partitionBlocks(
+  blocks: readonly JsBlockSnapshot[],
+): PartitionedBlocks {
+  let splitIdx = 0;
+  while (splitIdx < blocks.length && blocks[splitIdx].completed) {
+    splitIdx += 1;
+  }
+  return {
+    splitIdx,
+    frozenPrefix: blocks.slice(0, splitIdx),
+    activeTail: blocks.slice(splitIdx),
+  };
+}
+
+function metaEquals(
+  a?: JsBlockMeta | null,
+  b?: JsBlockMeta | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.metaType === b.metaType &&
+    a.callId === b.callId &&
+    a.requestId === b.requestId &&
+    a.toolName === b.toolName &&
+    a.summary === b.summary &&
+    a.argsJson === b.argsJson &&
+    a.resultJson === b.resultJson &&
+    a.status === b.status &&
+    a.cancelPolicy === b.cancelPolicy &&
+    a.isError === b.isError &&
+    a.thoughtSignature === b.thoughtSignature &&
+    a.reason === b.reason &&
+    a.blobId === b.blobId &&
+    a.mime === b.mime &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.byteLen === b.byteLen &&
+    a.caption === b.caption &&
+    a.collapsed === b.collapsed &&
+    a.durationMs === b.durationMs &&
+    a.failureKind === b.failureKind &&
+    a.retryAfterMs === b.retryAfterMs &&
+    a.finishReason === b.finishReason &&
+    a.retryable === b.retryable &&
+    a.detail === b.detail
+  );
+}
+
+function blockSnapshotEquals(a: JsBlockSnapshot, b: JsBlockSnapshot): boolean {
+  if (a === b) return true;
+  return (
+    a.turnId === b.turnId &&
+    a.blockId === b.blockId &&
+    a.kind === b.kind &&
+    a.role === b.role &&
+    a.content === b.content &&
+    a.completed === b.completed &&
+    a.lastSeq === b.lastSeq &&
+    metaEquals(a.meta, b.meta)
+  );
+}
+
+/**
+ * Immutable indexed source backing NSH's virtualized `<List>` for frozen blocks.
+ *
+ * Handles:
+ * - O(1) tail appends via `spliceFrom` returning `[prevLen, 0, added]`
+ * - Hard resets on conversation / `epoch` switch (`undefined` full replace, zero ghost items)
+ * - Head eviction beyond `maxBlocks` (e.g. >2048 sliding window -> clean replace)
+ * - In-place metadata updates on already-frozen blocks (e.g. Approval Pending -> Approved -> `[k, 1, 1]`)
+ */
+export class FrozenBlockSource implements ReadonlyListSource<JsBlockSnapshot> {
+  readonly length: number;
+  readonly epoch: number;
+  private readonly items: readonly JsBlockSnapshot[];
+
+  constructor(items: readonly JsBlockSnapshot[], epoch: number) {
+    this.items = items;
+    this.length = items.length;
+    this.epoch = epoch;
+  }
+
+  at(index: number): JsBlockSnapshot {
+    return this.items[index];
+  }
+
+  equalsPrefix(nextItems: readonly JsBlockSnapshot[]): boolean {
+    if (this.length !== nextItems.length) return false;
+    for (let i = 0; i < this.length; i += 1) {
+      if (!blockSnapshotEquals(this.items[i], nextItems[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  spliceFrom(
+    previous: readonly JsBlockSnapshot[] | ReadonlyListSource<JsBlockSnapshot>,
+  ): readonly [at: number, removed: number, inserted: number] | undefined {
+    if (!(previous instanceof FrozenBlockSource)) {
+      return undefined;
+    }
+    if (previous.epoch !== this.epoch) {
+      return undefined;
+    }
+    if (previous.length === 0 || this.length === 0) {
+      return undefined;
+    }
+
+    // Head key changed (e.g. >2048 block head eviction or session reset without epoch bump):
+    // perform a clean full replacement so no ghost items or inverted order can linger.
+    const prevHead = previous.items[0];
+    const nextHead = this.items[0];
+    if (
+      blockCacheKey(prevHead.turnId, prevHead.blockId) !==
+      blockCacheKey(nextHead.turnId, nextHead.blockId)
+    ) {
+      return undefined;
+    }
+
+    const minLen = Math.min(previous.length, this.length);
+    let firstDiff = -1;
+    for (let i = 0; i < minLen; i += 1) {
+      if (!blockSnapshotEquals(previous.items[i], this.items[i])) {
+        firstDiff = i;
+        break;
+      }
+    }
+
+    // Fast path: identical prefix, pure tail append or tail trim.
+    if (firstDiff === -1) {
+      if (this.length >= previous.length) {
+        return [previous.length, 0, this.length - previous.length];
+      }
+      return [this.length, previous.length - this.length, 0];
+    }
+
+    // Narrow changed span from the tail so in-place meta updates (e.g. Approval resolved)
+    // report the exact minimal `[k, 1, 1]` splice.
+    let prevEnd = previous.length - 1;
+    let nextEnd = this.length - 1;
+    while (
+      prevEnd > firstDiff &&
+      nextEnd > firstDiff &&
+      blockSnapshotEquals(previous.items[prevEnd], this.items[nextEnd])
+    ) {
+      prevEnd -= 1;
+      nextEnd -= 1;
+    }
+
+    return [firstDiff, prevEnd - firstDiff + 1, nextEnd - firstDiff + 1];
+  }
+}
+
+function isSafeLinkHref(href: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("mailto:") ||
+    lower.startsWith("file://")
+  ) {
+    return true;
+  }
+  return (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed.startsWith("#")
+  );
+}
+
+/**
+ * Tokenizes inline Markdown into plain text, `` `inline code` ``, and
+ * `[label](url)` / bare `https://...` links without heavy regex backtracking.
+ */
+export function parseInlineMarkdown(text: string): InlineMarkdownToken[] {
+  if (!text) return [];
+  const tokens: InlineMarkdownToken[] = [];
+  let plainBuffer = "";
+  let i = 0;
+
+  const flushPlain = () => {
+    if (plainBuffer.length > 0) {
+      tokens.push({ type: "text", text: plainBuffer });
+      plainBuffer = "";
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Inline code: `code`
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        tokens.push({ type: "code", code: text.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Markdown link: [label](href)
+    if (ch === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = text.slice(i + 1, closeBracket);
+          const href = text.slice(closeBracket + 2, closeParen).trim();
+          if (isSafeLinkHref(href)) {
+            flushPlain();
+            tokens.push({ type: "link", label, href });
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Bare HTTP(S) URL
+    if (
+      (text.startsWith("https://", i) || text.startsWith("http://", i)) &&
+      (i === 0 || /[\s(]/.test(text[i - 1]))
+    ) {
+      let end = i;
+      while (end < text.length && !/[\s<>"]/.test(text[end])) {
+        end += 1;
+      }
+      let url = text.slice(i, end);
+      while (url.length > 8 && /[.,;:!?)]$/.test(url)) {
+        url = url.slice(0, -1);
+        end -= 1;
+      }
+      if (isSafeLinkHref(url)) {
+        flushPlain();
+        tokens.push({ type: "link", label: url, href: url });
+        i = end;
+        continue;
+      }
+    }
+
+    plainBuffer += ch;
+    i += 1;
+  }
+
+  flushPlain();
+  return tokens;
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+    } else if (trimmed[i] === "|") {
+      cells.push(current.trim());
+      current = "";
+    } else {
+      current += trimmed[i];
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
+  if (!trimmed.includes("|")) return false;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return false;
+  return cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+/**
  * Parses a block's markdown string into lightweight structural segments
- * (headings, fenced code blocks, blockquotes, bullet items, and paragraphs).
+ * (headings, fenced code blocks, tables, blockquotes, unordered/ordered lists, and paragraphs).
  */
 export function parseMarkdownSegments(markdown: string): MarkdownSegment[] {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
@@ -41,8 +367,10 @@ export function parseMarkdownSegments(markdown: string): MarkdownSegment[] {
     paragraphLines = [];
   };
 
-  for (const line of lines) {
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
     const trimmed = line.trim();
+
     if (trimmed.startsWith("```")) {
       if (inCodeFence) {
         segments.push({
@@ -71,6 +399,36 @@ export function parseMarkdownSegments(markdown: string): MarkdownSegment[] {
       continue;
     }
 
+    // GFM pipe table: header row + separator row + 0..N body rows.
+    if (
+      trimmed.includes("|") &&
+      idx + 1 < lines.length &&
+      isTableSeparatorLine(lines[idx + 1])
+    ) {
+      const headers = splitTableRow(trimmed);
+      const sepCells = splitTableRow(lines[idx + 1]);
+      if (headers.length > 0 && headers.length === sepCells.length) {
+        flushParagraph();
+        const rows: string[][] = [];
+        idx += 2;
+        while (idx < lines.length) {
+          const rowTrimmed = lines[idx].trim();
+          if (rowTrimmed.length === 0 || !rowTrimmed.includes("|")) {
+            idx -= 1;
+            break;
+          }
+          const parsedRow = splitTableRow(rowTrimmed);
+          while (parsedRow.length < headers.length) {
+            parsedRow.push("");
+          }
+          rows.push(parsedRow.slice(0, headers.length));
+          idx += 1;
+        }
+        segments.push({ type: "table", headers, rows });
+        continue;
+      }
+    }
+
     const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       flushParagraph();
@@ -91,6 +449,17 @@ export function parseMarkdownSegments(markdown: string): MarkdownSegment[] {
     if (/^[-*]\s+/.test(trimmed)) {
       flushParagraph();
       segments.push({ type: "bullet", text: trimmed.replace(/^[-*]\s+/, "") });
+      continue;
+    }
+
+    const orderedMatch = /^(\d+)\.\s+(.+)$/.exec(trimmed);
+    if (orderedMatch) {
+      flushParagraph();
+      segments.push({
+        type: "ordered",
+        index: Number(orderedMatch[1]),
+        text: orderedMatch[2],
+      });
       continue;
     }
 
@@ -155,31 +524,57 @@ export class FrozenBlockCache {
   }
 }
 
-function renderSegments(segments: MarkdownSegment[], blockKind: string, rawContent: string) {
-  if (blockKind === "code") {
+function renderInlineText(
+  text: string,
+  textClass: string,
+  onOpenLink?: (href: string) => void,
+  prefix?: string,
+): JSX.Element {
+  const tokens = parseInlineMarkdown(text);
+  if (
+    tokens.length === 0 ||
+    (tokens.length === 1 && tokens[0].type === "text")
+  ) {
     return (
-      <View class="p-2.5 rounded-md bg-muted border border-border">
-        <Text class="text-foreground text-xs font-mono">{rawContent}</Text>
-      </View>
+      <Text class={textClass}>
+        {prefix ? `${prefix}${text}` : text}
+      </Text>
     );
   }
 
-  if (blockKind === "reasoning") {
-    return (
-      <View class="p-2.5 rounded-md bg-muted/60 border border-border">
-        <Text class="text-muted-foreground text-xs">{rawContent}</Text>
-      </View>
-    );
-  }
+  return (
+    <Text class={textClass}>
+      {prefix ? prefix : null}
+      {tokens.map((tok) => {
+        if (tok.type === "text") {
+          return tok.text;
+        }
+        if (tok.type === "code") {
+          return (
+            <Text class="font-mono text-xs bg-muted px-1 rounded text-foreground">
+              {tok.code}
+            </Text>
+          );
+        }
+        return (
+          <Link
+            href={tok.href}
+            openWith={onOpenLink ? "app" : "system"}
+            onOpen={({ href }) => onOpenLink?.(href)}
+            class="text-primary underline"
+          >
+            <Text class="text-primary underline">{tok.label}</Text>
+          </Link>
+        );
+      })}
+    </Text>
+  );
+}
 
-  if (blockKind === "error_notice") {
-    return (
-      <View class="p-2.5 rounded-md bg-destructive/15 border border-destructive/40">
-        <Text class="text-destructive text-xs">{rawContent}</Text>
-      </View>
-    );
-  }
-
+function renderMarkdownSegments(
+  segments: MarkdownSegment[],
+  onOpenLink?: (href: string) => void,
+): JSX.Element {
   if (segments.length === 0) {
     return <Text class="text-muted-foreground text-xs">…</Text>;
   }
@@ -189,18 +584,15 @@ function renderSegments(segments: MarkdownSegment[], blockKind: string, rawConte
       {segments.map((seg) => {
         switch (seg.type) {
           case "heading":
-            return (
-              <Text
-                class={
-                  seg.level === 1
-                    ? "text-foreground text-base font-semibold"
-                    : "text-foreground text-sm font-semibold"
-                }
-              >
-                {seg.text}
-              </Text>
+            return renderInlineText(
+              seg.text,
+              seg.level === 1
+                ? "text-foreground text-base font-semibold"
+                : "text-foreground text-sm font-semibold",
+              onOpenLink,
             );
           case "code":
+            // Monochrome monospace code rendering (M0-PR2 perf invariant: no heavy per-frame highlighting).
             return (
               <View class="p-2.5 rounded-md bg-muted border border-border gap-1">
                 {seg.language ? (
@@ -214,15 +606,361 @@ function renderSegments(segments: MarkdownSegment[], blockKind: string, rawConte
           case "quote":
             return (
               <View class="pl-2.5 border-l-2 border-border">
-                <Text class="text-muted-foreground text-xs">{seg.text}</Text>
+                {renderInlineText(seg.text, "text-muted-foreground text-xs", onOpenLink)}
               </View>
             );
           case "bullet":
-            return <Text class="text-foreground text-sm">• {seg.text}</Text>;
+            return renderInlineText(seg.text, "text-foreground text-sm", onOpenLink, "• ");
+          case "ordered":
+            return renderInlineText(
+              seg.text,
+              "text-foreground text-sm",
+              onOpenLink,
+              `${seg.index}. `,
+            );
+          case "table":
+            return (
+              <View class="rounded-md border border-border overflow-hidden">
+                <View class="flex-row bg-muted/70 border-b border-border">
+                  {seg.headers.map((header) => (
+                    <View class="flex-1 px-2 py-1.5 border-r border-border/60">
+                      {renderInlineText(
+                        header,
+                        "text-foreground text-xs font-semibold",
+                        onOpenLink,
+                      )}
+                    </View>
+                  ))}
+                </View>
+                {seg.rows.map((row) => (
+                  <View class="flex-row border-b border-border/50">
+                    {row.map((cell) => (
+                      <View class="flex-1 px-2 py-1.5 border-r border-border/40">
+                        {renderInlineText(
+                          cell,
+                          "text-foreground text-xs",
+                          onOpenLink,
+                        )}
+                      </View>
+                    ))}
+                  </View>
+                ))}
+              </View>
+            );
           case "paragraph":
-            return <Text class="text-foreground text-sm">{seg.text}</Text>;
+            return renderInlineText(seg.text, "text-foreground text-sm", onOpenLink);
         }
       })}
+    </View>
+  );
+}
+
+function extractImageSourceUrl(
+  block: JsBlockSnapshot,
+  resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined,
+): string | null {
+  const custom = resolveImageUrl?.(block);
+  if (custom && custom.trim().length > 0) return custom.trim();
+  const trimmed = block.content.trim();
+  if (
+    trimmed.startsWith("file://") ||
+    trimmed.startsWith("blob:") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("http://")
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
+function isRenderableImagePreviewUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.startsWith("blob:") ||
+    lower.startsWith("asset:") ||
+    lower.startsWith("https://") ||
+    lower.startsWith("http://")
+  );
+}
+
+function renderImageBlock(
+  block: JsBlockSnapshot,
+  resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined,
+): JSX.Element {
+  const meta = block.meta;
+  const src = extractImageSourceUrl(block, resolveImageUrl);
+  // NSH blocks `file://` in `<Image>` unless `capabilities.fs.read` is granted;
+  // render `<Image>` for ObjectURL/asset/http(s) previews and a safe metadata card for `file://` paths.
+  const canRenderNativeImage = Boolean(src && isRenderableImagePreviewUrl(src));
+  const dims =
+    meta?.width && meta?.height ? `${meta.width}×${meta.height}` : null;
+  const details = [meta?.mime, dims, meta?.blobId ? `blob:${meta.blobId.slice(0, 8)}` : null]
+    .filter(Boolean)
+    .join(" · ");
+
+  return (
+    <View
+      testID={`image-block-${block.turnId}-${block.blockId}`}
+      class="gap-1.5"
+    >
+      {canRenderNativeImage && src ? (
+        <Image
+          testID={`image-block-preview-${block.turnId}-${block.blockId}`}
+          src={src}
+          class="w-48 h-32 rounded-md bg-muted border border-border object-cover"
+        />
+      ) : (
+        <View
+          testID={`image-block-placeholder-${block.turnId}-${block.blockId}`}
+          class="px-2.5 py-2 rounded-md bg-muted/80 border border-border/80 flex-row items-center gap-2"
+        >
+          <Text class="text-foreground text-xs font-medium">Image</Text>
+          {dims ? (
+            <Text class="text-muted-foreground text-[11px] font-mono">{dims}</Text>
+          ) : null}
+        </View>
+      )}
+      {meta?.caption ? (
+        <Text class="text-foreground text-xs">{meta.caption}</Text>
+      ) : null}
+      {src ? (
+        <Text
+          testID={`image-block-src-${block.turnId}-${block.blockId}`}
+          class="text-muted-foreground text-[11px] font-mono"
+        >
+          {src}
+        </Text>
+      ) : null}
+      {details ? (
+        <Text class="text-muted-foreground text-[11px]">{details}</Text>
+      ) : null}
+    </View>
+  );
+}
+
+function renderErrorCard(block: JsBlockSnapshot): JSX.Element {
+  const meta = block.meta;
+  return (
+    <View
+      testID={`error-card-${block.turnId}-${block.blockId}`}
+      class="p-2.5 rounded-md bg-destructive/15 border border-destructive/40 gap-1"
+    >
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="text-destructive text-xs font-semibold">
+          {meta?.failureKind ? `Error · ${meta.failureKind}` : "Error"}
+        </Text>
+        {meta?.retryable ? (
+          <Text class="text-destructive text-[10px] font-medium">
+            {meta.retryAfterMs
+              ? `Retryable (${meta.retryAfterMs}ms)`
+              : "Retryable"}
+          </Text>
+        ) : null}
+      </View>
+      <Text class="text-destructive text-xs">
+        {block.content || meta?.detail || "An error occurred."}
+      </Text>
+      {meta?.detail && meta.detail !== block.content ? (
+        <Text class="text-destructive/80 text-[11px] font-mono">
+          {meta.detail}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+interface BlockContentProps {
+  block: Accessor<JsBlockSnapshot>;
+  frozen: boolean;
+  cache: FrozenBlockCache;
+  reasoningCollapsedMap: Accessor<Record<string, boolean>>;
+  onToggleReasoning: (key: string, nextCollapsed: boolean) => void;
+  onResolveApproval?: (decision: JsApprovalDecisionInput) => void | Promise<void>;
+  onOpenLink?: (href: string) => void;
+  resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined;
+}
+
+function StreamBlockView(props: BlockContentProps) {
+  return (
+    <View class="pb-2.5">
+      {() => {
+        const block = props.block();
+        const key = blockCacheKey(block.turnId, block.blockId);
+        const wrapperTestID = props.frozen
+          ? `frozen-block-${block.turnId}-${block.blockId}`
+          : `active-block-${block.turnId}-${block.blockId}`;
+
+        // 1. Approval card (dispatched by metaType regardless of block.kind)
+        if (block.meta?.metaType === "approval") {
+          return (
+            <View testID={wrapperTestID}>
+              <ApprovalCard
+                block={block}
+                onResolve={props.onResolveApproval}
+              />
+            </View>
+          );
+        }
+
+        // 2. Tool call card
+        if (block.kind === "tool_call" || block.meta?.metaType === "tool_call") {
+          return (
+            <View testID={wrapperTestID}>
+              <ToolCallCard block={block} />
+            </View>
+          );
+        }
+
+        // 3. Reasoning block
+        if (block.kind === "reasoning" || block.meta?.metaType === "reasoning") {
+          const map = props.reasoningCollapsedMap();
+          const defaultCollapsed =
+            block.meta?.collapsed !== null && block.meta?.collapsed !== undefined
+              ? block.meta.collapsed
+              : block.completed;
+          const isCollapsed =
+            Object.prototype.hasOwnProperty.call(map, key)
+              ? map[key]
+              : defaultCollapsed;
+          return (
+            <View testID={wrapperTestID}>
+              <ReasoningBlock
+                block={block}
+                collapsed={isCollapsed}
+                onToggle={(next) => props.onToggleReasoning(key, next)}
+              />
+            </View>
+          );
+        }
+
+        // 4. Error notice card
+        if (block.kind === "error_notice" || block.meta?.metaType === "error") {
+          return (
+            <View testID={wrapperTestID}>
+              {renderErrorCard(block)}
+            </View>
+          );
+        }
+
+        // 5. User bubble (supports text Markdown or image attachment)
+        if (block.role === "user") {
+          const isImage =
+            block.kind === "image" || block.meta?.metaType === "image";
+          const segments = isImage
+            ? []
+            : block.completed
+              ? props.cache.getOrFreeze(block).segments
+              : parseMarkdownSegments(block.content);
+
+          return (
+            <View
+              testID={wrapperTestID}
+              class="p-2.5 rounded-lg bg-primary/10 border border-primary/30 gap-1"
+            >
+              <View class="flex-row items-center justify-between">
+                <Text
+                  testID={`user-bubble-${block.turnId}-${block.blockId}`}
+                  class="text-primary text-[11px] font-semibold"
+                >
+                  You
+                </Text>
+                <Text class="text-muted-foreground text-[11px]">
+                  {`seq ${block.lastSeq}`}
+                </Text>
+              </View>
+              {isImage
+                ? renderImageBlock(block, props.resolveImageUrl)
+                : renderMarkdownSegments(segments, props.onOpenLink)}
+            </View>
+          );
+        }
+
+        // 6. Image block (assistant / system)
+        if (block.kind === "image" || block.meta?.metaType === "image") {
+          return (
+            <View
+              testID={wrapperTestID}
+              class="p-2.5 rounded-md bg-background border border-border/70 gap-1"
+            >
+              <View class="flex-row items-center justify-between">
+                <Text class="text-muted-foreground text-[11px]">
+                  {`${block.kind} · ${props.frozen ? "frozen" : "streaming"}`}
+                </Text>
+                <Text class="text-muted-foreground text-[11px]">
+                  {`seq ${block.lastSeq}`}
+                </Text>
+              </View>
+              {renderImageBlock(block, props.resolveImageUrl)}
+            </View>
+          );
+        }
+
+        // 7. Standalone monochrome code block (no per-frame heavy syntax highlighting)
+        if (block.kind === "code") {
+          return (
+            <View
+              testID={wrapperTestID}
+              class={
+                props.frozen
+                  ? "p-2.5 rounded-md bg-background border border-border/70 gap-1"
+                  : "p-2.5 rounded-md bg-secondary/40 border border-primary/40 gap-1"
+              }
+            >
+              <View class="flex-row items-center justify-between">
+                <Text
+                  class={
+                    props.frozen
+                      ? "text-muted-foreground text-[11px]"
+                      : "text-primary text-[11px] font-medium"
+                  }
+                >
+                  {`code · ${props.frozen ? "frozen" : "streaming"}`}
+                </Text>
+                <Text class="text-muted-foreground text-[11px]">
+                  {`seq ${block.lastSeq}`}
+                </Text>
+              </View>
+              <View class="p-2.5 rounded-md bg-muted border border-border">
+                <Text class="text-foreground text-xs font-mono">
+                  {block.content}
+                </Text>
+              </View>
+            </View>
+          );
+        }
+
+        // 8. Assistant / default Markdown block
+        const segments = block.completed
+          ? props.cache.getOrFreeze(block).segments
+          : parseMarkdownSegments(block.content);
+
+        return (
+          <View
+            testID={wrapperTestID}
+            class={
+              props.frozen
+                ? "p-2.5 rounded-md bg-background border border-border/70 gap-1"
+                : "p-2.5 rounded-md bg-secondary/40 border border-primary/40 gap-1"
+            }
+          >
+            <View class="flex-row items-center justify-between">
+              <Text
+                class={
+                  props.frozen
+                    ? "text-muted-foreground text-[11px]"
+                    : "text-primary text-[11px] font-medium"
+                }
+              >
+                {`${block.kind} · ${props.frozen ? "frozen" : "streaming"}`}
+              </Text>
+              <Text class="text-muted-foreground text-[11px]">
+                {`seq ${block.lastSeq}`}
+              </Text>
+            </View>
+            {renderMarkdownSegments(segments, props.onOpenLink)}
+          </View>
+        );
+      }}
     </View>
   );
 }
@@ -232,110 +970,139 @@ export interface FrozenMarkdownStreamProps {
   cache?: FrozenBlockCache;
   testID?: string;
   emptyText?: string;
+  /** Optional conversation epoch; changing it hard-resets the virtualized `<List>` source. */
+  epoch?: Accessor<number | null | undefined>;
+  /** Optional conversation ID; changing it hard-resets the virtualized `<List>` source. */
+  conversationId?: Accessor<string | null | undefined>;
+  /** Callback invoked when the user clicks Approve / Deny on an `ApprovalCard`. */
+  onResolveApproval?: (decision: JsApprovalDecisionInput) => void | Promise<void>;
+  /** Optional callback when a Markdown link is opened. */
+  onOpenLink?: (href: string) => void;
+  /** Optional custom resolver mapping an image block to a displayable URL (`file://` / `blob:`). */
+  resolveImageUrl?: (block: JsBlockSnapshot) => string | null | undefined;
 }
 
 /**
- * Chronological block-level frozen streaming Markdown view:
- * - Renders all blocks in strict `props.blocks()` chronological order inside a single
- *   container so an unfinished earlier block never inverts order against later turns.
- * - Completed blocks are frozen in `FrozenBlockCache` (keyed by `${turnId}:${blockId}`)
- *   and reuse their parsed segments and rendered node across subsequent streaming deltas.
+ * Virtualized block-level frozen streaming view backed by NSH `<List>`:
+ * - Partitions `blocks` into a contiguous finalized prefix `[0..splitIdx)` fed to
+ *   `FrozenBlockSource` (`<List each={...}>`) and an active tail `[splitIdx..end)`
+ *   rendered in chronological order inside `<List footer={...}>`.
+ * - Never passes `<List empty={...}>` so empty state and streaming footer never overlap.
+ * - Dispatches user bubbles, Markdown (tables, ordered lists, inline code, links),
+ *   images (`file://`), `ReasoningBlock`, `ToolCallCard`, `ApprovalCard`, and error notices.
  */
 export function FrozenMarkdownStream(props: FrozenMarkdownStreamProps) {
   const cache = props.cache ?? new FrozenBlockCache();
-  const frozenNodeCache = new Map<
-    string,
-    { content: string; lastSeq: number; node: JSX.Element }
-  >();
 
-  const renderFrozenBlock = (block: JsBlockSnapshot): JSX.Element => {
-    const key = blockCacheKey(block.turnId, block.blockId);
-    const cached = frozenNodeCache.get(key);
+  let lastEpochKey: string | null = null;
+  let sourceEpoch = 1;
+  let lastSource: FrozenBlockSource | null = null;
+
+  const sessionKey = computed(() => {
+    const conv = props.conversationId ? props.conversationId() : undefined;
+    const ep = props.epoch ? props.epoch() : undefined;
+    return `${conv ?? ""}#${ep ?? ""}`;
+  });
+
+  // Per-block reasoning collapse overrides keyed by `${turnId}:${blockId}`,
+  // automatically reset when conversation/epoch changes and safe across `<List>` cell recycling.
+  const reasoningCollapsedMap = linkedSignal<Record<string, boolean>>(() => {
+    sessionKey();
+    return {};
+  });
+
+  const handleToggleReasoning = (key: string, nextCollapsed: boolean) => {
+    reasoningCollapsedMap.update((prev) => ({
+      ...prev,
+      [key]: nextCollapsed,
+    }));
+  };
+
+  const partitioned = computed(() => partitionBlocks(props.blocks()));
+
+  const frozenSource = computed<FrozenBlockSource>(() => {
+    const key = sessionKey();
+    if (lastEpochKey !== null && key !== lastEpochKey) {
+      sourceEpoch += 1;
+      lastSource = null;
+    }
+    lastEpochKey = key;
+
+    const prefix = partitioned().frozenPrefix;
     if (
-      cached &&
-      cached.content === block.content &&
-      cached.lastSeq === block.lastSeq
+      lastSource &&
+      lastSource.epoch === sourceEpoch &&
+      lastSource.equalsPrefix(prefix)
     ) {
-      return cached.node;
+      return lastSource;
     }
 
-    const entry = cache.getOrFreeze(block);
-    const node = (
-      <View
-        testID={`frozen-block-${block.turnId}-${block.blockId}`}
-        class="p-2.5 rounded-md bg-background border border-border/70 gap-1"
-      >
-        <View class="flex-row items-center justify-between">
-          <Text class="text-muted-foreground text-[11px]">
-            {block.kind} · frozen
-          </Text>
-          <Text class="text-muted-foreground text-[11px]">
-            seq {block.lastSeq}
-          </Text>
-        </View>
-        {renderSegments(entry.segments, block.kind, block.content)}
-      </View>
-    );
-    frozenNodeCache.set(key, {
-      content: block.content,
-      lastSeq: block.lastSeq,
-      node,
-    });
-    return node;
-  };
-
-  const renderActiveBlock = (block: JsBlockSnapshot): JSX.Element => {
-    const segments = parseMarkdownSegments(block.content);
-    return (
-      <View
-        testID={`active-block-${block.turnId}-${block.blockId}`}
-        class="p-2.5 rounded-md bg-secondary/40 border border-primary/40 gap-1"
-      >
-        <View class="flex-row items-center justify-between">
-          <Text class="text-primary text-[11px] font-medium">
-            {block.kind} · streaming
-          </Text>
-          <Text class="text-muted-foreground text-[11px]">
-            seq {block.lastSeq}
-          </Text>
-        </View>
-        {renderSegments(segments, block.kind, block.content)}
-      </View>
-    );
-  };
+    const nextSource = new FrozenBlockSource(prefix, sourceEpoch);
+    lastSource = nextSource;
+    return nextSource;
+  });
 
   return (
-    <Scroll
+    <List
       testID={props.testID ?? "frozen-markdown-stream"}
-      class="flex-1 rounded-lg border border-border bg-card p-3"
-    >
-      <View testID="stream-blocks-container" class="gap-2.5">
-        {() => {
-          const allBlocks = props.blocks();
-          if (allBlocks.length === 0) {
-            return (
-              <Text testID="stream-empty-state" class="text-muted-foreground text-xs">
-                {props.emptyText ??
-                  "No streaming blocks yet. Send a prompt or run the 30Hz stream probe."}
-              </Text>
-            );
-          }
-
-          // Prune cached nodes for evicted blocks (e.g. after maxBlocks trimming or reset).
-          const liveKeys = new Set(
-            allBlocks.map((b) => blockCacheKey(b.turnId, b.blockId)),
-          );
-          for (const key of frozenNodeCache.keys()) {
-            if (!liveKeys.has(key)) {
-              frozenNodeCache.delete(key);
+      class="flex-1 rounded-lg border border-border bg-card"
+      contentClass="p-3"
+      each={frozenSource()}
+      keyExtractor={(block) => blockCacheKey(block.turnId, block.blockId)}
+      estimatedItemSize={76}
+      maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 240 }}
+      footer={() => (
+        <View testID="stream-footer-container">
+          {() => {
+            const { frozenPrefix, activeTail } = partitioned();
+            if (frozenPrefix.length === 0 && activeTail.length === 0) {
+              return (
+                <Text
+                  testID="stream-empty-state"
+                  class="text-muted-foreground text-xs"
+                >
+                  {props.emptyText ??
+                    "No streaming blocks yet. Send a prompt or run the 30Hz stream probe."}
+                </Text>
+              );
             }
-          }
 
-          return allBlocks.map((block) =>
-            block.completed ? renderFrozenBlock(block) : renderActiveBlock(block),
-          );
-        }}
-      </View>
-    </Scroll>
+            if (activeTail.length === 0) {
+              return null;
+            }
+
+            return (
+              <View testID="stream-active-tail">
+                {activeTail.map((block) => (
+                  <StreamBlockView
+                    block={() => block}
+                    frozen={false}
+                    cache={cache}
+                    reasoningCollapsedMap={reasoningCollapsedMap}
+                    onToggleReasoning={handleToggleReasoning}
+                    onResolveApproval={props.onResolveApproval}
+                    onOpenLink={props.onOpenLink}
+                    resolveImageUrl={props.resolveImageUrl}
+                  />
+                ))}
+              </View>
+            );
+          }}
+        </View>
+      )}
+    >
+      {(blockAccessor) => (
+        <StreamBlockView
+          block={blockAccessor}
+          frozen={true}
+          cache={cache}
+          reasoningCollapsedMap={reasoningCollapsedMap}
+          onToggleReasoning={handleToggleReasoning}
+          onResolveApproval={props.onResolveApproval}
+          onOpenLink={props.onOpenLink}
+          resolveImageUrl={props.resolveImageUrl}
+        />
+      )}
+    </List>
   );
 }
