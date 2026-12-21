@@ -18,6 +18,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
+#[cfg(any(debug_assertions, test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +31,7 @@ use furifuri_agent::{
     AgentError, AgentLlmProvider, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
     ConnectivityReport, GeminiProvider, InterruptSummary, ToolRegistry, redact_secrets,
 };
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk, RecordTurnCheckpointTool};
 use furifuri_core::{
     AgentEvent, AppSettings, BlobStore, ConversationStore, ConversationSummary,
@@ -40,7 +42,7 @@ use furifuri_core::{
 use furifuri_storage::{
     InMemorySecretStore, JsonSettingsStore, OsKeyringSecretStore, SqliteConversationStore,
 };
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -1202,6 +1204,76 @@ async fn run_event_pump(
 // ---------------------------------------------------------------------------
 
 #[cfg(any(debug_assertions, test))]
+fn strip_posix_tmp_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed == "/tmp" || trimmed == "\\tmp" {
+        return Some("");
+    }
+    trimmed
+        .strip_prefix("/tmp/")
+        .or_else(|| trimmed.strip_prefix("\\tmp\\"))
+        .or_else(|| trimmed.strip_prefix("/tmp\\"))
+        .or_else(|| trimmed.strip_prefix("\\tmp/"))
+        .map(|rest| rest.trim_start_matches(['/', '\\']))
+}
+
+/// Maps `TestMockRuntimeConfig.data_dir` to a host-appropriate candidate path before
+/// `std::path::absolute` normalization.
+///
+/// On Windows, NSH 0.10.0's sandboxed QuickJS runtime does not expose `os.tmpdir()` or
+/// host `TEMP`/`TMP` in `process.env`, so JS test helpers may fall back to POSIX `/tmp/...`.
+/// Remapping POSIX `/tmp` prefixes under `temp_dir` ensures a writable drive-lettered path
+/// whose `BlobRecord.file_url` (`file:///C:/...`) passes `decode_file_uri`.
+#[cfg(any(debug_assertions, test))]
+fn remap_mock_data_dir_candidate(
+    raw_data_dir: Option<&str>,
+    is_windows: bool,
+    temp_dir: &Path,
+) -> PathBuf {
+    match raw_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if is_windows && let Some(rest) = strip_posix_tmp_prefix(raw) {
+                if rest.is_empty() {
+                    temp_dir.to_path_buf()
+                } else {
+                    let mut joined = temp_dir.to_path_buf();
+                    for segment in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                        joined.push(segment);
+                    }
+                    joined
+                }
+            } else {
+                PathBuf::from(raw)
+            }
+        }
+        None => {
+            let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+            temp_dir.join(format!(
+                "furifuri-mock-data-{}-{nonce}",
+                std::process::id()
+            ))
+        }
+    }
+}
+
+/// Resolves `TestMockRuntimeConfig.data_dir` into an absolute path using `std::path::absolute`
+/// (avoiding `fs::canonicalize`'s Windows `\\?\` verbatim prefix).
+#[cfg(any(debug_assertions, test))]
+fn resolve_test_mock_data_dir(raw_data_dir: Option<&str>) -> Result<PathBuf, String> {
+    let candidate = remap_mock_data_dir_candidate(
+        raw_data_dir,
+        cfg!(target_os = "windows"),
+        &std::env::temp_dir(),
+    );
+    std::path::absolute(&candidate).map_err(|err| {
+        format!(
+            "failed to resolve absolute mock data_dir `{}`: {err}",
+            candidate.display()
+        )
+    })
+}
+
+#[cfg(debug_assertions)]
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct TestMockRuntimeConfig {
@@ -1221,7 +1293,7 @@ pub(crate) struct TestMockRuntimeConfig {
     pub connectivity: Option<MockConnectivitySpec>,
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct MockStepSpec {
@@ -1230,7 +1302,7 @@ pub(crate) struct MockStepSpec {
     pub usage: Option<furifuri_core::UsageStats>,
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum MockChunkSpec {
@@ -1266,7 +1338,7 @@ pub(crate) enum MockChunkSpec {
     },
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub(crate) struct MockConnectivitySpec {
@@ -1280,7 +1352,7 @@ pub(crate) struct MockConnectivitySpec {
     pub message: String,
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 impl Default for MockConnectivitySpec {
     fn default() -> Self {
         Self {
@@ -1296,7 +1368,7 @@ impl Default for MockConnectivitySpec {
     }
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 fn parse_failure_kind(
     raw: &str,
     retry_after_ms: Option<u64>,
@@ -1317,7 +1389,7 @@ fn parse_failure_kind(
     }
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result<bool, String> {
     let config: TestMockRuntimeConfig = serde_json::from_str(config_json)
         .map_err(|err| format!("invalid mock runtime config JSON: {err}"))?;
@@ -1398,20 +1470,7 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
         });
     }
 
-    let data_dir = match config
-        .data_dir
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
-            std::env::temp_dir().join(format!(
-                "furifuri-mock-data-{}-{nonce}",
-                std::process::id()
-            ))
-        }
-    };
+    let data_dir = resolve_test_mock_data_dir(config.data_dir.as_deref())?;
 
     let mut tools = ToolRegistry::with_builtin_tools();
     if let Some(delay_ms) = config.checkpoint_delay_ms
@@ -1619,5 +1678,98 @@ mod tests {
         let resolved = capture_data_dir_on_engine_thread();
         assert!(!resolved.has_native_data_dir);
         assert!(!resolved.is_override);
+    }
+
+    #[test]
+    fn mock_data_dir_normalization_remaps_posix_tmp_on_windows_and_roundtrips_file_uri() {
+        use furifuri_core::{decode_file_uri, decode_file_uri_for_target};
+
+        // 1. Windows target remaps POSIX `/tmp/...` and `\tmp\...` under the Windows temp dir
+        //    so resulting `file:///` URIs carry a valid drive letter without `\\?\` prefixes.
+        let win_temp = Path::new(r"C:\Users\runner\AppData\Local\Temp");
+        let remapped = remap_mock_data_dir_candidate(
+            Some("/tmp/furifuri-test-main-stream-recovery-42"),
+            true,
+            win_temp,
+        );
+        let remapped_url = format!(
+            "file:///{}/blobs/sample.png",
+            remapped.to_string_lossy().replace('\\', "/")
+        );
+        let decoded_win = decode_file_uri_for_target(&remapped_url, true)
+            .expect("remapped Windows mock data_dir must produce a valid Windows file:// URI");
+        assert_eq!(
+            decoded_win,
+            r"C:\Users\runner\AppData\Local\Temp\furifuri-test-main-stream-recovery-42\blobs\sample.png"
+        );
+        assert!(!decoded_win.starts_with(r"\\?\"));
+
+        let remapped_backslash =
+            remap_mock_data_dir_candidate(Some(r"\tmp\nested\case-2"), true, win_temp);
+        assert_eq!(
+            remapped_backslash.to_string_lossy().replace('\\', "/"),
+            "C:/Users/runner/AppData/Local/Temp/nested/case-2"
+        );
+
+        let remapped_bare = remap_mock_data_dir_candidate(Some("/tmp"), true, win_temp);
+        assert_eq!(remapped_bare, win_temp);
+
+        // Existing Windows drive paths and non-`/tmp` prefixes are preserved as-is.
+        let explicit_win = remap_mock_data_dir_candidate(
+            Some(r"D:\custom-temp\furifuri-test-1"),
+            true,
+            win_temp,
+        );
+        assert_eq!(explicit_win, PathBuf::from(r"D:\custom-temp\furifuri-test-1"));
+        let non_tmp_posix =
+            remap_mock_data_dir_candidate(Some("/tmp-other/case-3"), true, win_temp);
+        assert_eq!(non_tmp_posix, PathBuf::from("/tmp-other/case-3"));
+
+        // 2. POSIX target preserves `/tmp/...` unchanged.
+        let posix_preserved = remap_mock_data_dir_candidate(
+            Some("/tmp/furifuri-test-posix-1"),
+            false,
+            Path::new("/var/tmp"),
+        );
+        assert_eq!(posix_preserved, PathBuf::from("/tmp/furifuri-test-posix-1"));
+        assert_eq!(
+            decode_file_uri_for_target(
+                &format!("file://{}/blobs/a.png", posix_preserved.to_string_lossy()),
+                false
+            )
+            .unwrap(),
+            "/tmp/furifuri-test-posix-1/blobs/a.png"
+        );
+
+        // 3. `resolve_test_mock_data_dir` returns an absolute path (without `\\?\`) for relative,
+        //    empty, and `/tmp/...` inputs, and real `BlobStore` `file_url` round-trips cleanly
+        //    through host `decode_file_uri`.
+        let rel_resolved = resolve_test_mock_data_dir(Some("relative-mock-dir/sub")).unwrap();
+        assert!(rel_resolved.is_absolute());
+        assert!(!rel_resolved.to_string_lossy().starts_with(r"\\?\"));
+
+        let empty_resolved = resolve_test_mock_data_dir(Some("   ")).unwrap();
+        assert!(empty_resolved.is_absolute());
+        assert!(!empty_resolved.to_string_lossy().starts_with(r"\\?\"));
+
+        let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+        let raw_tmp = format!("/tmp/furifuri-path-norm-roundtrip-{}-{nonce}", std::process::id());
+        let resolved_tmp = resolve_test_mock_data_dir(Some(&raw_tmp)).unwrap();
+        assert!(resolved_tmp.is_absolute());
+        assert!(!resolved_tmp.to_string_lossy().starts_with(r"\\?\"));
+
+        // Deterministic across repeated calls (required for restart-persistence E2E tests).
+        assert_eq!(
+            resolve_test_mock_data_dir(Some(&raw_tmp)).unwrap(),
+            resolved_tmp
+        );
+
+        let blobs = BlobStore::open(resolved_tmp.join("blobs")).unwrap();
+        let record = blobs.put(b"png-placeholder-bytes", "image/png").unwrap();
+        let decoded = decode_file_uri(&record.file_url)
+            .expect("BlobStore file_url under resolved mock data_dir must pass decode_file_uri");
+        assert_eq!(decoded, record.path);
+        assert!(decoded.is_file());
+        let _ = fs::remove_dir_all(&resolved_tmp);
     }
 }
