@@ -1,5 +1,7 @@
 //! Core data types shared across the Rust audio graph and NSH bridge.
 
+use furifuri_core::AudioTransport;
+
 /// Target capture sample rate (16 kHz mono PCM for STT and AEC3).
 pub const CAPTURE_SAMPLE_RATE_HZ: u32 = 16_000;
 
@@ -8,6 +10,9 @@ pub const CAPTURE_FRAME_SAMPLES: usize = (CAPTURE_SAMPLE_RATE_HZ / 100) as usize
 
 /// Default UI meter cadence in milliseconds (25 Hz, within the 20–30 Hz contract).
 pub const DEFAULT_METER_INTERVAL_MS: u64 = 40;
+
+/// Default idle timeout before automatically releasing the open output stream (3 seconds).
+pub const DEFAULT_IDLE_OUTPUT_RELEASE_MS: u64 = 3_000;
 
 /// Direction of an audio endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +36,8 @@ pub struct AudioDeviceInfo {
     pub sample_rate_hz: Option<u32>,
     /// Default channel count, if reported by the host.
     pub channels: Option<u16>,
+    /// Physical transport bus type of this audio endpoint (`BuiltIn`, `Usb`, `Bluetooth`, etc.).
+    pub transport: AudioTransport,
 }
 
 /// Enumerated host audio devices split by direction.

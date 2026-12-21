@@ -1,27 +1,44 @@
-//! Local audio capture, playback, pure-Rust `sonora` AEC3, and device hot-swap crate for Furifuri.
+//! Local audio capture, playback, pure-Rust `sonora` AEC3, transport detection,
+//! external media probing, consumer-side playback cursor tracking, and device hot-swap
+//! crate for Furifuri.
 
 pub mod aec;
 pub mod device_monitor;
 pub mod engine;
 pub mod error;
+pub mod media_probe;
 pub mod meter;
+pub mod playback_tracker;
 pub mod resampler;
 pub mod ring_buffer;
+pub mod transport;
 pub mod types;
 
 pub const CRATE_NAME: &str = "furifuri-audio";
 
 pub use aec::{AecConfig, AecFrameMetrics, AecProcessor, compute_rms};
-pub use device_monitor::DefaultDeviceMonitor;
+pub use device_monitor::{
+    DefaultDeviceMonitor, DeviceChangeCallback, DeviceEventCallback, DeviceMonitorEvent,
+};
 pub use engine::{AudioEngine, AudioEngineOptions, CaptureFrameSink};
 pub use error::AudioError;
+pub use furifuri_core::{AudioTransport, FollowUpEnvironment, MediaActivity};
 pub use meter::{MeterBus, MeterDownsampler, MeterSubscription};
+pub use playback_tracker::{
+    EarconKind, PlaybackCursor, PlaybackTag, SegmentPlaybackTracker, SegmentSpan,
+    synthesize_earcon_pcm,
+};
 pub use resampler::MonoResampler;
 pub use ring_buffer::{RingConsumer, RingControl, RingProducer, spsc_ring};
+pub use transport::{
+    classify_aggregate_subdevice_transports, classify_macos_transport_code,
+    classify_windows_hardware_id, detect_device_transport, is_bluetooth_transport,
+    strip_cpal_device_id_prefix,
+};
 pub use types::{
     AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioMeterSnapshot, CAPTURE_FRAME_SAMPLES,
     CAPTURE_SAMPLE_RATE_HZ, CaptureConfig, CaptureFrame, CaptureStartReport, CaptureStopReport,
-    DEFAULT_METER_INTERVAL_MS, PlaybackClearReport, f32_to_i16,
+    DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS, PlaybackClearReport, f32_to_i16,
 };
 
 #[cfg(test)]
@@ -36,11 +53,13 @@ mod tests {
         assert_eq!(CRATE_NAME, "furifuri-audio");
     }
 
-    /// Gate A: Lock-free playback ring buffer read/write and <= 10 ms instant interrupt clear.
+    /// Gate A: Lock-free playback ring buffer read/write, monotonic cursors, and <= 10 ms instant interrupt clear.
     #[test]
     fn playback_ring_buffer_read_write_and_instant_clear() {
         let (mut prod, mut cons, ctrl) = spsc_ring(48_000);
         assert!(ctrl.is_empty());
+        assert_eq!(ctrl.write_cursor(), 0);
+        assert_eq!(ctrl.effective_read_cursor(), 0);
 
         let tone: Vec<f32> = (0..24_000)
             .map(|i| (TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
@@ -48,12 +67,15 @@ mod tests {
         let written = prod.push_slice(&tone);
         assert_eq!(written, 24_000);
         assert_eq!(ctrl.occupied_len(), 24_000);
+        assert_eq!(ctrl.write_cursor(), 24_000);
+        assert_eq!(ctrl.effective_read_cursor(), 0);
 
         let mut head = [0.0f32; 480];
         let popped = cons.pop_slice(&mut head);
         assert_eq!(popped, 480);
         assert_eq!(head[..], tone[..480]);
         assert_eq!(ctrl.occupied_len(), 24_000 - 480);
+        assert_eq!(ctrl.effective_read_cursor(), 480);
 
         // Interrupt: atomic clear must discard all remaining samples in << 10 ms.
         let started = Instant::now();
@@ -65,6 +87,7 @@ mod tests {
             "ring buffer clear took {elapsed_ms:.3} ms (must be <= 10 ms)"
         );
         assert!(ctrl.is_empty());
+        assert_eq!(ctrl.effective_read_cursor(), 24_000);
 
         // Consumer immediately receives silence after clear.
         let mut after_clear = [1.0f32; 480];
@@ -75,9 +98,11 @@ mod tests {
         // Subsequent push after clear works cleanly without stale audio leaking through.
         let next_wave = [0.25f32; 160];
         assert_eq!(prod.push_slice(&next_wave), 160);
+        assert_eq!(ctrl.write_cursor(), 24_160);
         let mut read_next = [0.0f32; 160];
         assert_eq!(cons.pop_slice(&mut read_next), 160);
         assert_eq!(read_next, next_wave);
+        assert_eq!(ctrl.effective_read_cursor(), 24_160);
     }
 
     /// Gate A: Streaming resampling to 16 kHz mono (48 kHz stereo -> 16 kHz mono, 44.1 kHz -> 16 kHz).
@@ -243,13 +268,24 @@ mod tests {
         assert!(!idle.vad_active);
     }
 
-    /// Gate A: Idle zero-capture & typed `AudioError::NoInputDevice` without panic when no device exists.
+    /// Gate A: Idle zero-capture, no-devices media/transport defaults, & typed `AudioError::NoInputDevice`.
     #[test]
     fn engine_idle_zero_capture_and_no_input_device_error() {
         let engine = AudioEngine::with_no_devices_for_test();
         assert!(!engine.is_capturing());
         assert!(!engine.is_playing());
+        assert!(!engine.is_output_stream_open());
         assert_eq!(engine.meter_snapshot(), AudioMeterSnapshot::default());
+        assert_eq!(engine.probe_external_media(), MediaActivity::Inactive);
+        assert_eq!(engine.default_input_transport(), AudioTransport::Unknown);
+        assert_eq!(engine.default_output_transport(), AudioTransport::Unknown);
+        assert!(!engine.is_effective_input_bluetooth(None));
+
+        // Mock media activity override works deterministically in tests.
+        engine.set_mock_media_activity(Some(MediaActivity::Active));
+        assert_eq!(engine.probe_external_media(), MediaActivity::Active);
+        engine.set_mock_media_activity(Some(MediaActivity::Inactive));
+        assert_eq!(engine.probe_external_media(), MediaActivity::Inactive);
 
         let devices = engine.list_devices().expect("list_devices must not fail");
         assert!(devices.inputs.is_empty());
@@ -266,12 +302,22 @@ mod tests {
             .expect_err("missing output device must return typed error");
         assert_eq!(pb_err, AudioError::NoOutputDevice);
 
+        let earcon_err = engine
+            .play_earcon(EarconKind::PttStart)
+            .expect_err("missing output device must return typed error");
+        assert_eq!(earcon_err, AudioError::NoOutputDevice);
+
         // Stopping capture and clearing playback while idle must be safe no-ops.
         let stop_report = engine.stop_capture();
         assert!(!stop_report.was_capturing);
         let clear_report = engine.clear_playback();
         assert_eq!(clear_report.discarded_samples, 0);
         assert!(clear_report.clear_ms < 10.0);
+        let cursor = engine.playback_cursor();
+        assert_eq!(cursor.segment_id, None);
+        assert_eq!(cursor.played_ms, 0);
+        assert!(!cursor.is_playing);
+        assert!(cursor.completed_segment_ids.is_empty());
     }
 
     /// Gate A: Synthetic far-end render stream + delayed room impulse response echo through

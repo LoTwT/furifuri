@@ -37,6 +37,10 @@ pub enum AudioError {
     #[error("audio processing error: {0}")]
     Processing(String),
 
+    /// Playback was cancelled or superseded by a newer barge-in epoch.
+    #[error("playback cancelled or superseded by newer epoch")]
+    PlaybackCancelled,
+
     /// The audio engine control thread has already shut down.
     #[error("audio engine is closed")]
     EngineClosed,
