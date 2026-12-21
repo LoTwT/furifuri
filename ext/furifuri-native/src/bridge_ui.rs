@@ -13,6 +13,7 @@ use nsh_core::prelude::{JsError, JsObject, Registry, module};
 
 use crate::agent_host;
 use crate::bridge_agent::{JsBlockMeta, JsStateAxesSnapshot};
+use crate::bridge_voice::JsSpeechCaptionSnapshot;
 
 fn coalescer() -> Arc<Mutex<UiPatchCoalescer>> {
     agent_host::shared_coalescer()
@@ -143,9 +144,9 @@ impl From<DraftSnapshot> for JsDraftSnapshot {
 
 /// Authoritative session projection returned by `UiBridge.getSnapshot()`.
 ///
-/// New M1 fields (`conversation_id`, `epoch`, `axes`, `companion_phase`) are `Option`
-/// so existing M0 TSX projection helpers remain 100% type-compatible, while Rust always
-/// populates them with `Some(...)`.
+/// New M1/M2 fields (`conversation_id`, `epoch`, `axes`, `companion_phase`, `speech_caption`)
+/// are `Option` so existing M0/M1 TSX projection helpers remain 100% type-compatible, while
+/// Rust populates them automatically.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsSessionProjection {
     pub revision: u64,
@@ -159,6 +160,7 @@ pub struct JsSessionProjection {
     pub epoch: Option<u64>,
     pub axes: Option<JsStateAxesSnapshot>,
     pub companion_phase: Option<String>,
+    pub speech_caption: Option<JsSpeechCaptionSnapshot>,
 }
 
 impl From<SessionProjection> for JsSessionProjection {
@@ -175,6 +177,7 @@ impl From<SessionProjection> for JsSessionProjection {
             epoch: Some(value.epoch),
             axes: Some(value.axes.into()),
             companion_phase: Some(value.companion_phase.as_str().to_owned()),
+            speech_caption: value.speech_caption.map(Into::into),
         }
     }
 }
@@ -184,7 +187,8 @@ impl From<SessionProjection> for JsSessionProjection {
 pub struct JsStreamEvent {
     /// One of `"turn_started"`, `"turn_completed"`, `"turn_interrupted"`,
     /// `"block_started"`, `"block_delta"`, `"block_meta_updated"`, `"block_completed"`,
-    /// `"draft_updated"`, `"draft_cleared"`, `"state_axes_updated"`.
+    /// `"draft_updated"`, `"draft_cleared"`, `"state_axes_updated"`,
+    /// `"speech_caption_updated"`, `"speech_caption_cleared"`.
     pub event_type: String,
     pub turn_id: String,
     pub seq: u64,
@@ -195,6 +199,7 @@ pub struct JsStreamEvent {
     pub role: Option<String>,
     pub meta: Option<JsBlockMeta>,
     pub axes: Option<JsStateAxesSnapshot>,
+    pub speech_caption: Option<JsSpeechCaptionSnapshot>,
 }
 
 impl JsStreamEvent {
@@ -307,6 +312,23 @@ impl JsStreamEvent {
                     axes,
                 })
             }
+            "speech_caption_updated" => {
+                let caption = self
+                    .speech_caption
+                    .ok_or_else(|| {
+                        JsError::Type("speech_caption_updated requires speechCaption".into())
+                    })?
+                    .try_into()?;
+                Ok(StreamEvent::SpeechCaptionUpdated {
+                    turn_id: self.turn_id,
+                    seq: self.seq,
+                    caption,
+                })
+            }
+            "speech_caption_cleared" => Ok(StreamEvent::SpeechCaptionCleared {
+                turn_id: self.turn_id,
+                seq: self.seq,
+            }),
             other => Err(JsError::Type(format!("unknown stream eventType `{other}`"))),
         }
     }
@@ -334,6 +356,7 @@ pub struct JsUiPatchOp {
     pub meta: Option<JsBlockMeta>,
     pub axes: Option<JsStateAxesSnapshot>,
     pub companion_phase: Option<String>,
+    pub speech_caption: Option<JsSpeechCaptionSnapshot>,
 }
 
 impl From<UiPatchOp> for JsUiPatchOp {
@@ -351,6 +374,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::TurnCompleted { turn_id, last_seq } => Self {
                 op: "turn_completed".into(),
@@ -364,6 +388,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::TurnInterrupted { turn_id, last_seq } => Self {
                 op: "turn_interrupted".into(),
@@ -377,6 +402,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::BlockStarted {
                 turn_id,
@@ -398,6 +424,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: meta.map(Into::into),
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::BlockDelta {
                 turn_id,
@@ -416,6 +443,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::BlockMetaUpdated {
                 turn_id,
@@ -434,6 +462,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: Some(meta.into()),
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::BlockCompleted {
                 turn_id,
@@ -451,6 +480,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::DraftUpdated {
                 turn_id,
@@ -468,6 +498,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::DraftCleared { turn_id } => Self {
                 op: "draft_cleared".into(),
@@ -481,6 +512,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: None,
                 companion_phase: None,
+                speech_caption: None,
             },
             UiPatchOp::StateAxesUpdated {
                 axes,
@@ -498,6 +530,35 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 meta: None,
                 axes: Some(axes.into()),
                 companion_phase: Some(companion_phase.as_str().to_owned()),
+                speech_caption: None,
+            },
+            UiPatchOp::SpeechCaptionUpdated { caption, last_seq } => Self {
+                op: "speech_caption_updated".into(),
+                turn_id: caption.turn_id.clone(),
+                block_id: None,
+                kind: None,
+                text: None,
+                provisional_text: None,
+                last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
+                speech_caption: Some(caption.into()),
+            },
+            UiPatchOp::SpeechCaptionCleared { turn_id, last_seq } => Self {
+                op: "speech_caption_cleared".into(),
+                turn_id,
+                block_id: None,
+                kind: None,
+                text: None,
+                provisional_text: None,
+                last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
+                speech_caption: None,
             },
         }
     }
@@ -1192,6 +1253,7 @@ mod tests {
                 role: None,
                 meta: None,
                 axes: None,
+                speech_caption: None,
             },
             Some(100),
         )
@@ -1211,6 +1273,7 @@ mod tests {
                 role: None,
                 meta: None,
                 axes: None,
+                speech_caption: None,
             },
             Some(105),
         )
@@ -1228,6 +1291,7 @@ mod tests {
                 role: None,
                 meta: None,
                 axes: None,
+                speech_caption: None,
             },
             Some(110),
         )

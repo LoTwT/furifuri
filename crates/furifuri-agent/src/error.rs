@@ -1,19 +1,8 @@
 //! Structured error types and secret-redaction helpers for `furifuri-agent`.
 
 use furifuri_core::{BlobStoreError, StorageError, TurnFailureKind};
+pub use furifuri_net::redact_secrets;
 use thiserror::Error;
-
-/// Redacts any occurrence of non-empty secret values from diagnostic messages and URLs.
-pub fn redact_secrets(input: &str, secrets: &[&str]) -> String {
-    let mut sanitized = input.to_owned();
-    for secret in secrets {
-        let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            sanitized = sanitized.replace(trimmed, "[REDACTED]");
-        }
-    }
-    sanitized
-}
 
 /// Top-level error type for `furifuri-agent` runtime, provider, and tool operations.
 #[derive(Debug, Error)]

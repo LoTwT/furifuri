@@ -8,6 +8,7 @@ mod bridge_agent;
 mod bridge_audio;
 mod bridge_ptt;
 mod bridge_ui;
+mod bridge_voice;
 
 use nsh_core::prelude::*;
 
@@ -17,6 +18,7 @@ fn native(registry: &mut Registry) {
     bridge_agent::register(registry);
     bridge_ptt::register(registry);
     bridge_audio::register(registry);
+    bridge_voice::register(registry);
 }
 
 #[cfg(test)]
@@ -26,6 +28,7 @@ mod tests {
         assert_eq!(furifuri_core::CRATE_NAME, "furifuri-core");
         assert_eq!(furifuri_storage::CRATE_NAME, "furifuri-storage");
         assert_eq!(furifuri_agent::CRATE_NAME, "furifuri-agent");
+        assert_eq!(furifuri_voice::CRATE_NAME, "furifuri-voice");
         assert_eq!(furifuri_ptt::CRATE_NAME, "furifuri-ptt");
         assert_eq!(furifuri_audio::CRATE_NAME, "furifuri-audio");
     }

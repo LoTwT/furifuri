@@ -26,6 +26,20 @@ pub const DEFAULT_LITE_MODEL: &str = "gemini-2.5-flash-lite";
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 /// Default QuickAsk global shortcut (never hijacks Alt+Space).
 pub const DEFAULT_QUICK_ASK_SHORTCUT: &str = "mod+shift+k";
+/// Default streaming speech-to-text model identifier.
+pub const DEFAULT_STT_MODEL: &str = "gemini-transcribe-live-1";
+/// Default streaming text-to-speech model identifier.
+pub const DEFAULT_TTS_MODEL: &str = "gemini-3.8-flash-lite-tts";
+/// Default Gemini TTS voice name.
+pub const DEFAULT_TTS_VOICE: &str = "Kore";
+/// Default post-speech follow-up listening window in milliseconds.
+pub const DEFAULT_FOLLOW_UP_WINDOW_MS: u64 = 6_000;
+/// Default near-field RMS energy ratio threshold (~ -6 dB) relative to the prior PTT turn.
+pub const DEFAULT_NEAR_FIELD_RMS_RATIO: f32 = 0.5;
+/// Default aggressive first-sentence minimum character threshold for low TTFA.
+pub const DEFAULT_FIRST_SENTENCE_MIN_CHARS: usize = 12;
+/// Default per-turn soft spoken character budget before switching to Tail Handoff.
+pub const DEFAULT_SPEECH_BUDGET_CHARS: usize = 120;
 
 /// Errors returned by [`ConversationStore`] and [`SecretStore`] implementations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -118,13 +132,19 @@ impl InterruptReason {
 /// Audible / visible truncation metadata recorded when a turn is interrupted.
 ///
 /// In M1 (text-only), `spoken_until` is always `None`. In M2 voice barge-in, `spoken_until`
-/// holds the exact offset the user actually heard so subsequent turns inform the LLM
-/// accurately without assuming the user heard the entire generated output.
+/// holds the exact UTF-8-aligned byte offset the user actually heard so subsequent turns
+/// inform the LLM accurately without assuming the user heard the entire generated output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterruptedTurnInfo {
     pub generated: String,
     pub spoken_until: Option<usize>,
     pub reason: InterruptReason,
+    /// Actual sanitized / Tail Handoff spoken text heard by the user prior to interruption.
+    #[serde(default)]
+    pub spoken_text: Option<String>,
+    /// Extra spoken utterances (e.g. 600ms status hints or code bridge phrases) heard in this turn.
+    #[serde(default)]
+    pub spoken_extras: Vec<String>,
 }
 
 /// Token usage telemetry recorded per turn.
@@ -963,8 +983,76 @@ impl Default for PttKeySetting {
     }
 }
 
+/// Selected TTS synthesis backend persisted inside [`VoiceSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsBackendKind {
+    #[default]
+    Gemini,
+    OsNative,
+    Mock,
+}
+
+impl TtsBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::OsNative => "os_native",
+            Self::Mock => "mock",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "gemini" => Some(Self::Gemini),
+            "os_native" => Some(Self::OsNative),
+            "mock" => Some(Self::Mock),
+            _ => None,
+        }
+    }
+}
+
+/// Non-secret voice pipeline configuration persisted inside [`AppSettings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub stt_model: String,
+    pub tts_model: String,
+    pub tts_voice: String,
+    pub tts_backend: TtsBackendKind,
+    pub input_device_id: Option<String>,
+    pub follow_up_enabled: bool,
+    pub follow_up_window_ms: u64,
+    pub disable_follow_up_on_bluetooth: bool,
+    pub near_field_rms_ratio: f32,
+    pub ptt_chime_enabled: bool,
+    pub first_sentence_min_chars: usize,
+    pub speech_budget_chars: usize,
+    pub hotwords_enabled: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            stt_model: DEFAULT_STT_MODEL.to_owned(),
+            tts_model: DEFAULT_TTS_MODEL.to_owned(),
+            tts_voice: DEFAULT_TTS_VOICE.to_owned(),
+            tts_backend: TtsBackendKind::Gemini,
+            input_device_id: None,
+            follow_up_enabled: true,
+            follow_up_window_ms: DEFAULT_FOLLOW_UP_WINDOW_MS,
+            disable_follow_up_on_bluetooth: true,
+            near_field_rms_ratio: DEFAULT_NEAR_FIELD_RMS_RATIO,
+            ptt_chime_enabled: true,
+            first_sentence_min_chars: DEFAULT_FIRST_SENTENCE_MIN_CHARS,
+            speech_budget_chars: DEFAULT_SPEECH_BUDGET_CHARS,
+            hotwords_enabled: true,
+        }
+    }
+}
+
 /// Non-secret user settings shared across `furifuri-storage`, `furifuri-agent`, and `furifuri-native`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub provider: ProviderConfig,
     pub output_safety_mode: OutputSafetyMode,
@@ -973,6 +1061,8 @@ pub struct AppSettings {
     pub show_l0_badge: bool,
     pub quick_ask_shortcut: String,
     pub active_conversation_id: Option<String>,
+    #[serde(default)]
+    pub voice: VoiceSettings,
 }
 
 impl Default for AppSettings {
@@ -984,6 +1074,7 @@ impl Default for AppSettings {
             show_l0_badge: false,
             quick_ask_shortcut: DEFAULT_QUICK_ASK_SHORTCUT.to_owned(),
             active_conversation_id: None,
+            voice: VoiceSettings::default(),
         }
     }
 }
@@ -1389,6 +1480,8 @@ mod tests {
                 generated: String::new(),
                 spoken_until: None,
                 reason: InterruptReason::UserBargeIn,
+                spoken_text: None,
+                spoken_extras: Vec::new(),
             }),
             usage: None,
             failure_kind: None,
@@ -1402,5 +1495,57 @@ mod tests {
             store.last_update.lock().unwrap().as_ref().unwrap().1.status,
             TurnStatus::Interrupted
         );
+    }
+
+    #[test]
+    fn interrupted_turn_info_and_voice_settings_are_backward_compatible() {
+        // Legacy M1 SQLite `interrupted_json` without `spoken_text` or `spoken_extras`.
+        let legacy_json = r#"{"generated":"partial answer","spoken_until":7,"reason":"user_barge_in"}"#;
+        let parsed: InterruptedTurnInfo = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.generated, "partial answer");
+        assert_eq!(parsed.spoken_until, Some(7));
+        assert_eq!(parsed.reason, InterruptReason::UserBargeIn);
+        assert_eq!(parsed.spoken_text, None);
+        assert!(parsed.spoken_extras.is_empty());
+
+        // Extended M2 JSON roundtrip.
+        let extended = InterruptedTurnInfo {
+            generated: "完整回复".into(),
+            spoken_until: Some(6),
+            reason: InterruptReason::UserBargeIn,
+            spoken_text: Some("完整".into()),
+            spoken_extras: vec!["我查一下…".into()],
+        };
+        let encoded = serde_json::to_string(&extended).unwrap();
+        let decoded: InterruptedTurnInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, extended);
+
+        // Legacy M1 AppSettings JSON without `voice` object defaults cleanly.
+        let legacy_settings_json = serde_json::json!({
+            "provider": ProviderConfig::default(),
+            "output_safety_mode": "auto",
+            "ptt_binding": PttKeySetting::default(),
+            "show_l0_badge": false,
+            "quick_ask_shortcut": "mod+shift+k",
+            "active_conversation_id": null
+        });
+        let settings: AppSettings = serde_json::from_value(legacy_settings_json).unwrap();
+        assert_eq!(settings.voice, VoiceSettings::default());
+        assert_eq!(settings.voice.stt_model, "gemini-transcribe-live-1");
+        assert_eq!(settings.voice.tts_model, "gemini-3.8-flash-lite-tts");
+        assert_eq!(settings.voice.tts_voice, "Kore");
+        assert_eq!(settings.voice.tts_backend, TtsBackendKind::Gemini);
+        assert_eq!(settings.voice.follow_up_window_ms, 6_000);
+        assert_eq!(settings.voice.first_sentence_min_chars, 12);
+        assert_eq!(settings.voice.speech_budget_chars, 120);
+        assert!(settings.voice.follow_up_enabled);
+        assert!(settings.voice.disable_follow_up_on_bluetooth);
+        assert!(settings.voice.ptt_chime_enabled);
+        assert!(settings.voice.hotwords_enabled);
+        assert!((settings.voice.near_field_rms_ratio - 0.5).abs() < f32::EPSILON);
+
+        for kind in [TtsBackendKind::Gemini, TtsBackendKind::OsNative, TtsBackendKind::Mock] {
+            assert_eq!(TtsBackendKind::parse(kind.as_str()), Some(kind));
+        }
     }
 }

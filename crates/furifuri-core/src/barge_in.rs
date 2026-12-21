@@ -88,6 +88,18 @@ pub struct InterruptedTurnClosure {
     pub synthetic_items: Vec<ConversationItem>,
 }
 
+/// Aligns `max_bytes` downward to the nearest valid UTF-8 character boundary within `text`.
+///
+/// Always returns an index `<= text.len()` where `text.is_char_boundary(idx)` is `true`,
+/// so slicing `&text[..floor_char_boundary(text, n)]` can never panic on multi-byte CJK/emoji text.
+pub fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// Pure transactional closure for an interrupted or crashed turn.
 ///
 /// Guarantees:
@@ -95,14 +107,20 @@ pub struct InterruptedTurnClosure {
 ///    preserving `call_id` and `name`, whose `response` is always a JSON Object.
 /// 2. Every unresolved approval request is closed to `Expired` (on `Crash` / `AppQuit`) or
 ///    `Cancelled` (on `UserBargeIn` / `UserCancel` / `Superseded`).
-/// 3. Produces `InterruptedTurnInfo { generated, spoken_until, reason }` (clamping `spoken_until`
-///    to `generated.len()` when `Some`, preserving `None` for M1 text-only interrupts).
+/// 3. Produces `InterruptedTurnInfo { generated, spoken_until, reason, spoken_text, spoken_extras }`
+///    (clamping `spoken_until` to `generated.len()` and aligning downward to a valid UTF-8
+///    character boundary via [`floor_char_boundary`] when `Some`, preserving `None` for M1
+///    text-only interrupts).
 pub fn close_interrupted_turn(state: InFlightTurnState) -> InterruptedTurnClosure {
-    let spoken_until = state.spoken_until.map(|offset| offset.min(state.generated.len()));
+    let spoken_until = state
+        .spoken_until
+        .map(|offset| floor_char_boundary(&state.generated, offset));
     let interrupted_info = InterruptedTurnInfo {
         generated: state.generated,
         spoken_until,
         reason: state.reason,
+        spoken_text: None,
+        spoken_extras: Vec::new(),
     };
 
     let approval_terminal_status = match state.reason {
@@ -1284,6 +1302,58 @@ mod tests {
                 ApprovalStatus::Denied,
                 ApprovalStatus::Expired,
             ]
+        );
+    }
+
+    #[test]
+    fn floor_char_boundary_and_close_interrupted_turn_handle_cjk_and_emoji_safely() {
+        let text = "你好，世界🚀!";
+        // Byte lengths: 你(3) 好(3) ，(3) 世(3) 界(3) 🚀(4) !(1) => total 20
+        assert_eq!(floor_char_boundary(text, 0), 0);
+        assert_eq!(floor_char_boundary(text, 1), 0);
+        assert_eq!(floor_char_boundary(text, 2), 0);
+        assert_eq!(floor_char_boundary(text, 3), 3);
+        assert_eq!(floor_char_boundary(text, 4), 3);
+        assert_eq!(floor_char_boundary(text, 5), 3);
+        assert_eq!(floor_char_boundary(text, 6), 6);
+        assert_eq!(floor_char_boundary(text, 17), 15); // mid-emoji snaps back to end of "界"
+        assert_eq!(floor_char_boundary(text, 19), 19);
+        assert_eq!(floor_char_boundary(text, 999), text.len());
+        assert_eq!(floor_char_boundary("", 10), 0);
+
+        for raw_offset in 0..=(text.len() + 5) {
+            let closure = close_interrupted_turn(InFlightTurnState {
+                turn_id: "t-cjk".into(),
+                generated: text.into(),
+                spoken_until: Some(raw_offset),
+                reason: InterruptReason::UserBargeIn,
+                tool_calls: Vec::new(),
+                approvals: Vec::new(),
+                next_item_ord: 1,
+                now_ms: 50,
+            });
+            let aligned = closure.interrupted_info.spoken_until.unwrap();
+            assert!(closure.interrupted_info.generated.is_char_boundary(aligned));
+            assert!(aligned <= raw_offset.min(text.len()));
+            // Must never panic when slicing the UTF-8 string.
+            let _prefix = &closure.interrupted_info.generated[..aligned];
+        }
+
+        // Mid-character CJK offset specifically aligns downward to "你好".
+        let mid_cjk = close_interrupted_turn(InFlightTurnState {
+            turn_id: "t-cjk-mid".into(),
+            generated: "你好世界".into(),
+            spoken_until: Some(7),
+            reason: InterruptReason::UserBargeIn,
+            tool_calls: Vec::new(),
+            approvals: Vec::new(),
+            next_item_ord: 1,
+            now_ms: 60,
+        });
+        assert_eq!(mid_cjk.interrupted_info.spoken_until, Some(6));
+        assert_eq!(
+            &mid_cjk.interrupted_info.generated[..mid_cjk.interrupted_info.spoken_until.unwrap()],
+            "你好"
         );
     }
 }

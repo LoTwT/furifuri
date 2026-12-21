@@ -9,6 +9,7 @@ nsh-core = "0.10.0"
 furifuri-core = { path = "../../crates/furifuri-core" }
 furifuri-storage = { path = "../../crates/furifuri-storage" }
 furifuri-agent = { path = "../../crates/furifuri-agent" }
+furifuri-voice = { path = "../../crates/furifuri-voice" }
 furifuri-ptt = { path = "../../crates/furifuri-ptt" }
 furifuri-audio = { path = "../../crates/furifuri-audio" }
 serde = { version = "1", features = ["derive"] }

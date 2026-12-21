@@ -20,6 +20,11 @@ use base64::Engine as _;
 use furifuri_core::{
     BlobStore, ItemContent, ItemRole, ProviderConfig, TurnFailureKind, UsageStats,
 };
+use furifuri_net::NetError;
+pub use furifuri_net::{
+    ProxyDecision, ProxySource, normalize_proxy_url, resolve_proxy_decision,
+    resolve_proxy_decision_with_env,
+};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
@@ -47,79 +52,6 @@ pub const MIN_STREAM_READ_TIMEOUT_MS: u64 = 120_000;
 /// Idle read timeout for lightweight model metadata connectivity probes.
 pub const CONNECTIVITY_READ_TIMEOUT_SECS: u64 = 30;
 
-/// Origin of an explicit proxy URL selected for an outbound HTTP client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxySource {
-    Config,
-    Env,
-}
-
-/// Resolved proxy policy for a [`ProviderConfig`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxyDecision {
-    Direct,
-    Explicit { url: String, source: ProxySource },
-    SystemOrDirect,
-}
-
-impl ProxyDecision {
-    pub fn used_explicit_proxy(&self) -> bool {
-        matches!(self, Self::Explicit { .. })
-    }
-}
-
-/// Normalizes a proxy URL, upgrading `socks5://` to remote-DNS `socks5h://`.
-pub fn normalize_proxy_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed
-        .as_bytes()
-        .get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"socks5://"))
-    {
-        return Some(format!("socks5h://{}", &trimmed[9..]));
-    }
-    Some(trimmed.to_owned())
-}
-
-/// Resolves proxy priority:
-/// `force_direct` > `config.proxy_url` > `HTTPS_PROXY`/`ALL_PROXY` > system proxy > direct.
-pub fn resolve_proxy_decision_with_env<F>(
-    config: &ProviderConfig,
-    env_lookup: F,
-) -> ProxyDecision
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if config.force_direct {
-        return ProxyDecision::Direct;
-    }
-    if let Some(url) = config.proxy_url.as_deref().and_then(normalize_proxy_url) {
-        return ProxyDecision::Explicit {
-            url,
-            source: ProxySource::Config,
-        };
-    }
-    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
-        if let Some(raw) = env_lookup(var)
-            && let Some(url) = normalize_proxy_url(&raw)
-        {
-            return ProxyDecision::Explicit {
-                url,
-                source: ProxySource::Env,
-            };
-        }
-    }
-    ProxyDecision::SystemOrDirect
-}
-
-/// Resolves proxy policy using the current process environment.
-pub fn resolve_proxy_decision(config: &ProviderConfig) -> ProxyDecision {
-    resolve_proxy_decision_with_env(config, |key| std::env::var(key).ok())
-}
-
 fn normalize_model_segment(model: &str) -> String {
     let trimmed = model.trim().trim_start_matches('/');
     trimmed.strip_prefix("models/").unwrap_or(trimmed).to_owned()
@@ -144,28 +76,13 @@ fn build_http_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<(reqwest::Client, ProxyDecision), AgentError> {
-    let decision = resolve_proxy_decision(config);
-    // Intentionally NEVER call `.timeout(...)` on streaming/long-lived clients.
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout);
-
-    match &decision {
-        ProxyDecision::Direct => {
-            builder = builder.no_proxy();
+    furifuri_net::build_http_client(config, connect_timeout, read_timeout).map_err(|err| match err
+    {
+        NetError::InvalidProxy(msg) => AgentError::InvalidProxy(msg),
+        NetError::HttpClient(msg) | NetError::TlsConfig(msg) => {
+            AgentError::provider(TurnFailureKind::NetworkError, msg, &[])
         }
-        ProxyDecision::Explicit { url, .. } => {
-            let proxy = reqwest::Proxy::all(url)
-                .map_err(|err| AgentError::InvalidProxy(err.to_string()))?;
-            builder = builder.no_proxy().proxy(proxy);
-        }
-        ProxyDecision::SystemOrDirect => {}
-    }
-
-    let client = builder
-        .build()
-        .map_err(|err| AgentError::provider(TurnFailureKind::NetworkError, err.to_string(), &[]))?;
-    Ok((client, decision))
+    })
 }
 
 struct GeminiContentBuilder {
