@@ -1,12 +1,32 @@
-//! Headless core crate for Furifuri session state, events, projections, and local blobs.
+//! Headless core crate for Furifuri multimodal protocol, orthogonal state axes,
+//! control-plane events, persistence traits, barge-in transaction closure,
+//! session projections, and local content-addressed blobs.
+//!
+//! This crate is pure Rust with zero async runtime (Tokio) dependencies so all
+//! state-machine, projection, and Golden Trace replay logic stays deterministic.
 
+pub mod barge_in;
 pub mod blob_store;
+pub mod events;
 pub mod foreground;
 pub mod patch_coalescer;
+pub mod protocol;
+pub mod state_axes;
+pub mod storage;
 
+pub use barge_in::{
+    ClosedApproval, GoldenReplayReport, GoldenTrace, GoldenTraceHeader, GoldenTraceRecord,
+    InFlightTurnState, InterruptedTurnClosure, PendingApproval, PendingToolCall,
+    SyntheticToolResult, close_interrupted_turn, close_interrupted_turn_from_items,
+    replay_golden_trace,
+};
 pub use blob_store::{
-    BlobRecord, BlobStore, BlobStoreError, DEFAULT_MAX_BLOB_BYTES, decode_file_uri,
+    BlobGcReport, BlobRecord, BlobStore, BlobStoreError, DEFAULT_MAX_BLOB_BYTES, decode_file_uri,
     decode_file_uri_for_target, infer_mime_from_path,
+};
+pub use events::{
+    AgentEvent, ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind,
+    project_agent_event,
 };
 pub use foreground::{ForegroundContext, ForegroundToken};
 pub use patch_coalescer::{
@@ -14,6 +34,22 @@ pub use patch_coalescer::{
     IngestResult, MAX_COALESCE_WINDOW_MS, MIN_COALESCE_WINDOW_MS, PatchApplyError,
     SessionProjection, StaleReason, StreamEvent, UiPatchBatch, UiPatchCoalescer, UiPatchOp,
     apply_patch_batch,
+};
+pub use protocol::{
+    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, DraftTurn, InputProvenance,
+    OutputSafetyMode, SensitivityLevel, TurnInput, TurnIntent,
+};
+pub use state_axes::{
+    CompanionPhase, InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSummary,
+    derive_companion_phase,
+};
+pub use storage::{
+    AppSettings, BlobRefRecord, ConversationItem, ConversationRecord, ConversationStore,
+    ConversationSummary, CrashRecoveryReport, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_LITE_MODEL,
+    DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT, DEFAULT_REQUEST_TIMEOUT_MS,
+    InterruptReason, InterruptedTurnInfo, ItemKind, ItemRole, ProviderConfig, PttKeySetting,
+    SecretKey, SecretSource, SecretStatus, SecretStore, StorageError, TurnRecord, TurnStatus,
+    TurnStatusUpdate, UsageStats, mask_secret_hint,
 };
 
 pub const CRATE_NAME: &str = "furifuri-core";

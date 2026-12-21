@@ -1,8 +1,10 @@
 //! Platform-independent foreground application/window context and token codecs.
 
+use serde::{Deserialize, Serialize};
+
 /// Platform-neutral snapshot of the foreground application/window captured
 /// immediately before presenting a focus-taking surface such as `QuickAsk`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForegroundContext {
     pub app_name: String,
     pub window_title: String,

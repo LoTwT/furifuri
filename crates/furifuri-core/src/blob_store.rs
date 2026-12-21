@@ -3,13 +3,16 @@
 //! Large binary payloads stay in Rust and on disk so QuickJS state only holds compact
 //! `blob_id` metadata rather than Base64-encoded images.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
 
 /// Default maximum payload size accepted by [`BlobStore`] (32 MiB).
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
@@ -17,7 +20,7 @@ pub const DEFAULT_MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata for a stored content-addressed blob.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRecord {
     pub blob_id: String,
     pub path: PathBuf,
@@ -27,6 +30,17 @@ pub struct BlobRecord {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub deduplicated: bool,
+}
+
+/// Summary returned by [`BlobStore::gc_unreferenced`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobGcReport {
+    pub scanned_files: usize,
+    pub kept_referenced: usize,
+    pub kept_within_grace: usize,
+    pub deleted_blobs: usize,
+    pub deleted_temp_files: usize,
+    pub freed_bytes: u64,
 }
 
 /// Errors returned by [`BlobStore`] operations.
@@ -87,6 +101,19 @@ impl BlobStore {
             max_bytes: max_bytes.max(1),
             index: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Opens a persistent content-addressed blob store at `root_dir`, creating the directory
+    /// if needed. Existing `<blob_id>.*` files on disk are lazily indexed on demand by [`Self::get`]
+    /// and [`Self::read_bytes`] across cold starts.
+    pub fn open(root_dir: PathBuf) -> Result<Self, BlobStoreError> {
+        Self::open_with_limit(root_dir, DEFAULT_MAX_BLOB_BYTES)
+    }
+
+    /// Opens a persistent content-addressed blob store with an explicit payload size ceiling.
+    pub fn open_with_limit(root_dir: PathBuf, max_bytes: usize) -> Result<Self, BlobStoreError> {
+        fs::create_dir_all(&root_dir)?;
+        Ok(Self::new(root_dir, max_bytes))
     }
 
     /// Creates a store under the OS temporary directory scoped to `furifuri-blobs`.
@@ -202,25 +229,40 @@ impl BlobStore {
         Ok(record)
     }
 
-    /// Looks up cached metadata for `blob_id`, verifying the backing file still exists.
+    /// Looks up metadata for `blob_id`, verifying the backing file still exists.
+    ///
+    /// On an in-memory cache miss (for example after an application cold start), scans
+    /// `root_dir` for `<blob_id>.*`, reconstructs MIME type, byte length, and PNG/JPEG/WebP/GIF
+    /// dimensions from disk, and backfills the in-memory index.
     pub fn get(&self, blob_id: &str) -> Option<BlobRecord> {
         if !is_valid_blob_id(blob_id) {
             return None;
         }
+        {
+            let mut index = self
+                .index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(record) = index.get(blob_id).cloned() {
+                if record.path.exists() {
+                    return Some(record);
+                }
+                index.remove(blob_id);
+            }
+        }
+
+        // Cold-start fallback: scan root_dir for `<blob_id>.*` and reconstruct metadata.
+        let path = self.find_blob_path_on_disk(blob_id)?;
+        let record = reconstruct_blob_record(blob_id, path)?;
         let mut index = self
             .index
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let record = index.get(blob_id)?.clone();
-        if record.path.exists() {
-            Some(record)
-        } else {
-            index.remove(blob_id);
-            None
-        }
+        index.insert(blob_id.to_owned(), record.clone());
+        Some(record)
     }
 
-    /// Reads the raw bytes of a previously stored blob.
+    /// Reads the raw bytes of a previously stored blob (including blobs persisted prior to restart).
     pub fn read_bytes(&self, blob_id: &str) -> Result<Vec<u8>, BlobStoreError> {
         if !is_valid_blob_id(blob_id) {
             return Err(BlobStoreError::InvalidBlobId(blob_id.to_owned()));
@@ -231,26 +273,138 @@ impl BlobStore {
         Ok(fs::read(&record.path)?)
     }
 
-    /// Removes a blob from disk and the in-memory index.
+    /// Removes a blob from disk and the in-memory index (works across cold starts too).
     pub fn remove(&self, blob_id: &str) -> Result<bool, BlobStoreError> {
         if !is_valid_blob_id(blob_id) {
             return Err(BlobStoreError::InvalidBlobId(blob_id.to_owned()));
         }
-        let removed = {
+        let removed_path = {
             let mut index = self
                 .index
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            index.remove(blob_id)
-        };
-        let Some(record) = removed else {
+            index.remove(blob_id).map(|record| record.path)
+        }
+        .or_else(|| self.find_blob_path_on_disk(blob_id));
+
+        let Some(path) = removed_path else {
             return Ok(false);
         };
-        match fs::remove_file(&record.path) {
+        match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(BlobStoreError::Io(err)),
         }
+    }
+
+    /// Reclaims unreferenced blob files (and expired `.tmp` staging files) older than
+    /// `staging_grace` relative to `now`, preserving every `blob_id` in `referenced_ids`
+    /// and any recently staged draft files within the grace window.
+    pub fn gc_unreferenced(
+        &self,
+        referenced_ids: &HashSet<String>,
+        staging_grace: Duration,
+        now: SystemTime,
+    ) -> Result<BlobGcReport, BlobStoreError> {
+        let mut report = BlobGcReport::default();
+        if !self.root_dir.exists() {
+            return Ok(report);
+        }
+
+        let mut deleted_ids = Vec::new();
+        for entry in fs::read_dir(&self.root_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobStoreError::Io(err)),
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            report.scanned_files += 1;
+
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let modified = meta.modified().unwrap_or(now);
+            let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+
+            if file_name.starts_with('.') && file_name.ends_with(".tmp") {
+                if age < staging_grace {
+                    report.kept_within_grace += 1;
+                } else {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            report.deleted_temp_files += 1;
+                            report.freed_bytes += meta.len();
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(BlobStoreError::Io(err)),
+                    }
+                }
+                continue;
+            }
+
+            let Some((stem, _ext)) = file_name.split_once('.') else {
+                continue;
+            };
+            if !is_valid_blob_id(stem) {
+                continue;
+            }
+
+            if referenced_ids.contains(stem) {
+                report.kept_referenced += 1;
+                continue;
+            }
+
+            if age < staging_grace {
+                report.kept_within_grace += 1;
+                continue;
+            }
+
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    report.deleted_blobs += 1;
+                    report.freed_bytes += meta.len();
+                    deleted_ids.push(stem.to_owned());
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(BlobStoreError::Io(err)),
+            }
+        }
+
+        if !deleted_ids.is_empty() {
+            let mut index = self
+                .index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in deleted_ids {
+                index.remove(&id);
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn find_blob_path_on_disk(&self, blob_id: &str) -> Option<PathBuf> {
+        let prefix = format!("{blob_id}.");
+        let entries = fs::read_dir(&self.root_dir).ok()?;
+        let mut matches: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                if name.starts_with(&prefix) && entry.metadata().ok()?.is_file() {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matches.sort();
+        matches.into_iter().next()
     }
 
     /// Deletes all tracked blobs owned by this store instance.
@@ -276,6 +430,32 @@ impl BlobStore {
 
 fn is_valid_blob_id(blob_id: &str) -> bool {
     blob_id.len() == 64 && blob_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn reconstruct_blob_record(blob_id: &str, path: PathBuf) -> Option<BlobRecord> {
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let byte_len = meta.len();
+    let mime = infer_mime_from_path(&path).to_owned();
+    let (width, height) = if mime.starts_with("image/") {
+        fs::read(&path)
+            .map(|bytes| probe_image_dimensions(&bytes))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    Some(BlobRecord {
+        blob_id: blob_id.to_owned(),
+        file_url: path_to_file_url(&path),
+        path,
+        mime,
+        byte_len,
+        width,
+        height,
+        deduplicated: true,
+    })
 }
 
 fn normalize_mime(mime: &str) -> String {
@@ -861,5 +1041,130 @@ mod tests {
             decode_file_uri_for_target(&win_url, true).unwrap(),
             r"C:\Users\Alice Smith\50% #tag.png"
         );
+    }
+
+    fn minimal_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xc0];
+        bytes.extend_from_slice(&11u16.to_be_bytes());
+        bytes.push(8); // precision
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[3, 1, 0x11, 0]);
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        bytes
+    }
+
+    fn minimal_gif(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0]);
+        bytes
+    }
+
+    fn minimal_webp_vp8x(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(30);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&22u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8X");
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        let w = (width - 1).to_le_bytes();
+        let h = (height - 1).to_le_bytes();
+        bytes.extend_from_slice(&w[..3]);
+        bytes.extend_from_slice(&h[..3]);
+        bytes
+    }
+
+    #[test]
+    fn cold_start_reopen_reconstructs_metadata_and_reads_bytes() {
+        let dir = unique_test_dir("cold-start");
+        let writer = BlobStore::open(dir.clone()).unwrap();
+
+        let png = minimal_png(800, 600);
+        let jpg = minimal_jpeg(320, 240);
+        let gif = minimal_gif(64, 48);
+        let webp = minimal_webp_vp8x(1024, 512);
+
+        let r_png = writer.put(&png, "image/png").unwrap();
+        let r_jpg = writer.put(&jpg, "image/jpeg").unwrap();
+        let r_gif = writer.put(&gif, "image/gif").unwrap();
+        let r_webp = writer.put(&webp, "image/webp").unwrap();
+        drop(writer);
+
+        // Fresh store instance with empty in-memory index simulates cold start after restart.
+        let reader = BlobStore::open(dir.clone()).unwrap();
+
+        let got_png = reader.get(&r_png.blob_id).expect("png must survive restart");
+        assert_eq!(got_png.mime, "image/png");
+        assert_eq!(got_png.byte_len, png.len() as u64);
+        assert_eq!((got_png.width, got_png.height), (Some(800), Some(600)));
+        assert_eq!(reader.read_bytes(&r_png.blob_id).unwrap(), png);
+
+        let got_jpg = reader.get(&r_jpg.blob_id).expect("jpg must survive restart");
+        assert_eq!(got_jpg.mime, "image/jpeg");
+        assert_eq!((got_jpg.width, got_jpg.height), (Some(320), Some(240)));
+
+        let got_gif = reader.get(&r_gif.blob_id).expect("gif must survive restart");
+        assert_eq!(got_gif.mime, "image/gif");
+        assert_eq!((got_gif.width, got_gif.height), (Some(64), Some(48)));
+
+        let got_webp = reader.get(&r_webp.blob_id).expect("webp must survive restart");
+        assert_eq!(got_webp.mime, "image/webp");
+        assert_eq!((got_webp.width, got_webp.height), (Some(1024), Some(512)));
+
+        // Remove after cold start also removes from disk cleanly.
+        assert!(reader.remove(&r_gif.blob_id).unwrap());
+        assert!(reader.get(&r_gif.blob_id).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_unreferenced_preserves_referenced_and_grace_files_and_deletes_expired() {
+        let dir = unique_test_dir("gc");
+        let store = BlobStore::open(dir.clone()).unwrap();
+
+        let kept = store.put(&minimal_png(16, 16), "image/png").unwrap();
+        let unref = store.put(&minimal_png(32, 32), "image/png").unwrap();
+        let stale_tmp = dir.join(".orphan.123.1.tmp");
+        fs::write(&stale_tmp, b"partial-write").unwrap();
+
+        let mut referenced = HashSet::new();
+        referenced.insert(kept.blob_id.clone());
+
+        // Within staging grace window (now = current time, grace = 1 hour): nothing deleted.
+        let now_recent = SystemTime::now();
+        let report_grace = store
+            .gc_unreferenced(&referenced, Duration::from_secs(3600), now_recent)
+            .unwrap();
+        assert_eq!(report_grace.kept_referenced, 1);
+        assert_eq!(report_grace.kept_within_grace, 2);
+        assert_eq!(report_grace.deleted_blobs, 0);
+        assert_eq!(report_grace.deleted_temp_files, 0);
+        assert!(unref.path.exists());
+        assert!(stale_tmp.exists());
+
+        // Past staging grace window (advance simulated `now` by 2 hours): unreferenced & stale tmp deleted.
+        let now_future = now_recent + Duration::from_secs(7200);
+        let report_expired = store
+            .gc_unreferenced(&referenced, Duration::from_secs(3600), now_future)
+            .unwrap();
+        assert_eq!(report_expired.kept_referenced, 1);
+        assert_eq!(report_expired.kept_within_grace, 0);
+        assert_eq!(report_expired.deleted_blobs, 1);
+        assert_eq!(report_expired.deleted_temp_files, 1);
+        assert_eq!(
+            report_expired.freed_bytes,
+            unref.byte_len + "partial-write".len() as u64
+        );
+        assert!(kept.path.exists());
+        assert!(!unref.path.exists());
+        assert!(!stale_tmp.exists());
+        assert!(store.get(&kept.blob_id).is_some());
+        assert!(store.get(&unref.blob_id).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
