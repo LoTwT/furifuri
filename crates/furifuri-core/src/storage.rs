@@ -6,13 +6,15 @@
 //! them via a dedicated SQLite writer thread + WAL mode, and `furifuri-agent` consumes
 //! them through trait objects without depending on `furifuri-storage`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
-use crate::events::TurnFailureKind;
-use crate::protocol::OutputSafetyMode;
+use crate::events::{ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind};
+use crate::patch_coalescer::{BlockKind, BlockSnapshot};
+use crate::protocol::{CancelPolicy, OutputSafetyMode};
 
 /// Default Gemini API base URL.
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -254,6 +256,104 @@ impl ItemKind {
     }
 }
 
+/// Strongly-typed serialized payload stored inside [`ConversationItem::content_json`].
+///
+/// Covers all [`ItemKind`] variants so `furifuri-storage`, `furifuri-agent`, `barge_in`,
+/// and `furifuri-native` share a single lossless schema without ad-hoc JSON key lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ItemContent {
+    Text {
+        markdown: String,
+    },
+    Thought {
+        text: String,
+        #[serde(default = "default_collapsed_true")]
+        collapsed: bool,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    ImageRef {
+        blob_id: String,
+        mime: String,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        byte_len: u64,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    AudioTranscript {
+        #[serde(default)]
+        blob_id: Option<String>,
+        transcript: String,
+        duration_ms: u64,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        args_json: String,
+        #[serde(default)]
+        cancel_policy: CancelPolicy,
+    },
+    FunctionResponse {
+        call_id: String,
+        name: String,
+        response: Value,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        cancelled: bool,
+    },
+    ApprovalRequest {
+        request_id: String,
+        tool_name: String,
+        summary: String,
+        args_json: String,
+        #[serde(default)]
+        block_id: Option<String>,
+    },
+    ApprovalDecision {
+        request_id: String,
+        tool_name: String,
+        status: ApprovalStatus,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ErrorNotice {
+        failure_kind: TurnFailureKind,
+        message: String,
+        #[serde(default)]
+        retryable: bool,
+    },
+    SystemNotice {
+        text: String,
+    },
+}
+
+fn default_collapsed_true() -> bool {
+    true
+}
+
+impl ItemContent {
+    /// Returns the matching [`ItemKind`] discriminator for this strongly-typed payload.
+    pub fn kind(&self) -> ItemKind {
+        match self {
+            Self::Text { .. } => ItemKind::Text,
+            Self::Thought { .. } => ItemKind::Thought,
+            Self::ImageRef { .. } => ItemKind::ImageRef,
+            Self::AudioTranscript { .. } => ItemKind::AudioTranscript,
+            Self::FunctionCall { .. } => ItemKind::FunctionCall,
+            Self::FunctionResponse { .. } => ItemKind::FunctionResponse,
+            Self::ApprovalRequest { .. } => ItemKind::ApprovalRequest,
+            Self::ApprovalDecision { .. } => ItemKind::ApprovalDecision,
+            Self::ErrorNotice { .. } => ItemKind::ErrorNotice,
+            Self::SystemNotice { .. } => ItemKind::SystemNotice,
+        }
+    }
+}
+
 /// Normalized, lossless persisted item belonging to a [`TurnRecord`].
 ///
 /// Preserves exact `ord` ordering plus optional `provider_raw_json` and `thought_signature`
@@ -270,6 +370,333 @@ pub struct ConversationItem {
     pub provider_raw_json: Option<String>,
     pub thought_signature: Option<String>,
     pub created_at_ms: u64,
+}
+
+impl ConversationItem {
+    /// Constructs a [`ConversationItem`] from a strongly-typed [`ItemContent`], ensuring
+    /// `kind` and `content_json` always stay in sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_content(
+        id: impl Into<String>,
+        turn_id: impl Into<String>,
+        ord: u64,
+        role: ItemRole,
+        content: &ItemContent,
+        provider_raw_json: Option<String>,
+        thought_signature: Option<String>,
+        created_at_ms: u64,
+    ) -> Result<Self, StorageError> {
+        let content_json = serde_json::to_string(content)
+            .map_err(|err| StorageError::Serialization(err.to_string()))?;
+        Ok(Self {
+            id: id.into(),
+            turn_id: turn_id.into(),
+            ord,
+            role,
+            kind: content.kind(),
+            content_json,
+            provider_raw_json,
+            thought_signature,
+            created_at_ms,
+        })
+    }
+
+    /// Decodes [`Self::content_json`] into a strongly-typed [`ItemContent`] and validates
+    /// that its variant matches [`Self::kind`].
+    pub fn decode_content(&self) -> Result<ItemContent, StorageError> {
+        let decoded: ItemContent = serde_json::from_str(&self.content_json)
+            .map_err(|err| StorageError::Serialization(err.to_string()))?;
+        if decoded.kind() != self.kind {
+            return Err(StorageError::Serialization(format!(
+                "conversation item `{}` kind mismatch: declared {:?}, payload {:?}",
+                self.id,
+                self.kind,
+                decoded.kind()
+            )));
+        }
+        Ok(decoded)
+    }
+}
+
+/// Projects persisted [`ConversationItem`]s into ordered [`BlockSnapshot`]s suitable for
+/// [`crate::UiPatchCoalescer::hydrate_conversation`] when switching or restoring a conversation.
+///
+/// Pairs `FunctionCall` + `FunctionResponse` (by `(turn_id, call_id)`) and
+/// `ApprovalRequest` + `ApprovalDecision` (by `(turn_id, request_id)`) into unified
+/// card blocks while preserving chronological order and `thought_signature` metadata.
+pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot> {
+    let mut blocks: Vec<BlockSnapshot> = Vec::new();
+    let mut tool_index: HashMap<(String, String), usize> = HashMap::new();
+    let mut approval_index: HashMap<(String, String), usize> = HashMap::new();
+
+    for item in items {
+        let Ok(content) = item.decode_content() else {
+            continue;
+        };
+        let role = match item.role {
+            ItemRole::User => BlockRole::User,
+            ItemRole::Model => BlockRole::Assistant,
+            ItemRole::Tool => BlockRole::Tool,
+            ItemRole::System => BlockRole::System,
+        };
+        let seq = item.ord.saturating_add(1);
+
+        match content {
+            ItemContent::Text { markdown } => {
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role,
+                    kind: BlockKind::Markdown,
+                    content: markdown,
+                    meta: None,
+                    completed: true,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::Thought {
+                text,
+                collapsed,
+                duration_ms,
+            } => {
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role,
+                    kind: BlockKind::Reasoning,
+                    content: text,
+                    meta: Some(BlockMeta::Reasoning {
+                        collapsed,
+                        thought_signature: item.thought_signature.clone(),
+                        duration_ms,
+                    }),
+                    completed: true,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::ImageRef {
+                blob_id,
+                mime,
+                width,
+                height,
+                byte_len,
+                caption,
+            } => {
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role,
+                    kind: BlockKind::Image,
+                    content: caption.clone().unwrap_or_default(),
+                    meta: Some(BlockMeta::Image {
+                        blob_id,
+                        mime,
+                        width,
+                        height,
+                        byte_len,
+                        caption,
+                    }),
+                    completed: true,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::AudioTranscript { transcript, .. } => {
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role,
+                    kind: BlockKind::Markdown,
+                    content: transcript,
+                    meta: None,
+                    completed: true,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::FunctionCall {
+                call_id,
+                name,
+                args_json,
+                cancel_policy,
+            } => {
+                let idx = blocks.len();
+                tool_index.insert((item.turn_id.clone(), call_id.clone()), idx);
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role: BlockRole::Tool,
+                    kind: BlockKind::ToolCall,
+                    content: format!("Calling `{name}`"),
+                    meta: Some(BlockMeta::ToolCall {
+                        call_id,
+                        name,
+                        args_json,
+                        result_json: None,
+                        status: ToolCallStatus::Running,
+                        cancel_policy,
+                        is_error: false,
+                        thought_signature: item.thought_signature.clone(),
+                    }),
+                    completed: false,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::FunctionResponse {
+                call_id,
+                name,
+                response,
+                is_error,
+                cancelled,
+            } => {
+                let status = if cancelled {
+                    ToolCallStatus::Cancelled
+                } else if is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Succeeded
+                };
+                let result_str = response.to_string();
+                if let Some(&idx) = tool_index.get(&(item.turn_id.clone(), call_id.clone())) {
+                    if let Some(block) = blocks.get_mut(idx) {
+                        if let Some(BlockMeta::ToolCall {
+                            result_json,
+                            status: existing_status,
+                            is_error: existing_err,
+                            ..
+                        }) = block.meta.as_mut()
+                        {
+                            *result_json = Some(result_str);
+                            *existing_status = status;
+                            *existing_err = is_error || cancelled;
+                        }
+                        block.completed = true;
+                        block.last_seq = block.last_seq.max(seq);
+                    }
+                } else {
+                    blocks.push(BlockSnapshot {
+                        block_id: item.id.clone(),
+                        turn_id: item.turn_id.clone(),
+                        role: BlockRole::Tool,
+                        kind: BlockKind::ToolCall,
+                        content: format!("Result from `{name}`"),
+                        meta: Some(BlockMeta::ToolCall {
+                            call_id,
+                            name,
+                            args_json: "{}".to_owned(),
+                            result_json: Some(result_str),
+                            status,
+                            cancel_policy: CancelPolicy::Abortable,
+                            is_error: is_error || cancelled,
+                            thought_signature: item.thought_signature.clone(),
+                        }),
+                        completed: true,
+                        last_seq: seq,
+                    });
+                }
+            }
+            ItemContent::ApprovalRequest {
+                request_id,
+                tool_name,
+                summary,
+                args_json,
+                block_id,
+            } => {
+                let idx = blocks.len();
+                approval_index.insert((item.turn_id.clone(), request_id.clone()), idx);
+                blocks.push(BlockSnapshot {
+                    block_id: block_id.unwrap_or_else(|| item.id.clone()),
+                    turn_id: item.turn_id.clone(),
+                    role: BlockRole::System,
+                    kind: BlockKind::ArtifactCard,
+                    content: summary.clone(),
+                    meta: Some(BlockMeta::Approval {
+                        request_id,
+                        tool_name,
+                        summary,
+                        args_json,
+                        status: ApprovalStatus::Pending,
+                        reason: None,
+                    }),
+                    completed: false,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::ApprovalDecision {
+                request_id,
+                tool_name,
+                status,
+                reason,
+            } => {
+                if let Some(&idx) = approval_index.get(&(item.turn_id.clone(), request_id.clone()))
+                {
+                    if let Some(block) = blocks.get_mut(idx) {
+                        if let Some(BlockMeta::Approval {
+                            status: existing_status,
+                            reason: existing_reason,
+                            ..
+                        }) = block.meta.as_mut()
+                        {
+                            *existing_status = status;
+                            *existing_reason = reason;
+                        }
+                        block.completed = true;
+                        block.last_seq = block.last_seq.max(seq);
+                    }
+                } else {
+                    blocks.push(BlockSnapshot {
+                        block_id: item.id.clone(),
+                        turn_id: item.turn_id.clone(),
+                        role: BlockRole::System,
+                        kind: BlockKind::ArtifactCard,
+                        content: format!("Approval `{tool_name}`: {}", status.as_str()),
+                        meta: Some(BlockMeta::Approval {
+                            request_id,
+                            tool_name,
+                            summary: String::new(),
+                            args_json: "{}".to_owned(),
+                            status,
+                            reason,
+                        }),
+                        completed: true,
+                        last_seq: seq,
+                    });
+                }
+            }
+            ItemContent::ErrorNotice {
+                failure_kind,
+                message,
+                retryable,
+            } => {
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role: BlockRole::System,
+                    kind: BlockKind::ErrorNotice,
+                    content: message.clone(),
+                    meta: Some(BlockMeta::Error {
+                        failure_kind,
+                        retryable,
+                        detail: Some(message),
+                    }),
+                    completed: true,
+                    last_seq: seq,
+                });
+            }
+            ItemContent::SystemNotice { text } => {
+                blocks.push(BlockSnapshot {
+                    block_id: item.id.clone(),
+                    turn_id: item.turn_id.clone(),
+                    role: BlockRole::System,
+                    kind: BlockKind::Markdown,
+                    content: text,
+                    meta: None,
+                    completed: true,
+                    last_seq: seq,
+                });
+            }
+        }
+    }
+
+    blocks
 }
 
 /// Reference linking a stored content-addressed `blob_id` to a conversation turn/item.
@@ -368,9 +795,32 @@ pub trait ConversationStore: Send + Sync {
 
     fn list_referenced_blob_ids(&self) -> Result<HashSet<String>, StorageError>;
 
+    /// Atomically persists synthetic interruption/recovery items and updates the turn's
+    /// terminal status.
+    ///
+    /// Default implementation appends `synthetic_items` then calls `update_turn_status`;
+    /// SQLite implementations (`furifuri-storage`) should override this with a single transaction.
+    fn complete_interrupted_turn(
+        &self,
+        turn_id: &str,
+        synthetic_items: &[ConversationItem],
+        update: &TurnStatusUpdate,
+    ) -> Result<(), StorageError> {
+        self.append_items(synthetic_items)?;
+        self.update_turn_status(turn_id, update)
+    }
+
     /// Startup crash recovery hook: closes any turns left in `TurnStatus::Running` by
     /// synthesizing cancelled `FunctionResponse` items and expiring pending approvals.
     fn recover_in_flight_turns(&self, now_ms: u64) -> Result<CrashRecoveryReport, StorageError>;
+}
+
+/// Synchronous non-secret application settings store implemented by `furifuri-storage`
+/// and consumed by `furifuri-agent` / `furifuri-native` without depending on storage crates.
+pub trait SettingsStore: Send + Sync {
+    fn load_settings(&self) -> Result<AppSettings, StorageError>;
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError>;
 }
 
 /// Logical secret slot stored in the OS keychain / secret backend.
@@ -565,22 +1015,392 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, settings);
 
-        let item = ConversationItem {
-            id: "item-1".into(),
-            turn_id: "turn-1".into(),
-            ord: 1,
-            role: ItemRole::Model,
-            kind: ItemKind::FunctionCall,
-            content_json: r#"{"call_id":"c1","name":"search","args":{"q":"rust"}}"#.into(),
-            provider_raw_json: Some(
-                r#"{"functionCall":{"name":"search","args":{"q":"rust"}},"thoughtSignature":"sig-xyz"}"#.into(),
+        let item = ConversationItem::from_content(
+            "item-1",
+            "turn-1",
+            1,
+            ItemRole::Model,
+            &ItemContent::FunctionCall {
+                call_id: "c1".into(),
+                name: "search".into(),
+                args_json: r#"{"q":"rust"}"#.into(),
+                cancel_policy: CancelPolicy::Abortable,
+            },
+            Some(
+                r#"{"functionCall":{"name":"search","args":{"q":"rust"}},"thoughtSignature":"sig-xyz"}"#
+                    .into(),
             ),
-            thought_signature: Some("sig-xyz".into()),
-            created_at_ms: 1234,
-        };
+            Some("sig-xyz".into()),
+            1234,
+        )
+        .unwrap();
         let item_json = serde_json::to_string(&item).unwrap();
         let parsed_item: ConversationItem = serde_json::from_str(&item_json).unwrap();
         assert_eq!(parsed_item, item);
         assert_eq!(parsed_item.thought_signature.as_deref(), Some("sig-xyz"));
+        assert!(matches!(
+            parsed_item.decode_content().unwrap(),
+            ItemContent::FunctionCall { ref call_id, .. } if call_id == "c1"
+        ));
+    }
+
+    #[test]
+    fn item_content_roundtrips_all_kinds_and_rejects_kind_mismatch() {
+        let samples = vec![
+            (
+                ItemRole::User,
+                ItemContent::Text {
+                    markdown: "hello".into(),
+                },
+            ),
+            (
+                ItemRole::Model,
+                ItemContent::Thought {
+                    text: "thinking...".into(),
+                    collapsed: true,
+                    duration_ms: Some(120),
+                },
+            ),
+            (
+                ItemRole::User,
+                ItemContent::ImageRef {
+                    blob_id: "a".repeat(64),
+                    mime: "image/png".into(),
+                    width: Some(640),
+                    height: Some(480),
+                    byte_len: 1024,
+                    caption: Some("shot".into()),
+                },
+            ),
+            (
+                ItemRole::User,
+                ItemContent::AudioTranscript {
+                    blob_id: None,
+                    transcript: "spoken".into(),
+                    duration_ms: 850,
+                },
+            ),
+            (
+                ItemRole::Model,
+                ItemContent::FunctionCall {
+                    call_id: "call-1".into(),
+                    name: "lookup".into(),
+                    args_json: r#"{"k":"v"}"#.into(),
+                    cancel_policy: CancelPolicy::MustComplete,
+                },
+            ),
+            (
+                ItemRole::Tool,
+                ItemContent::FunctionResponse {
+                    call_id: "call-1".into(),
+                    name: "lookup".into(),
+                    response: serde_json::json!({"ok": true}),
+                    is_error: false,
+                    cancelled: false,
+                },
+            ),
+            (
+                ItemRole::System,
+                ItemContent::ApprovalRequest {
+                    request_id: "req-1".into(),
+                    tool_name: "write_file".into(),
+                    summary: "Write notes.md".into(),
+                    args_json: r#"{"path":"notes.md"}"#.into(),
+                    block_id: Some("ap-1".into()),
+                },
+            ),
+            (
+                ItemRole::System,
+                ItemContent::ApprovalDecision {
+                    request_id: "req-1".into(),
+                    tool_name: "write_file".into(),
+                    status: ApprovalStatus::Approved,
+                    reason: Some("ok".into()),
+                },
+            ),
+            (
+                ItemRole::System,
+                ItemContent::ErrorNotice {
+                    failure_kind: TurnFailureKind::Retryable {
+                        retry_after_ms: Some(1000),
+                    },
+                    message: "rate limited".into(),
+                    retryable: true,
+                },
+            ),
+            (
+                ItemRole::System,
+                ItemContent::SystemNotice {
+                    text: "session resumed".into(),
+                },
+            ),
+        ];
+
+        for (idx, (role, content)) in samples.into_iter().enumerate() {
+            let item = ConversationItem::from_content(
+                format!("i-{idx}"),
+                "t1",
+                idx as u64,
+                role,
+                &content,
+                None,
+                None,
+                100 + idx as u64,
+            )
+            .unwrap();
+            assert_eq!(item.kind, content.kind());
+            assert_eq!(item.decode_content().unwrap(), content);
+        }
+
+        // Declared kind mismatch must fail decode_content cleanly.
+        let mut mismatched = ConversationItem::from_content(
+            "bad",
+            "t1",
+            0,
+            ItemRole::Model,
+            &ItemContent::Text {
+                markdown: "hi".into(),
+            },
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        mismatched.kind = ItemKind::Thought;
+        assert!(matches!(
+            mismatched.decode_content(),
+            Err(StorageError::Serialization(_))
+        ));
+    }
+
+    #[test]
+    fn project_items_to_blocks_pairs_tool_calls_and_approvals_for_hydration() {
+        let items = vec![
+            ConversationItem::from_content(
+                "u1",
+                "t1",
+                0,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: "Check status".into(),
+                },
+                None,
+                None,
+                10,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "th1",
+                "t1",
+                1,
+                ItemRole::Model,
+                &ItemContent::Thought {
+                    text: "Need tool".into(),
+                    collapsed: true,
+                    duration_ms: Some(50),
+                },
+                None,
+                Some("sig-th".into()),
+                11,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fc1",
+                "t1",
+                2,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "c1".into(),
+                    name: "status".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                None,
+                Some("sig-fc".into()),
+                12,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr1",
+                "t1",
+                3,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "c1".into(),
+                    name: "status".into(),
+                    response: serde_json::json!({"healthy": true}),
+                    is_error: false,
+                    cancelled: false,
+                },
+                None,
+                None,
+                13,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "ap1",
+                "t1",
+                4,
+                ItemRole::System,
+                &ItemContent::ApprovalRequest {
+                    request_id: "req-1".into(),
+                    tool_name: "restart".into(),
+                    summary: "Restart service".into(),
+                    args_json: "{}".into(),
+                    block_id: Some("ap-card-1".into()),
+                },
+                None,
+                None,
+                14,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "ad1",
+                "t1",
+                5,
+                ItemRole::System,
+                &ItemContent::ApprovalDecision {
+                    request_id: "req-1".into(),
+                    tool_name: "restart".into(),
+                    status: ApprovalStatus::Denied,
+                    reason: Some("user_denied".into()),
+                },
+                None,
+                None,
+                15,
+            )
+            .unwrap(),
+        ];
+
+        let blocks = project_items_to_blocks(&items);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].role, BlockRole::User);
+        assert_eq!(blocks[0].content, "Check status");
+        assert_eq!(blocks[1].kind, BlockKind::Reasoning);
+        assert_eq!(blocks[2].kind, BlockKind::ToolCall);
+        assert!(blocks[2].completed);
+        assert!(matches!(
+            blocks[2].meta,
+            Some(BlockMeta::ToolCall {
+                status: ToolCallStatus::Succeeded,
+                result_json: Some(_),
+                thought_signature: Some(_),
+                ..
+            })
+        ));
+        assert_eq!(blocks[3].block_id, "ap-card-1");
+        assert!(blocks[3].completed);
+        assert!(matches!(
+            blocks[3].meta,
+            Some(BlockMeta::Approval {
+                status: ApprovalStatus::Denied,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn settings_store_and_complete_interrupted_turn_default_contract() {
+        use std::sync::Mutex;
+
+        struct MockStore {
+            settings: Mutex<AppSettings>,
+            items: Mutex<Vec<ConversationItem>>,
+            last_update: Mutex<Option<(String, TurnStatusUpdate)>>,
+        }
+
+        impl SettingsStore for MockStore {
+            fn load_settings(&self) -> Result<AppSettings, StorageError> {
+                Ok(self.settings.lock().unwrap().clone())
+            }
+            fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+                *self.settings.lock().unwrap() = settings.clone();
+                Ok(())
+            }
+        }
+
+        impl ConversationStore for MockStore {
+            fn create_conversation(&self, id: &str, title: &str, now_ms: u64) -> Result<ConversationSummary, StorageError> {
+                Ok(ConversationSummary {
+                    id: id.into(),
+                    title: title.into(),
+                    archived: false,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    turn_count: 0,
+                    preview_text: None,
+                })
+            }
+            fn list_conversations(&self, _include_archived: bool) -> Result<Vec<ConversationSummary>, StorageError> { Ok(Vec::new()) }
+            fn get_conversation(&self, _conversation_id: &str) -> Result<Option<ConversationRecord>, StorageError> { Ok(None) }
+            fn rename_conversation(&self, _conversation_id: &str, _title: &str, _now_ms: u64) -> Result<ConversationSummary, StorageError> { Err(StorageError::NotFound(String::new())) }
+            fn set_conversation_archived(&self, _conversation_id: &str, _archived: bool, _now_ms: u64) -> Result<ConversationSummary, StorageError> { Err(StorageError::NotFound(String::new())) }
+            fn delete_conversation(&self, _conversation_id: &str) -> Result<bool, StorageError> { Ok(false) }
+            fn start_turn(&self, _turn: &TurnRecord) -> Result<(), StorageError> { Ok(()) }
+            fn update_turn_status(&self, turn_id: &str, update: &TurnStatusUpdate) -> Result<(), StorageError> {
+                *self.last_update.lock().unwrap() = Some((turn_id.to_owned(), update.clone()));
+                Ok(())
+            }
+            fn get_turn(&self, _turn_id: &str) -> Result<Option<TurnRecord>, StorageError> { Ok(None) }
+            fn list_turns(&self, _conversation_id: &str) -> Result<Vec<TurnRecord>, StorageError> { Ok(Vec::new()) }
+            fn append_item(&self, item: &ConversationItem) -> Result<(), StorageError> {
+                self.items.lock().unwrap().push(item.clone());
+                Ok(())
+            }
+            fn list_items(&self, _conversation_id: &str) -> Result<Vec<ConversationItem>, StorageError> { Ok(self.items.lock().unwrap().clone()) }
+            fn list_turn_items(&self, _turn_id: &str) -> Result<Vec<ConversationItem>, StorageError> { Ok(self.items.lock().unwrap().clone()) }
+            fn add_blob_refs(&self, _refs: &[BlobRefRecord]) -> Result<(), StorageError> { Ok(()) }
+            fn list_referenced_blob_ids(&self) -> Result<HashSet<String>, StorageError> { Ok(HashSet::new()) }
+            fn recover_in_flight_turns(&self, _now_ms: u64) -> Result<CrashRecoveryReport, StorageError> { Ok(CrashRecoveryReport::default()) }
+        }
+
+        let store = MockStore {
+            settings: Mutex::new(AppSettings::default()),
+            items: Mutex::new(Vec::new()),
+            last_update: Mutex::new(None),
+        };
+
+        let mut updated_settings = store.load_settings().unwrap();
+        updated_settings.show_l0_badge = true;
+        store.save_settings(&updated_settings).unwrap();
+        assert!(store.load_settings().unwrap().show_l0_badge);
+
+        let synth = ConversationItem::from_content(
+            "synth-1",
+            "t1",
+            2,
+            ItemRole::Tool,
+            &ItemContent::FunctionResponse {
+                call_id: "c1".into(),
+                name: "lookup".into(),
+                response: serde_json::json!({"cancelled": true}),
+                is_error: true,
+                cancelled: true,
+            },
+            None,
+            None,
+            500,
+        )
+        .unwrap();
+        let update = TurnStatusUpdate {
+            status: TurnStatus::Interrupted,
+            finished_at_ms: Some(500),
+            interrupted: Some(InterruptedTurnInfo {
+                generated: String::new(),
+                spoken_until: None,
+                reason: InterruptReason::UserBargeIn,
+            }),
+            usage: None,
+            failure_kind: None,
+            failure_message: None,
+        };
+        store
+            .complete_interrupted_turn("t1", &[synth], &update)
+            .unwrap();
+        assert_eq!(store.items.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.last_update.lock().unwrap().as_ref().unwrap().1.status,
+            TurnStatus::Interrupted
+        );
     }
 }

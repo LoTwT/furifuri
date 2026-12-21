@@ -895,6 +895,11 @@ impl UiPatchCoalescer {
                             turn_id: p_turn,
                             block_id: p_block,
                             ..
+                        }
+                        | UiPatchOp::BlockMetaUpdated {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            ..
                         } if *p_turn == turn_id && *p_block == block_id => {
                             break;
                         }
@@ -963,6 +968,11 @@ impl UiPatchCoalescer {
                             return;
                         }
                         UiPatchOp::BlockCompleted {
+                            turn_id: p_turn,
+                            block_id: p_block,
+                            ..
+                        }
+                        | UiPatchOp::BlockDelta {
                             turn_id: p_turn,
                             block_id: p_block,
                             ..
@@ -1048,7 +1058,7 @@ pub fn apply_patch_batch(
                 for block in &mut projection.blocks {
                     if block.turn_id == *turn_id && !block.completed {
                         block.completed = true;
-                        block.last_seq = *last_seq;
+                        block.last_seq = block.last_seq.max(*last_seq);
                     }
                 }
             }
@@ -1088,7 +1098,7 @@ pub fn apply_patch_batch(
                     .find(|b| b.turn_id == *turn_id && b.block_id == *block_id)
                 {
                     block.content.push_str(delta);
-                    block.last_seq = *last_seq;
+                    block.last_seq = block.last_seq.max(*last_seq);
                 }
             }
             UiPatchOp::BlockMetaUpdated {
@@ -1103,7 +1113,7 @@ pub fn apply_patch_batch(
                     .find(|b| b.turn_id == *turn_id && b.block_id == *block_id)
                 {
                     block.meta = Some(meta.clone());
-                    block.last_seq = *last_seq;
+                    block.last_seq = block.last_seq.max(*last_seq);
                 }
             }
             UiPatchOp::BlockCompleted {
@@ -1117,7 +1127,7 @@ pub fn apply_patch_batch(
                     .find(|b| b.turn_id == *turn_id && b.block_id == *block_id)
                 {
                     block.completed = true;
-                    block.last_seq = *last_seq;
+                    block.last_seq = block.last_seq.max(*last_seq);
                 }
             }
             UiPatchOp::DraftUpdated {
@@ -1805,5 +1815,106 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn interleaved_block_delta_and_meta_updates_preserve_client_parity_and_monotonic_last_seq() {
+        let mut coalescer = UiPatchCoalescer::new(CoalescerConfig::clamped(33));
+        let mut client = coalescer.get_snapshot();
+
+        coalescer.ingest(
+            StreamEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            100,
+        );
+        coalescer.ingest(
+            StreamEvent::RichBlockStarted {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "reason-1".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Reasoning,
+                initial_text: "Step 1".into(),
+                meta: Some(BlockMeta::Reasoning {
+                    collapsed: true,
+                    thought_signature: Some("sig-1".into()),
+                    duration_ms: Some(10),
+                }),
+            },
+            102,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 3,
+                block_id: "reason-1".into(),
+                delta: " -> Step 2".into(),
+            },
+            104,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockMetaUpdated {
+                turn_id: "t1".into(),
+                seq: 4,
+                block_id: "reason-1".into(),
+                meta: BlockMeta::Reasoning {
+                    collapsed: false,
+                    thought_signature: Some("sig-2".into()),
+                    duration_ms: Some(25),
+                },
+            },
+            106,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 5,
+                block_id: "reason-1".into(),
+                delta: " -> Step 3".into(),
+            },
+            108,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockMetaUpdated {
+                turn_id: "t1".into(),
+                seq: 6,
+                block_id: "reason-1".into(),
+                meta: BlockMeta::Reasoning {
+                    collapsed: false,
+                    thought_signature: Some("sig-3".into()),
+                    duration_ms: Some(40),
+                },
+            },
+            110,
+        );
+        coalescer.ingest(
+            StreamEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 7,
+                block_id: "reason-1".into(),
+                delta: " -> Done".into(),
+            },
+            112,
+        );
+
+        // Flush all interleaved operations in a single 33ms batch.
+        let batch = coalescer.flush(135).expect("interleaved batch should flush");
+        apply_patch_batch(&mut client, &batch).unwrap();
+
+        let authoritative = coalescer.get_snapshot();
+        assert_eq!(client, authoritative);
+        assert_eq!(client.blocks.len(), 1);
+        assert_eq!(client.blocks[0].content, "Step 1 -> Step 2 -> Step 3 -> Done");
+        assert_eq!(client.blocks[0].last_seq, 7);
+        assert_eq!(
+            client.blocks[0].meta,
+            Some(BlockMeta::Reasoning {
+                collapsed: false,
+                thought_signature: Some("sig-3".into()),
+                duration_ms: Some(40),
+            })
+        );
     }
 }

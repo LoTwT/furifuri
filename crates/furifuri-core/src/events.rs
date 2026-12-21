@@ -397,27 +397,50 @@ impl AgentEvent {
     }
 }
 
-/// Allocates the next strictly increasing `StreamEvent` sequence number.
+/// Fixed sequence stride reserved per source `AgentEvent`.
 ///
-/// Always advances above both the previous projected sequence (`*seq_cursor`) and the
-/// source event's `seq` so multi-event projections (e.g. `ToolCallCompleted`, `TurnFailed`)
-/// never collide or get dropped as `OutOfOrderSeq` by [`crate::UiPatchCoalescer`].
-fn next_projected_seq(seq_cursor: &mut u64, source_seq: u64) -> u64 {
-    let next = (*seq_cursor + 1).max(source_seq.max(1));
-    *seq_cursor = next;
-    next
+/// Each `AgentEvent` expands into at most 3 `StreamEvent`s (`TurnFailed` emits 3;
+/// `ToolCallCompleted` and `ApprovalResolved` emit 2; all other events emit 1).
+/// Using a fixed deterministic stride `4` guarantees:
+/// - `source_seq == 0` stays `0` so `UiPatchCoalescer` rejects it as `InvalidSeq`;
+/// - duplicate or regressed `source_seq` produces a `<=` sequence so `UiPatchCoalescer`
+///   rejects it as `OutOfOrderSeq`;
+/// - multi-step expansions for `source_seq` (`base`, `base + 1`, `base + 2`) never collide
+///   with `source_seq + 1` (`base + 4`).
+const PROJECTED_SEQ_STRIDE: u64 = 4;
+
+fn projected_seq_base(seq_cursor: &mut u64, source_seq: u64) -> u64 {
+    if source_seq == 0 {
+        return 0;
+    }
+    if source_seq > *seq_cursor {
+        *seq_cursor = source_seq;
+    }
+    (source_seq - 1)
+        .saturating_mul(PROJECTED_SEQ_STRIDE)
+        .saturating_add(1)
+}
+
+fn projected_seq_step(base: u64, offset: u64) -> u64 {
+    if base == 0 {
+        0
+    } else {
+        base.saturating_add(offset)
+    }
 }
 
 /// Pure, canonical mapping from a single control-plane [`AgentEvent`] into zero or more
 /// [`StreamEvent`]s ready for [`crate::UiPatchCoalescer::ingest`].
 ///
 /// Pass a conversation-epoch `seq_cursor` (initialized to `0` on each epoch/hydration)
-/// so multi-step expansions receive strictly monotonic sequence numbers.
+/// to track the highest source sequence seen; invalid (`0`), duplicate, or regressed
+/// source sequences are preserved without lifting so [`crate::UiPatchCoalescer`] enforces
+/// `InvalidSeq` and `OutOfOrderSeq`.
 pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<StreamEvent> {
     match event {
         AgentEvent::DraftStarted { turn_id, seq, .. } => vec![StreamEvent::DraftUpdated {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             stable_text: String::new(),
             provisional_text: String::new(),
         }],
@@ -428,26 +451,26 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             provisional_text,
         } => vec![StreamEvent::DraftUpdated {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             stable_text: stable_text.clone(),
             provisional_text: provisional_text.clone(),
         }],
         AgentEvent::DraftCommitted { turn_id, seq }
         | AgentEvent::DraftCancelled { turn_id, seq } => vec![StreamEvent::DraftCleared {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
         }],
         AgentEvent::TurnStarted { turn_id, seq } => vec![StreamEvent::TurnStarted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
         }],
         AgentEvent::TurnCompleted { turn_id, seq, .. } => vec![StreamEvent::TurnCompleted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
         }],
         AgentEvent::TurnInterrupted { turn_id, seq, .. } => vec![StreamEvent::TurnInterrupted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
         }],
         AgentEvent::TurnFailed {
             turn_id,
@@ -455,10 +478,11 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             kind,
             message,
         } => {
-            let err_block_id = format!("{turn_id}-error-{}", next_projected_seq(seq_cursor, *seq));
-            let s1 = *seq_cursor;
-            let s2 = next_projected_seq(seq_cursor, s1 + 1);
-            let s3 = next_projected_seq(seq_cursor, s2 + 1);
+            let base = projected_seq_base(seq_cursor, *seq);
+            let s1 = projected_seq_step(base, 0);
+            let s2 = projected_seq_step(base, 1);
+            let s3 = projected_seq_step(base, 2);
+            let err_block_id = format!("{turn_id}-error-{s1}");
             vec![
                 StreamEvent::RichBlockStarted {
                     turn_id: turn_id.clone(),
@@ -494,7 +518,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             meta,
         } => vec![StreamEvent::RichBlockStarted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             block_id: block_id.clone(),
             role: *role,
             kind: *kind,
@@ -508,7 +532,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             delta,
         } => vec![StreamEvent::BlockDelta {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             block_id: block_id.clone(),
             delta: delta.clone(),
         }],
@@ -519,7 +543,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             meta,
         } => vec![StreamEvent::BlockMetaUpdated {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             block_id: block_id.clone(),
             meta: meta.clone(),
         }],
@@ -529,7 +553,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             block_id,
         } => vec![StreamEvent::BlockCompleted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             block_id: block_id.clone(),
         }],
         AgentEvent::ToolCallRequested {
@@ -543,7 +567,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             thought_signature,
         } => vec![StreamEvent::RichBlockStarted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             block_id: block_id.clone(),
             role: BlockRole::Tool,
             kind: BlockKind::ToolCall,
@@ -579,8 +603,9 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             } else {
                 ToolCallStatus::Succeeded
             };
-            let s1 = next_projected_seq(seq_cursor, *seq);
-            let s2 = next_projected_seq(seq_cursor, s1 + 1);
+            let base = projected_seq_base(seq_cursor, *seq);
+            let s1 = projected_seq_step(base, 0);
+            let s2 = projected_seq_step(base, 1);
             vec![
                 StreamEvent::BlockMetaUpdated {
                     turn_id: turn_id.clone(),
@@ -614,7 +639,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             args_json,
         } => vec![StreamEvent::RichBlockStarted {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             block_id: block_id.clone(),
             role: BlockRole::System,
             kind: BlockKind::ArtifactCard,
@@ -639,8 +664,9 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             status,
             reason,
         } => {
-            let s1 = next_projected_seq(seq_cursor, *seq);
-            let s2 = next_projected_seq(seq_cursor, s1 + 1);
+            let base = projected_seq_base(seq_cursor, *seq);
+            let s1 = projected_seq_step(base, 0);
+            let s2 = projected_seq_step(base, 1);
             vec![
                 StreamEvent::BlockMetaUpdated {
                     turn_id: turn_id.clone(),
@@ -664,7 +690,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
         }
         AgentEvent::StateAxesChanged { turn_id, seq, axes } => vec![StreamEvent::StateAxesUpdated {
             turn_id: turn_id.clone(),
-            seq: next_projected_seq(seq_cursor, *seq),
+            seq: projected_seq_base(seq_cursor, *seq),
             axes: axes.clone(),
         }],
         // Speech playback progress and background task summaries update state axes
@@ -672,5 +698,190 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
         AgentEvent::SpeechPlayback { .. }
         | AgentEvent::SpeechStopped { .. }
         | AgentEvent::TaskUpdated { .. } => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patch_coalescer::{IngestResult, StaleReason, UiPatchCoalescer};
+    use crate::state_axes::RunAxis;
+
+    #[test]
+    fn project_agent_event_preserves_invalid_and_out_of_order_seq_for_coalescer() {
+        let mut coalescer = UiPatchCoalescer::default();
+        let mut cursor = 0u64;
+
+        // seq == 0 must stay 0 and be rejected as InvalidSeq.
+        let zero_events = project_agent_event(
+            &AgentEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 0,
+            },
+            &mut cursor,
+        );
+        assert_eq!(zero_events.len(), 1);
+        assert_eq!(zero_events[0].seq(), 0);
+        assert_eq!(
+            coalescer.ingest(zero_events.into_iter().next().unwrap(), 10),
+            IngestResult::DroppedStale {
+                reason: StaleReason::InvalidSeq
+            }
+        );
+
+        // Normal progression: seq 1 -> base 1, seq 2 -> base 5.
+        for ev in project_agent_event(
+            &AgentEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            &mut cursor,
+        ) {
+            assert!(matches!(coalescer.ingest(ev, 11), IngestResult::Accepted { .. }));
+        }
+        for ev in project_agent_event(
+            &AgentEvent::BlockStarted {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "b1".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Markdown,
+                initial_text: "hi".into(),
+                meta: None,
+            },
+            &mut cursor,
+        ) {
+            assert!(matches!(coalescer.ingest(ev, 12), IngestResult::Accepted { .. }));
+        }
+
+        // Duplicate seq == 2 must NOT be lifted; coalescer rejects as OutOfOrderSeq.
+        let dup = project_agent_event(
+            &AgentEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "b1".into(),
+                delta: " dup".into(),
+            },
+            &mut cursor,
+        );
+        assert_eq!(dup[0].seq(), 5);
+        assert_eq!(
+            coalescer.ingest(dup.into_iter().next().unwrap(), 13),
+            IngestResult::DroppedStale {
+                reason: StaleReason::OutOfOrderSeq
+            }
+        );
+
+        // Regressed seq == 1 must NOT be lifted; coalescer rejects as OutOfOrderSeq.
+        let regressed = project_agent_event(
+            &AgentEvent::BlockDelta {
+                turn_id: "t1".into(),
+                seq: 1,
+                block_id: "b1".into(),
+                delta: " old".into(),
+            },
+            &mut cursor,
+        );
+        assert_eq!(regressed[0].seq(), 1);
+        assert_eq!(
+            coalescer.ingest(regressed.into_iter().next().unwrap(), 14),
+            IngestResult::DroppedStale {
+                reason: StaleReason::OutOfOrderSeq
+            }
+        );
+    }
+
+    #[test]
+    fn multi_step_expansions_do_not_collide_with_following_source_seq_plus_one() {
+        let mut coalescer = UiPatchCoalescer::default();
+        let mut cursor = 0u64;
+
+        let sequence = vec![
+            AgentEvent::TurnStarted {
+                turn_id: "t1".into(),
+                seq: 1,
+            },
+            AgentEvent::ToolCallRequested {
+                turn_id: "t1".into(),
+                seq: 2,
+                block_id: "tc-1".into(),
+                call_id: "c1".into(),
+                name: "search".into(),
+                args_json: "{}".into(),
+                cancel_policy: CancelPolicy::Abortable,
+                thought_signature: None,
+            },
+            // Multi-step (2 events): seq 3 -> 9, 10
+            AgentEvent::ToolCallCompleted {
+                turn_id: "t1".into(),
+                seq: 3,
+                block_id: "tc-1".into(),
+                call_id: "c1".into(),
+                name: "search".into(),
+                args_json: "{}".into(),
+                result_json: r#"{"ok":true}"#.into(),
+                cancel_policy: CancelPolicy::Abortable,
+                is_error: false,
+                cancelled: false,
+                thought_signature: None,
+            },
+            // Immediate source_seq + 1 (4 -> 13) must be accepted cleanly.
+            AgentEvent::ApprovalRequested {
+                turn_id: "t1".into(),
+                seq: 4,
+                block_id: "ap-1".into(),
+                request_id: "req-1".into(),
+                tool_name: "write_file".into(),
+                summary: "Write file".into(),
+                args_json: "{}".into(),
+            },
+            // Multi-step (2 events): seq 5 -> 17, 18
+            AgentEvent::ApprovalResolved {
+                turn_id: "t1".into(),
+                seq: 5,
+                block_id: "ap-1".into(),
+                request_id: "req-1".into(),
+                tool_name: "write_file".into(),
+                summary: "Write file".into(),
+                args_json: "{}".into(),
+                status: ApprovalStatus::Approved,
+                reason: None,
+            },
+            // Multi-step (3 events): seq 6 -> 21, 22, 23
+            AgentEvent::TurnFailed {
+                turn_id: "t1".into(),
+                seq: 6,
+                kind: TurnFailureKind::NetworkError,
+                message: "connection reset".into(),
+            },
+            // Immediate source_seq + 1 (7 -> 25) for StateAxesChanged must be accepted cleanly.
+            AgentEvent::StateAxesChanged {
+                turn_id: "t1".into(),
+                seq: 7,
+                axes: StateAxesSnapshot {
+                    run: RunAxis::Error {
+                        message: "connection reset".into(),
+                    },
+                    ..StateAxesSnapshot::default()
+                },
+            },
+        ];
+
+        let mut ts = 100u64;
+        for ev in &sequence {
+            for stream_ev in project_agent_event(ev, &mut cursor) {
+                assert!(
+                    matches!(coalescer.ingest(stream_ev, ts), IngestResult::Accepted { .. }),
+                    "event seq={} should not be falsely dropped",
+                    ev.seq()
+                );
+                ts += 1;
+            }
+        }
+
+        let snap = coalescer.get_snapshot();
+        assert_eq!(snap.dropped_stale_events, 0);
+        assert_eq!(snap.blocks.len(), 3);
+        assert!(snap.blocks.iter().all(|b| b.completed));
     }
 }

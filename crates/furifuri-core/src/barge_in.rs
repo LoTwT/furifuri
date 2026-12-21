@@ -18,7 +18,7 @@ use crate::patch_coalescer::{
 use crate::protocol::CancelPolicy;
 use crate::state_axes::{CompanionPhase, StateAxesSnapshot, derive_companion_phase};
 use crate::storage::{
-    ConversationItem, InterruptReason, InterruptedTurnInfo, ItemKind, ItemRole,
+    ConversationItem, InterruptReason, InterruptedTurnInfo, ItemContent, ItemRole,
 };
 
 /// Descriptor of an in-flight tool call present when a turn is interrupted.
@@ -142,15 +142,6 @@ pub fn close_interrupted_turn(state: InFlightTurnState) -> InterruptedTurnClosur
         });
         debug_assert!(response.is_object(), "synthetic ToolResult response must be a JSON object");
 
-        let content_json = json!({
-            "call_id": call.call_id,
-            "name": call.name,
-            "response": response,
-            "is_error": true,
-            "cancelled": true,
-        })
-        .to_string();
-
         let provider_raw_json = json!({
             "functionResponse": {
                 "id": call.call_id,
@@ -160,17 +151,24 @@ pub fn close_interrupted_turn(state: InFlightTurnState) -> InterruptedTurnClosur
         })
         .to_string();
 
-        let item = ConversationItem {
-            id: format!("{}-synth-tool-{}", state.turn_id, call.call_id),
-            turn_id: state.turn_id.clone(),
-            ord,
-            role: ItemRole::Tool,
-            kind: ItemKind::FunctionResponse,
-            content_json,
-            provider_raw_json: Some(provider_raw_json),
-            thought_signature: call.thought_signature.clone(),
-            created_at_ms: state.now_ms,
+        let content = ItemContent::FunctionResponse {
+            call_id: call.call_id.clone(),
+            name: call.name.clone(),
+            response: response.clone(),
+            is_error: true,
+            cancelled: true,
         };
+        let item = ConversationItem::from_content(
+            format!("{}-synth-tool-{}", state.turn_id, call.call_id),
+            state.turn_id.clone(),
+            ord,
+            ItemRole::Tool,
+            &content,
+            Some(provider_raw_json),
+            call.thought_signature.clone(),
+            state.now_ms,
+        )
+        .expect("ItemContent::FunctionResponse serialization cannot fail");
         ord += 1;
 
         synthetic_items.push(item.clone());
@@ -187,25 +185,23 @@ pub fn close_interrupted_turn(state: InFlightTurnState) -> InterruptedTurnClosur
         if approval.resolved {
             continue;
         }
-        let content_json = json!({
-            "request_id": approval.request_id,
-            "tool_name": approval.tool_name,
-            "status": approval_terminal_status.as_str(),
-            "reason": state.reason.as_str(),
-        })
-        .to_string();
-
-        let item = ConversationItem {
-            id: format!("{}-synth-approval-{}", state.turn_id, approval.request_id),
-            turn_id: state.turn_id.clone(),
-            ord,
-            role: ItemRole::System,
-            kind: ItemKind::ApprovalDecision,
-            content_json,
-            provider_raw_json: None,
-            thought_signature: None,
-            created_at_ms: state.now_ms,
+        let content = ItemContent::ApprovalDecision {
+            request_id: approval.request_id.clone(),
+            tool_name: approval.tool_name.clone(),
+            status: approval_terminal_status,
+            reason: Some(state.reason.as_str().to_owned()),
         };
+        let item = ConversationItem::from_content(
+            format!("{}-synth-approval-{}", state.turn_id, approval.request_id),
+            state.turn_id.clone(),
+            ord,
+            ItemRole::System,
+            &content,
+            None,
+            None,
+            state.now_ms,
+        )
+        .expect("ItemContent::ApprovalDecision serialization cannot fail");
         ord += 1;
 
         synthetic_items.push(item.clone());
@@ -248,27 +244,18 @@ pub fn close_interrupted_turn_from_items(
 
     for item in existing_items {
         max_ord = max_ord.max(item.ord + 1);
-        match item.kind {
-            ItemKind::Text if item.role == ItemRole::Model => {
-                if let Ok(val) = serde_json::from_str::<Value>(&item.content_json)
-                    && let Some(text) = val.get("text").and_then(Value::as_str)
-                {
-                    generated.push_str(text);
-                }
+        let Ok(content) = item.decode_content() else {
+            continue;
+        };
+        match content {
+            ItemContent::Text { markdown } if item.role == ItemRole::Model => {
+                generated.push_str(&markdown);
             }
-            ItemKind::FunctionResponse => {
-                if let Ok(val) = serde_json::from_str::<Value>(&item.content_json)
-                    && let Some(call_id) = val.get("call_id").and_then(Value::as_str)
-                {
-                    responded_calls.insert(call_id.to_owned());
-                }
+            ItemContent::FunctionResponse { call_id, .. } => {
+                responded_calls.insert(call_id);
             }
-            ItemKind::ApprovalDecision => {
-                if let Ok(val) = serde_json::from_str::<Value>(&item.content_json)
-                    && let Some(req_id) = val.get("request_id").and_then(Value::as_str)
-                {
-                    resolved_approvals.insert(req_id.to_owned());
-                }
+            ItemContent::ApprovalDecision { request_id, .. } => {
+                resolved_approvals.insert(request_id);
             }
             _ => {}
         }
@@ -278,58 +265,38 @@ pub fn close_interrupted_turn_from_items(
     let mut approvals = Vec::new();
 
     for item in existing_items {
-        match item.kind {
-            ItemKind::FunctionCall => {
-                if let Ok(val) = serde_json::from_str::<Value>(&item.content_json) {
-                    let call_id = val
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&item.id)
-                        .to_owned();
-                    let name = val
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown_tool")
-                        .to_owned();
-                    let cancel_policy = val
-                        .get("cancel_policy")
-                        .and_then(Value::as_str)
-                        .and_then(CancelPolicy::parse)
-                        .unwrap_or(CancelPolicy::Abortable);
-                    let already_responded = responded_calls.contains(&call_id);
-                    tool_calls.push(PendingToolCall {
-                        call_id,
-                        name,
-                        cancel_policy,
-                        thought_signature: item.thought_signature.clone(),
-                        already_responded,
-                    });
-                }
+        let Ok(content) = item.decode_content() else {
+            continue;
+        };
+        match content {
+            ItemContent::FunctionCall {
+                call_id,
+                name,
+                cancel_policy,
+                ..
+            } => {
+                let already_responded = responded_calls.contains(&call_id);
+                tool_calls.push(PendingToolCall {
+                    call_id,
+                    name,
+                    cancel_policy,
+                    thought_signature: item.thought_signature.clone(),
+                    already_responded,
+                });
             }
-            ItemKind::ApprovalRequest => {
-                if let Ok(val) = serde_json::from_str::<Value>(&item.content_json) {
-                    let request_id = val
-                        .get("request_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&item.id)
-                        .to_owned();
-                    let tool_name = val
-                        .get("tool_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown_tool")
-                        .to_owned();
-                    let block_id = val
-                        .get("block_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let resolved = resolved_approvals.contains(&request_id);
-                    approvals.push(PendingApproval {
-                        request_id,
-                        tool_name,
-                        block_id,
-                        resolved,
-                    });
-                }
+            ItemContent::ApprovalRequest {
+                request_id,
+                tool_name,
+                block_id,
+                ..
+            } => {
+                let resolved = resolved_approvals.contains(&request_id);
+                approvals.push(PendingApproval {
+                    request_id,
+                    tool_name,
+                    block_id,
+                    resolved,
+                });
             }
             _ => {}
         }
@@ -500,7 +467,7 @@ mod tests {
     use crate::events::{BlockMeta, BlockRole, ToolCallStatus};
     use crate::patch_coalescer::BlockKind;
     use crate::state_axes::{InputAxis, OverlayAxis, RunAxis, SpeechAxis};
-    use crate::storage::UsageStats;
+    use crate::storage::{ItemKind, UsageStats};
 
     fn roundtrip_and_replay(trace: &GoldenTrace) -> GoldenReplayReport {
         let jsonl = trace.to_jsonl().expect("trace should serialize to JSONL");
@@ -930,83 +897,104 @@ mod tests {
     #[test]
     fn golden_4_mid_tool_barge_in_and_crash_recovery_synthetic_tool_results() {
         // Simulate persisted items from a turn that crashed mid-tool-execution:
-        // call-1 already succeeded, call-2 (Abortable) and call-3 (MustComplete) are unpaired.
-        let persisted_items = vec![
-            ConversationItem {
-                id: "i1".into(),
-                turn_id: "t-crash".into(),
-                ord: 0,
-                role: ItemRole::Model,
-                kind: ItemKind::Text,
-                content_json: json!({"text": "Let me check three things."}).to_string(),
-                provider_raw_json: None,
-                thought_signature: None,
-                created_at_ms: 100,
-            },
-            ConversationItem {
-                id: "i2".into(),
-                turn_id: "t-crash".into(),
-                ord: 1,
-                role: ItemRole::Model,
-                kind: ItemKind::FunctionCall,
-                content_json: json!({
-                    "call_id": "call-1",
-                    "name": "fast_lookup",
-                    "cancel_policy": "abortable"
-                })
-                .to_string(),
-                provider_raw_json: None,
-                thought_signature: Some("sig-1".into()),
-                created_at_ms: 101,
-            },
-            ConversationItem {
-                id: "i3".into(),
-                turn_id: "t-crash".into(),
-                ord: 2,
-                role: ItemRole::Tool,
-                kind: ItemKind::FunctionResponse,
-                content_json: json!({
-                    "call_id": "call-1",
-                    "name": "fast_lookup",
-                    "response": {"ok": true}
-                })
-                .to_string(),
-                provider_raw_json: None,
-                thought_signature: None,
-                created_at_ms: 102,
-            },
-            ConversationItem {
-                id: "i4".into(),
-                turn_id: "t-crash".into(),
-                ord: 3,
-                role: ItemRole::Model,
-                kind: ItemKind::FunctionCall,
-                content_json: json!({
-                    "call_id": "call-2",
-                    "name": "slow_search",
-                    "cancel_policy": "abortable"
-                })
-                .to_string(),
-                provider_raw_json: None,
-                thought_signature: Some("sig-2".into()),
-                created_at_ms: 103,
-            },
-            ConversationItem {
-                id: "i5".into(),
-                turn_id: "t-crash".into(),
-                ord: 4,
-                role: ItemRole::Model,
-                kind: ItemKind::FunctionCall,
-                content_json: json!({
-                    "call_id": "call-3",
-                    "name": "commit_write",
-                    "cancel_policy": "must_complete"
-                })
-                .to_string(),
-                provider_raw_json: None,
-                thought_signature: Some("sig-3".into()),
-                created_at_ms: 104,
-            },
+        // call-1 already succeeded, call-2 (Abortable) and call-3 (MustComplete) are unpaired,
+        // and req-open is an unresolved approval request.
+        let mut persisted_items = vec![
+            ConversationItem::from_content(
+                "i1",
+                "t-crash",
+                0,
+                ItemRole::Model,
+                &ItemContent::Text {
+                    markdown: "Let me check three things.".into(),
+                },
+                None,
+                None,
+                100,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "i2",
+                "t-crash",
+                1,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "call-1".into(),
+                    name: "fast_lookup".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                None,
+                Some("sig-1".into()),
+                101,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "i3",
+                "t-crash",
+                2,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "call-1".into(),
+                    name: "fast_lookup".into(),
+                    response: json!({"ok": true}),
+                    is_error: false,
+                    cancelled: false,
+                },
+                None,
+                None,
+                102,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "i4",
+                "t-crash",
+                3,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "call-2".into(),
+                    name: "slow_search".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                None,
+                Some("sig-2".into()),
+                103,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "i5",
+                "t-crash",
+                4,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "call-3".into(),
+                    name: "commit_write".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::MustComplete,
+                },
+                None,
+                Some("sig-3".into()),
+                104,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "i6",
+                "t-crash",
+                5,
+                ItemRole::System,
+                &ItemContent::ApprovalRequest {
+                    request_id: "req-open".into(),
+                    tool_name: "commit_write".into(),
+                    summary: "Commit write".into(),
+                    args_json: "{}".into(),
+                    block_id: Some("ap-open".into()),
+                },
+                None,
+                None,
+                105,
+            )
+            .unwrap(),
         ];
 
         let closure = close_interrupted_turn_from_items(
@@ -1020,22 +1008,48 @@ mod tests {
         assert_eq!(closure.interrupted_info.spoken_until, None);
         assert_eq!(closure.interrupted_info.reason, InterruptReason::Crash);
         assert_eq!(closure.synthetic_tool_results.len(), 2);
+        assert_eq!(closure.closed_approvals.len(), 1);
+        assert_eq!(closure.closed_approvals[0].status, ApprovalStatus::Expired);
         assert_eq!(closure.non_abortable_call_ids, vec!["call-3"]);
 
-        // Every synthetic tool result MUST have a JSON Object response and preserve call_id/name.
+        // Every synthetic tool result MUST have a JSON Object response, decode cleanly via
+        // `ItemContent`, and preserve call_id/name.
         for synth in &closure.synthetic_tool_results {
             assert!(synth.response.is_object());
             assert_eq!(synth.response["cancelled"], json!(true));
             assert_eq!(synth.response["reason"], json!("crash"));
             assert_eq!(synth.item.role, ItemRole::Tool);
             assert_eq!(synth.item.kind, ItemKind::FunctionResponse);
+            assert!(matches!(
+                synth.item.decode_content().unwrap(),
+                ItemContent::FunctionResponse {
+                    cancelled: true,
+                    is_error: true,
+                    ..
+                }
+            ));
         }
         assert_eq!(closure.synthetic_tool_results[0].call_id, "call-2");
         assert_eq!(closure.synthetic_tool_results[0].name, "slow_search");
-        assert_eq!(closure.synthetic_tool_results[0].item.ord, 5);
+        assert_eq!(closure.synthetic_tool_results[0].item.ord, 6);
         assert_eq!(closure.synthetic_tool_results[1].call_id, "call-3");
         assert_eq!(closure.synthetic_tool_results[1].name, "commit_write");
-        assert_eq!(closure.synthetic_tool_results[1].item.ord, 6);
+        assert_eq!(closure.synthetic_tool_results[1].item.ord, 7);
+        assert_eq!(closure.closed_approvals[0].item.ord, 8);
+
+        // Idempotency: re-running crash recovery after persisting `synthetic_items`
+        // must produce zero duplicate synthetic tool results or approvals.
+        persisted_items.extend(closure.synthetic_items.clone());
+        let second_pass = close_interrupted_turn_from_items(
+            "t-crash",
+            &persisted_items,
+            None,
+            InterruptReason::Crash,
+            600,
+        );
+        assert!(second_pass.synthetic_tool_results.is_empty());
+        assert!(second_pass.closed_approvals.is_empty());
+        assert!(second_pass.synthetic_items.is_empty());
 
         // Replay the matching barge-in event sequence through GoldenTrace.
         let trace = GoldenTrace::new(vec![

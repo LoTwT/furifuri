@@ -47,9 +47,10 @@ pub use storage::{
     AppSettings, BlobRefRecord, ConversationItem, ConversationRecord, ConversationStore,
     ConversationSummary, CrashRecoveryReport, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_LITE_MODEL,
     DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT, DEFAULT_REQUEST_TIMEOUT_MS,
-    InterruptReason, InterruptedTurnInfo, ItemKind, ItemRole, ProviderConfig, PttKeySetting,
-    SecretKey, SecretSource, SecretStatus, SecretStore, StorageError, TurnRecord, TurnStatus,
-    TurnStatusUpdate, UsageStats, mask_secret_hint,
+    InterruptReason, InterruptedTurnInfo, ItemContent, ItemKind, ItemRole, ProviderConfig,
+    PttKeySetting, SecretKey, SecretSource, SecretStatus, SecretStore, SettingsStore,
+    StorageError, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats, mask_secret_hint,
+    project_items_to_blocks,
 };
 
 pub const CRATE_NAME: &str = "furifuri-core";

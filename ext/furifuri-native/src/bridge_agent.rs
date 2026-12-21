@@ -709,6 +709,45 @@ thread_local! {
     static PATCH_SUBSCRIBERS: RefCell<PatchSubscribers> = RefCell::new(PatchSubscribers::default());
 }
 
+fn test_connectivity_sync(model: Option<String>) -> JsConnectivityResult {
+    let state = stub_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let chosen_model = model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.settings.provider.primary_model.clone());
+    let used_proxy =
+        !state.settings.provider.force_direct && state.settings.provider.proxy_url.is_some();
+
+    if !state.secret_status.has_key {
+        return JsConnectivityResult {
+            ok: false,
+            provider_id: state.settings.provider.provider_id.clone(),
+            model: chosen_model,
+            latency_ms: 0,
+            endpoint: state.settings.provider.api_base_url.clone(),
+            used_proxy,
+            error_kind: Some(TurnFailureKind::AuthError.as_str().to_owned()),
+            message: "API key is not configured".to_owned(),
+        };
+    }
+
+    JsConnectivityResult {
+        ok: true,
+        provider_id: state.settings.provider.provider_id.clone(),
+        model: chosen_model,
+        latency_ms: 1,
+        endpoint: state.settings.provider.api_base_url.clone(),
+        used_proxy,
+        error_kind: None,
+        message: format!(
+            "Stub connectivity probe succeeded (linked: {}, {})",
+            furifuri_storage::CRATE_NAME,
+            furifuri_agent::CRATE_NAME
+        ),
+    }
+}
+
 /// Native bridge exposing Furifuri's M1 Agent, conversation, settings, and secret APIs to TSX.
 ///
 /// In M1-PR0 this module provides deterministic in-memory stub behavior conforming strictly
@@ -778,43 +817,11 @@ impl AgentBridge {
     }
 
     /// Deterministic connectivity check stub validating settings + secret readiness.
-    pub(crate) fn test_connectivity(model: Option<String>) -> JsConnectivityResult {
-        let state = stub_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let chosen_model = model
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| state.settings.provider.primary_model.clone());
-        let used_proxy =
-            !state.settings.provider.force_direct && state.settings.provider.proxy_url.is_some();
-
-        if !state.secret_status.has_key {
-            return JsConnectivityResult {
-                ok: false,
-                provider_id: state.settings.provider.provider_id.clone(),
-                model: chosen_model,
-                latency_ms: 0,
-                endpoint: state.settings.provider.api_base_url.clone(),
-                used_proxy,
-                error_kind: Some(TurnFailureKind::AuthError.as_str().to_owned()),
-                message: "API key is not configured".to_owned(),
-            };
-        }
-
-        JsConnectivityResult {
-            ok: true,
-            provider_id: state.settings.provider.provider_id.clone(),
-            model: chosen_model,
-            latency_ms: 1,
-            endpoint: state.settings.provider.api_base_url.clone(),
-            used_proxy,
-            error_kind: None,
-            message: format!(
-                "Stub connectivity probe succeeded (linked: {}, {})",
-                furifuri_storage::CRATE_NAME,
-                furifuri_agent::CRATE_NAME
-            ),
-        }
+    ///
+    /// Exposed as `async fn` (`Promise<JsConnectivityResult>` in TypeScript) so M1-PR4a
+    /// can perform real network probes off the QuickJS/UI thread without breaking M1-PR3.
+    pub(crate) async fn test_connectivity(model: Option<String>) -> JsConnectivityResult {
+        test_connectivity_sync(model)
     }
 
     /// Lists conversations sorted by most recently updated first.
@@ -1069,13 +1076,13 @@ mod tests {
         assert_eq!(status.masked_hint.as_deref(), Some("AIza...9xQp"));
         assert_eq!(AgentBridge::get_secret_status(), status);
 
-        let conn = AgentBridge::test_connectivity(None);
+        let conn = test_connectivity_sync(None);
         assert!(conn.ok);
 
         let cleared = AgentBridge::clear_api_key();
         assert!(!cleared.has_key);
         assert_eq!(cleared.masked_hint, None);
-        let conn_missing = AgentBridge::test_connectivity(None);
+        let conn_missing = test_connectivity_sync(None);
         assert!(!conn_missing.ok);
         assert_eq!(conn_missing.error_kind.as_deref(), Some("auth_error"));
 
