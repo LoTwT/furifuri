@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::desktop::BlobAttachment;
 use crate::events::{ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind};
 use crate::patch_coalescer::{BlockKind, BlockSnapshot};
-use crate::protocol::{CancelPolicy, OutputSafetyMode};
+use crate::protocol::{ApprovalPolicy, CancelPolicy, OutputSafetyMode};
 
 /// Default Gemini API base URL.
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -1225,6 +1225,54 @@ impl Default for VoiceSettings {
     }
 }
 
+/// Non-secret desktop action approval policy settings persisted inside [`AppSettings`].
+///
+/// Controls whether deterministic desktop actions (`open_app` / `open_url`) require
+/// approval only when the LLM context is tainted (`Tainted`, default) or on every
+/// invocation (`Always`). `ApprovalPolicy::Never` is intentionally disallowed for
+/// these actions so tainted-context exfiltration / execution guardrails cannot be
+/// weakened via settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopSettings {
+    pub open_app_approval: ApprovalPolicy,
+    pub open_url_approval: ApprovalPolicy,
+}
+
+impl DesktopSettings {
+    /// Validates that both desktop action approval policies are `Tainted` or `Always`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.open_app_approval == ApprovalPolicy::Never {
+            return Err("openAppApproval must be `tainted` or `always`".to_owned());
+        }
+        if self.open_url_approval == ApprovalPolicy::Never {
+            return Err("openUrlApproval must be `tainted` or `always`".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Normalizes hand-edited or legacy deserialized settings into fail-safe bounds
+    /// (`Never` is upgraded to `Tainted`).
+    pub fn normalized(mut self) -> Self {
+        if self.open_app_approval == ApprovalPolicy::Never {
+            self.open_app_approval = ApprovalPolicy::Tainted;
+        }
+        if self.open_url_approval == ApprovalPolicy::Never {
+            self.open_url_approval = ApprovalPolicy::Tainted;
+        }
+        self
+    }
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            open_app_approval: ApprovalPolicy::Tainted,
+            open_url_approval: ApprovalPolicy::Tainted,
+        }
+    }
+}
+
 /// Non-secret user settings shared across `furifuri-storage`, `furifuri-agent`, and `furifuri-native`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1237,6 +1285,8 @@ pub struct AppSettings {
     pub active_conversation_id: Option<String>,
     #[serde(default)]
     pub voice: VoiceSettings,
+    #[serde(default)]
+    pub desktop: DesktopSettings,
 }
 
 impl Default for AppSettings {
@@ -1249,6 +1299,7 @@ impl Default for AppSettings {
             quick_ask_shortcut: DEFAULT_QUICK_ASK_SHORTCUT.to_owned(),
             active_conversation_id: None,
             voice: VoiceSettings::default(),
+            desktop: DesktopSettings::default(),
         }
     }
 }
@@ -1818,6 +1869,29 @@ mod tests {
         assert_eq!(legacy.provider.effective_vision_model(), "gemini-2.5-flash");
         assert_eq!(legacy.provider.effective_summarizer_model(), "gemini-2.5-flash-lite");
         assert_eq!(legacy.voice.api_base_url, None);
+        assert_eq!(legacy.desktop, DesktopSettings::default());
+        assert_eq!(legacy.desktop.open_app_approval, ApprovalPolicy::Tainted);
+        assert_eq!(legacy.desktop.open_url_approval, ApprovalPolicy::Tainted);
+        assert_eq!(
+            DesktopSettings {
+                open_app_approval: ApprovalPolicy::Never,
+                open_url_approval: ApprovalPolicy::Never,
+            }
+            .normalized(),
+            DesktopSettings::default()
+        );
+        assert!(DesktopSettings {
+            open_app_approval: ApprovalPolicy::Never,
+            open_url_approval: ApprovalPolicy::Tainted,
+        }
+        .validate()
+        .is_err());
+        assert!(DesktopSettings {
+            open_app_approval: ApprovalPolicy::Tainted,
+            open_url_approval: ApprovalPolicy::Always,
+        }
+        .validate()
+        .is_ok());
         assert_eq!(
             legacy.voice.effective_api_base_url(&legacy.provider),
             DEFAULT_GEMINI_API_BASE_URL

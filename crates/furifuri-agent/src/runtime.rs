@@ -20,7 +20,7 @@ use furifuri_core::{
     PendingToolCall, RunAxis, SecretKey, SecretStore, SettingsStore, SpeechAxis,
     StateAxesSnapshot, StorageError, TaskSource, TaskStatus, TaskSummary, TurnFailureKind,
     TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
-    close_interrupted_turn, floor_char_boundary,
+    close_interrupted_turn, floor_char_boundary, is_bidi_control,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -139,19 +139,6 @@ pub const MAX_FOREGROUND_WINDOW_TITLE_CHARS: usize = 200;
 /// Short hard-abort grace window applied to `CancelPolicy::MustComplete` tools during
 /// [`AgentRuntime::emergency_stop`] so emergency stop never stalls behind the 30s default grace.
 const EMERGENCY_HARD_ABORT_GRACE: Duration = Duration::from_millis(30);
-
-/// Returns `true` when `c` is a Unicode BiDi directional control or BOM formatting character
-/// that should be stripped from untrusted OS foreground metadata.
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 fn sanitize_inline_context(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")

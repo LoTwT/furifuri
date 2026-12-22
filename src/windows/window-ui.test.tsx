@@ -13,6 +13,7 @@ import {
   CAPSULE_WINDOW_SIZE,
   DEFAULT_QUICK_ASK_SHORTCUT,
   QUICK_ASK_SHORTCUT_CANDIDATES,
+  appSettings,
   applyClientPatchBatch,
   capsuleAutoSuppressed,
   classifyEscapeAction,
@@ -21,7 +22,9 @@ import {
   emptyProjection,
   findPendingCapsuleApproval,
   handleIncomingPatchBatch,
+  hydrateFromNative,
   openCapsule,
+  saveSettings,
   sessionProjection,
   shouldAutoShowCapsule,
   shouldRestoreForegroundOnBlur,
@@ -1137,4 +1140,106 @@ test("M3-PR1 Capsule auto-show covers foreground & background approvals, height 
   sessionProjection.set(emptyProjection());
   closeCapsule();
   capsuleAutoSuppressed.set(false);
+});
+
+test("M3-PR2a SettingsPanel renders desktop action policies, persists Tainted/Always toggles, and re-hydrates cleanly", async () => {
+  const dataDir = makeTempDataDir("desktop-settings-ui");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      data_dir: dataDir,
+      steps: [],
+    }),
+  );
+  try {
+    const app = await open("../../App.tsx", {
+      platform: "macos",
+      width: 1120,
+      height: 860,
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    await app.reopen();
+    await app.waitFor("id:main-toggle-settings");
+    await app.press("id:main-toggle-settings");
+    await app.waitFor("id:settings-desktop-section");
+
+    // Defaults start at `tainted` for both open_app and open_url.
+    expect(AgentBridge.getSettings().desktop).toMatchObject({
+      openAppApproval: "tainted",
+      openUrlApproval: "tainted",
+    });
+
+    // Switch open_app -> always and open_url -> always, then save.
+    await app.press("id:settings-desktop-open-app-always");
+    await app.press("id:settings-desktop-open-url-always");
+    await app.press("id:settings-save-button");
+    await app.waitUntil(
+      () =>
+        AgentBridge.getSettings().desktop?.openAppApproval === "always" &&
+        AgentBridge.getSettings().desktop?.openUrlApproval === "always",
+    );
+
+    // Close and reopen Main (re-hydrates from native settings store) -> SettingsPanel stays open
+    // and reflects persisted values.
+    await app.window("main").pressClose();
+    await app.reopen();
+    await app.waitFor("id:settings-desktop-section");
+
+    // Toggle open_url back to tainted and verify save round-trip.
+    await app.press("id:settings-desktop-open-url-tainted");
+    await app.press("id:settings-save-button");
+    await app.waitUntil(
+      () =>
+        AgentBridge.getSettings().desktop?.openAppApproval === "always" &&
+        AgentBridge.getSettings().desktop?.openUrlApproval === "tainted",
+    );
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
+});
+
+test("M3-PR2a Follow-up-2: window-store saveSettings preserves persisted desktop policy when next.desktop is omitted", async () => {
+  const dataDir = makeTempDataDir("desktop-settings-omit");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      data_dir: dataDir,
+      steps: [],
+    }),
+  );
+  try {
+    await hydrateFromNative();
+    const initial = appSettings();
+    const savedAlways = await saveSettings({
+      ...initial,
+      desktop: {
+        openAppApproval: "always",
+        openUrlApproval: "tainted",
+      },
+    });
+    expect(savedAlways.desktop).toMatchObject({
+      openAppApproval: "always",
+      openUrlApproval: "tainted",
+    });
+
+    // Legacy caller omitting `desktop` must retain `prevSettings.desktop` (`always` / `tainted`).
+    const withoutDesktop = { ...appSettings() };
+    delete withoutDesktop.desktop;
+    const preserved = await saveSettings(withoutDesktop);
+    expect(preserved.desktop).toMatchObject({
+      openAppApproval: "always",
+      openUrlApproval: "tainted",
+    });
+    expect(AgentBridge.getSettings().desktop).toMatchObject({
+      openAppApproval: "always",
+      openUrlApproval: "tainted",
+    });
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
 });

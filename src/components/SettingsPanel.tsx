@@ -12,6 +12,7 @@ import { Input } from "nsh/base";
 import type {
   JsAudioTransportInfo,
   JsConnectivityResult,
+  JsDesktopSettingsView,
   JsPttKeySetting,
   JsSecretStatusView,
   JsSettingsView,
@@ -55,6 +56,64 @@ export const TTS_BACKEND_OPTIONS: ReadonlyArray<{
   { value: "gemini", label: "Gemini", description: "Streaming cloud TTS" },
   { value: "os_native", label: "OS Native", description: "Local system speech" },
 ];
+
+export const DESKTOP_APPROVAL_OPTIONS: ReadonlyArray<{
+  value: "tainted" | "always";
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "tainted",
+    label: "Tainted (Default)",
+    description: "Confirm only when context is tainted",
+  },
+  {
+    value: "always",
+    label: "Always",
+    description: "Confirm every invocation",
+  },
+];
+
+const VALID_DESKTOP_APPROVAL_POLICIES = new Set(["tainted", "always"]);
+
+/** Canonical default `JsDesktopSettingsView` matching Rust `DesktopSettings::default()`. */
+export function defaultDesktopSettingsView(): JsDesktopSettingsView {
+  return {
+    openAppApproval: "tainted",
+    openUrlApproval: "tainted",
+  };
+}
+
+/** Clones and normalizes an optional `JsDesktopSettingsView` with fail-safe defaults. */
+export function normalizeDesktopSettings(
+  desktop?: JsDesktopSettingsView | null,
+): JsDesktopSettingsView {
+  const base = defaultDesktopSettingsView();
+  if (!desktop) return base;
+  const openApp = VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openAppApproval)
+    ? desktop.openAppApproval
+    : base.openAppApproval;
+  const openUrl = VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openUrlApproval)
+    ? desktop.openUrlApproval
+    : base.openUrlApproval;
+  return {
+    openAppApproval: openApp,
+    openUrlApproval: openUrl,
+  };
+}
+
+/** Validates desktop action approval policies matching Rust `DesktopSettings::validate`. */
+export function validateDesktopSettings(
+  desktop: JsDesktopSettingsView,
+): string | null {
+  if (!VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openAppApproval)) {
+    return `Unsupported open_app approval policy "${desktop.openAppApproval}".`;
+  }
+  if (!VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openUrlApproval)) {
+    return `Unsupported open_url approval policy "${desktop.openUrlApproval}".`;
+  }
+  return null;
+}
 
 /** Canonical default `JsVoiceSettingsView` matching Rust `VoiceSettings::default()`. */
 export function defaultVoiceSettingsView(): JsVoiceSettingsView {
@@ -299,6 +358,7 @@ function cloneSettings(settings: JsSettingsView): JsSettingsView {
     quickAskShortcut: settings.quickAskShortcut,
     activeConversationId: settings.activeConversationId ?? null,
     voice: normalizeVoiceSettings(settings.voice),
+    desktop: normalizeDesktopSettings(settings.desktop),
   };
 }
 
@@ -371,6 +431,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   });
 
   const currentVoice = () => normalizeVoiceSettings(draft().voice);
+  const currentDesktop = () => normalizeDesktopSettings(draft().desktop);
   const currentVoiceStatus = () =>
     props.voiceStatus !== undefined ? readMaybe(props.voiceStatus) : null;
   const currentAudioTransports = () =>
@@ -491,6 +552,15 @@ export function SettingsPanel(props: SettingsPanelProps) {
     });
   };
 
+  const updateDesktopDraft = (
+    updater: (desktop: JsDesktopSettingsView) => JsDesktopSettingsView,
+  ) => {
+    updateDraft((next) => {
+      next.desktop = updater(normalizeDesktopSettings(next.desktop));
+      return next;
+    });
+  };
+
   const handleRefreshDiagnostics = async () => {
     if (diagnosticsBusy() || !props.onRefreshDiagnostics) return;
     diagnosticsBusy.set(true);
@@ -575,6 +645,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
       return;
     }
     payload.voice = voice;
+
+    const desktop = normalizeDesktopSettings(payload.desktop);
+    const desktopError = validateDesktopSettings(desktop);
+    if (desktopError) {
+      saveNotice.set(`Invalid desktop settings: ${desktopError}`);
+      return;
+    }
+    payload.desktop = desktop;
 
     saveBusy.set(true);
     try {
@@ -1407,6 +1485,103 @@ export function SettingsPanel(props: SettingsPanelProps) {
               </View>
             ) : null
           }
+        </View>
+
+        {/* Desktop Actions Security Policy Section */}
+        <View
+          testID="settings-desktop-section"
+          class="p-3 rounded-md border border-border bg-background gap-3"
+        >
+          <View class="gap-0.5">
+            <Text class="text-foreground text-xs font-semibold">
+              Desktop Actions Security
+            </Text>
+            <Text class="text-muted-foreground text-[11px]">
+              Approval policy for deterministic open_app and open_url actions (applies immediately on save).
+            </Text>
+          </View>
+
+          <View class="gap-1.5">
+            <Text class="text-muted-foreground text-[11px]">Open Application (open_app)</Text>
+            <View class="flex-row gap-2">
+              {DESKTOP_APPROVAL_OPTIONS.map((option) => (
+                <View
+                  testID={`settings-desktop-open-app-${option.value}`}
+                  class={
+                    currentDesktop().openAppApproval === option.value
+                      ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
+                      : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
+                  }
+                  onPress={() =>
+                    updateDesktopDraft((desktop) => ({
+                      ...desktop,
+                      openAppApproval: option.value,
+                    }))
+                  }
+                >
+                  <Text
+                    class={
+                      currentDesktop().openAppApproval === option.value
+                        ? "text-primary-foreground text-xs font-medium"
+                        : "text-secondary-foreground text-xs font-medium"
+                    }
+                  >
+                    {option.label}
+                  </Text>
+                  <Text
+                    class={
+                      currentDesktop().openAppApproval === option.value
+                        ? "text-primary-foreground/80 text-[10px]"
+                        : "text-muted-foreground text-[10px]"
+                    }
+                  >
+                    {option.description}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+
+          <View class="gap-1.5">
+            <Text class="text-muted-foreground text-[11px]">Open Web URL (open_url)</Text>
+            <View class="flex-row gap-2">
+              {DESKTOP_APPROVAL_OPTIONS.map((option) => (
+                <View
+                  testID={`settings-desktop-open-url-${option.value}`}
+                  class={
+                    currentDesktop().openUrlApproval === option.value
+                      ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
+                      : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
+                  }
+                  onPress={() =>
+                    updateDesktopDraft((desktop) => ({
+                      ...desktop,
+                      openUrlApproval: option.value,
+                    }))
+                  }
+                >
+                  <Text
+                    class={
+                      currentDesktop().openUrlApproval === option.value
+                        ? "text-primary-foreground text-xs font-medium"
+                        : "text-secondary-foreground text-xs font-medium"
+                    }
+                  >
+                    {option.label}
+                  </Text>
+                  <Text
+                    class={
+                      currentDesktop().openUrlApproval === option.value
+                        ? "text-primary-foreground/80 text-[10px]"
+                        : "text-muted-foreground text-[10px]"
+                    }
+                  >
+                    {option.description}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
         </View>
 
         {/* Read-only Voice & PTT Diagnostics Section */}

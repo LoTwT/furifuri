@@ -674,12 +674,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "furifuri-desktop"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "furifuri-agent",
+ "furifuri-core",
+ "futures-util",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "furifuri-native"
 version = "0.1.0"
 dependencies = [
  "furifuri-agent",
  "furifuri-audio",
  "furifuri-core",
+ "furifuri-desktop",
  "furifuri-ptt",
  "furifuri-storage",
  "furifuri-voice",

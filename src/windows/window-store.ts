@@ -37,12 +37,19 @@ import {
 } from "furifuri-native";
 import type { AttachmentChipItem } from "../components/AttachmentChips";
 import {
+  defaultDesktopSettingsView,
   defaultVoiceSettingsView,
+  normalizeDesktopSettings,
   normalizeVoiceSettings,
 } from "../components/SettingsPanel";
 import type { OutputSafetyModeValue } from "../tray-state";
 
-export { defaultVoiceSettingsView, normalizeVoiceSettings };
+export {
+  defaultDesktopSettingsView,
+  defaultVoiceSettingsView,
+  normalizeDesktopSettings,
+  normalizeVoiceSettings,
+};
 
 export type CapsuleStatus = "idle" | "listening" | "thinking" | "speaking";
 export type QuickAskShortcutStatus = "pending" | "registered" | "conflict" | "unavailable";
@@ -174,6 +181,7 @@ export function defaultSettingsView(): JsSettingsView {
     quickAskShortcut: DEFAULT_QUICK_ASK_SHORTCUT,
     activeConversationId: null,
     voice: defaultVoiceSettingsView(),
+    desktop: defaultDesktopSettingsView(),
   };
 }
 
@@ -1177,6 +1185,7 @@ export async function hydrateFromNative(): Promise<void> {
       const normalizedSettings: JsSettingsView = {
         ...loadedSettings,
         voice: normalizeVoiceSettings(loadedSettings.voice),
+        desktop: normalizeDesktopSettings(loadedSettings.desktop),
       };
       appSettings.set(normalizedSettings);
       hydratedPttBinding = normalizedSettings.pttBinding;
@@ -1583,11 +1592,13 @@ export async function saveSettings(
       modifiers: [...next.pttBinding.modifiers],
     },
     voice: normalizeVoiceSettings(next.voice),
+    desktop: normalizeDesktopSettings(next.desktop ?? prevSettings.desktop),
   };
   const saved = await resolveSyncOrAsync(AgentBridge.saveSettings(payload));
   const normalizedSaved: JsSettingsView = {
     ...saved,
     voice: normalizeVoiceSettings(saved.voice),
+    desktop: normalizeDesktopSettings(saved.desktop),
   };
   appSettings.set(normalizedSaved);
   if (
@@ -1628,6 +1639,7 @@ export async function setOutputSafetyMode(
       modifiers: [...current.pttBinding.modifiers],
     },
     voice: normalizeVoiceSettings(current.voice),
+    desktop: normalizeDesktopSettings(current.desktop),
     outputSafetyMode: mode,
   });
 }
@@ -1652,6 +1664,7 @@ export async function setQuickAskShortcut(
         modifiers: [...current.pttBinding.modifiers],
       },
       voice: normalizeVoiceSettings(current.voice),
+      desktop: normalizeDesktopSettings(current.desktop),
       quickAskShortcut: trimmed,
     });
   } catch {
