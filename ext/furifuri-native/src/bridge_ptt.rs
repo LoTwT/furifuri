@@ -366,6 +366,35 @@ impl Ptt {
         result.map(|s| snapshot_to_js(&s)).map_err(ptt_err_to_js)
     }
 
+    /// Synchronizes the persisted PTT binding into the runtime and, in real desktop hosts
+    /// (`nsh dev` / `nsh run` / packaged builds), ensures global listening is started (or
+    /// hot-reloaded on binding changes) on the platform main thread.
+    ///
+    /// In headless test hosts (`cargo test`, `nsh test`, or mock runtimes), updates the
+    /// configured binding without installing OS keyboard hooks so tests never hang or trigger
+    /// OS permission prompts. Idempotent when already running with the same binding.
+    pub async fn configure_and_start_desktop(
+        binding: PttBindingInput,
+        auto_start: Option<bool>,
+    ) -> Result<PttStatusSnapshot, JsError> {
+        let parsed = parse_binding(binding).map_err(ptt_err_to_js)?;
+        let is_desktop = agent_host::is_desktop_host();
+        let should_start = auto_start.unwrap_or(true);
+        let runtime = shared_runtime();
+        if is_desktop {
+            let result = run_on_main_thread(move || {
+                apply_binding_for_host(&runtime, parsed, true, should_start)
+            })
+            .await
+            .map_err(|e| JsError::Error(format!("PTT main-thread dispatch failed: {e}")))?;
+            result.map(|s| snapshot_to_js(&s)).map_err(ptt_err_to_js)
+        } else {
+            apply_binding_for_host(&runtime, parsed, false, should_start)
+                .map(|s| snapshot_to_js(&s))
+                .map_err(ptt_err_to_js)
+        }
+    }
+
     /// Starts global PTT listening and the 50ms stuck-mic watchdog.
     pub async fn start() -> Result<PttStatusSnapshot, JsError> {
         let result = run_on_main_thread(move || shared_runtime().start())
@@ -414,6 +443,43 @@ impl Ptt {
         ensure_engine_pump_started(cx);
         Stop::new(move || remove_engine_listener(id))
     }
+}
+
+pub(crate) fn parse_ptt_key_setting(
+    setting: &furifuri_core::PttKeySetting,
+) -> Result<PttBinding, PttError> {
+    parse_binding(PttBindingInput {
+        kind: setting.kind.clone(),
+        modifier: setting.modifier.clone(),
+        modifiers: Some(setting.modifiers.clone()),
+        key: setting.key.clone(),
+    })
+}
+
+pub(crate) fn apply_binding_for_host(
+    runtime: &PttRuntime,
+    parsed: PttBinding,
+    is_desktop_host: bool,
+    auto_start: bool,
+) -> Result<PttSnapshot, PttError> {
+    parsed.validate()?;
+    let current = runtime.snapshot();
+    let binding_changed = current.binding != parsed;
+
+    if !is_desktop_host {
+        if binding_changed {
+            return runtime.configure_binding(parsed);
+        }
+        return Ok(current);
+    }
+
+    if binding_changed {
+        runtime.configure_binding(parsed)?;
+    }
+    if auto_start && !runtime.is_running() {
+        return runtime.start();
+    }
+    Ok(runtime.snapshot())
 }
 
 fn parse_binding(input: PttBindingInput) -> Result<PttBinding, PttError> {
@@ -817,5 +883,153 @@ mod tests {
         assert!(crate::bridge_agent::AgentBridge::reset_test_runtime());
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn apply_binding_for_host_skips_os_hooks_in_headless_and_hot_reloads_in_desktop() {
+        use std::sync::atomic::AtomicBool;
+        use furifuri_ptt::{BackendFactory, BackendHandle, Clock, KeyStateProbe, PttConfig};
+
+        struct StubClock;
+        impl Clock for StubClock {
+            fn now(&self) -> std::time::Duration {
+                std::time::Duration::from_secs(1)
+            }
+        }
+
+        struct StubProbe;
+        impl KeyStateProbe for StubProbe {
+            fn is_binding_pressed(&self, _binding: &PttBinding) -> Option<bool> {
+                Some(false)
+            }
+        }
+
+        struct CountingHandle {
+            stops: Arc<AtomicUsize>,
+        }
+        impl BackendHandle for CountingHandle {
+            fn backend_name(&self) -> &'static str {
+                "test_counting_backend"
+            }
+
+            fn stop(self: Box<Self>) {
+                self.stops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let starts_for_factory = Arc::clone(&starts);
+        let stops_for_factory = Arc::clone(&stops);
+        let fail_for_factory = Arc::clone(&fail_next);
+
+        let factory: BackendFactory = Arc::new(move |binding, _cb| {
+            starts_for_factory.fetch_add(1, Ordering::AcqRel);
+            if fail_for_factory.swap(false, Ordering::AcqRel) {
+                return Err(PttError::HotkeyConflict {
+                    binding: binding.label(),
+                    detail: "simulated hotkey conflict".to_owned(),
+                });
+            }
+            Ok(Box::new(CountingHandle {
+                stops: Arc::clone(&stops_for_factory),
+            }))
+        });
+
+        let runtime = PttRuntime::with_dependencies(
+            PttConfig::default(),
+            Arc::new(StubClock),
+            Arc::new(StubProbe),
+            factory,
+        );
+
+        // 1. Headless mode: updates binding without starting backend or hanging.
+        let rctrl = PttBinding::SingleModifier(SingleModifier::RightControl);
+        let headless_snap = apply_binding_for_host(&runtime, rctrl.clone(), false, true).unwrap();
+        assert!(!headless_snap.running);
+        assert_eq!(headless_snap.binding, rctrl);
+        assert_eq!(starts.load(Ordering::Acquire), 0);
+
+        // 2. Desktop mode auto_start=true: starts backend once.
+        let desktop_start = apply_binding_for_host(&runtime, rctrl.clone(), true, true).unwrap();
+        assert!(desktop_start.running);
+        assert_eq!(desktop_start.binding, rctrl);
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+        assert_eq!(stops.load(Ordering::Acquire), 0);
+
+        // 3. Desktop mode idempotent: identical binding while running does NOT restart backend.
+        let idempotent = apply_binding_for_host(&runtime, rctrl.clone(), true, true).unwrap();
+        assert!(idempotent.running);
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+        assert_eq!(stops.load(Ordering::Acquire), 0);
+
+        // 4. Desktop mode binding change: hot-reloads running backend cleanly.
+        let combo = PttBinding::default_combo();
+        let reloaded = apply_binding_for_host(&runtime, combo.clone(), true, true).unwrap();
+        assert!(reloaded.running);
+        assert_eq!(reloaded.binding, combo);
+        assert_eq!(stops.load(Ordering::Acquire), 1);
+        assert_eq!(starts.load(Ordering::Acquire), 2);
+
+        // 5. Desktop mode conflict error surfaces cleanly and populates snapshot.conflict_error.
+        let _ = runtime.stop();
+        assert_eq!(stops.load(Ordering::Acquire), 2);
+        fail_next.store(true, Ordering::Release);
+        let err = apply_binding_for_host(&runtime, combo, true, true)
+            .expect_err("simulated conflict must propagate");
+        assert_eq!(err.code(), "PTT_HOTKEY_CONFLICT");
+        let after_err = runtime.snapshot();
+        assert!(!after_err.running);
+        assert!(
+            after_err
+                .conflict_error
+                .as_deref()
+                .is_some_and(|s| s.contains("simulated hotkey conflict"))
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn agent_host_headless_ptt_binding_sync_updates_runtime_without_starting_os_hook() {
+        let _lock = agent_host::test_bridge_lock();
+        let dir = std::env::temp_dir().join(format!("furifuri-test-ptt-sync-cfg-{}", std::process::id()));
+
+        let cfg = serde_json::json!({
+            "data_dir": dir.to_string_lossy(),
+            "steps": []
+        });
+        assert!(
+            crate::bridge_agent::AgentBridge::configure_test_mock_runtime(cfg.to_string())
+                .unwrap()
+        );
+        assert!(!agent_host::is_desktop_host());
+
+        let rt = shared_runtime();
+        let snap1 = apply_binding_for_host(
+            &rt,
+            PttBinding::SingleModifier(SingleModifier::RightControl),
+            agent_host::is_desktop_host(),
+            true,
+        )
+        .unwrap();
+        assert!(!snap1.running);
+        assert_eq!(
+            snap1.binding,
+            PttBinding::SingleModifier(SingleModifier::RightControl)
+        );
+
+        let snap2 = apply_binding_for_host(
+            &rt,
+            PttBinding::default_combo(),
+            agent_host::is_desktop_host(),
+            true,
+        )
+        .unwrap();
+        assert!(!snap2.running);
+        assert_eq!(snap2.binding, PttBinding::default_combo());
+
+        assert!(crate::bridge_agent::AgentBridge::reset_test_runtime());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

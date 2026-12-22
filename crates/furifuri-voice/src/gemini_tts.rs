@@ -33,6 +33,10 @@ use crate::types::{TtsAudioChunk, TtsOutputRouting, TtsSessionConfig};
 /// Default bounded number of concurrent in-flight TTS segment synthesis requests.
 pub const DEFAULT_TTS_MAX_IN_FLIGHT: usize = 2;
 
+/// Low sampling temperature sent to Gemini TTS to preserve prosody, pace, and timbre
+/// consistency across progressive speech segments (including Bridge / Tail Handoff clips).
+pub const DEFAULT_TTS_TEMPERATURE: f32 = 0.2;
+
 /// Default TCP/TLS connection timeout for Gemini TTS requests.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -115,8 +119,28 @@ pub fn build_tts_stream_url(base_url: &str, model: &str) -> Result<String, Voice
     ))
 }
 
-/// Builds the exact Gemini TTS request JSON body for a single [`SpeechSegment`].
-pub fn build_tts_request_body(spoken_text: &str, voice: &str) -> Value {
+/// Deterministically derives a strictly positive `i32` acoustic seed from a Gemini TTS voice
+/// name using 64-bit FNV-1a so every segment synthesized with the same voice / session shares
+/// identical sampling stability across stateless HTTP requests.
+pub fn derive_tts_session_seed(voice: &str) -> i32 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in voice.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    let folded = ((hash ^ (hash >> 32)) & 0x7fff_ffff) as i32;
+    if folded == 0 { 1 } else { folded }
+}
+
+/// Builds the exact Gemini TTS request JSON body for a single [`SpeechSegment`] using an
+/// explicit sampling `seed` and [`DEFAULT_TTS_TEMPERATURE`].
+pub fn build_tts_request_body_with_seed(spoken_text: &str, voice: &str, seed: i32) -> Value {
+    // Round f32 -> f64 to 3 decimals so JSON serializes cleanly as `0.2` instead of
+    // IEEE-754 f32 widening noise (`0.20000000298023224`).
+    let temperature = (f64::from(DEFAULT_TTS_TEMPERATURE) * 1_000.0).round() / 1_000.0;
     json!({
         "contents": [
             {
@@ -128,6 +152,8 @@ pub fn build_tts_request_body(spoken_text: &str, voice: &str) -> Value {
         ],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
+            "temperature": temperature,
+            "seed": seed,
             "speechConfig": {
                 "voiceConfig": {
                     "prebuiltVoiceConfig": {
@@ -137,6 +163,12 @@ pub fn build_tts_request_body(spoken_text: &str, voice: &str) -> Value {
             }
         }
     })
+}
+
+/// Builds the exact Gemini TTS request JSON body for a single [`SpeechSegment`] with
+/// [`DEFAULT_TTS_TEMPERATURE`] and a deterministic voice-derived session seed.
+pub fn build_tts_request_body(spoken_text: &str, voice: &str) -> Value {
+    build_tts_request_body_with_seed(spoken_text, voice, derive_tts_session_seed(voice))
 }
 
 /// Parses a Gemini `inlineData.mimeType` string case-insensitively (never hardcoding 24kHz).
@@ -464,6 +496,7 @@ struct SharedTtsContext {
     client: reqwest::Client,
     url: String,
     voice: String,
+    session_seed: i32,
     fallback_sample_rate_hz: u32,
     api_key: String,
 }
@@ -510,6 +543,7 @@ impl TtsProvider for GeminiTtsProvider {
                 client,
                 url,
                 voice: voice.to_owned(),
+                session_seed: derive_tts_session_seed(voice),
                 fallback_sample_rate_hz: config.sample_rate_hz,
                 api_key,
             });
@@ -959,7 +993,11 @@ async fn synthesize_segment(
         return Err(VoiceError::Cancelled);
     }
 
-    let body = build_tts_request_body(&segment.spoken_text, &shared.voice);
+    let body = build_tts_request_body_with_seed(
+        &segment.spoken_text,
+        &shared.voice,
+        shared.session_seed,
+    );
     let req_fut = shared
         .client
         .post(&shared.url)
@@ -1223,9 +1261,30 @@ mod tests {
         let body = build_tts_request_body("你好世界", "Kore");
         assert_eq!(body["contents"][0]["parts"][0]["text"], "你好世界");
         assert_eq!(body["generationConfig"]["responseModalities"], json!(["AUDIO"]));
+        assert_eq!(body["generationConfig"]["temperature"], json!(0.2));
+        assert!((DEFAULT_TTS_TEMPERATURE - 0.2).abs() < f32::EPSILON);
+        let kore_seed = derive_tts_session_seed("Kore");
+        assert!(kore_seed > 0);
+        assert_eq!(body["generationConfig"]["seed"], json!(kore_seed));
         assert_eq!(
             body["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
             "Kore"
         );
+
+        // Repeated builds and distinct segments for the same voice share an identical seed.
+        let seg_a = build_tts_request_body("第一段正文", "Kore");
+        let seg_b = build_tts_request_body("收尾总结句。", "Kore");
+        assert_eq!(seg_a["generationConfig"]["seed"], seg_b["generationConfig"]["seed"]);
+        assert_eq!(
+            seg_a["generationConfig"]["temperature"],
+            seg_b["generationConfig"]["temperature"]
+        );
+        assert_eq!(derive_tts_session_seed("Kore"), derive_tts_session_seed(" Kore "));
+        assert_ne!(derive_tts_session_seed("Kore"), derive_tts_session_seed("Aoede"));
+
+        // Explicit seed helper honors caller-provided seed.
+        let custom = build_tts_request_body_with_seed("桥接句", "Aoede", 42_424);
+        assert_eq!(custom["generationConfig"]["seed"], json!(42_424));
+        assert_eq!(custom["generationConfig"]["temperature"], json!(0.2));
     }
 }

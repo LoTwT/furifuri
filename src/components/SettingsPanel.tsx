@@ -694,7 +694,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               <Input
                 testID="settings-primary-model-input"
                 value={draft().provider.primaryModel}
-                placeholder="gemini-2.5-flash"
+                placeholder="gemini-3.8-flash"
                 onChange={({ value }) =>
                   updateDraft((next) => {
                     next.provider.primaryModel = value;
@@ -709,7 +709,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               <Input
                 testID="settings-lite-model-input"
                 value={draft().provider.liteModel}
-                placeholder="gemini-2.5-flash-lite"
+                placeholder="gemini-3.5-flash-lite"
                 onChange={({ value }) =>
                   updateDraft((next) => {
                     next.provider.liteModel = value;

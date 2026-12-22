@@ -11,7 +11,7 @@ import {
 } from "nsh";
 import { displays, Window } from "nsh/desktop";
 import { Audio, type AudioMeterSnapshot } from "furifuri-native";
-import { CapsuleView } from "../components/CapsuleView";
+import { CapsuleView, isTtsFallbackActive } from "../components/CapsuleView";
 import { formatAudioTransportLabel } from "../components/SettingsPanel";
 import {
   CAPSULE_WINDOW_SIZE,
@@ -371,6 +371,12 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
             }
             draftText={draftText}
             speechCaption={() => sessionProjection().speechCaption ?? null}
+            ttsFallbackActive={() =>
+              isTtsFallbackActive(
+                appSettings().voice?.ttsBackend,
+                voiceStatus().ttsBackend,
+              )
+            }
             audioMeter={audioMeter}
             followUpRemainingMs={followUpRemainingMs}
             expanded={capsuleExpanded}

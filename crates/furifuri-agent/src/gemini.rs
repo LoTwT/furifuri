@@ -1760,8 +1760,8 @@ mod tests {
 
         let server = thread::spawn(move || {
             // Serve 3 sequential requests:
-            // 1) GET /v1beta/models/gemini-2.5-flash -> 200 OK
-            // 2) POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse -> 200 SSE
+            // 1) GET /v1beta/models/gemini-3.8-flash -> 200 OK
+            // 2) POST /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse -> 200 SSE
             // 3) POST -> 429 with Retry-After: 4
             for step in 0..3 {
                 let (mut stream, _) = listener.accept().expect("accept");
@@ -1781,8 +1781,8 @@ mod tests {
 
                 match step {
                     0 => {
-                        assert!(first_line.starts_with("GET /v1beta/models/gemini-2.5-flash "));
-                        let body = r#"{"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash"}"#;
+                        assert!(first_line.starts_with("GET /v1beta/models/gemini-3.8-flash "));
+                        let body = r#"{"name":"models/gemini-3.8-flash","displayName":"Gemini 3.8 Flash"}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -1792,7 +1792,7 @@ mod tests {
                     }
                     1 => {
                         assert!(first_line.starts_with(
-                            "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "
+                            "POST /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse "
                         ));
                         let sse = concat!(
                             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"你好\"}]}}]}\r\n\r\n",
@@ -1841,7 +1841,7 @@ mod tests {
         assert!(!report.used_proxy);
         assert!(!report.endpoint.contains("secret-test-key-xyz"));
         assert!(!report.message.contains("secret-test-key-xyz"));
-        assert!(report.message.contains("Gemini 2.5 Flash"));
+        assert!(report.message.contains("Gemini 3.8 Flash"));
 
         // 2. Streaming SSE turn.
         let req = LlmTurnRequest {

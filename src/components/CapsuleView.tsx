@@ -261,6 +261,20 @@ export function computeAudioMeterBars(
   return { active: false, source: "idle", level: 0, heights: [3, 3, 3, 3] };
 }
 
+/**
+ * Returns true when the user configured `"gemini"` TTS, yet the live runtime automatically
+ * fell back to `"os_native"` (e.g. transient rate limit, timeout, or network outage).
+ */
+export function isTtsFallbackActive(
+  configuredBackend?: string | null,
+  activeBackend?: string | null,
+): boolean {
+  return (
+    (configuredBackend ?? "").trim().toLowerCase() === "gemini" &&
+    (activeBackend ?? "").trim().toLowerCase() === "os_native"
+  );
+}
+
 /** Formats speech caption `kind` / `mode` into a compact micro-badge label. */
 export function formatCaptionBadge(
   caption?: JsSpeechCaptionSnapshot | null,
@@ -336,6 +350,7 @@ export interface CapsuleViewProps {
   audioMeter?: MaybeAccessor<AudioMeterSnapshot | null | undefined>;
   draftText?: MaybeAccessor<string | null | undefined>;
   speechCaption?: MaybeAccessor<JsSpeechCaptionSnapshot | null | undefined>;
+  ttsFallbackActive?: MaybeAccessor<boolean | null | undefined>;
   followUpRemainingMs?: MaybeAccessor<number | null | undefined>;
   onToggleExpand?: () => void;
   onOpenMain?: () => void;
@@ -363,6 +378,8 @@ export function CapsuleView(props: CapsuleViewProps) {
     props.draftText !== undefined ? readMaybe(props.draftText) : null;
   const currentCaption = () =>
     props.speechCaption !== undefined ? readMaybe(props.speechCaption) : null;
+  const isTtsFallback = () =>
+    props.ttsFallbackActive !== undefined ? Boolean(readMaybe(props.ttsFallbackActive)) : false;
   const currentFollowUpRemainingMs = () =>
     props.followUpRemainingMs !== undefined
       ? readMaybe(props.followUpRemainingMs)
@@ -541,6 +558,25 @@ export function CapsuleView(props: CapsuleViewProps) {
                 }
               >
                 {display.badge}
+              </Text>
+            </View>
+          );
+        }}
+        {() => {
+          const display = captionDisplay();
+          if (
+            !isTtsFallback() ||
+            (display.source !== "caption" && visual().phase !== "speaking")
+          ) {
+            return null;
+          }
+          return (
+            <View
+              testID="capsule-tts-fallback-badge"
+              class="px-1.5 py-0.5 rounded bg-amber-500/15"
+            >
+              <Text class="text-amber-600 text-[10px] font-medium">
+                OS Fallback
               </Text>
             </View>
           );

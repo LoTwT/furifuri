@@ -9,7 +9,14 @@ import {
   type JsVoiceStatus,
   type PttStatusSnapshot,
 } from "furifuri-native";
-import { CAPSULE_WINDOW_SIZE, computeCapsulePlacement } from "./window-store";
+import {
+  CAPSULE_WINDOW_SIZE,
+  appSettings,
+  computeCapsulePlacement,
+  hydrateFromNative,
+  pttDiagnostics,
+  saveSettings,
+} from "./window-store";
 import {
   hasNativeTestVoiceRuntimeHook,
   makeTempDataDir,
@@ -1225,6 +1232,7 @@ for (const platform of ["macos", "windows"] as const) {
           ) &&
           app.texts().some((t) => t.includes("Furifuri · Speaking")),
       );
+      expect(app.shows("id:capsule-tts-fallback-badge")).toBe(false);
 
       // 3. Complete native playback -> real Follow-up window opens and Capsule displays countdown + Cancel button.
       expect(VoiceBridge.finishTestVoicePlayback().accepted).toBe(true);
@@ -1443,4 +1451,131 @@ for (const platform of ["macos", "windows"] as const) {
 
 test("feature-detection helper confirms M2-PR5b native test voice runtime hook is linked", () => {
   expect(hasNativeTestVoiceRuntimeHook()).toBe(true);
+});
+
+test("hydrateFromNative syncs persisted pttBinding and saveSettings hot-reloads Ptt runtime & pttDiagnostics without installing OS hooks", async () => {
+  const dataDir = makeTempDataDir("ptt-binding-hotreload");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({ data_dir: dataDir, steps: [] }),
+  );
+  try {
+    // Persist non-default binding directly in native storage, then hydrateFromNative() must sync Ptt runtime.
+    const initial = AgentBridge.getSettings();
+    expect(initial.provider.primaryModel).toBe("gemini-3.8-flash");
+    expect(initial.provider.liteModel).toBe("gemini-3.5-flash-lite");
+
+    AgentBridge.saveSettings({
+      ...initial,
+      pttBinding: {
+        kind: "single_modifier",
+        modifier: "right_control",
+        modifiers: [],
+        key: null,
+      },
+    });
+
+    await hydrateFromNative();
+    expect(Ptt.getStatus().running).toBe(false);
+    expect(Ptt.getStatus().bindingKind).toBe("single_modifier");
+    expect(Ptt.getStatus().bindingLabel).toMatch(/Control|Ctrl/i);
+    expect(pttDiagnostics()?.bindingLabel).toBe(Ptt.getStatus().bindingLabel);
+
+    // Hot-reload via saveSettings() to combo binding -> Ptt.getStatus() and pttDiagnostics update immediately.
+    await saveSettings({
+      ...appSettings(),
+      pttBinding: {
+        kind: "combo",
+        modifier: null,
+        modifiers: ["ctrl", "shift"],
+        key: "Space",
+      },
+    });
+    expect(Ptt.getStatus().running).toBe(false);
+    expect(Ptt.getStatus().bindingKind).toBe("combo");
+    expect(Ptt.getStatus().bindingLabel).toContain("Space");
+    expect(pttDiagnostics()?.bindingKind).toBe("combo");
+    expect(pttDiagnostics()?.bindingLabel).toBe(Ptt.getStatus().bindingLabel);
+
+    // Hot-reload back to right_alt_option -> reflected immediately without restart.
+    await saveSettings({
+      ...appSettings(),
+      pttBinding: {
+        kind: "single_modifier",
+        modifier: "right_alt_option",
+        modifiers: [],
+        key: null,
+      },
+    });
+    expect(Ptt.getStatus().running).toBe(false);
+    expect(Ptt.getStatus().bindingKind).toBe("single_modifier");
+    expect(Ptt.getStatus().bindingLabel).toMatch(/Option|Alt/i);
+    expect(pttDiagnostics()?.bindingLabel).toBe(Ptt.getStatus().bindingLabel);
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
+});
+
+test("[macos] Capsule renders minimal OS Fallback micro-badge only when configured gemini TTS falls back to os_native", async () => {
+  const dataDir = makeTempDataDir("capsule-os-fallback");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      data_dir: dataDir,
+      coalesce_window_ms: 16,
+      steps: [
+        {
+          chunks: [{ type: "text", text: "Primary TTS failed so OS fallback speaks cleanly." }],
+          finish_reason: "STOP",
+        },
+      ],
+    }),
+  );
+
+  try {
+    expect(
+      VoiceBridge.configureTestVoiceRuntime({
+        sttFinal: "Speak with fallback",
+        primaryTtsError: "retryable",
+        autoFinishPlayback: false,
+        inputTransport: "built_in",
+        outputTransport: "built_in",
+        mediaActivity: "inactive",
+        ttsChunkDurationMs: 240,
+      }).accepted,
+    ).toBe(true);
+
+    const app = await open("../../App.tsx", {
+      platform: "macos",
+      width: 1120,
+      height: 760,
+      host: { params: { capsuleAutoHideDelayMs: 60 } },
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    await app.reopen();
+
+    // Trigger real PTT hold -> STT final -> primary Gemini TTS retryable failure -> automatic OS Native fallback.
+    Ptt.simulateKeyDown();
+    VoiceBridge.simulateVoiceCaptureFrame(0.35, true, 120);
+    await app.wait(270);
+    Ptt.simulateKeyUp();
+
+    await app.waitUntil(
+      () =>
+        VoiceBridge.getVoiceStatus().ttsBackend === "os_native" &&
+        app.windowIds().includes("capsule") &&
+        app.shows("id:capsule-tts-fallback-badge"),
+    );
+    expect(app.texts().some((t) => t === "OS Fallback")).toBe(true);
+
+    expect(VoiceBridge.finishTestVoicePlayback().accepted).toBe(true);
+    await app.waitUntil(() => !VoiceBridge.getVoiceStatus().ttsActive);
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
 });

@@ -7,6 +7,7 @@ import {
   deriveCompanionPhaseFromAxes,
   formatCaptionBadge,
   formatFollowUpCountdown,
+  isTtsFallbackActive,
 } from "./CapsuleView";
 import {
   canRenderNativeImageSource,
@@ -432,6 +433,13 @@ test("FrozenBlockCache, ReasoningBlock, ToolCallCard, SettingsPanel, and Capsule
   expect(formatFollowUpCountdown(5200)).toBe("6s");
   expect(formatFollowUpCountdown(0)).toBe("0s");
   expect(formatFollowUpCountdown(null)).toBeNull();
+
+  // TTS fallback micro-badge predicate: ONLY active when user configured "gemini" and runtime fell back to "os_native".
+  expect(isTtsFallbackActive("gemini", "os_native")).toBe(true);
+  expect(isTtsFallbackActive("gemini", "gemini")).toBe(false);
+  expect(isTtsFallbackActive("os_native", "os_native")).toBe(false);
+  expect(isTtsFallbackActive("gemini", "mock")).toBe(false);
+  expect(isTtsFallbackActive(null, "os_native")).toBe(false);
 
   expect(formatAudioTransportLabel("built_in")).toBe("Built-in");
   expect(formatAudioTransportLabel("usb")).toBe("USB");

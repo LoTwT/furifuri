@@ -20,8 +20,8 @@ function defaultSettings(): JsSettingsView {
     provider: {
       providerId: "gemini",
       apiBaseUrl: "https://generativelanguage.googleapis.com",
-      primaryModel: "gemini-2.5-flash",
-      liteModel: "gemini-2.5-flash-lite",
+      primaryModel: "gemini-3.8-flash",
+      liteModel: "gemini-3.5-flash-lite",
       proxyUrl: null,
       forceDirect: false,
       requestTimeoutMs: 60000,

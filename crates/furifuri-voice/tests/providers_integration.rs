@@ -485,6 +485,10 @@ async fn gemini_tts_sse_l16_dynamic_rates_trailing_stop_wav_and_error_handling()
                 req_json["generationConfig"]["responseModalities"],
                 json!(["AUDIO"])
             );
+            assert_eq!(req_json["generationConfig"]["temperature"], json!(0.2));
+            let expected_seed = furifuri_voice::gemini_tts::derive_tts_session_seed("Kore");
+            assert!(expected_seed > 0);
+            assert_eq!(req_json["generationConfig"]["seed"], json!(expected_seed));
             assert_eq!(
                 req_json["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
                     ["voiceName"],
@@ -520,10 +524,18 @@ async fn gemini_tts_sse_l16_dynamic_rates_trailing_stop_wav_and_error_handling()
             sock.write_all(resp.as_bytes()).await.unwrap();
         }
 
-        // Request 2: Non-streaming `audio/wav` with 16kHz rate (verifies no 24kHz hardcoding).
+        // Request 2: Non-streaming `audio/wav` with 16kHz rate (verifies no 24kHz hardcoding
+        // and cross-segment seed/temperature consistency).
         {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let (_req_line, _hdrs, _api_key, _body) = read_http_request(&mut sock).await;
+            let (_req_line, _hdrs, _api_key, body) = read_http_request(&mut sock).await;
+            let req_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req_json["contents"][0]["parts"][0]["text"], "第二句");
+            assert_eq!(req_json["generationConfig"]["temperature"], json!(0.2));
+            assert_eq!(
+                req_json["generationConfig"]["seed"],
+                json!(furifuri_voice::gemini_tts::derive_tts_session_seed("Kore"))
+            );
             let wav = build_wav_16bit_mono(16_000, &[8_192, -8_192, 16_384]);
             let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
             let json_body = json!({

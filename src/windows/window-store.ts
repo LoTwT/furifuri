@@ -21,6 +21,7 @@ import {
   type JsConversationSummary,
   type JsForegroundContext,
   type JsInterruptTurnResult,
+  type JsPttKeySetting,
   type JsSecretStatusView,
   type JsSendTurnAck,
   type JsSessionProjection,
@@ -31,6 +32,7 @@ import {
   type JsVoiceActionResult,
   type JsVoiceSettingsView,
   type JsVoiceStatus,
+  type PttBindingInput,
   type PttStatusSnapshot,
 } from "furifuri-native";
 import type { AttachmentChipItem } from "../components/AttachmentChips";
@@ -143,8 +145,8 @@ export function defaultSettingsView(): JsSettingsView {
     provider: {
       providerId: "gemini",
       apiBaseUrl: "https://generativelanguage.googleapis.com",
-      primaryModel: "gemini-2.5-flash",
-      liteModel: "gemini-2.5-flash-lite",
+      primaryModel: "gemini-3.8-flash",
+      liteModel: "gemini-3.5-flash-lite",
       proxyUrl: null,
       forceDirect: false,
       requestTimeoutMs: 60000,
@@ -773,25 +775,115 @@ export async function refreshConversations(): Promise<JsConversationSummary[]> {
   }
 }
 
+/** Converts persisted `JsPttKeySetting` into native `PttBindingInput`. */
+export function pttKeySettingToBindingInput(
+  binding: JsPttKeySetting,
+): PttBindingInput {
+  if (binding.kind === "combo") {
+    return {
+      kind: "combo",
+      modifier: null,
+      modifiers: [...binding.modifiers],
+      key: binding.key ?? "Space",
+    };
+  }
+  return {
+    kind: "single_modifier",
+    modifier: binding.modifier || "right_alt_option",
+    modifiers: null,
+    key: null,
+  };
+}
+
+/** Structural equality check for persisted `JsPttKeySetting` values. */
+export function arePttBindingsEqual(
+  a: JsPttKeySetting,
+  b: JsPttKeySetting,
+): boolean {
+  if (a.kind !== b.kind) return false;
+  if ((a.modifier ?? null) !== (b.modifier ?? null)) return false;
+  if ((a.key ?? null) !== (b.key ?? null)) return false;
+  if (a.modifiers.length !== b.modifiers.length) return false;
+  for (let i = 0; i < a.modifiers.length; i += 1) {
+    if (a.modifiers[i] !== b.modifiers[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Syncs persisted `JsPttKeySetting` into the native `Ptt` runtime and refreshes
+ * `pttDiagnostics`.
+ *
+ * Delegates host classification to native `Ptt.configureAndStartDesktop`:
+ * - Real desktop hosts (`nsh dev` / `nsh run` / packaged builds) configure and start/hot-reload
+ *   global listening on the platform main thread (idempotent when unchanged).
+ * - Headless `nsh test` and mock runtimes safely update binding config only without installing
+ *   OS keyboard hooks or triggering permission prompts.
+ * - Any conflict or permission error is captured into `pttDiagnostics` and never rejects.
+ */
+export async function syncPttRuntimeFromSettings(
+  binding: JsPttKeySetting,
+  options?: { autoStart?: boolean },
+): Promise<PttStatusSnapshot | null> {
+  const autoStart = options?.autoStart ?? true;
+  const input = pttKeySettingToBindingInput(binding);
+  try {
+    const snap = await resolveSyncOrAsync(
+      Ptt.configureAndStartDesktop(input, autoStart),
+    );
+    if (snap) {
+      pttDiagnostics.set(snap);
+      return snap;
+    }
+    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    try {
+      const latest = await resolveSyncOrAsync(Ptt.getStatus());
+      if (latest) {
+        const merged: PttStatusSnapshot = {
+          ...latest,
+          lastError: latest.lastError ?? msg,
+        };
+        pttDiagnostics.set(merged);
+        return merged;
+      }
+    } catch {
+      // Ignore secondary diagnostic fetch failure.
+    }
+    pttDiagnostics.update((prev) =>
+      prev ? { ...prev, lastError: prev.lastError ?? msg } : null,
+    );
+    return null;
+  }
+}
+
+/** Lightweight refresh of live `VoiceBridge.getVoiceStatus()` without enumerating hardware. */
+export async function refreshVoiceStatus(): Promise<JsVoiceStatus | null> {
+  try {
+    const status = await resolveSyncOrAsync(VoiceBridge.getVoiceStatus());
+    if (status) {
+      voiceStatus.set(status);
+      if (
+        speakingBlockId() !== null &&
+        !status.ttsActive &&
+        status.caption == null &&
+        !isSpeechActiveInProjection(untracked(sessionProjection))
+      ) {
+        speakingBlockId.set(null);
+      }
+      return status;
+    }
+  } catch {
+    // Ignore when VoiceBridge is unavailable.
+  }
+  return null;
+}
+
 /** Refreshes voice status, host audio endpoint transports, and PTT diagnostics in parallel. */
 export async function refreshVoiceDiagnostics(): Promise<void> {
   await Promise.all([
-    Promise.resolve()
-      .then(() => resolveSyncOrAsync(VoiceBridge.getVoiceStatus()))
-      .then((status) => {
-        if (status) {
-          voiceStatus.set(status);
-          if (
-            speakingBlockId() !== null &&
-            !status.ttsActive &&
-            status.caption == null &&
-            !isSpeechActiveInProjection(untracked(sessionProjection))
-          ) {
-            speakingBlockId.set(null);
-          }
-        }
-      })
-      .catch(() => {}),
+    refreshVoiceStatus(),
     Promise.resolve()
       .then(() => resolveSyncOrAsync(VoiceBridge.listAudioTransports()))
       .then((transports) => {
@@ -940,6 +1032,7 @@ export async function handleWindowEscape(options?: {
  * authoritative projection from the native Rust runtime.
  */
 export async function hydrateFromNative(): Promise<void> {
+  let hydratedPttBinding: JsPttKeySetting | null = null;
   try {
     const loadedSettings = await resolveSyncOrAsync(AgentBridge.getSettings());
     if (loadedSettings) {
@@ -948,6 +1041,7 @@ export async function hydrateFromNative(): Promise<void> {
         voice: normalizeVoiceSettings(loadedSettings.voice),
       };
       appSettings.set(normalizedSettings);
+      hydratedPttBinding = normalizedSettings.pttBinding;
       if (normalizedSettings.quickAskShortcut?.trim()) {
         quickAskShortcut.set(normalizedSettings.quickAskShortcut.trim());
       }
@@ -958,6 +1052,10 @@ export async function hydrateFromNative(): Promise<void> {
   } catch {
     // Keep default settings if native bridge is stubbed or unavailable.
   }
+
+  const syncedPtt = hydratedPttBinding
+    ? await syncPttRuntimeFromSettings(hydratedPttBinding, { autoStart: true })
+    : null;
 
   try {
     const loadedSecret = await resolveSyncOrAsync(AgentBridge.getSecretStatus());
@@ -970,6 +1068,13 @@ export async function hydrateFromNative(): Promise<void> {
 
   const list = await refreshConversations();
   await refreshVoiceDiagnostics();
+  if (syncedPtt?.lastError) {
+    pttDiagnostics.update((prev) =>
+      prev && !prev.lastError
+        ? { ...prev, lastError: syncedPtt.lastError }
+        : (prev ?? syncedPtt),
+    );
+  }
 
   try {
     const snap = await syncProjectionSnapshot();
@@ -1043,6 +1148,16 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
       (!shouldAutoShowCapsule(next) && speakingBlockId() === null)
     ) {
       capsuleAutoSuppressed.set(false);
+    }
+
+    const speechCaptionChanged = batch.ops.some(
+      (op) =>
+        op.op === "speech_caption_updated" ||
+        op.op === "set_caption" ||
+        op.op === "speech_caption_cleared",
+    );
+    if (speechCaptionChanged || prevSpeechActive !== nextSpeechActive) {
+      void refreshVoiceStatus();
     }
 
     syncAutoCapsuleOnVoiceActivity(next);
@@ -1309,11 +1424,14 @@ export async function deleteConversation(
   return removed;
 }
 
-/** Persists updated non-secret settings and syncs reactive store & shortcut/badge state. */
+/** Persists updated non-secret settings and syncs reactive store & shortcut/badge/PTT state. */
 export async function saveSettings(
   next: JsSettingsView,
 ): Promise<JsSettingsView> {
-  const prevBadge = appSettings().showL0Badge;
+  const prevSettings = appSettings();
+  const prevBadge = prevSettings.showL0Badge;
+  const prevPttBinding = prevSettings.pttBinding;
+  const prevTtsBackend = prevSettings.voice?.ttsBackend;
   const payload: JsSettingsView = {
     ...next,
     provider: { ...next.provider },
@@ -1337,6 +1455,14 @@ export async function saveSettings(
   }
   if (!prevBadge && normalizedSaved.showL0Badge) {
     capsuleBadgeDismissed.set(false);
+  }
+  if (!arePttBindingsEqual(prevPttBinding, normalizedSaved.pttBinding)) {
+    await syncPttRuntimeFromSettings(normalizedSaved.pttBinding, {
+      autoStart: true,
+    });
+  }
+  if (prevTtsBackend !== normalizedSaved.voice?.ttsBackend) {
+    void refreshVoiceStatus();
   }
   return normalizedSaved;
 }

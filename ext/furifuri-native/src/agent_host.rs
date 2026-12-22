@@ -328,6 +328,37 @@ fn should_use_in_memory_secret_store(
     is_test_cfg || !has_native_data_dir || is_override
 }
 
+/// Pure classification for whether real desktop OS hooks (global PTT keyboard listener, etc.)
+/// may be installed automatically. Returns `true` ONLY outside `cfg(test)`, when NSH supplied
+/// a native `data_dir`, and when neither a test data-dir override nor voice mock mode is active.
+pub(crate) fn is_real_desktop_host_flags(
+    is_test_cfg: bool,
+    has_native_data_dir: bool,
+    is_override: bool,
+    voice_mock_mode: bool,
+) -> bool {
+    !is_test_cfg && has_native_data_dir && !is_override && !voice_mock_mode
+}
+
+/// Returns `true` only when running in a real desktop host (`nsh dev` / `nsh run` / packaged
+/// app) rather than `cargo test`, headless `nsh test`, or a test mock runtime.
+///
+/// Must be called on the NSH engine thread (or after `capture_data_dir_on_engine_thread()`).
+pub(crate) fn is_desktop_host() -> bool {
+    let resolved = capture_data_dir_on_engine_thread();
+    let voice_mock = HOST_SLOT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|h| h.voice_mock_mode.load(Ordering::Acquire));
+    is_real_desktop_host_flags(
+        cfg!(test),
+        resolved.has_native_data_dir,
+        resolved.is_override,
+        voice_mock,
+    )
+}
+
 fn build_default_secret_store_for(
     is_test_cfg: bool,
     has_native_data_dir: bool,
@@ -776,13 +807,19 @@ impl AgentHost {
             runtime_config,
         );
 
-        // Unified AudioEngine & PttRuntime (lazy zero-capture / zero-hook on startup).
+        // Unified AudioEngine & PttRuntime (lazy zero-capture / zero-hook on startup;
+        // desktop auto-start runs on the platform main thread via `Ptt::configure_and_start_desktop`).
         let audio = if use_headless_audio {
             Arc::new(AudioEngine::with_no_devices_for_test())
         } else {
             Arc::new(AudioEngine::new())
         };
-        let ptt = Arc::new(PttRuntime::new(PttConfig::default()));
+        let initial_ptt_binding =
+            crate::bridge_ptt::parse_ptt_key_setting(&settings.ptt_binding).unwrap_or_default();
+        let ptt = Arc::new(PttRuntime::new(PttConfig {
+            binding: initial_ptt_binding,
+            ..PttConfig::default()
+        }));
 
         let api_key = secrets.get_secret(SecretKey::GeminiApiKey).ok().flatten();
         let dynamic_tts = Arc::new(DynamicTtsProvider::new(settings.voice.tts_backend));
@@ -3785,6 +3822,15 @@ mod tests {
         assert!(should_use_in_memory_secret_store(false, true, true));
         // cargo test (cfg(test) == true) -> InMemorySecretStore.
         assert!(should_use_in_memory_secret_store(true, true, false));
+
+        // Real desktop host classification for OS PTT hooks must be true ONLY when outside
+        // cfg(test), native data_dir exists, no data_dir override is active, and not voice mock.
+        assert!(is_real_desktop_host_flags(false, true, false, false));
+        assert!(!is_real_desktop_host_flags(true, true, false, false));
+        assert!(!is_real_desktop_host_flags(false, false, false, false));
+        assert!(!is_real_desktop_host_flags(false, true, true, false));
+        assert!(!is_real_desktop_host_flags(false, true, false, true));
+        assert!(!is_desktop_host());
 
         // Verify both non-cfg(test) headless/override branches instantiate InMemorySecretStore
         // (never returning SecretSource::EnvVar or touching OS Keychain).
