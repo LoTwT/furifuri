@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -969,6 +968,11 @@ pub struct MemoryRecord {
     pub updated_at_ms: u64,
 }
 
+/// Pure-stdlib cooperative cancellation predicate passed into cancellable [`MemoryStore`]
+/// methods (keeps `furifuri-core` free of Tokio while allowing callers to combine live
+/// `CancellationToken::is_cancelled()` checks with RAII `Drop` flags).
+pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Synchronous, thread-safe long-term memory persistence abstraction defined in `furifuri-core`.
 ///
 /// Implemented by `furifuri-storage` (SQLite + WAL writer thread) and consumed by
@@ -988,9 +992,10 @@ pub trait MemoryStore: Send + Sync {
     ) -> Result<MemoryRecord, StorageError>;
 
     /// Cooperative cancellable variant of [`Self::upsert_memory`] using a pure-stdlib
-    /// [`AtomicBool`] flag (keeping `furifuri-core` free of Tokio). Implementations with
-    /// queued writers (such as SQLite) must check `cancelled` before beginning and committing
-    /// the write transaction so a cancelled `Abortable` tool never mutates persisted state.
+    /// [`CancelCheck`] predicate (keeping `furifuri-core` free of Tokio). Implementations with
+    /// queued writers (such as SQLite) must evaluate `is_cancelled` before beginning and
+    /// committing the write transaction so a cancelled or dropped `Abortable` tool never
+    /// mutates persisted state.
     fn upsert_memory_cancellable(
         &self,
         key: &str,
@@ -998,9 +1003,9 @@ pub trait MemoryStore: Send + Sync {
         category: &str,
         tainted: bool,
         now_ms: u64,
-        cancelled: Arc<AtomicBool>,
+        is_cancelled: CancelCheck,
     ) -> Result<MemoryRecord, StorageError> {
-        if cancelled.load(Ordering::Acquire) {
+        if is_cancelled() {
             return Err(StorageError::Cancelled);
         }
         self.upsert_memory(key, content, category, tainted, now_ms)
@@ -1019,13 +1024,14 @@ pub trait MemoryStore: Send + Sync {
     fn delete_memory(&self, id_or_key: &str) -> Result<bool, StorageError>;
 
     /// Cooperative cancellable variant of [`Self::delete_memory`] using a pure-stdlib
-    /// [`AtomicBool`] flag so a cancelled `Abortable` tool never deletes persisted rows.
+    /// [`CancelCheck`] predicate so a cancelled or dropped `Abortable` tool never deletes
+    /// persisted rows.
     fn delete_memory_cancellable(
         &self,
         id_or_key: &str,
-        cancelled: Arc<AtomicBool>,
+        is_cancelled: CancelCheck,
     ) -> Result<bool, StorageError> {
-        if cancelled.load(Ordering::Acquire) {
+        if is_cancelled() {
             return Err(StorageError::Cancelled);
         }
         self.delete_memory(id_or_key)

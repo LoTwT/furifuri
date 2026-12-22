@@ -20,11 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, CancelPolicy,
-    DEFAULT_MEMORY_CATEGORY, MemoryStore, SettingsStore, StorageError, sanitize_single_line_text,
+    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, CancelCheck,
+    CancelPolicy, DEFAULT_MEMORY_CATEGORY, MemoryStore, SettingsStore, StorageError,
+    sanitize_single_line_text,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
 use crate::tools::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
@@ -32,6 +34,42 @@ use crate::tools::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
 const APPROVAL_SUMMARY_KEY_MAX_CHARS: usize = 64;
 const APPROVAL_SUMMARY_CONTENT_MAX_CHARS: usize = 160;
 const APPROVAL_SUMMARY_TARGET_MAX_CHARS: usize = 80;
+
+/// Lightweight RAII guard marking `dropped` as `true` whenever a tool execution future is
+/// dropped early (e.g. by an outer `tokio::select!` or timeout) before its blocking worker
+/// completes and disarms the guard.
+struct CancelOnDrop {
+    dropped: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(dropped: Arc<AtomicBool>) -> Self {
+        Self {
+            dropped,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn make_live_cancel_check(
+    cancel_token: CancellationToken,
+    dropped_flag: Arc<AtomicBool>,
+) -> CancelCheck {
+    Arc::new(move || cancel_token.is_cancelled() || dropped_flag.load(Ordering::Acquire))
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -166,15 +204,14 @@ impl AgentTool for RememberFactTool {
                 .unwrap_or(DEFAULT_MEMORY_CATEGORY)
                 .to_owned();
             let is_tainted = ctx.is_context_tainted;
-            let cancel_for_worker = ctx.cancel_token.clone();
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let cancel_flag_for_worker = Arc::clone(&cancel_flag);
+            let dropped_flag = Arc::new(AtomicBool::new(false));
+            let mut drop_guard = CancelOnDrop::new(Arc::clone(&dropped_flag));
+            let cancel_check =
+                make_live_cancel_check(ctx.cancel_token.clone(), Arc::clone(&dropped_flag));
+            let check_for_worker = Arc::clone(&cancel_check);
 
             let work = tokio::task::spawn_blocking(move || -> Result<ToolOutput, AgentError> {
-                if cancel_for_worker.is_cancelled()
-                    || cancel_flag_for_worker.load(Ordering::Acquire)
-                {
-                    cancel_flag_for_worker.store(true, Ordering::Release);
+                if check_for_worker() {
                     return Err(AgentError::Cancelled);
                 }
                 let settings = settings_store.load_settings()?;
@@ -184,10 +221,7 @@ impl AgentTool for RememberFactTool {
                         "saved": false,
                     })));
                 }
-                if cancel_for_worker.is_cancelled()
-                    || cancel_flag_for_worker.load(Ordering::Acquire)
-                {
-                    cancel_flag_for_worker.store(true, Ordering::Release);
+                if check_for_worker() {
                     return Err(AgentError::Cancelled);
                 }
                 let record = memory_store
@@ -197,7 +231,7 @@ impl AgentTool for RememberFactTool {
                         &category,
                         is_tainted,
                         now_unix_ms(),
-                        Arc::clone(&cancel_flag_for_worker),
+                        Arc::clone(&check_for_worker),
                     )
                     .map_err(|err| match err {
                         StorageError::Cancelled => AgentError::Cancelled,
@@ -213,15 +247,18 @@ impl AgentTool for RememberFactTool {
             tokio::select! {
                 biased;
                 _ = ctx.cancel_token.cancelled() => {
-                    cancel_flag.store(true, Ordering::Release);
+                    dropped_flag.store(true, Ordering::Release);
                     Err(AgentError::Cancelled)
                 }
-                res = work => match res {
-                    Ok(inner) => inner,
-                    Err(join_err) => Err(AgentError::Internal(format!(
-                        "remember_fact worker failed: {join_err}"
-                    ))),
-                },
+                res = work => {
+                    drop_guard.disarm();
+                    match res {
+                        Ok(inner) => inner,
+                        Err(join_err) => Err(AgentError::Internal(format!(
+                            "remember_fact worker failed: {join_err}"
+                        ))),
+                    }
+                }
             }
         })
     }
@@ -316,15 +353,14 @@ impl AgentTool for ForgetFactTool {
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let cancel_for_worker = ctx.cancel_token.clone();
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let cancel_flag_for_worker = Arc::clone(&cancel_flag);
+            let dropped_flag = Arc::new(AtomicBool::new(false));
+            let mut drop_guard = CancelOnDrop::new(Arc::clone(&dropped_flag));
+            let cancel_check =
+                make_live_cancel_check(ctx.cancel_token.clone(), Arc::clone(&dropped_flag));
+            let check_for_worker = Arc::clone(&cancel_check);
 
             let work = tokio::task::spawn_blocking(move || -> Result<ToolOutput, AgentError> {
-                if cancel_for_worker.is_cancelled()
-                    || cancel_flag_for_worker.load(Ordering::Acquire)
-                {
-                    cancel_flag_for_worker.store(true, Ordering::Release);
+                if check_for_worker() {
                     return Err(AgentError::Cancelled);
                 }
                 let settings = settings_store.load_settings()?;
@@ -337,14 +373,11 @@ impl AgentTool for ForgetFactTool {
                 if target.is_empty() {
                     return Ok(ToolOutput::err("key_or_id must not be empty"));
                 }
-                if cancel_for_worker.is_cancelled()
-                    || cancel_flag_for_worker.load(Ordering::Acquire)
-                {
-                    cancel_flag_for_worker.store(true, Ordering::Release);
+                if check_for_worker() {
                     return Err(AgentError::Cancelled);
                 }
                 let deleted = memory_store
-                    .delete_memory_cancellable(&target, Arc::clone(&cancel_flag_for_worker))
+                    .delete_memory_cancellable(&target, Arc::clone(&check_for_worker))
                     .map_err(|err| match err {
                         StorageError::Cancelled => AgentError::Cancelled,
                         other => AgentError::Storage(other),
@@ -359,15 +392,18 @@ impl AgentTool for ForgetFactTool {
             tokio::select! {
                 biased;
                 _ = ctx.cancel_token.cancelled() => {
-                    cancel_flag.store(true, Ordering::Release);
+                    dropped_flag.store(true, Ordering::Release);
                     Err(AgentError::Cancelled)
                 }
-                res = work => match res {
-                    Ok(inner) => inner,
-                    Err(join_err) => Err(AgentError::Internal(format!(
-                        "forget_fact worker failed: {join_err}"
-                    ))),
-                },
+                res = work => {
+                    drop_guard.disarm();
+                    match res {
+                        Ok(inner) => inner,
+                        Err(join_err) => Err(AgentError::Internal(format!(
+                            "forget_fact worker failed: {join_err}"
+                        ))),
+                    }
+                }
             }
         })
     }
@@ -425,7 +461,7 @@ mod tests {
                 category,
                 tainted,
                 now_ms,
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(|| false),
             )
         }
         fn upsert_memory_cancellable(
@@ -435,12 +471,12 @@ mod tests {
             category: &str,
             tainted: bool,
             now_ms: u64,
-            cancelled: Arc<AtomicBool>,
+            is_cancelled: CancelCheck,
         ) -> Result<MemoryRecord, StorageError> {
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }
-            if cancelled.load(Ordering::Acquire) {
+            if is_cancelled() {
                 self.completed_ops.fetch_add(1, Ordering::Release);
                 return Err(StorageError::Cancelled);
             }
@@ -489,17 +525,17 @@ mod tests {
             Ok(existing.clone())
         }
         fn delete_memory(&self, id_or_key: &str) -> Result<bool, StorageError> {
-            self.delete_memory_cancellable(id_or_key, Arc::new(AtomicBool::new(false)))
+            self.delete_memory_cancellable(id_or_key, Arc::new(|| false))
         }
         fn delete_memory_cancellable(
             &self,
             id_or_key: &str,
-            cancelled: Arc<AtomicBool>,
+            is_cancelled: CancelCheck,
         ) -> Result<bool, StorageError> {
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }
-            if cancelled.load(Ordering::Acquire) {
+            if is_cancelled() {
                 self.completed_ops.fetch_add(1, Ordering::Release);
                 return Err(StorageError::Cancelled);
             }
@@ -695,6 +731,108 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, "existing");
         assert_eq!(rows[0].content, "original fact");
+        assert!(!rows[0].tainted);
+    }
+
+    /// M3-PR3 Required-1a: Simulates `AgentRuntime`'s outer `tokio::select! { biased; }`
+    /// dropping `RememberFactTool::execute` and `ForgetFactTool::execute` futures directly
+    /// (both via `turn_cancel.cancelled()` AND via an independent outer timeout drop where
+    /// `ctx.cancel_token` is never even cancelled). Verifies RAII `CancelOnDrop` + live
+    /// `CancelCheck` prevent any detached insert, overwrite, or delete.
+    #[tokio::test]
+    async fn required_1a_outer_select_drop_prevents_detached_memory_insert_overwrite_and_delete() {
+        let mem = Arc::new(DummyMemoryStore {
+            rows: Mutex::new(vec![MemoryRecord {
+                id: "m-keep".into(),
+                key: "keep_key".into(),
+                content: "immutable content".into(),
+                category: "preference".into(),
+                tainted: false,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            }]),
+            delay: Duration::from_millis(120),
+            completed_ops: AtomicUsize::new(0),
+        });
+        let settings = Arc::new(DummySettingsStore(Mutex::new(AppSettings::default())));
+        let remember = RememberFactTool::new(mem.clone(), settings.clone());
+        let forget = ForgetFactTool::new(mem.clone(), settings.clone());
+
+        // Case 1: Outer `tokio::select! { biased; }` drops remember_fact (insert) on turn_cancel.
+        let turn_cancel_1 = CancellationToken::new();
+        let trigger_1 = turn_cancel_1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger_1.cancel();
+        });
+        let ctx1 = ToolContext {
+            conversation_id: "c1".into(),
+            turn_id: "t1".into(),
+            call_id: "call-drop-1".into(),
+            cancel_token: turn_cancel_1.child_token(),
+            is_context_tainted: false,
+        };
+        let dropped_1 = tokio::select! {
+            biased;
+            _ = turn_cancel_1.cancelled() => true,
+            _res = remember.execute(json!({"key": "dropped_insert", "content": "nope"}), ctx1) => false,
+        };
+        assert!(dropped_1, "outer select must abort and drop remember_fact insert future");
+
+        // Case 2: Outer `tokio::time::timeout` drops remember_fact (overwrite) WITHOUT cancelling token!
+        // Proves RAII `CancelOnDrop` sets `dropped_flag` immediately on drop.
+        let ctx2 = ToolContext {
+            conversation_id: "c1".into(),
+            turn_id: "t2".into(),
+            call_id: "call-drop-2".into(),
+            cancel_token: CancellationToken::new(),
+            is_context_tainted: true,
+        };
+        let timed_out_2 = tokio::time::timeout(
+            Duration::from_millis(20),
+            remember.execute(json!({"key": "keep_key", "content": "corrupted"}), ctx2),
+        )
+        .await
+        .is_err();
+        assert!(timed_out_2, "outer timeout must drop remember_fact overwrite future");
+
+        // Case 3: Outer `tokio::select! { biased; }` drops forget_fact on turn_cancel.
+        let turn_cancel_3 = CancellationToken::new();
+        let trigger_3 = turn_cancel_3.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger_3.cancel();
+        });
+        let ctx3 = ToolContext {
+            conversation_id: "c1".into(),
+            turn_id: "t3".into(),
+            call_id: "call-drop-3".into(),
+            cancel_token: turn_cancel_3.child_token(),
+            is_context_tainted: false,
+        };
+        let dropped_3 = tokio::select! {
+            biased;
+            _ = turn_cancel_3.cancelled() => true,
+            _res = forget.execute(json!({"key_or_id": "keep_key"}), ctx3) => false,
+        };
+        assert!(dropped_3, "outer select must abort and drop forget_fact future");
+
+        // Explicitly wait for all 3 detached `spawn_blocking` workers to exit.
+        let wait_start = std::time::Instant::now();
+        while mem.completed_ops.load(Ordering::Acquire) < 3 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "detached workers did not finish within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Assert zero insert, zero overwrite, zero delete!
+        let rows = mem.list_memories().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "m-keep");
+        assert_eq!(rows[0].key, "keep_key");
+        assert_eq!(rows[0].content, "immutable content");
         assert!(!rows[0].tainted);
     }
 }

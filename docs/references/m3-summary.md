@@ -39,7 +39,7 @@ M3 围绕“安全桌面行动 + 语音审批闭环 + 按需单帧看屏 + 轻�
 | 1 | macOS 零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --locked` | **PASS（0 匹配）** |
 | 2 | Windows 零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --target x86_64-pc-windows-msvc --locked` | **PASS（0 匹配）** |
 | 3 | 单一 `objc2` 版本核验 | `cargo tree -i objc2 --locked` | **PASS（单一 `objc2 v0.6.5`）** |
-| 4 | Rust Workspace 全量单测 | `cargo test --workspace --locked` | **340 / 340 passed**（`furifuri-core` 51 / `furifuri-net` 8 / `furifuri-storage` 26 / `furifuri-agent` 61 [26 lib + 35 integration] / `furifuri-voice` 73 [27 lib + 19 orchestrator + 9 providers + 18 router_golden] / `furifuri-ptt` 17 / `furifuri-audio` 30 / `furifuri-desktop` 11 / `furifuri-native` 63；隔离 `$TMPDIR` 零 `furifuri-test-*` / `furifuri-mock-data-*` 残留，既有共享 `furifuri-blobs` 与 `F-10` `furifuri-data-<pid>` 见 §5.2） |
+| 4 | Rust Workspace 全量单测 | `cargo test --workspace --locked` | **341 / 341 passed**（`furifuri-core` 51 / `furifuri-net` 8 / `furifuri-storage` 26 / `furifuri-agent` 62 [27 lib + 35 integration] / `furifuri-voice` 73 [27 lib + 19 orchestrator + 9 providers + 18 router_golden] / `furifuri-ptt` 17 / `furifuri-audio` 30 / `furifuri-desktop` 11 / `furifuri-native` 63；隔离 `$TMPDIR` 零 `furifuri-test-*` / `furifuri-mock-data-*` 残留，既有共享 `furifuri-blobs` 与 `F-10` `furifuri-data-<pid>` 见 §5.2） |
 | 5 | Clippy 严格检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **PASS（0 warnings）** |
 | 6 | Release 全目标编译检查 | `cargo check --workspace --all-targets --release --locked` | **PASS（0 warnings）** |
 | 7 | Windows MSVC Release 交叉检查 | `cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` | **PASS（0 warnings）** |
@@ -119,5 +119,5 @@ M3 围绕“安全桌面行动 + 语音审批闭环 + 按需单帧看屏 + 轻�
 
 M3 规划的全部 5 个切片（`M3-PR0`–`M3-PR3`）已完成代码实现、全栈双平台无头 E2E 覆盖、macOS 真机探针验证与项目文档全量同步：
 
-- **macOS 全量验证**：`340` Rust Workspace 单测 + `163` NSH 无头测试（`63` 原生 + `100` TSX）全绿，双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / Release / `cargo xwin check --release` 全 0 警告、`nsh build -v` 0 错误 0 警告；
+- **macOS 全量验证**：`341` Rust Workspace 单测 + `163` NSH 无头测试（`63` 原生 + `100` TSX）全绿，双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / Release / `cargo xwin check --release` 全 0 警告、`nsh build -v` 0 错误 0 警告；
 - **推进建议**：合入 `M3-PR3` 后按第 4 节清单执行一次 macOS `nsh dev` 真机体验签收，随后结合 M4 规划择机在 `LO-WINDOWS` 集中执行一次双端真机回归。

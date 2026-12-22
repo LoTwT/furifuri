@@ -50,8 +50,8 @@ pub use state_axes::{
     TaskStatus, TaskSummary, derive_companion_phase,
 };
 pub use storage::{
-    AppSettings, BlobRefRecord, ConversationItem, ConversationRecord, ConversationStore,
-    ConversationSummary, CrashRecoveryReport, DEFAULT_COMPANION_NAME,
+    AppSettings, BlobRefRecord, CancelCheck, ConversationItem, ConversationRecord,
+    ConversationStore, ConversationSummary, CrashRecoveryReport, DEFAULT_COMPANION_NAME,
     DEFAULT_FIRST_SENTENCE_MIN_CHARS, DEFAULT_FOLLOW_UP_WINDOW_MS, DEFAULT_GEMINI_API_BASE_URL,
     DEFAULT_LITE_MODEL, DEFAULT_MEMORY_CATEGORY, DEFAULT_NEAR_FIELD_RMS_RATIO,
     DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT, DEFAULT_REQUEST_TIMEOUT_MS,
