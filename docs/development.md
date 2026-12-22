@@ -191,22 +191,29 @@ nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-
 
 ## 5. M1+ 跨平台 Windows 验证策略
 
-为兼顾日常 PR 吞吐速度与跨平台质量，M1+ 持续执行分级 Windows 验证策略：
+为兼顾日常迭代吞吐速度与跨平台质量（Windows 端单次 `nsh test` 墙钟耗时约 11 分钟，M2 实测 `678.4s`），M2 收口起采用 **macOS 优先迭代 + 多阶段集中 Windows 真机回归** 节奏：
 
-| PR 变更范围 | macOS 本地必跑 | Windows 验证机（`LO-WINDOWS`）策略 |
+- **macOS 侧优先推进**：日常开发与阶段迭代优先在 macOS 侧完成实现、复审与全量验证，并持续保留 macOS 侧快速的 `cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` 交叉编译门禁与双目标零 `aws-lc-sys` 校验；
+- **降低 `LO-WINDOWS` 调度频率**：**不再按每 PR 或每阶段高频触发 `LO-WINDOWS` 真机测试**，改为等 macOS 侧**多个阶段/目标整体收口后再集中执行一次 `LO-WINDOWS` 真机回归**（如出现必须即时验证的高风险 Windows 原生 FFI/驱动变更，可按需单次加跑，但不作为默认逐 PR/逐阶段门禁）。
+
+| 变更与迭代阶段 | macOS 本地必跑 | Windows 验证机（`LO-WINDOWS`）策略 |
 |---|---|---|
-| **日常纯 Rust / 协议 / 通用 TSX PR**（不涉及 Windows 原生 FFI 或驱动） | 全量验证：`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`nsh check`、`nsh build -v`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked`（里程碑收口加跑 `--release`）+ 双目标零 `aws-lc-sys` 核验 | **无需逐 PR 调度**（省去重复排队开销） |
-| **直接修改 `#[cfg(target_os = "windows")]` FFI / 驱动的 PR**（Win32 / WASAPI / WinRT / 钩子等） | 同上（macOS 全量 + Windows 交叉检查） | **按需单跑**：在 `LO-WINDOWS` 交互式 Session 1 针对该 PR 分支执行 MSVC 编译、单测与对应真机探针 |
-| **每个 Milestone 收尾阶段**（M1 / M2 / M3 收口） | `main` 全量验证通过 | **统一全量真机回归**：由 Windows 验证机在 `main` 上执行一次统一全量真机回归（MSVC 编译、单测、NSH 校验与真机硬件探针） |
+| **日常 PR 与单个阶段迭代** | 全量验证：`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo check --release --workspace --all-targets --locked`、`nsh check`、`nsh build -v`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` + 双目标零 `aws-lc-sys` 核验 | **不高频触发**（避免约 11 分钟的 `nsh test` 墙钟耗时拖慢日常节奏；仅高风险 Windows FFI/驱动问题确需即时排查时按需单跑） |
+| **多阶段 / 多目标整体收口** | `main` 全量验证通过 | **集中全量真机回归**：在 `LO-WINDOWS` 上集中执行一次完整的 9 项真机回归（MSVC 编译、单测、NSH 校验与真机硬件探针），一次性核验累积变更 |
 
-### M2 `LO-WINDOWS`（Session 1）整阶段 9 项全量回归清单
+### `LO-WINDOWS` 整阶段 9 项全量回归清单（基线 `main@8d21f85`）
 
-在 `LO-WINDOWS` 活动控制台 Session 1 检出 `main` 基线后依次执行以下 9 项：
+- **会话与工具链要求**：须在**非 Session 0 的活动交互式桌面控制台会话（如 Session 1 / Session 3）**中执行（避免非交互式 SSH / Session 0 导致 WinRT、WASAPI 或 Windows Credential Manager 报错），并保持 `nsh 0.10.1` 工具链版本一致。
+- **当前双端基线计数（`main@8d21f85`）**：
+  - **macOS**：`268` Rust 单测（`core 46` / `storage 21` / `net 8` / `ptt 17` / `audio 30` / `agent 40` / `voice 61` / `native 45`），`119` `nsh test`（`45` 原生 + `74` TSX）；
+  - **Windows**：`266` Rust 单测（`core 46` / `storage 21` / `net 8` / `ptt 16` / `audio 30` / `agent 40` / `voice 61` / `native 44`，较 macOS 扣除 `bridge_ui.rs` 与 `ptt` macOS 后端 2 项 `#[cfg(target_os = "macos")]` 单测），`118` `nsh test`（`44` 原生 + `74` TSX）。
+
+在 `LO-WINDOWS` 活动交互式控制台会话（如 Session 1 / Session 3）检出目标 `main` 基线后依次执行以下 9 项：
 
 ```sh
-# 1. Windows 目标零 aws-lc-sys 核验（须返回 0 匹配）
+# 1. Windows 目标零 aws-lc-sys 核验（须返回 0 匹配 / 退出码 101）
 cargo tree -i aws-lc-sys --workspace --all-targets --locked
-# 2. Rust Workspace 全量单测（Windows 预期 262/262，含 furifuri-audio 30 / furifuri-voice 61 / furifuri-native 41；较 macOS 264 扣除 bridge_ui.rs 与 ptt macos 后端 2 项 macOS 专属单测）
+# 2. Rust Workspace 全量单测（Windows 基线 266/266：core 46 / storage 21 / net 8 / ptt 16 / audio 30 / agent 40 / voice 61 / native 44；较 macOS 268 扣除 2 项 macOS 专属单测）
 cargo test --workspace --locked
 # 3. Clippy 严格零警告检查
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -214,17 +221,17 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check --release --workspace --all-targets --locked
 # 5. NSH 类型检查
 nsh check
-# 6. NSH 无头自动化测试（Windows 预期 110/110 = 41 原生 + 69 TSX，对应 macOS 111/111；含双平台 m2-voice-e2e.test.tsx，零临时目录残留）
+# 6. NSH 无头自动化测试（Windows 基线 118/118 = 44 原生 + 74 TSX，对应 macOS 119/119 = 45 原生 + 74 TSX；含双平台 m2-voice-e2e.test.tsx，零 furifuri-mock-data-*/furifuri-test-* 残留；墙钟约 11 分钟）
 nsh test
 # 7. NSH 打包校验（零未知 capability 警告）
 nsh build -v
-# 8. 真机音频端点传输分类与外部 WASAPI 媒体活动探针（覆盖 M2-PR1 Round 2）
+# 8. 真机音频端点传输分类与外部 WASAPI 媒体活动探针
 cargo run --release -p furifuri-audio --example audio_probe -- --transports
-# 9. 真机 WinRT SpeechSynthesizer 内存 PCM TTS 探针（覆盖 M2-PR3 Round 2）
+# 9. 真机 WinRT SpeechSynthesizer 内存 PCM TTS 探针
 cargo run --release -p furifuri-voice --example os_tts_probe
 ```
 
-> 注：引入 `rusqlite (bundled)`（编译 C 版 SQLite）与 `ring`（编译 C/汇编加密实现）后，裸 `cargo check --target x86_64-pc-windows-msvc` 在 macOS 上会因缺少 Windows CRT / SDK 头文件而失败，因此 M1 起统一升级为 **`cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets --locked`**（依赖本机 `cargo-xwin`、`clang-cl`、`llvm-lib`；首次下载 CRT sysroot 若受 `all_proxy=socks5://` 影响，可临时使用 `env -u all_proxy` 完成缓存）。`cargo xwin check` 仅校验类型、条件编译分支与 C/asm 交叉编译，**不替代** MSVC 链接器与 Windows 真机运行时验收；因此任何直接改动 Windows 原生 FFI/驱动的 PR 仍须按需实机验证。
+> 注：引入 `rusqlite (bundled)`（编译 C 版 SQLite）与 `ring`（编译 C/汇编加密实现）后，裸 `cargo check --target x86_64-pc-windows-msvc` 在 macOS 上会因缺少 Windows CRT / SDK 头文件而失败，因此 M1 起统一升级为 **`cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked`**（日常开发亦可跑 Debug 变体，依赖本机 `cargo-xwin`、`clang-cl`、`llvm-lib`；首次下载 CRT sysroot 若受 `all_proxy=socks5://` 影响，可临时使用 `env -u all_proxy` 完成缓存）。`cargo xwin check` 仅校验类型、条件编译分支与 C/asm 交叉编译，**不替代** MSVC 链接器与 Windows 真机运行时验收，因此仍需在多阶段整体收口时于 `LO-WINDOWS` 集中执行上述全量真机回归。
 
 ## 6. Lockfile 冲突规则（`Cargo.lock` 与 `nsh.lock`）
 
