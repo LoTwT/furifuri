@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::app_index::AppEntry;
 use crate::error::DesktopActionError;
@@ -53,6 +54,7 @@ struct MockDesktopState {
     fail_launch: Option<String>,
     fail_open_url: Option<String>,
     fail_reveal_path: Option<String>,
+    simulated_delay: Duration,
 }
 
 /// Thread-safe, deterministic in-memory [`DesktopActionExecutor`] for tests and headless E2E.
@@ -143,19 +145,37 @@ impl MockDesktopExecutor {
             .unwrap_or_else(|p| p.into_inner())
             .fail_reveal_path = message;
     }
+
+    /// Injects a blocking delay into executor operations (for concurrency and cancellation tests).
+    pub fn set_simulated_delay(&self, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .simulated_delay = delay;
+    }
 }
 
 impl DesktopActionExecutor for MockDesktopExecutor {
     fn list_indexed_apps(&self) -> Result<Vec<AppEntry>, DesktopActionError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .apps
-            .clone())
+        let (delay, apps) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.simulated_delay, guard.apps.clone())
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        Ok(apps)
     }
 
     fn launch_app(&self, entry: &AppEntry) -> Result<(), DesktopActionError> {
+        let delay = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .simulated_delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(err) = guard.fail_launch.clone() {
             return Err(DesktopActionError::ExecutionFailed(err));
@@ -167,6 +187,14 @@ impl DesktopActionExecutor for MockDesktopExecutor {
     }
 
     fn open_url(&self, normalized_url: &str) -> Result<(), DesktopActionError> {
+        let delay = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .simulated_delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(err) = guard.fail_open_url.clone() {
             return Err(DesktopActionError::ExecutionFailed(err));
@@ -178,6 +206,14 @@ impl DesktopActionExecutor for MockDesktopExecutor {
     }
 
     fn reveal_path(&self, path: &Path) -> Result<(), DesktopActionError> {
+        let delay = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .simulated_delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(err) = guard.fail_reveal_path.clone() {
             return Err(DesktopActionError::ExecutionFailed(err));

@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use furifuri_core::is_bidi_control;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of candidate entries returned when an application query is ambiguous.
@@ -122,11 +123,13 @@ const BILINGUAL_ALIAS_GROUPS: &[&[&str]] = &[
     &["文本编辑", "textedit", "com.apple.textedit"],
 ];
 
-/// Sanitizes an authoritative string field for display in approval summaries (strips control
-/// characters, trims whitespace, and bounds length on UTF-8 boundaries).
+/// Sanitizes an authoritative string field for display in approval summaries (strips Unicode
+/// BiDi override characters, replaces control characters with spaces, collapses whitespace,
+/// and bounds length on UTF-8 boundaries).
 pub(crate) fn sanitize_summary_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
+        .filter(|&c| !is_bidi_control(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -176,20 +179,29 @@ fn tokenize(normalized: &str) -> Vec<&str> {
     normalized.split_whitespace().filter(|t| !t.is_empty()).collect()
 }
 
-/// Rejects path-like or command-like inputs (`/` / `\` / control chars / flag syntax)
-/// so models can never smuggle raw executable paths or CLI arguments into `open_app`.
+/// Rejects path-like or command-like inputs (`/` / `\` / control & BiDi chars / long or short
+/// CLI switch tokens such as `--args` or `-v`) so models can never smuggle raw executable
+/// paths or CLI arguments into `open_app`.
 pub(crate) fn is_safe_app_query(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return false;
     }
-    if trimmed.chars().any(|c| c.is_control()) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control(c))
+    {
         return false;
     }
     if trimmed.contains('/') || trimmed.contains('\\') {
         return false;
     }
-    if trimmed.split_whitespace().any(|tok| tok.starts_with("--")) {
+    if trimmed.split_whitespace().any(|tok| {
+        tok.starts_with("--")
+            || (tok.starts_with('-')
+                && tok.len() >= 2
+                && tok.as_bytes()[1].is_ascii_alphanumeric())
+    }) {
         return false;
     }
     true

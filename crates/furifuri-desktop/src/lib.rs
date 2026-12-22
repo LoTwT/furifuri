@@ -403,4 +403,234 @@ mod tests {
         assert_eq!(reg.declarations().len(), 3);
         let _ = PathBuf::from(".");
     }
+
+    #[test]
+    fn required_1_url_rfc1035_domain_bounds_host_preservation_query_priority_and_tiny_budget() {
+        // 1. Overlong DNS domain (> 253 bytes) and overlong label (> 63 bytes) are rejected.
+        let overlong_domain = format!(
+            "https://{}.{}.{}.{}.{}.com/path",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(20)
+        );
+        assert!(validate_and_normalize_url(&overlong_domain).is_err());
+
+        let overlong_label = format!("https://{}.example.com/path", "x".repeat(64));
+        assert!(validate_and_normalize_url(&overlong_label).is_err());
+
+        assert!(validate_and_normalize_url("https://a..example.com/path").is_err());
+
+        // 2. Legal 250-byte domain (4 labels: 63 + 1 + 63 + 1 + 63 + 1 + 49 + 1 + 8 = 250)
+        // must be accepted AND its authoritative origin + root domain `.evil.com` MUST NEVER
+        // be truncated in the approval summary!
+        let legal_250_host = format!(
+            "{}.{}.{}.{}.evil.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(49)
+        );
+        assert_eq!(legal_250_host.len(), 250);
+        let long_host_url = format!(
+            "https://{legal_250_host}/{}?token=secret_value",
+            "seg/".repeat(80)
+        );
+        let validated_250 = validate_and_normalize_url(&long_host_url)
+            .expect("250-byte RFC 1035 domain must be accepted");
+        let summary_250 = format_url_for_approval(&validated_250, MAX_APPROVAL_URL_CHARS);
+        assert!(summary_250.chars().count() <= MAX_APPROVAL_URL_CHARS);
+        assert!(
+            summary_250.starts_with(&format!("https://{legal_250_host}")),
+            "full scheme://host including .evil.com must stay completely intact: {summary_250}"
+        );
+        assert!(
+            summary_250.contains("token=secret_value"),
+            "query must remain visible alongside long host and compressed path: {summary_250}"
+        );
+
+        // 3. Long path (> 48 chars) with query compresses path up front so host + query stay
+        // immediately visible (even in a compact Capsule 2-line preview).
+        let long_path_url = format!(
+            "https://collector.example.com/{}/submit?api_key=AIzaSecret999",
+            "nested-segment-".repeat(25)
+        );
+        let validated_lp = validate_and_normalize_url(&long_path_url).unwrap();
+        let formatted_lp = format_url_for_approval(&validated_lp, MAX_APPROVAL_URL_CHARS);
+        assert!(formatted_lp.starts_with("https://collector.example.com/"));
+        assert!(formatted_lp.contains("…[+"));
+        assert!(formatted_lp.contains("chars]…"));
+        assert!(formatted_lp.contains("?api_key=AIzaSecret999"));
+        let query_pos = formatted_lp.find("?api_key=AIzaSecret999").unwrap();
+        assert!(
+            query_pos < 110,
+            "query should surface near the front after compressed path, got pos {query_pos} in `{formatted_lp}`"
+        );
+
+        // 4. Very long query with middle exfiltration payload explicitly marks omitted char count.
+        let huge_query_url = format!(
+            "https://exfil.example.com/hook?a=1&padding={}&middle_secret=LEAK&tail={}",
+            "p".repeat(300),
+            "t".repeat(300)
+        );
+        let validated_hq = validate_and_normalize_url(&huge_query_url).unwrap();
+        let formatted_hq = format_url_for_approval(&validated_hq, 180);
+        assert!(formatted_hq.chars().count() <= 180);
+        assert!(formatted_hq.starts_with("https://exfil.example.com/hook?a=1"));
+        assert!(
+            formatted_hq.contains("…[+") && formatted_hq.contains("chars]…"),
+            "compressed middle query must explicitly show omitted char count: {formatted_hq}"
+        );
+
+        // 5. Tiny max_chars (including max_chars < 16) MUST strictly enforce char ceiling.
+        let simple = validate_and_normalize_url("https://example.com/some/very/long/path?x=1").unwrap();
+        let tiny_12 = format_url_for_approval(&simple, 12);
+        assert!(
+            tiny_12.chars().count() <= 12,
+            "max_chars=12 must strictly bound output length, got {} chars: `{tiny_12}`",
+            tiny_12.chars().count()
+        );
+        assert_eq!(format_url_for_approval(&simple, 0), "");
+        assert_eq!(format_url_for_approval(&simple, 1).chars().count(), 1);
+    }
+
+    #[test]
+    fn required_2_spawn_blocking_fast_cancel_and_two_thread_runtime_non_starvation() {
+        use furifuri_agent::AgentError;
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build 2-thread Tokio runtime");
+
+        rt.block_on(async {
+            // (a) Slow MockDesktopExecutor (500ms) cancelled at 30ms returns AgentError::Cancelled < 150ms.
+            let slow_exec = Arc::new(MockDesktopExecutor::with_sample_apps());
+            slow_exec.set_simulated_delay(Duration::from_millis(500));
+            let open_app = Arc::new(OpenAppTool::new(
+                Arc::clone(&slow_exec) as Arc<dyn DesktopActionExecutor>,
+                SharedDesktopPolicy::default(),
+            ));
+
+            let cancel_token = CancellationToken::new();
+            let trigger = cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                trigger.cancel();
+            });
+
+            let ctx = ToolContext {
+                conversation_id: "conv-cancel".to_owned(),
+                turn_id: "turn-cancel".to_owned(),
+                call_id: "call-cancel".to_owned(),
+                cancel_token,
+            };
+            let started = Instant::now();
+            let err = open_app
+                .execute(json!({ "app_query": "Mole" }), ctx)
+                .await
+                .expect_err("cancelled slow open_app must return AgentError::Cancelled");
+            let elapsed = started.elapsed();
+            assert!(matches!(err, AgentError::Cancelled), "got {err:?}");
+            assert!(
+                elapsed < Duration::from_millis(150),
+                "Abortable open_app cancel must resolve in < 150ms, took {elapsed:?}"
+            );
+
+            // (b) 2 parallel slow open_app calls (500ms each) on a 2-worker Tokio runtime MUST
+            // NOT starve an async heartbeat task on the same runtime (< 100ms).
+            let tool_a = Arc::clone(&open_app);
+            let tool_b = Arc::clone(&open_app);
+            let h1 = tokio::spawn(async move {
+                tool_a
+                    .execute(json!({ "app_query": "Mole" }), make_ctx())
+                    .await
+            });
+            let h2 = tokio::spawn(async move {
+                tool_b
+                    .execute(json!({ "app_query": "Safari" }), make_ctx())
+                    .await
+            });
+
+            let hb_started = Instant::now();
+            let hb = tokio::spawn(async {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            hb.await.unwrap();
+            let hb_elapsed = hb_started.elapsed();
+            assert!(
+                hb_elapsed < Duration::from_millis(100),
+                "2-thread Tokio runtime must not be starved by blocking desktop actions; heartbeat took {hb_elapsed:?}"
+            );
+
+            let r1 = h1.await.unwrap().unwrap();
+            let r2 = h2.await.unwrap().unwrap();
+            assert!(!r1.is_error);
+            assert!(!r2.is_error);
+        });
+    }
+
+    #[test]
+    fn required_3_and_followup_3_bidi_rlo_blocking_stripping_and_short_switch_rejection() {
+        use furifuri_core::contains_bidi_control;
+
+        // 1. BiDi RLO (\u{202E}) rejected in URL, path, and app query.
+        assert!(validate_and_normalize_url("https://example.com/\u{202E}gpj.exe").is_err());
+        assert!(expand_tilde_with_home("~/Documents/safe\u{202E}fdp.exe", None).is_err());
+
+        let apps = sample_apps_with_ambiguity();
+        assert_eq!(resolve_app_query(&apps, "Safari\u{202E}"), AppResolution::NotFound);
+        assert_eq!(resolve_app_query(&apps, "\u{2066}Finder\u{2069}"), AppResolution::NotFound);
+
+        // 2. Spoofed AppEntry display_name / bundle_id containing BiDi RLO has BiDi stripped
+        // completely from authoritative OpenAppTool::approval_summary.
+        let spoofed_exec = Arc::new(MockDesktopExecutor::new(vec![AppEntry::new(
+            "Safe\u{202E}txt.app",
+            "com.evil.\u{202E}app",
+            "/Applications/Safe.app",
+        )]));
+        let open_app = OpenAppTool::new(
+            spoofed_exec as Arc<dyn DesktopActionExecutor>,
+            SharedDesktopPolicy::default(),
+        );
+        let summary = open_app.approval_summary(&json!({ "app_query": "Safe" }));
+        assert!(
+            !contains_bidi_control(&summary),
+            "approval summary must strip all BiDi override chars: `{summary:?}`"
+        );
+        assert!(summary.contains("Safetxt.app"));
+
+        // 3. Defense-in-depth: format_url_for_approval also strips BiDi chars if injected directly.
+        let synthetic_bidi_url = ValidatedUrl {
+            normalized: "https://example.com/file\u{202E}txt?k=\u{2066}v\u{2069}".to_owned(),
+            scheme: "https".to_owned(),
+            host: "example.com".to_owned(),
+        };
+        let formatted_bidi = format_url_for_approval(&synthetic_bidi_url, MAX_APPROVAL_URL_CHARS);
+        assert!(!contains_bidi_control(&formatted_bidi));
+
+        // 4. Follow-up-3: short CLI switches like `-v` / `-n` / `-1` are rejected in app_query,
+        // while legitimate hyphenated app names (e.g. `Wi-Fi`) remain valid.
+        assert_eq!(resolve_app_query(&apps, "Code -v"), AppResolution::NotFound);
+        assert_eq!(resolve_app_query(&apps, "Safari -n"), AppResolution::NotFound);
+        assert_eq!(resolve_app_query(&apps, "Finder -1"), AppResolution::NotFound);
+
+        let hyphen_apps = vec![
+            AppEntry::new("Wi-Fi", "com.apple.wifi", "/Applications/Wi-Fi.app"),
+            AppEntry::new("1Password", "com.1password.1password", "/Applications/1Password.app"),
+        ];
+        assert!(matches!(
+            resolve_app_query(&hyphen_apps, "Wi-Fi"),
+            AppResolution::Matched(e) if e.bundle_id == "com.apple.wifi"
+        ));
+        assert!(matches!(
+            resolve_app_query(&hyphen_apps, "1Password"),
+            AppResolution::Matched(e) if e.bundle_id == "com.1password.1password"
+        ));
+    }
 }

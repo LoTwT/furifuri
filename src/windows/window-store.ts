@@ -1592,7 +1592,7 @@ export async function saveSettings(
       modifiers: [...next.pttBinding.modifiers],
     },
     voice: normalizeVoiceSettings(next.voice),
-    desktop: normalizeDesktopSettings(next.desktop),
+    desktop: normalizeDesktopSettings(next.desktop ?? prevSettings.desktop),
   };
   const saved = await resolveSyncOrAsync(AgentBridge.saveSettings(payload));
   const normalizedSaved: JsSettingsView = {

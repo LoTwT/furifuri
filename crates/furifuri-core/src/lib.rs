@@ -69,6 +69,25 @@ pub use voice::{
 
 pub const CRATE_NAME: &str = "furifuri-core";
 
+/// Returns `true` when `c` is a Unicode BiDi directional control or BOM formatting
+/// character (`Cf`) that could spoof visual ordering in untrusted metadata, URLs,
+/// paths, or approval summaries.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Returns `true` if `s` contains any Unicode BiDi directional control or BOM character.
+pub fn contains_bidi_control(s: &str) -> bool {
+    s.chars().any(is_bidi_control)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +95,19 @@ mod tests {
     #[test]
     fn crate_identity_smoke() {
         assert_eq!(CRATE_NAME, "furifuri-core");
+    }
+
+    #[test]
+    fn bidi_control_detection_covers_rlo_isolates_marks_and_bom() {
+        for ch in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+            '\u{FEFF}',
+        ] {
+            assert!(is_bidi_control(ch), "expected {ch:?} to be BiDi control");
+        }
+        assert!(!is_bidi_control('A'));
+        assert!(!is_bidi_control('中'));
+        assert!(contains_bidi_control("safe\u{202E}evil"));
+        assert!(!contains_bidi_control("https://example.com/访达"));
     }
 }

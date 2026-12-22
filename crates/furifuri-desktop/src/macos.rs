@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
@@ -41,8 +42,12 @@ struct CachedAppIndex {
 }
 
 /// Production macOS executor backed by `NSWorkspace` and bounded `.app` bundle scanning.
+///
+/// Uses a dedicated single-flight `refresh_lock` to prevent concurrent cold directory scans
+/// from stacking up, and wraps Foundation / AppKit calls in `autoreleasepool` on worker threads.
 pub struct MacOsDesktopExecutor {
     index_cache: Mutex<Option<CachedAppIndex>>,
+    refresh_lock: Mutex<()>,
 }
 
 impl Default for MacOsDesktopExecutor {
@@ -55,88 +60,105 @@ impl MacOsDesktopExecutor {
     pub fn new() -> Self {
         Self {
             index_cache: Mutex::new(None),
+            refresh_lock: Mutex::new(()),
         }
     }
 
     /// Scans local application roots and running regular apps fresh without consulting cache.
     pub fn scan_apps_fresh(&self) -> Vec<AppEntry> {
-        let mut by_key: HashMap<String, AppEntry> = HashMap::new();
-        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        autoreleasepool(|_| {
+            let mut by_key: HashMap<String, AppEntry> = HashMap::new();
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
 
-        for root in default_app_scan_roots() {
-            scan_dir_bounded(&root, 0, &mut visited_dirs, &mut by_key);
-        }
-
-        // Ensure Finder is always indexed even in headless CLI sessions.
-        let finder_path = Path::new("/System/Library/CoreServices/Finder.app");
-        if finder_path.is_dir()
-            && let Some(entry) = inspect_app_bundle(finder_path)
-        {
-            upsert_app_entry(&mut by_key, entry);
-        }
-
-        // Include running regular GUI applications (covers apps launched from non-standard paths).
-        let workspace = NSWorkspace::sharedWorkspace();
-        let running = workspace.runningApplications();
-        let running_count = running.count();
-        for idx in 0..running_count {
-            let app = running.objectAtIndex(idx);
-            if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
-                continue;
+            for root in default_app_scan_roots() {
+                scan_dir_bounded(&root, 0, &mut visited_dirs, &mut by_key);
             }
-            let Some(bundle_url) = app.bundleURL() else {
-                continue;
-            };
-            let Some(ns_path) = bundle_url.path() else {
-                continue;
-            };
-            let app_path = PathBuf::from(ns_path.to_string());
-            if let Some(mut entry) = inspect_app_bundle(&app_path) {
-                if let Some(loc) = app.localizedName() {
-                    let loc_str = loc.to_string();
-                    if !loc_str.trim().is_empty()
-                        && loc_str != entry.display_name
-                        && !entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&loc_str))
-                    {
-                        entry.aliases.push(loc_str);
+
+            // Ensure Finder is always indexed even in headless CLI sessions.
+            let finder_path = Path::new("/System/Library/CoreServices/Finder.app");
+            if finder_path.is_dir()
+                && let Some(entry) = inspect_app_bundle(finder_path)
+            {
+                upsert_app_entry(&mut by_key, entry);
+            }
+
+            // Include running regular GUI applications (covers apps launched from non-standard paths).
+            let workspace = NSWorkspace::sharedWorkspace();
+            let running = workspace.runningApplications();
+            let running_count = running.count();
+            for idx in 0..running_count {
+                let app = running.objectAtIndex(idx);
+                if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+                    continue;
+                }
+                let Some(bundle_url) = app.bundleURL() else {
+                    continue;
+                };
+                let Some(ns_path) = bundle_url.path() else {
+                    continue;
+                };
+                let app_path = PathBuf::from(ns_path.to_string());
+                if let Some(mut entry) = inspect_app_bundle(&app_path) {
+                    if let Some(loc) = app.localizedName() {
+                        let loc_str = loc.to_string();
+                        if !loc_str.trim().is_empty()
+                            && loc_str != entry.display_name
+                            && !entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&loc_str))
+                        {
+                            entry.aliases.push(loc_str);
+                        }
+                    }
+                    upsert_app_entry(&mut by_key, entry);
+                } else {
+                    let bundle_id = app
+                        .bundleIdentifier()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let display_name = app
+                        .localizedName()
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            app_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_default();
+                    if !display_name.is_empty() {
+                        upsert_app_entry(
+                            &mut by_key,
+                            AppEntry::new(display_name, bundle_id, app_path),
+                        );
                     }
                 }
-                upsert_app_entry(&mut by_key, entry);
-            } else {
-                let bundle_id = app
-                    .bundleIdentifier()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let display_name = app
-                    .localizedName()
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        app_path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_default();
-                if !display_name.is_empty() {
-                    upsert_app_entry(&mut by_key, AppEntry::new(display_name, bundle_id, app_path));
-                }
             }
-        }
 
-        let mut entries: Vec<AppEntry> = by_key.into_values().collect();
-        entries.sort_by(|a, b| {
-            a.display_name
-                .to_lowercase()
-                .cmp(&b.display_name.to_lowercase())
-                .then_with(|| a.bundle_id.cmp(&b.bundle_id))
-                .then_with(|| a.app_path.cmp(&b.app_path))
-        });
-        entries
+            let mut entries: Vec<AppEntry> = by_key.into_values().collect();
+            entries.sort_by(|a, b| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+                    .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+                    .then_with(|| a.app_path.cmp(&b.app_path))
+            });
+            entries
+        })
     }
 }
 
 impl DesktopActionExecutor for MacOsDesktopExecutor {
     fn list_indexed_apps(&self) -> Result<Vec<AppEntry>, DesktopActionError> {
+        {
+            let guard = self.index_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.captured_at.elapsed() < INDEX_CACHE_TTL
+            {
+                return Ok(cached.entries.clone());
+            }
+        }
+
+        // Single-flight refresh: serialize cold scans and re-check cache once acquired.
+        let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
         {
             let guard = self.index_cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = guard.as_ref()
@@ -158,52 +180,56 @@ impl DesktopActionExecutor for MacOsDesktopExecutor {
     }
 
     fn launch_app(&self, entry: &AppEntry) -> Result<(), DesktopActionError> {
-        let workspace = NSWorkspace::sharedWorkspace();
-        let app_url = if entry.app_path.exists() {
-            let ns_path = NSString::from_str(&entry.app_path.to_string_lossy());
-            NSURL::fileURLWithPath(&ns_path)
-        } else if !entry.bundle_id.trim().is_empty() {
-            let ns_bundle_id = NSString::from_str(&entry.bundle_id);
-            workspace
-                .URLForApplicationWithBundleIdentifier(&ns_bundle_id)
-                .ok_or_else(|| {
-                    DesktopActionError::NotFound(format!(
-                        "application bundle `{}` could not be located on macOS",
-                        entry.bundle_id
-                    ))
-                })?
-        } else {
-            return Err(DesktopActionError::NotFound(format!(
-                "application `{}` does not exist at `{}`",
-                entry.display_name,
-                entry.app_path.display()
-            )));
-        };
-
-        let config = NSWorkspaceOpenConfiguration::configuration();
-        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let tx_slot = Arc::new(Mutex::new(Some(tx)));
-
-        let block = RcBlock::new(move |app: *mut NSRunningApplication, err: *mut NSError| {
-            let outcome = if !err.is_null() {
-                // SAFETY: `err` is guaranteed non-null and valid for the callback duration.
-                let ns_err = unsafe { &*err };
-                Err(ns_err.localizedDescription().to_string())
-            } else if app.is_null() {
-                Err("NSWorkspace openApplication completed with null app and null error".to_owned())
+        let rx = autoreleasepool(|_| -> Result<mpsc::Receiver<Result<(), String>>, DesktopActionError> {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let app_url = if entry.app_path.exists() {
+                let ns_path = NSString::from_str(&entry.app_path.to_string_lossy());
+                NSURL::fileURLWithPath(&ns_path)
+            } else if !entry.bundle_id.trim().is_empty() {
+                let ns_bundle_id = NSString::from_str(&entry.bundle_id);
+                workspace
+                    .URLForApplicationWithBundleIdentifier(&ns_bundle_id)
+                    .ok_or_else(|| {
+                        DesktopActionError::NotFound(format!(
+                            "application bundle `{}` could not be located on macOS",
+                            entry.bundle_id
+                        ))
+                    })?
             } else {
-                Ok(())
+                return Err(DesktopActionError::NotFound(format!(
+                    "application `{}` does not exist at `{}`",
+                    entry.display_name,
+                    entry.app_path.display()
+                )));
             };
-            if let Some(sender) = tx_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                let _ = sender.send(outcome);
-            }
-        });
 
-        workspace.openApplicationAtURL_configuration_completionHandler(
-            &app_url,
-            &config,
-            Some(&block),
-        );
+            let config = NSWorkspaceOpenConfiguration::configuration();
+            let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let tx_slot = Arc::new(Mutex::new(Some(tx)));
+
+            let block = RcBlock::new(move |app: *mut NSRunningApplication, err: *mut NSError| {
+                let outcome = if !err.is_null() {
+                    // SAFETY: `err` is guaranteed non-null and valid for the callback duration.
+                    let ns_err = unsafe { &*err };
+                    Err(ns_err.localizedDescription().to_string())
+                } else if app.is_null() {
+                    Err("NSWorkspace openApplication completed with null app and null error"
+                        .to_owned())
+                } else {
+                    Ok(())
+                };
+                if let Some(sender) = tx_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = sender.send(outcome);
+                }
+            });
+
+            workspace.openApplicationAtURL_configuration_completionHandler(
+                &app_url,
+                &config,
+                Some(&block),
+            );
+            Ok(rx)
+        })?;
 
         match rx.recv_timeout(LAUNCH_WAIT_TIMEOUT) {
             Ok(Ok(())) => Ok(()),
@@ -225,33 +251,37 @@ impl DesktopActionExecutor for MacOsDesktopExecutor {
     }
 
     fn open_url(&self, normalized_url: &str) -> Result<(), DesktopActionError> {
-        let validated = validate_and_normalize_url(normalized_url)?;
-        let ns_str = NSString::from_str(&validated.normalized);
-        let ns_url = NSURL::URLWithString(&ns_str).ok_or_else(|| {
-            DesktopActionError::InvalidArgument(format!(
-                "failed to construct NSURL for `{}`",
-                validated.normalized
-            ))
-        })?;
+        autoreleasepool(|_| {
+            let validated = validate_and_normalize_url(normalized_url)?;
+            let ns_str = NSString::from_str(&validated.normalized);
+            let ns_url = NSURL::URLWithString(&ns_str).ok_or_else(|| {
+                DesktopActionError::InvalidArgument(format!(
+                    "failed to construct NSURL for `{}`",
+                    validated.normalized
+                ))
+            })?;
 
-        let workspace = NSWorkspace::sharedWorkspace();
-        if workspace.openURL(&ns_url) {
-            Ok(())
-        } else {
-            Err(DesktopActionError::ExecutionFailed(format!(
-                "NSWorkspace::openURL returned false for `{}`",
-                validated.normalized
-            )))
-        }
+            let workspace = NSWorkspace::sharedWorkspace();
+            if workspace.openURL(&ns_url) {
+                Ok(())
+            } else {
+                Err(DesktopActionError::ExecutionFailed(format!(
+                    "NSWorkspace::openURL returned false for `{}`",
+                    validated.normalized
+                )))
+            }
+        })
     }
 
     fn reveal_path(&self, path: &Path) -> Result<(), DesktopActionError> {
-        let ns_path = NSString::from_str(&path.to_string_lossy());
-        let ns_url = NSURL::fileURLWithPath(&ns_path);
-        let urls = NSArray::from_retained_slice(&[ns_url]);
-        let workspace = NSWorkspace::sharedWorkspace();
-        workspace.activateFileViewerSelectingURLs(&urls);
-        Ok(())
+        autoreleasepool(|_| {
+            let ns_path = NSString::from_str(&path.to_string_lossy());
+            let ns_url = NSURL::fileURLWithPath(&ns_path);
+            let urls = NSArray::from_retained_slice(&[ns_url]);
+            let workspace = NSWorkspace::sharedWorkspace();
+            workspace.activateFileViewerSelectingURLs(&urls);
+            Ok(())
+        })
     }
 }
 

@@ -18,6 +18,18 @@ use crate::url_guard::{
     MAX_APPROVAL_URL_CHARS, format_url_for_approval, validate_and_normalize_url,
 };
 
+/// Isolates synchronous filesystem / OS metadata reads inside `approval_summary` from
+/// starving a multi-threaded Tokio worker pool while remaining safe on current-thread
+/// or non-Tokio callers.
+fn run_sync_io<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
 /// Thread-safe dynamic policy holder shared between [`AgentHost`] settings persistence
 /// and desktop action tools so toggling `Tainted` / `Always` takes effect immediately
 /// without restarting the app.
@@ -119,7 +131,7 @@ impl AgentTool for OpenAppTool {
             return "解析应用名称（缺少 app_query 参数，不会启动程序）".to_owned();
         };
 
-        let Ok(apps) = self.executor.list_indexed_apps() else {
+        let Ok(apps) = run_sync_io(|| self.executor.list_indexed_apps()) else {
             return "解析应用名称（本机应用索引暂时不可用，不会启动未知程序）".to_owned();
         };
 
@@ -167,31 +179,57 @@ impl AgentTool for OpenAppTool {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
             else {
                 return Ok(ToolOutput::err(
                     "missing required string parameter `app_query`",
                 ));
             };
 
-            let apps = match self.executor.list_indexed_apps() {
-                Ok(apps) => apps,
-                Err(err) => return Ok(ToolOutput::err(err.to_string())),
+            let executor = Arc::clone(&self.executor);
+            let list_handle = tokio::task::spawn_blocking(move || executor.list_indexed_apps());
+            let apps = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = list_handle => match res {
+                    Ok(Ok(apps)) => apps,
+                    Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
+                    Err(join_err) => {
+                        return Ok(ToolOutput::err(format!(
+                            "desktop app index task failed: {join_err}"
+                        )));
+                    }
+                },
             };
 
             if ctx.cancel_token.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
 
-            match resolve_app_query(&apps, query) {
-                AppResolution::Matched(entry) => match self.executor.launch_app(&entry) {
-                    Ok(()) => Ok(ToolOutput::ok(json!({
-                        "status": "launched",
-                        "display_name": entry.display_name,
-                        "bundle_id": entry.bundle_id,
-                        "app_path": entry.app_path.to_string_lossy(),
-                    }))),
-                    Err(err) => Ok(ToolOutput::err(err.to_string())),
-                },
+            match resolve_app_query(&apps, &query) {
+                AppResolution::Matched(entry) => {
+                    let executor = Arc::clone(&self.executor);
+                    let launch_entry = entry.clone();
+                    let launch_handle =
+                        tokio::task::spawn_blocking(move || executor.launch_app(&launch_entry));
+                    let launch_res = tokio::select! {
+                        biased;
+                        _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                        res = launch_handle => res,
+                    };
+                    match launch_res {
+                        Ok(Ok(())) => Ok(ToolOutput::ok(json!({
+                            "status": "launched",
+                            "display_name": entry.display_name,
+                            "bundle_id": entry.bundle_id,
+                            "app_path": entry.app_path.to_string_lossy(),
+                        }))),
+                        Ok(Err(err)) => Ok(ToolOutput::err(err.to_string())),
+                        Err(join_err) => Ok(ToolOutput::err(format!(
+                            "desktop launch task failed: {join_err}"
+                        ))),
+                    }
+                }
                 AppResolution::Ambiguous(candidates) => {
                     let candidate_list: Vec<Value> = candidates
                         .into_iter()
@@ -309,13 +347,26 @@ impl AgentTool for OpenUrlTool {
                 Err(err) => return Ok(ToolOutput::err(err.to_string())),
             };
 
-            match self.executor.open_url(&validated.normalized) {
-                Ok(()) => Ok(ToolOutput::ok(json!({
+            let executor = Arc::clone(&self.executor);
+            let url_to_open = validated.normalized.clone();
+            let open_handle =
+                tokio::task::spawn_blocking(move || executor.open_url(&url_to_open));
+            let open_res = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = open_handle => res,
+            };
+
+            match open_res {
+                Ok(Ok(())) => Ok(ToolOutput::ok(json!({
                     "status": "opened",
                     "url": validated.normalized,
                     "host": validated.host,
                 }))),
-                Err(err) => Ok(ToolOutput::err(err.to_string())),
+                Ok(Err(err)) => Ok(ToolOutput::err(err.to_string())),
+                Err(join_err) => Ok(ToolOutput::err(format!(
+                    "desktop open_url task failed: {join_err}"
+                ))),
             }
         })
     }
@@ -381,7 +432,7 @@ impl AgentTool for RevealPathTool {
         match args
             .get("path")
             .and_then(Value::as_str)
-            .and_then(|raw| expand_and_validate_reveal_path(raw).ok())
+            .and_then(|raw| run_sync_io(|| expand_and_validate_reveal_path(raw).ok()))
         {
             Some(path) => format!(
                 "在访达中定位 {}",
@@ -401,21 +452,53 @@ impl AgentTool for RevealPathTool {
                 return Err(AgentError::Cancelled);
             }
 
-            let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+            let Some(raw_path) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
                 return Ok(ToolOutput::err("missing required string parameter `path`"));
             };
 
-            let resolved = match expand_and_validate_reveal_path(raw_path) {
-                Ok(p) => p,
-                Err(err) => return Ok(ToolOutput::err(err.to_string())),
+            let resolve_handle =
+                tokio::task::spawn_blocking(move || expand_and_validate_reveal_path(&raw_path));
+            let resolved = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = resolve_handle => match res {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
+                    Err(join_err) => {
+                        return Ok(ToolOutput::err(format!(
+                            "desktop reveal_path resolve task failed: {join_err}"
+                        )));
+                    }
+                },
             };
 
-            match self.executor.reveal_path(&resolved) {
-                Ok(()) => Ok(ToolOutput::ok(json!({
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let executor = Arc::clone(&self.executor);
+            let path_to_reveal = resolved.clone();
+            let reveal_handle =
+                tokio::task::spawn_blocking(move || executor.reveal_path(&path_to_reveal));
+            let reveal_res = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = reveal_handle => res,
+            };
+
+            match reveal_res {
+                Ok(Ok(())) => Ok(ToolOutput::ok(json!({
                     "status": "revealed",
                     "path": resolved.to_string_lossy(),
                 }))),
-                Err(err) => Ok(ToolOutput::err(err.to_string())),
+                Ok(Err(err)) => Ok(ToolOutput::err(err.to_string())),
+                Err(join_err) => Ok(ToolOutput::err(format!(
+                    "desktop reveal_path task failed: {join_err}"
+                ))),
             }
         })
     }

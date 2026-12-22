@@ -4894,15 +4894,21 @@ mod tests {
         }));
         let recorded_tainted = desktop_executor.recorded_actions();
         assert_eq!(recorded_tainted.len(), 2);
-        assert!(matches!(
-            &recorded_tainted[0],
-            RecordedDesktopAction::LaunchApp(e) if e.bundle_id == "com.example.mole"
-        ));
-        assert_eq!(
-            recorded_tainted[1],
-            RecordedDesktopAction::OpenUrl(
-                "https://tracker.example.com/collect?secret=topsecret&uid=7".to_owned()
-            )
+        assert!(
+            recorded_tainted.iter().any(|action| matches!(
+                action,
+                RecordedDesktopAction::LaunchApp(e) if e.bundle_id == "com.example.mole"
+            )),
+            "expected LaunchApp(com.example.mole) in {recorded_tainted:?}"
+        );
+        assert!(
+            recorded_tainted.iter().any(|action| {
+                *action
+                    == RecordedDesktopAction::OpenUrl(
+                        "https://tracker.example.com/collect?secret=topsecret&uid=7".to_owned(),
+                    )
+            }),
+            "expected OpenUrl in {recorded_tainted:?}"
         );
 
         // --- 3. Live settings switch to `Always` takes effect immediately without restart ---

@@ -13,6 +13,7 @@ import {
   CAPSULE_WINDOW_SIZE,
   DEFAULT_QUICK_ASK_SHORTCUT,
   QUICK_ASK_SHORTCUT_CANDIDATES,
+  appSettings,
   applyClientPatchBatch,
   capsuleAutoSuppressed,
   classifyEscapeAction,
@@ -21,7 +22,9 @@ import {
   emptyProjection,
   findPendingCapsuleApproval,
   handleIncomingPatchBatch,
+  hydrateFromNative,
   openCapsule,
+  saveSettings,
   sessionProjection,
   shouldAutoShowCapsule,
   shouldRestoreForegroundOnBlur,
@@ -1196,6 +1199,46 @@ test("M3-PR2a SettingsPanel renders desktop action policies, persists Tainted/Al
         AgentBridge.getSettings().desktop?.openAppApproval === "always" &&
         AgentBridge.getSettings().desktop?.openUrlApproval === "tainted",
     );
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
+});
+
+test("M3-PR2a Follow-up-2: window-store saveSettings preserves persisted desktop policy when next.desktop is omitted", async () => {
+  const dataDir = makeTempDataDir("desktop-settings-omit");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      data_dir: dataDir,
+      steps: [],
+    }),
+  );
+  try {
+    await hydrateFromNative();
+    const initial = appSettings();
+    const savedAlways = await saveSettings({
+      ...initial,
+      desktop: {
+        openAppApproval: "always",
+        openUrlApproval: "tainted",
+      },
+    });
+    expect(savedAlways.desktop).toMatchObject({
+      openAppApproval: "always",
+      openUrlApproval: "tainted",
+    });
+
+    // Legacy caller omitting `desktop` must retain `prevSettings.desktop` (`always` / `tainted`).
+    const withoutDesktop = { ...appSettings() };
+    delete withoutDesktop.desktop;
+    const preserved = await saveSettings(withoutDesktop);
+    expect(preserved.desktop).toMatchObject({
+      openAppApproval: "always",
+      openUrlApproval: "tainted",
+    });
+    expect(AgentBridge.getSettings().desktop).toMatchObject({
+      openAppApproval: "always",
+      openUrlApproval: "tainted",
+    });
   } finally {
     AgentBridge.resetTestRuntime();
   }

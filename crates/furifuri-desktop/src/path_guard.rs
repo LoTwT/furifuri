@@ -3,17 +3,24 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use furifuri_core::is_bidi_control;
+
 use crate::error::DesktopActionError;
 
 /// Expands a leading `~` (or `~/...`) using the supplied `home_dir`, rejecting NUL bytes,
-/// control characters, empty paths, and unsupported `~otheruser` forms.
+/// control characters, Unicode BiDi override characters, empty paths, and unsupported
+/// `~otheruser` forms.
 pub fn expand_tilde_with_home(
     raw: &str,
     home_dir: Option<&Path>,
 ) -> Result<PathBuf, DesktopActionError> {
-    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+    if raw.contains('\0')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
         return Err(DesktopActionError::SecurityBlocked(
-            "path must not contain NUL bytes or control characters".to_owned(),
+            "path must not contain NUL, control, or BiDi override characters".to_owned(),
         ));
     }
     let trimmed = raw.trim();
