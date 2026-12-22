@@ -124,6 +124,22 @@ fn normalize_model_segment(model: &str) -> String {
     trimmed.strip_prefix("models/").unwrap_or(trimmed).to_owned()
 }
 
+/// Strips optional MIME parameters (e.g. `"image/png; charset=binary"` -> `"image/png"`)
+/// before writing Gemini `inlineData.mimeType`.
+fn normalize_inline_mime(mime: &str) -> String {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        "application/octet-stream".to_owned()
+    } else {
+        base
+    }
+}
+
 /// Builds the Gemini streaming SSE URL (never includes `?key=`).
 pub fn build_stream_url(base_url: &str, model: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
@@ -382,7 +398,7 @@ pub fn build_gemini_request_body(
                             "user",
                             json!({
                                 "inlineData": {
-                                    "mimeType": mime,
+                                    "mimeType": normalize_inline_mime(&mime),
                                     "data": encoded,
                                 }
                             }),
@@ -540,7 +556,7 @@ pub fn build_gemini_request_body(
                         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
                         parts.push(json!({
                             "inlineData": {
-                                "mimeType": att.mime,
+                                "mimeType": normalize_inline_mime(&att.mime),
                                 "data": encoded,
                             }
                         }));
@@ -1567,6 +1583,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
                 None,
                 Some("sig-call-001".into()),
@@ -1585,6 +1602,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -1734,6 +1752,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -1752,6 +1771,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -2086,7 +2106,8 @@ mod tests {
 
         let att = BlobAttachment {
             blob_id: rec.blob_id.clone(),
-            mime: "image/png".into(),
+            // Deliberately include MIME parameters to verify F3 strips them on wire (`image/png`).
+            mime: "image/png; charset=binary".into(),
             width: Some(2),
             height: Some(2),
             byte_len: rec.byte_len,
@@ -2160,6 +2181,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: vec![att.clone()],
+                    tainted_context: true,
                 },
                 None,
                 // Even if ConversationItem.thought_signature is populated, M1-PR0 F1 forbids it on wire.
@@ -2179,6 +2201,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: vec![att],
+                    tainted_context: true,
                 },
                 None,
                 None,
@@ -2299,6 +2322,7 @@ mod tests {
                     response: json!({ "shot": 2 }),
                     is_error: false,
                     cancelled: false,
+                    tainted_context: true,
                     attachments: vec![BlobAttachment {
                         blob_id: b2.blob_id.clone(),
                         mime: "image/png".into(),
@@ -2360,6 +2384,7 @@ mod tests {
                     response: json!({ "shot": 4 }),
                     is_error: false,
                     cancelled: false,
+                    tainted_context: true,
                     attachments: vec![BlobAttachment {
                         blob_id: b4.blob_id.clone(),
                         mime: "image/png".into(),
@@ -2513,6 +2538,7 @@ mod tests {
                 response: json!({ "ok": true }),
                 is_error: false,
                 cancelled: false,
+                tainted_context: true,
                 attachments: vec![BlobAttachment {
                     blob_id: seven_mib_plus.blob_id.clone(),
                     mime: "image/png".into(),

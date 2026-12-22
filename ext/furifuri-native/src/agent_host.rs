@@ -87,6 +87,9 @@ pub(crate) const BLOB_GC_STAGING_GRACE: Duration = Duration::from_secs(24 * 60 *
 const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_millis(150);
 /// Upper bound on active turn closure inside `shutdown()` (also used by `delete_conversation`).
 const SHUTDOWN_TURN_CLOSE_CAP: Duration = Duration::from_millis(80);
+/// Upper bound on synchronous `emergency_stop()` wait on the NSH engine thread (`<= 80ms`),
+/// guaranteeing a slow `MustComplete` tool can never freeze UI or breach the exit budget.
+const EMERGENCY_STOP_CAP: Duration = Duration::from_millis(80);
 /// Upper bound on `VoiceOrchestrator::shutdown` executed in parallel during `shutdown()`.
 const SHUTDOWN_VOICE_CAP: Duration = Duration::from_millis(50);
 /// Upper bound on parallel auxiliary hardware teardown (`PttRuntime::stop`, `AudioEngine::stop_capture`).
@@ -1701,15 +1704,37 @@ impl AgentHost {
     }
 
     /// Unified emergency stop (`ControlAction::EmergencyStop`): immediately halts active speech
-    /// & TTS playback, cancels follow-up capture, and atomically cancels all active/queued
-    /// foreground turns and running background tasks across all conversations.
+    /// & TTS playback, cancels in-flight PTT / Follow-up recording and microphone capture, and
+    /// atomically hard-aborts all active/queued foreground turns and running background tasks
+    /// within a bounded [`EMERGENCY_STOP_CAP`] (`<= 80ms`) engine-thread budget.
     pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
         let mut stopped_speech = self.voice().status().tts_active;
         if let Some(report) = self.stop_speech_sync() {
             stopped_speech = true;
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
+
+        // F4: cancel in-flight PTT recording & Follow-up window, stop microphone capture, and
+        // reset InputAxis::Off so emergency stop leaves zero active mic/STT session.
+        {
+            let _enter = self.rt_handle.enter();
+            self.voice().on_ptt_cancel();
+        }
         let _ = self.cancel_follow_up();
+        if !self.voice_mock_mode.load(Ordering::Acquire) && self.audio.is_capturing() {
+            let audio = Arc::clone(&self.audio);
+            let handle_opt = self
+                .tokio_rt
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|rt| rt.handle().clone());
+            if let Some(handle) = handle_opt {
+                handle.spawn_blocking(move || {
+                    let _ = audio.stop_capture();
+                });
+            }
+        }
         let _ = self.audio.clear_playback();
 
         let bg_before: HashSet<String> = self
@@ -1718,10 +1743,17 @@ impl AgentHost {
             .into_iter()
             .collect();
         let runtime = self.runtime.clone();
+        // Required-3: bounded <= 80ms wait; `runtime.emergency_stop()` fires all cancellation
+        // tokens and `hard_abort` flags upfront before `join_all`, so even on timeout all turns
+        // are already cancelling and the NSH engine thread is never blocked.
         let summaries = self
-            .block_on(async move { runtime.emergency_stop().await })
-            .ok()
-            .and_then(Result::ok)
+            .block_on(async move {
+                tokio::time::timeout(EMERGENCY_STOP_CAP, runtime.emergency_stop())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
 
         let mut stopped_turns = 0usize;
@@ -1746,6 +1778,8 @@ impl AgentHost {
             .active_conversation_id
             .clone();
         if !active_conv.is_empty() {
+            self.runtime
+                .update_input_axis(&active_conv, InputAxis::Off);
             self.runtime
                 .update_speech_axis(&active_conv, SpeechAxis::Silent);
         }

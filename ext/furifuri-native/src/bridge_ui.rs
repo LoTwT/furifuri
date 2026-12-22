@@ -1139,12 +1139,15 @@ mod platform_foreground {
         }
     }
 
+    const MAX_WIN32_WINDOW_TITLE_UTF16: usize = 1024;
+
     fn read_window_title(hwnd: Hwnd) -> String {
         let len = unsafe { GetWindowTextLengthW(hwnd) };
         if len <= 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; (len as usize) + 1];
+        let capped = (len as usize).min(MAX_WIN32_WINDOW_TITLE_UTF16);
+        let mut buf = vec![0u16; capped + 1];
         let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if copied <= 0 {
             return String::new();

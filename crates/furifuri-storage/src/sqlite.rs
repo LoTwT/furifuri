@@ -2134,6 +2134,7 @@ mod tests {
                 is_error: true,
                 cancelled: true,
                 attachments: Vec::new(),
+                tainted_context: false,
             },
             None,
             None,
@@ -2677,6 +2678,7 @@ mod tests {
                 response: json!({"ok": true}),
                 is_error: false,
                 cancelled: false,
+                tainted_context: true,
                 attachments: vec![
                     BlobAttachment {
                         blob_id: rec_a.blob_id.clone(),

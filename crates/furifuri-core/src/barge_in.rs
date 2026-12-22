@@ -176,6 +176,7 @@ pub fn close_interrupted_turn(state: InFlightTurnState) -> InterruptedTurnClosur
             is_error: true,
             cancelled: true,
             attachments: Vec::new(),
+            tainted_context: false,
         };
         let item = ConversationItem::from_content(
             format!("{}-synth-tool-{}", state.turn_id, call.call_id),
@@ -960,6 +961,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
                 None,
                 None,

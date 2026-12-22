@@ -338,6 +338,9 @@ pub enum ItemContent {
         cancelled: bool,
         #[serde(default)]
         attachments: Vec<BlobAttachment>,
+        /// Whether the tool that produced this response declared `taints_context() == true`.
+        #[serde(default)]
+        tainted_context: bool,
     },
     ApprovalRequest {
         request_id: String,
@@ -1352,6 +1355,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
             ),
             (
@@ -1487,6 +1491,7 @@ mod tests {
                     is_error: false,
                     cancelled: false,
                     attachments: Vec::new(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -1633,6 +1638,7 @@ mod tests {
                 is_error: true,
                 cancelled: true,
                 attachments: Vec::new(),
+                tainted_context: false,
             },
             None,
             None,
@@ -1805,12 +1811,12 @@ mod tests {
             Some("https://voice.example.com")
         );
 
-        // Legacy SQLite FunctionResponse JSON without `attachments` must deserialize cleanly.
+        // Legacy SQLite FunctionResponse JSON without `attachments` / `tainted_context` must deserialize cleanly.
         let legacy_fr_json = r#"{"type":"function_response","call_id":"c1","name":"time","response":{"ok":true},"is_error":false,"cancelled":false}"#;
         let legacy_fr: ItemContent = serde_json::from_str(legacy_fr_json).unwrap();
         assert!(matches!(
             legacy_fr,
-            ItemContent::FunctionResponse { ref attachments, .. } if attachments.is_empty()
+            ItemContent::FunctionResponse { ref attachments, tainted_context: false, .. } if attachments.is_empty()
         ));
     }
 }

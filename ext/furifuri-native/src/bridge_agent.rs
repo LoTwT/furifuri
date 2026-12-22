@@ -2617,4 +2617,84 @@ mod tests {
 
         assert!(AgentBridge::reset_test_runtime());
     }
+
+    #[test]
+    fn m3_pr0_r3_f4_emergency_stop_bridge_bounds_slow_must_complete_and_cancels_ptt() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("estop-r3-f4");
+        let mock = Arc::new(MockLlmProvider::new());
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-slow-mc-bridge",
+            "record_turn_checkpoint",
+            json!({ "label": "slow-bridge-write" }),
+            None,
+        )]));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(
+            furifuri_agent::RecordTurnCheckpointTool::with_delay(Duration::from_secs(5)),
+        ));
+
+        let host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            registry,
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        // Install offline mock voice runtime and start an active PTT STT session (F4).
+        let voice_res = crate::bridge_voice::VoiceBridge::configure_test_voice_runtime(
+            crate::bridge_voice::JsTestVoiceRuntimeConfig {
+                stt_partials: Some(vec!["正在说话".into()]),
+                stt_final: Some("完整语音".into()),
+                ..crate::bridge_voice::JsTestVoiceRuntimeConfig::default()
+            },
+        );
+        assert!(voice_res.accepted);
+
+        // Start a turn running a 5s MustComplete tool AND hold PTT active simultaneously.
+        let ack = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Run slow checkpoint".into(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = crate::bridge_ptt::Ptt::simulate_key_down();
+        assert!(wait_until(Duration::from_secs(1), || {
+            crate::bridge_voice::VoiceBridge::get_voice_status().stt_active
+        }));
+
+        let started = Instant::now();
+        let res = AgentBridge::emergency_stop();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "AgentBridge::emergency_stop must not freeze engine thread on slow MustComplete tool, took {elapsed:?}"
+        );
+        assert!(
+            !crate::bridge_voice::VoiceBridge::get_voice_status().stt_active,
+            "F4: emergency_stop must cancel active PTT recording/STT session"
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.store()
+                .get_turn(&ack.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Interrupted)
+        }));
+        let snap = UiBridge::get_snapshot();
+        assert_eq!(
+            snap.axes.as_ref().map(|a| a.input_state.as_str()),
+            Some("off"),
+            "F4: InputAxis must reset to off after emergency_stop"
+        );
+        let _ = res;
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
 }

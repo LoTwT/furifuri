@@ -2101,32 +2101,39 @@ async fn m2_pr4_foreground_context_is_injected_for_mock_and_gemini_providers() {
 
     let reqs = mock.recorded_requests();
     assert_eq!(reqs.len(), 2);
-    let first_turn_texts: Vec<String> = reqs[0]
-        .items
-        .iter()
-        .filter_map(|i| match i.decode_content().ok() {
-            Some(ItemContent::Text { markdown }) => Some(markdown),
-            _ => None,
-        })
-        .collect();
+    // [F2] Single authoritative injection in `system_instruction` via `<untrusted_foreground_context>`,
+    // never duplicated as an extra `ItemRole::User` text block.
+    let sys0 = reqs[0]
+        .system_instruction
+        .as_deref()
+        .expect("non-empty foreground must inject system snippet");
     assert!(
-        first_turn_texts
-            .iter()
-            .any(|t| t.contains("VS Code") && t.contains("runtime.rs — furifuri") && !t.contains("macos:pid:4242")),
-        "MockLlmProvider must receive formatted foreground context without internal handle_token: {first_turn_texts:?}"
+        sys0.contains("<untrusted_foreground_context>")
+            && sys0.contains("VS Code")
+            && sys0.contains("runtime.rs — furifuri")
+            && !sys0.contains("macos:pid:4242"),
+        "MockLlmProvider must receive delimited foreground context without internal handle_token: {sys0}"
     );
-    // Second turn must only have the first turn's items + "Plain question" (no second foreground marker).
-    let fg_count = reqs[1]
+    let user_fg_items = reqs[0]
         .items
         .iter()
         .filter(|i| {
             matches!(
                 i.decode_content().ok(),
-                Some(ItemContent::Text { ref markdown }) if markdown.starts_with("[Foreground Context]")
+                Some(ItemContent::Text { ref markdown })
+                    if markdown.contains("untrusted_foreground_context")
+                        || markdown.starts_with("[Foreground Context]")
             )
         })
         .count();
-    assert_eq!(fg_count, 1, "handle_token-only foreground must not be injected");
+    assert_eq!(
+        user_fg_items, 0,
+        "F2: foreground context must NOT be duplicated into ItemRole::User items"
+    );
+    assert_eq!(
+        reqs[1].system_instruction, None,
+        "handle_token-only foreground must not be injected"
+    );
 
     // --- Part B: GeminiProvider (live loopback HTTP wire verification) ---
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -2215,22 +2222,24 @@ async fn m2_pr4_foreground_context_is_injected_for_mock_and_gemini_providers() {
     server.join().unwrap();
 
     let parsed: Value = serde_json::from_str(&captured_body.lock().unwrap()).expect("valid JSON");
-    // Verify GeminiProvider received both foreground context in `contents[0].parts` AND A-lite systemInstruction!
+    // [F2] Verify GeminiProvider received BOTH `<untrusted_foreground_context>` AND A-lite prompt
+    // cleanly inside `systemInstruction`, without duplicating foreground text into `contents[0]`.
+    let sys_text = parsed["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .expect("Gemini wire payload must include systemInstruction");
+    assert!(
+        sys_text.contains("<untrusted_foreground_context>")
+            && sys_text.contains("Safari")
+            && sys_text.contains("Rust Async Book")
+            && !sys_text.contains("macos:pid:77"),
+        "Gemini systemInstruction must include delimited foreground context: {sys_text}"
+    );
+    assert!(
+        sys_text.contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT),
+        "Gemini wire payload must include A-lite voice prompt for Auto+UserVoice: {sys_text}"
+    );
     let user_parts = parsed["contents"][0]["parts"].as_array().unwrap();
-    assert!(
-        user_parts.iter().any(|p| {
-            p["text"]
-                .as_str()
-                .is_some_and(|s| s.contains("Safari") && s.contains("Rust Async Book"))
-        }),
-        "Gemini wire payload must include foreground context: {parsed}"
-    );
-    assert!(
-        parsed["systemInstruction"]["parts"][0]["text"]
-            .as_str()
-            .is_some_and(|s| s.contains(furifuri_agent::VOICE_ALITE_SOFT_PROMPT)),
-        "Gemini wire payload must include A-lite voice prompt for Auto+UserVoice: {parsed}"
-    );
+    assert_eq!(user_parts.len(), 1, "F2: user contents must not duplicate foreground context");
 }
 
 #[tokio::test]
@@ -3462,17 +3471,30 @@ async fn m3_pr0_emergency_stop_halts_foreground_and_background_turns_and_keeps_r
     assert!(matches!(recovery, TurnOutcome::Completed { .. }));
 }
 
-/// M3-PR0: Non-empty `ForegroundContext` (including `bundle_id`) is injected as a compact safe
-/// read-only system snippet into `LlmTurnRequest.system_instruction`, while empty /
-/// handle-token-only foreground contexts leave `system_instruction` completely unpolluted.
+/// M3-PR0: Non-empty `ForegroundContext` (including `bundle_id`) is injected as a single
+/// hardened `<untrusted_foreground_context>` JSON system snippet into `LlmTurnRequest`,
+/// `Steer` refreshes it on the next step, and empty / handle-token-only foreground contexts
+/// leave `system_instruction` completely unpolluted.
 #[tokio::test]
 async fn m3_pr0_foreground_context_bundle_id_injected_into_system_instruction_only_when_non_empty()
 {
     let store = InMemoryStore::new_with_conversation("conv-fg-sys");
     let blobs = Arc::new(BlobStore::default_temp());
     let mock = MockLlmProvider::new();
-    mock.push_text_reply("Reply 1");
+    // Turn 1: calls slow tool so a Steer with a new ForegroundContext lands before step 2.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-fg-steer",
+        "record_turn_checkpoint",
+        json!({ "label": "steer-wait" }),
+        None,
+    )]));
+    mock.push_text_reply("Reply 1 after steer");
     mock.push_text_reply("Reply 2");
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(RecordTurnCheckpointTool::with_delay(
+        Duration::from_millis(80),
+    )));
 
     let runtime = AgentRuntime::new(
         store.clone(),
@@ -3480,7 +3502,7 @@ async fn m3_pr0_foreground_context_bundle_id_injected_into_system_instruction_on
         store.clone(),
         blobs,
         Arc::new(mock.clone()),
-        Arc::new(ToolRegistry::new()),
+        Arc::new(reg),
         AgentRuntimeConfig::default(),
     );
 
@@ -3489,13 +3511,22 @@ async fn m3_pr0_foreground_context_bundle_id_injected_into_system_instruction_on
     fg.window_id = Some(42);
     let mut input1 = TurnInput::text("Summarize page", InputProvenance::QuickAsk);
     input1.foreground = Some(fg);
+    let handle1 = runtime.send_turn("conv-fg-sys", input1).await.unwrap();
+
+    // Queue a Steer input carrying a refreshed ForegroundContext while step 1 tool runs.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut fg_steered =
+        furifuri_core::ForegroundContext::new("Terminal", "cargo test", "macos:pid:999");
+    fg_steered.bundle_id = Some("com.apple.Terminal".into());
+    let mut steer_input = TurnInput::text("Focus on Terminal instead", InputProvenance::QuickAsk);
+    steer_input.intent = furifuri_core::TurnIntent::Steer {
+        turn_id: handle1.turn_id.clone(),
+    };
+    steer_input.foreground = Some(fg_steered);
     runtime
-        .send_turn("conv-fg-sys", input1)
-        .await
-        .unwrap()
-        .wait()
-        .await
+        .steer_turn("conv-fg-sys", &handle1.turn_id, steer_input)
         .unwrap();
+    handle1.wait().await.unwrap();
 
     // Empty foreground context (only handle_token) must NOT pollute system_instruction.
     let mut input2 = TurnInput::text("Clean chat", InputProvenance::UserTyped);
@@ -3509,19 +3540,450 @@ async fn m3_pr0_foreground_context_bundle_id_injected_into_system_instruction_on
         .unwrap();
 
     let reqs = mock.recorded_requests();
-    assert_eq!(reqs.len(), 2);
-    let sys1 = reqs[0]
+    assert_eq!(reqs.len(), 3);
+    let sys0 = reqs[0]
         .system_instruction
         .as_deref()
         .expect("non-empty foreground must inject system snippet");
-    assert!(sys1.contains("[Foreground Context]"));
-    assert!(sys1.contains("App: Safari"));
-    assert!(sys1.contains("Bundle: com.apple.Safari"));
-    assert!(sys1.contains("Window: Rust Docs"));
-    assert!(!sys1.contains("macos:pid:888"));
+    assert!(sys0.contains("<untrusted_foreground_context>"));
+    assert!(sys0.contains("Safari"));
+    assert!(sys0.contains("com.apple.Safari"));
+    assert!(sys0.contains("Rust Docs"));
+    assert!(!sys0.contains("macos:pid:888"));
+
+    // Step 2 after Steer reflects refreshed Terminal foreground context.
+    let sys1 = reqs[1]
+        .system_instruction
+        .as_deref()
+        .expect("steered foreground must refresh system snippet");
+    assert!(sys1.contains("Terminal"));
+    assert!(sys1.contains("com.apple.Terminal"));
+    assert!(!sys1.contains("com.apple.Safari"));
 
     assert_eq!(
-        reqs[1].system_instruction, None,
+        reqs[2].system_instruction, None,
         "empty foreground must NOT pollute system_instruction"
     );
+}
+
+struct NonImageTaintingTool {
+    name: &'static str,
+    policy: furifuri_core::ApprovalPolicy,
+}
+
+impl AgentTool for NonImageTaintingTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "Non-image tool that taints context."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> furifuri_core::ApprovalPolicy {
+        self.policy
+    }
+
+    fn taints_context(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            Ok(ToolOutput::ok(json!({
+                "ax_tree": "untrusted external text content"
+            })))
+        })
+    }
+}
+
+/// M3-PR0 Required-1 (Part A): Two-phase approval for single-step parallel calls:
+/// 1) forward `[taint_tool, tainted_action]` -> intercepts `tainted_action`;
+/// 2) reverse `[tainted_action, taint_tool]` -> intercepts `tainted_action`;
+/// 3) `[always_taint_tool (denied), tainted_action]` -> denied tool does NOT false-taint `tainted_action`.
+#[tokio::test]
+async fn m3_pr0_r1_same_step_parallel_two_phase_approval_blocks_forward_reverse_and_ignores_denied_always_taint()
+{
+    let blobs = Arc::new(BlobStore::default_temp());
+    let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(NonImageTaintingTool {
+        name: "read_ax_tree",
+        policy: furifuri_core::ApprovalPolicy::Never,
+    }));
+    reg.register(Arc::new(NonImageTaintingTool {
+        name: "always_read_external",
+        policy: furifuri_core::ApprovalPolicy::Always,
+    }));
+    reg.register(Arc::new(TaintedPolicyActionTool {
+        executions: Arc::clone(&exec_count),
+    }));
+    let reg = Arc::new(reg);
+
+    // --- Case 1: Forward order [read_ax_tree, tainted_action] ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-par-fwd");
+        let mock = MockLlmProvider::new();
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::function_call("c1", "read_ax_tree", json!({}), None),
+            MockStreamChunk::function_call("c2", "tainted_action", json!({}), None),
+        ]));
+        mock.push_text_reply("Forward done.");
+
+        let rt = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs.clone(),
+            Arc::new(mock),
+            Arc::clone(&reg),
+            AgentRuntimeConfig::default(),
+        );
+        let mut rx = rt.subscribe_events();
+        let h = rt
+            .send_turn(
+                "conv-par-fwd",
+                TurnInput::text("Forward parallel", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap();
+
+        let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) = rx.recv().await
+                {
+                    assert_eq!(tool_name, "tainted_action");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("forward [taint, tainted] MUST require approval for tainted_action");
+
+        rt.resolve_approval(&req_id, true, None).unwrap();
+        assert!(matches!(h.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // --- Case 2: Reverse order [tainted_action, read_ax_tree] ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-par-rev");
+        let mock = MockLlmProvider::new();
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::function_call("c1", "tainted_action", json!({}), None),
+            MockStreamChunk::function_call("c2", "read_ax_tree", json!({}), None),
+        ]));
+        mock.push_text_reply("Reverse done.");
+
+        let rt = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs.clone(),
+            Arc::new(mock),
+            Arc::clone(&reg),
+            AgentRuntimeConfig::default(),
+        );
+        let mut rx = rt.subscribe_events();
+        let h = rt
+            .send_turn(
+                "conv-par-rev",
+                TurnInput::text("Reverse parallel", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap();
+
+        let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) = rx.recv().await
+                {
+                    assert_eq!(tool_name, "tainted_action");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("reverse [tainted, taint] MUST require approval for tainted_action");
+
+        rt.resolve_approval(&req_id, true, None).unwrap();
+        assert!(matches!(h.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // --- Case 3: [always_read_external (DENIED), tainted_action] -> NO false taint ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-par-deny");
+        let mock = MockLlmProvider::new();
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::function_call("c1", "always_read_external", json!({}), None),
+            MockStreamChunk::function_call("c2", "tainted_action", json!({}), None),
+        ]));
+        mock.push_text_reply("Denied always did not taint sibling.");
+
+        let rt = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs,
+            Arc::new(mock),
+            reg,
+            AgentRuntimeConfig::default(),
+        );
+        let mut rx = rt.subscribe_events();
+        let h = rt
+            .send_turn(
+                "conv-par-deny",
+                TurnInput::text("Parallel with denied always", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap();
+
+        let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) = rx.recv().await
+                {
+                    assert_eq!(tool_name, "always_read_external");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("always_read_external must prompt approval");
+
+        // Deny `always_read_external`; `tainted_action` MUST proceed without a second approval!
+        rt.resolve_approval(&req_id, false, Some("denied".into()))
+            .unwrap();
+        assert!(matches!(h.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let trailing = collect_events(&mut rx);
+        assert!(
+            !trailing.iter().any(|e| matches!(
+                e,
+                AgentEvent::ApprovalRequested { tool_name, .. } if tool_name == "tainted_action"
+            )),
+            "denied Always+taints tool must NOT falsely taint sibling Tainted tool"
+        );
+    }
+}
+
+/// M3-PR0 Required-1 (Part B): A non-image `taints_context() == true` tool whose response stays
+/// verbatim in LLM history keeps subsequent turns tainted (forcing approval), even when
+/// `max_inline_history_images == 0`.
+#[tokio::test]
+async fn m3_pr0_r1_cross_turn_non_image_tainting_tool_keeps_taint_across_turns() {
+    let store = InMemoryStore::new_with_conversation("conv-nonimg-taint");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(NonImageTaintingTool {
+        name: "read_ax_tree",
+        policy: furifuri_core::ApprovalPolicy::Never,
+    }));
+    reg.register(Arc::new(TaintedPolicyActionTool {
+        executions: Arc::clone(&exec_count),
+    }));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(reg),
+        AgentRuntimeConfig {
+            max_inline_history_images: 0,
+            ..AgentRuntimeConfig::default()
+        },
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // Turn 1: executes non-image tainting tool (persisted with `tainted_context: true`).
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-ax-1",
+        "read_ax_tree",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Read external AX tree.");
+    runtime
+        .send_turn(
+            "conv-nonimg-taint",
+            TurnInput::text("Read tree", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let _ = collect_events(&mut rx);
+
+    // Turn 2: clean plain text turn calling `tainted_action` -> MUST still require approval because
+    // Turn 1's non-image tainting `FunctionResponse` is still sent verbatim to the model!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-act-2",
+        "tainted_action",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Approved in Turn 2.");
+
+    let h2 = runtime
+        .send_turn(
+            "conv-nonimg-taint",
+            TurnInput::text("Run action", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tool_name,
+                ..
+            }) = rx.recv().await
+            {
+                assert_eq!(tool_name, "tainted_action");
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("Turn 2 MUST remain tainted by Turn 1 non-image tainting FunctionResponse");
+
+    runtime.resolve_approval(&req_id, true, None).unwrap();
+    assert!(matches!(h2.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// M3-PR0 Required-3: `AgentRuntime::emergency_stop` hard-aborts a slow 5s `CancelPolicy::MustComplete`
+/// tool instead of blocking for the 30s default `must_complete_grace`.
+#[tokio::test]
+async fn m3_pr0_r3_emergency_stop_hard_aborts_slow_must_complete_tool_fast() {
+    let store = InMemoryStore::new_with_conversation("conv-estop-mc");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-slow-mc",
+        "record_turn_checkpoint",
+        json!({ "label": "slow-write" }),
+        None,
+    )]));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(RecordTurnCheckpointTool::with_delay(
+        Duration::from_secs(5),
+    )));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig {
+            must_complete_grace: Duration::from_secs(30),
+            ..AgentRuntimeConfig::default()
+        },
+    );
+
+    let handle = runtime
+        .send_turn(
+            "conv-estop-mc",
+            TurnInput::text("Run slow MustComplete", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    // Wait until the MustComplete tool is running.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let started = std::time::Instant::now();
+    let summaries = runtime.emergency_stop().await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "emergency_stop must hard-abort slow MustComplete tool rapidly, took {elapsed:?}"
+    );
+    assert_eq!(summaries.len(), 1);
+    assert!(summaries[0].interrupted);
+    assert_eq!(summaries[0].synthetic_tool_results, 1);
+
+    let outcome = handle.wait().await.unwrap();
+    assert!(matches!(outcome, TurnOutcome::Interrupted { .. }));
+}
+
+/// M3-PR0 F1: `summarize_tail` honors `ProviderConfig.summarizer_model` when configured and
+/// falls back cleanly to `ProviderConfig.lite_model` when `None` or blank.
+#[tokio::test]
+async fn m3_pr0_f1_summarize_tail_uses_summarizer_model_override_or_falls_back_to_lite_model() {
+    let store = InMemoryStore::new_with_conversation("conv-tail-override");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_text_reply("摘要一。");
+    mock.push_text_reply("摘要二。");
+
+    let mut settings = store.load_settings().unwrap();
+    settings.provider.lite_model = "gemini-3.5-flash-lite".into();
+    settings.provider.summarizer_model = Some("gemini-3.5-summarizer-custom".into());
+    store.save_settings(&settings).unwrap();
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let out1 = runtime
+        .summarize_tail("已播报。", "剩余详细内容。", 40, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out1, "摘要一。");
+
+    settings.provider.summarizer_model = Some("   ".into());
+    store.save_settings(&settings).unwrap();
+    let out2 = runtime
+        .summarize_tail("已播报。", "剩余详细内容。", 40, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out2, "摘要二。");
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].model, "gemini-3.5-summarizer-custom");
+    assert_eq!(reqs[1].model, "gemini-3.5-flash-lite");
 }
