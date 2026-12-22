@@ -339,7 +339,7 @@ pub fn build_gemini_request_body(
 
                 let decoded = item.decode_content()?;
                 match decoded {
-                    ItemContent::Text { markdown } => {
+                    ItemContent::Text { markdown, .. } => {
                         push_content_part(&mut contents, "user", json!({ "text": markdown }));
                     }
                     ItemContent::AudioTranscript { transcript, .. } => {
@@ -460,7 +460,7 @@ pub fn build_gemini_request_body(
                         part.insert("thought".to_owned(), Value::Bool(true));
                         part.insert("text".to_owned(), Value::String(text));
                     }
-                    ItemContent::Text { markdown } => {
+                    ItemContent::Text { markdown, .. } => {
                         part.insert("text".to_owned(), Value::String(markdown));
                     }
                     ItemContent::FunctionCall {
@@ -1502,6 +1502,7 @@ mod tests {
                 ItemRole::User,
                 &ItemContent::Text {
                     markdown: "帮我查时间并记检查点".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -1702,6 +1703,7 @@ mod tests {
                 ItemRole::User,
                 &ItemContent::Text {
                     markdown: "run both".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -2041,6 +2043,7 @@ mod tests {
                     ItemRole::User,
                     &ItemContent::Text {
                         markdown: "hi".into(),
+                        tainted_context: false,
                     },
                     None,
                     None,
@@ -2131,6 +2134,7 @@ mod tests {
                 ItemRole::User,
                 &ItemContent::Text {
                     markdown: "Take two screenshots".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,

@@ -771,7 +771,7 @@ async fn steer_takes_effect_at_next_tool_step_boundary() {
         item.role == ItemRole::User
             && matches!(
                 item.decode_content().ok(),
-                Some(ItemContent::Text { ref markdown }) if markdown == "Focus on Rust only"
+                Some(ItemContent::Text { ref markdown, .. }) if markdown == "Focus on Rust only"
             )
     });
     assert!(has_steer, "step 2 LLM request must include steered user message");
@@ -1828,6 +1828,7 @@ async fn r5_crash_recovery_hydrate_new_runtime_resumes_with_strict_seq_and_confl
                 ItemRole::User,
                 &ItemContent::Text {
                     markdown: "Before crash".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -2120,7 +2121,7 @@ async fn m2_pr4_foreground_context_is_injected_for_mock_and_gemini_providers() {
         .filter(|i| {
             matches!(
                 i.decode_content().ok(),
-                Some(ItemContent::Text { ref markdown })
+                Some(ItemContent::Text { ref markdown, .. })
                     if markdown.contains("untrusted_foreground_context")
                         || markdown.starts_with("[Foreground Context]")
             )
@@ -2840,7 +2841,7 @@ async fn m2_pr4_summarize_tail_uses_lite_model_handles_cancel_truncation_and_zer
         assert!(req.tools.is_empty());
     }
     let prompt_text = match reqs[0].items[0].decode_content().unwrap() {
-        ItemContent::Text { markdown } => markdown,
+        ItemContent::Text { markdown, .. } => markdown,
         other => panic!("expected Text prompt, got {other:?}"),
     };
     assert!(prompt_text.contains("我已经帮你定位到核心报错了。"));
@@ -3986,4 +3987,352 @@ async fn m3_pr0_f1_summarize_tail_uses_summarizer_model_override_or_falls_back_t
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].model, "gemini-3.5-summarizer-custom");
     assert_eq!(reqs[1].model, "gemini-3.5-flash-lite");
+}
+
+/// M3-PR0 Required-R2-1: Explicit `ItemContent::Text.tainted_context` replaces the brittle
+/// `"[Attachment: "` prefix heuristic:
+/// - (a) Turn 1 `UserPaste` plain text persists `tainted_context: true` and keeps Turn 2
+///       `UserTyped` calling `Tainted` tool gated by approval;
+/// - (b) Turn 1 `UserTyped` literal text starting with `"[Attachment: "` persists
+///       `tainted_context: false` and does NOT falsely taint Turn 2;
+/// - (c) Turn 1 `UserTyped` + `ImageBlob` does NOT mark accompanying `Text` as tainted, so
+///       once the image slides out of the rolling window Turn 2 recovers clean auto-execution;
+/// - (d) Turn 1 `UserTyped` + `FileBlob` persists `tainted_context: true` and stays tainted
+///       even when `max_inline_history_images == 0`.
+#[tokio::test]
+async fn m3_pr0_r2_1_explicit_text_taint_replaces_attachment_prefix_heuristic() {
+    // --- (a) UserPaste plain text taints Turn 2 ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-r2-paste");
+        let blobs = Arc::new(BlobStore::default_temp());
+        let mock = MockLlmProvider::new();
+        let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TaintedPolicyActionTool {
+            executions: Arc::clone(&exec_count),
+        }));
+
+        let runtime = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs,
+            Arc::new(mock.clone()),
+            Arc::new(reg),
+            AgentRuntimeConfig::default(),
+        );
+        let mut rx = runtime.subscribe_events();
+
+        mock.push_text_reply("Noted pasted text.");
+        runtime
+            .send_turn(
+                "conv-r2-paste",
+                TurnInput::text("pasted external clipboard text", InputProvenance::UserPaste),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let _ = collect_events(&mut rx);
+
+        let items = store.list_items("conv-r2-paste").unwrap();
+        assert!(items.iter().any(|i| {
+            i.role == ItemRole::User
+                && matches!(
+                    i.decode_content().ok(),
+                    Some(ItemContent::Text {
+                        tainted_context: true,
+                        ..
+                    })
+                )
+        }));
+
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-r2-paste-2",
+            "tainted_action",
+            json!({}),
+            None,
+        )]));
+        mock.push_text_reply("Executed after approval.");
+        let h2 = runtime
+            .send_turn(
+                "conv-r2-paste",
+                TurnInput::text("Now run action", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap();
+
+        let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) = rx.recv().await
+                {
+                    assert_eq!(tool_name, "tainted_action");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("(a) Turn 1 UserPaste plain text MUST keep Turn 2 tainted");
+        runtime.resolve_approval(&req_id, true, None).unwrap();
+        assert!(matches!(h2.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // --- (b) UserTyped literal "[Attachment: ..." text does NOT falsely taint Turn 2 ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-r2-literal");
+        let blobs = Arc::new(BlobStore::default_temp());
+        let mock = MockLlmProvider::new();
+        let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TaintedPolicyActionTool {
+            executions: Arc::clone(&exec_count),
+        }));
+
+        let runtime = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs,
+            Arc::new(mock.clone()),
+            Arc::new(reg),
+            AgentRuntimeConfig::default(),
+        );
+        let mut rx = runtime.subscribe_events();
+
+        mock.push_text_reply("Understood your literal text.");
+        runtime
+            .send_turn(
+                "conv-r2-literal",
+                TurnInput::text(
+                    "[Attachment: notes.md (text/markdown, 42 bytes)] just quoting a string",
+                    InputProvenance::UserTyped,
+                ),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let _ = collect_events(&mut rx);
+
+        let items = store.list_items("conv-r2-literal").unwrap();
+        assert!(items.iter().any(|i| {
+            i.role == ItemRole::User
+                && matches!(
+                    i.decode_content().ok(),
+                    Some(ItemContent::Text {
+                        tainted_context: false,
+                        ..
+                    })
+                )
+        }));
+
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-r2-lit-2",
+            "tainted_action",
+            json!({}),
+            None,
+        )]));
+        mock.push_text_reply("Ran without false taint.");
+        let out = runtime
+            .send_turn(
+                "conv-r2-literal",
+                TurnInput::text("Proceed", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(matches!(out, TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let evs = collect_events(&mut rx);
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })),
+            "(b) UserTyped literal '[Attachment: ' text must NOT falsely taint Turn 2"
+        );
+    }
+
+    // --- (c) UserTyped + ImageBlob leaves accompanying Text untainted -> recovers after window eviction ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-r2-typed-img");
+        let blobs = Arc::new(BlobStore::default_temp());
+        let img = blobs.put(&[0x89, b'P', b'N', b'G'], "image/png").unwrap();
+        let mock = MockLlmProvider::new();
+        let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TaintedPolicyActionTool {
+            executions: Arc::clone(&exec_count),
+        }));
+        let reg = Arc::new(reg);
+
+        let runtime = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs.clone(),
+            Arc::new(mock.clone()),
+            Arc::clone(&reg),
+            AgentRuntimeConfig {
+                max_inline_history_images: 3,
+                ..AgentRuntimeConfig::default()
+            },
+        );
+
+        let mut img_turn = TurnInput::text("Look at this image", InputProvenance::UserTyped);
+        img_turn.parts.push(ContentPart::ImageBlob {
+            blob_id: img.blob_id,
+            mime: "image/png".into(),
+            width: Some(1),
+            height: Some(1),
+            byte_len: img.byte_len,
+        });
+        mock.push_text_reply("Saw the image.");
+        runtime
+            .send_turn("conv-r2-typed-img", img_turn)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+
+        let items = store.list_items("conv-r2-typed-img").unwrap();
+        assert!(
+            items.iter().any(|i| {
+                i.role == ItemRole::User
+                    && matches!(
+                        i.decode_content().ok(),
+                        Some(ItemContent::Text {
+                            ref markdown,
+                            tainted_context: false,
+                        }) if markdown == "Look at this image"
+                    )
+            }),
+            "(c) UserTyped text accompanying ImageBlob must NOT be marked tainted_context=true"
+        );
+
+        // Once the image is omitted from the rolling window, a clean UserTyped turn recovers auto-execution.
+        let runtime_evicted = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs,
+            Arc::new(mock.clone()),
+            reg,
+            AgentRuntimeConfig {
+                max_inline_history_images: 0,
+                ..AgentRuntimeConfig::default()
+            },
+        );
+        let mut rx_evicted = runtime_evicted.subscribe_events();
+
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-r2-img-evicted",
+            "tainted_action",
+            json!({}),
+            None,
+        )]));
+        mock.push_text_reply("Auto-approved after image eviction.");
+        let mut follow_up = TurnInput::text("Clean follow-up", InputProvenance::UserTyped);
+        follow_up.client_turn_id = Some("turn-r2-img-evicted".into());
+        let out = runtime_evicted
+            .send_turn("conv-r2-typed-img", follow_up)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(matches!(out, TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let evs = collect_events(&mut rx_evicted);
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })),
+            "(c) UserTyped + ImageBlob turn must recover auto-approval once image leaves rolling window"
+        );
+    }
+
+    // --- (d) FileBlob persists tainted_context=true and stays tainted across turns ---
+    {
+        let store = InMemoryStore::new_with_conversation("conv-r2-fileblob");
+        let blobs = Arc::new(BlobStore::default_temp());
+        let file_rec = blobs.put(b"hello file", "text/plain").unwrap();
+        let mock = MockLlmProvider::new();
+        let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TaintedPolicyActionTool {
+            executions: Arc::clone(&exec_count),
+        }));
+
+        let runtime = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs,
+            Arc::new(mock.clone()),
+            Arc::new(reg),
+            AgentRuntimeConfig {
+                max_inline_history_images: 0,
+                ..AgentRuntimeConfig::default()
+            },
+        );
+        let mut rx = runtime.subscribe_events();
+
+        let mut file_turn = TurnInput::text("Check attached file", InputProvenance::UserTyped);
+        file_turn.parts.push(ContentPart::FileBlob {
+            blob_id: file_rec.blob_id,
+            file_name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            byte_len: file_rec.byte_len,
+        });
+        mock.push_text_reply("Read attached file.");
+        runtime
+            .send_turn("conv-r2-fileblob", file_turn)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let _ = collect_events(&mut rx);
+
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-r2-file-2",
+            "tainted_action",
+            json!({}),
+            None,
+        )]));
+        mock.push_text_reply("Approved after file blob.");
+        let h2 = runtime
+            .send_turn(
+                "conv-r2-fileblob",
+                TurnInput::text("Now execute", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap();
+        let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) = rx.recv().await
+                {
+                    assert_eq!(tool_name, "tainted_action");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("(d) FileBlob persisted with tainted_context=true MUST keep Turn 2 tainted");
+        runtime.resolve_approval(&req_id, true, None).unwrap();
+        assert!(matches!(h2.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+        assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

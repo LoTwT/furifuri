@@ -1685,7 +1685,7 @@ fn map_conversation_summary_row(
 fn extract_preview_text(content_json: &str) -> Option<String> {
     let content: ItemContent = serde_json::from_str(content_json).ok()?;
     let raw = match content {
-        ItemContent::Text { markdown } => markdown,
+        ItemContent::Text { markdown, .. } => markdown,
         ItemContent::AudioTranscript { transcript, .. } => transcript,
         _ => return None,
     };
@@ -2046,6 +2046,7 @@ mod tests {
                         ItemRole::User,
                         &ItemContent::Text {
                             markdown: format!("message {w}:{i}"),
+                            tainted_context: false,
                         },
                         None,
                         None,
@@ -2218,6 +2219,7 @@ mod tests {
                     ItemRole::Model,
                     &ItemContent::Text {
                         markdown: "Working on it...".into(),
+                        tainted_context: false,
                     },
                     None,
                     None,
@@ -2359,6 +2361,7 @@ mod tests {
                         blob_id: Some(rec3.blob_id.clone()),
                         transcript: "hello".into(),
                         duration_ms: 500,
+                        tainted_context: false,
                     },
                     None,
                     None,
@@ -2560,6 +2563,7 @@ mod tests {
                 ItemRole::Model,
                 &ItemContent::Text {
                     markdown: "Persisted via WAL without exit checkpoint.".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,
@@ -2603,7 +2607,8 @@ mod tests {
             assert_eq!(
                 conv.items[0].decode_content().unwrap(),
                 ItemContent::Text {
-                    markdown: "Persisted via WAL without exit checkpoint.".into()
+                    markdown: "Persisted via WAL without exit checkpoint.".into(),
+                    tainted_context: false,
                 }
             );
             // Startup TRUNCATE checkpoint should have reclaimed the WAL file back to 0 bytes.

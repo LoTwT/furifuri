@@ -106,15 +106,19 @@ pub fn build_effective_system_instruction_with_foreground(
 
 /// Returns `true` when a [`TurnInput`] introduces untrusted external media/files or provenance
 /// that taints the active LLM context for [`ApprovalPolicy::Tainted`] evaluation.
-pub fn is_turn_input_tainted(input: &TurnInput) -> bool {
-    if matches!(
-        input.provenance,
+fn is_untrusted_provenance(provenance: InputProvenance) -> bool {
+    matches!(
+        provenance,
         InputProvenance::UserPaste
             | InputProvenance::UserFileDrop
             | InputProvenance::ScreenCapture
             | InputProvenance::SystemEvent
             | InputProvenance::ToolOutput
-    ) {
+    )
+}
+
+pub fn is_turn_input_tainted(input: &TurnInput) -> bool {
+    if is_untrusted_provenance(input.provenance) {
         return true;
     }
     input.parts.iter().any(|part| {
@@ -233,7 +237,9 @@ pub fn format_foreground_context(fg: &ForegroundContext) -> Option<String> {
 /// 2. Any non-image `taints_context() == true` `FunctionResponse` still sent verbatim in history
 ///    (while pure screenshot tool responses with `image/*` attachments follow the rolling window
 ///    and clear once omitted);
-/// 3. Any persisted external file attachment text (`[Attachment: ...]`) still sent in history.
+/// 3. Any persisted user `ItemContent::Text` or `ItemContent::AudioTranscript` explicitly marked
+///    with `tainted_context: true` (e.g. `FileBlob` attachment or untrusted provenance such as
+///    `UserPaste` / `UserFileDrop` / `ScreenCapture` / `SystemEvent` / `ToolOutput`).
 fn is_history_context_tainted(
     history_items: &[ConversationItem],
     tools: &ToolRegistry,
@@ -264,8 +270,16 @@ fn is_history_context_tainted(
                 }
             }
             ItemRole::User => {
-                if let Ok(ItemContent::Text { markdown }) = item.decode_content()
-                    && markdown.starts_with("[Attachment: ")
+                if let Ok(
+                    ItemContent::Text {
+                        tainted_context: true,
+                        ..
+                    }
+                    | ItemContent::AudioTranscript {
+                        tainted_context: true,
+                        ..
+                    },
+                ) = item.decode_content()
                 {
                     return true;
                 }
@@ -1567,7 +1581,7 @@ impl AgentRuntime {
         let mut generated = String::new();
         for item in &items {
             if item.role == ItemRole::Model
-                && let Ok(ItemContent::Text { markdown }) = item.decode_content()
+                && let Ok(ItemContent::Text { markdown, .. }) = item.decode_content()
             {
                 generated.push_str(&markdown);
             }
@@ -1637,7 +1651,10 @@ impl AgentRuntime {
             turn_id.clone(),
             0,
             ItemRole::User,
-            &ItemContent::Text { markdown: prompt },
+            &ItemContent::Text {
+                markdown: prompt,
+                tainted_context: false,
+            },
             None,
             None,
             now_ms,
@@ -2005,6 +2022,7 @@ fn load_isolated_turn_history(
                     ItemRole::User,
                     &ItemContent::Text {
                         markdown: note_text,
+                        tainted_context: false,
                     },
                     None,
                     None,
@@ -3158,6 +3176,7 @@ fn persist_and_emit_user_input(
 ) -> Result<(), AgentError> {
     let now = now_unix_ms();
     let mut blob_refs = Vec::new();
+    let provenance_tainted = is_untrusted_provenance(input.provenance);
 
     for part in &input.parts {
         let ord = tracker.alloc_ord();
@@ -3172,6 +3191,7 @@ fn persist_and_emit_user_input(
                     ItemRole::User,
                     &ItemContent::Text {
                         markdown: markdown.clone(),
+                        tainted_context: provenance_tainted,
                     },
                     None,
                     None,
@@ -3257,6 +3277,7 @@ fn persist_and_emit_user_input(
                         blob_id: blob_id.clone(),
                         transcript: transcript.clone(),
                         duration_ms: *duration_ms,
+                        tainted_context: provenance_tainted,
                     },
                     None,
                     None,
@@ -3302,6 +3323,7 @@ fn persist_and_emit_user_input(
                     ItemRole::User,
                     &ItemContent::Text {
                         markdown: text.clone(),
+                        tainted_context: provenance_tainted,
                     },
                     None,
                     None,
@@ -3335,6 +3357,7 @@ fn persist_and_emit_user_input(
                     ItemRole::User,
                     &ItemContent::Text {
                         markdown: text.clone(),
+                        tainted_context: true,
                     },
                     None,
                     None,
@@ -3443,6 +3466,7 @@ fn close_and_persist_streaming_block(
     } else {
         ItemContent::Text {
             markdown: block.text.clone(),
+            tainted_context: false,
         }
     };
     let provider_raw_json = block.build_provider_raw_json();

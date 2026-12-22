@@ -975,7 +975,7 @@ mod tests {
             let t2_has_truncation_note = reqs_after_t2[1].items.iter().any(|item| {
                 matches!(
                     item.decode_content(),
-                    Ok(ItemContent::Text { ref markdown })
+                    Ok(ItemContent::Text { ref markdown, .. })
                     if markdown.contains("[语音播报听觉截断说明]")
                         && markdown.contains("第一段已经完整播报出来的内容")
                 )
@@ -1053,7 +1053,7 @@ mod tests {
             let t4_has_t3_note = last_req.items.iter().any(|item| {
                 matches!(
                     item.decode_content(),
-                    Ok(ItemContent::Text { ref markdown })
+                    Ok(ItemContent::Text { ref markdown, .. })
                     if markdown.contains("[语音播报听觉截断说明]")
                         && markdown.contains("第三轮第一句已经播完")
                 )

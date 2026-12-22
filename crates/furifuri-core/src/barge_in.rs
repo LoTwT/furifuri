@@ -268,7 +268,7 @@ pub fn close_interrupted_turn_from_items(
             continue;
         };
         match content {
-            ItemContent::Text { markdown } if item.role == ItemRole::Model => {
+            ItemContent::Text { markdown, .. } if item.role == ItemRole::Model => {
                 generated.push_str(&markdown);
             }
             ItemContent::FunctionResponse { call_id, .. } => {
@@ -927,6 +927,7 @@ mod tests {
                 ItemRole::Model,
                 &ItemContent::Text {
                     markdown: "Let me check three things.".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,

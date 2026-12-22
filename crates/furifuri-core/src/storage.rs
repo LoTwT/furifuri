@@ -296,6 +296,11 @@ impl ItemKind {
 pub enum ItemContent {
     Text {
         markdown: String,
+        /// Whether this persisted user text originates from an untrusted external source
+        /// (e.g., `UserPaste`, `UserFileDrop`, `FileBlob`, `SystemEvent`, `ToolOutput`,
+        /// or `ScreenCapture`) and therefore taints the LLM context across turns.
+        #[serde(default)]
+        tainted_context: bool,
     },
     Thought {
         text: String,
@@ -320,6 +325,9 @@ pub enum ItemContent {
         blob_id: Option<String>,
         transcript: String,
         duration_ms: u64,
+        /// Whether this persisted transcript originates from an untrusted provenance.
+        #[serde(default)]
+        tainted_context: bool,
     },
     FunctionCall {
         call_id: String,
@@ -478,7 +486,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
         let seq = item.ord.saturating_add(1);
 
         match content {
-            ItemContent::Text { markdown } => {
+            ItemContent::Text { markdown, .. } => {
                 blocks.push(BlockSnapshot {
                     block_id: item.id.clone(),
                     turn_id: item.turn_id.clone(),
@@ -1308,6 +1316,7 @@ mod tests {
                 ItemRole::User,
                 ItemContent::Text {
                     markdown: "hello".into(),
+                    tainted_context: false,
                 },
             ),
             (
@@ -1335,6 +1344,7 @@ mod tests {
                     blob_id: None,
                     transcript: "spoken".into(),
                     duration_ms: 850,
+                    tainted_context: false,
                 },
             ),
             (
@@ -1411,6 +1421,31 @@ mod tests {
             assert_eq!(item.decode_content().unwrap(), content);
         }
 
+        // Backward compatibility: legacy Text & AudioTranscript JSON without `tainted_context`
+        // must deserialize cleanly with `tainted_context: false`.
+        let legacy_text: ItemContent =
+            serde_json::from_str(r#"{"type":"text","markdown":"legacy"}"#).unwrap();
+        assert_eq!(
+            legacy_text,
+            ItemContent::Text {
+                markdown: "legacy".into(),
+                tainted_context: false,
+            }
+        );
+        let legacy_audio: ItemContent = serde_json::from_str(
+            r#"{"type":"audio_transcript","transcript":"hi","duration_ms":300}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_audio,
+            ItemContent::AudioTranscript {
+                blob_id: None,
+                transcript: "hi".into(),
+                duration_ms: 300,
+                tainted_context: false,
+            }
+        );
+
         // Declared kind mismatch must fail decode_content cleanly.
         let mut mismatched = ConversationItem::from_content(
             "bad",
@@ -1419,6 +1454,7 @@ mod tests {
             ItemRole::Model,
             &ItemContent::Text {
                 markdown: "hi".into(),
+                tainted_context: false,
             },
             None,
             None,
@@ -1442,6 +1478,7 @@ mod tests {
                 ItemRole::User,
                 &ItemContent::Text {
                     markdown: "Check status".into(),
+                    tainted_context: false,
                 },
                 None,
                 None,

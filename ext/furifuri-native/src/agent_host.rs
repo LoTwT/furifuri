@@ -45,7 +45,7 @@ use furifuri_core::{
     SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput,
     TurnIntent, UiPatchCoalescer, project_agent_event, project_items_to_blocks,
 };
-use furifuri_ptt::{PttConfig, PttEvent, PttRuntime};
+use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime};
 use furifuri_storage::{
     InMemorySecretStore, JsonSettingsStore, OsKeyringSecretStore, SqliteConversationStore,
 };
@@ -1714,8 +1714,10 @@ impl AgentHost {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
 
-        // F4: cancel in-flight PTT recording & Follow-up window, stop microphone capture, and
-        // reset InputAxis::Off so emergency stop leaves zero active mic/STT session.
+        // F4 + R2-2: first reset the PttRuntime state machine (including TapToLatch) to Idle so
+        // subsequent PTT presses are never swallowed by a stale Latched state, then retain the
+        // idempotent `voice().on_ptt_cancel()` fallback to clear any active STT/capture session.
+        let _ = self.ptt.cancel(CancelReason::ExplicitCancel);
         {
             let _enter = self.rt_handle.enter();
             self.voice().on_ptt_cancel();

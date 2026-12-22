@@ -2680,6 +2680,11 @@ mod tests {
             !crate::bridge_voice::VoiceBridge::get_voice_status().stt_active,
             "F4: emergency_stop must cancel active PTT recording/STT session"
         );
+        assert_eq!(
+            crate::bridge_ptt::Ptt::get_status().state,
+            "idle",
+            "R2-2: emergency_stop must reset PttRuntime state machine to idle"
+        );
         assert!(wait_until(Duration::from_secs(2), || {
             host.store()
                 .get_turn(&ack.turn_id)
@@ -2693,7 +2698,90 @@ mod tests {
             Some("off"),
             "F4: InputAxis must reset to off after emergency_stop"
         );
+        // Releasing the simulated held key and pressing again must cleanly start a new STT session.
+        let _ = crate::bridge_ptt::Ptt::simulate_key_up();
+        let _ = crate::bridge_ptt::Ptt::simulate_key_down();
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                crate::bridge_voice::VoiceBridge::get_voice_status().stt_active
+            }),
+            "R2-2: next PTT press after emergency_stop must start a fresh STT session"
+        );
+        let _ = crate::bridge_ptt::Ptt::cancel();
+        let _ = crate::bridge_ptt::Ptt::simulate_key_up();
         let _ = res;
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// M3-PR0 Required-R2-2: Emergency stop during `TapToLatch` (`latched` state) resets
+    /// `PttRuntime` cleanly to `idle` so the very next PTT press immediately starts a new STT
+    /// session instead of being swallowed by a stale `Latched` state.
+    #[test]
+    fn m3_pr0_r2_2_emergency_stop_resets_tap_to_latch_ptt_and_allows_immediate_repress() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("estop-r2-2-latch");
+        let mock = Arc::new(MockLlmProvider::new());
+
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::new(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let voice_res = crate::bridge_voice::VoiceBridge::configure_test_voice_runtime(
+            crate::bridge_voice::JsTestVoiceRuntimeConfig {
+                stt_partials: Some(vec!["短按锁定中".into()]),
+                stt_final: Some("完成".into()),
+                ..crate::bridge_voice::JsTestVoiceRuntimeConfig::default()
+            },
+        );
+        assert!(voice_res.accepted);
+
+        // Short tap (< 250ms) transitions PttRuntime into `latched` (TapToLatch).
+        let _ = crate::bridge_ptt::Ptt::simulate_key_down();
+        let _ = crate::bridge_ptt::Ptt::simulate_key_up();
+        assert_eq!(
+            crate::bridge_ptt::Ptt::get_status().state,
+            "latched",
+            "short tap must enter latched TapToLatch state"
+        );
+        assert!(wait_until(Duration::from_secs(1), || {
+            crate::bridge_voice::VoiceBridge::get_voice_status().stt_active
+        }));
+
+        // Emergency stop must reset PttRuntime back to `idle` and stop STT.
+        let _ = AgentBridge::emergency_stop();
+        assert_eq!(
+            crate::bridge_ptt::Ptt::get_status().state,
+            "idle",
+            "emergency_stop must reset TapToLatch PttRuntime to idle"
+        );
+        assert!(
+            !crate::bridge_voice::VoiceBridge::get_voice_status().stt_active,
+            "emergency_stop must cancel latched STT session"
+        );
+
+        // Next single PTT press must NOT be swallowed as a latch-release; it must start a fresh
+        // PTT/STT session immediately.
+        let next_status = crate::bridge_ptt::Ptt::simulate_key_down();
+        assert_ne!(
+            next_status.state, "idle",
+            "next PTT press after emergency_stop must start a new active PTT state"
+        );
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                crate::bridge_voice::VoiceBridge::get_voice_status().stt_active
+            }),
+            "next PTT press after emergency_stop must start a new STT session"
+        );
+        let _ = crate::bridge_ptt::Ptt::cancel();
+        let _ = crate::bridge_ptt::Ptt::simulate_key_up();
 
         assert!(AgentBridge::reset_test_runtime());
     }
