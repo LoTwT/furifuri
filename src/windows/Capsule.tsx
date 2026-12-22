@@ -425,7 +425,12 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
           />
 
           {() => {
-            if (!capsuleExpanded()) return null;
+            if (
+              !capsuleExpanded() ||
+              findPendingCapsuleApproval(sessionProjection()) != null
+            ) {
+              return null;
+            }
             const vs = voiceStatus();
             return (
               <View

@@ -43,8 +43,6 @@ pub enum VoiceApprovalDecision {
 const MAX_APPROVE_CHARS: usize = 10;
 /// Minimum cleaned Unicode character length (exclusive) for `SupersedeNewTurn` over `PhysicalPtt`.
 const SUPERSEDE_MIN_EXCLUSIVE_CHARS: usize = 12;
-/// Maximum cleaned Unicode character length for short predominant-negation `Deny` fallback.
-const MAX_SHORT_DENY_CHARS: usize = 10;
 
 /// Closed exact whitelist of affirmative phrases (normalized lowercase, single ASCII space).
 const APPROVE_EXACT: &[&str] = &[
@@ -126,24 +124,34 @@ const DENY_EXACT: &[&str] = &[
     "deny it",
 ];
 
-/// Strong explicit denial phrases recognized inside short (`<= 10` char) negation utterances
-/// when no adversative/alternative pivot is present (e.g. `"好…算了别打开"`).
-const STRONG_SHORT_DENY_SUBSTRINGS_CJK: &[&str] = &[
+/// Strong explicit denial phrases recognized across short, medium, and longer pure-refusal
+/// utterances when no adversative/redirection pivot is present (e.g. `"好…算了别打开"`,
+/// `"不要打开这个应用取消吧"`, `"算了吧我不想让你打开这个应用了"`, `"别打开了，我不需要打开这个软件"`).
+const STRONG_DENY_SUBSTRINGS_CJK: &[&str] = &[
     "不要",
     "不用",
+    "不想",
+    "不需要",
     "算了",
     "取消",
     "拒绝",
     "不行",
+    "不可以",
+    "不同意",
+    "不允许",
+    "不批准",
     "别打开",
     "别执行",
     "别继续",
+    "别用",
+    "别动",
+    "别运行",
     "停止",
     "停下",
 ];
 
-const STRONG_SHORT_DENY_TOKENS_ASCII: &[&str] = &[
-    "no", "nope", "cancel", "deny", "reject", "stop", "abort", "dont",
+const STRONG_DENY_TOKENS_ASCII: &[&str] = &[
+    "no", "nope", "nah", "cancel", "deny", "reject", "stop", "abort", "dont", "not", "never",
 ];
 
 /// Chinese characters / phrases that forbid `Approve` (negation, hesitation, or adversative pivot).
@@ -158,10 +166,15 @@ const FORBIDDEN_APPROVE_ASCII_TOKENS: &[&str] = &[
     "abort",
 ];
 
-/// Adversative / redirection markers that indicate an ambiguous pivot rather than a pure short deny
-/// (e.g. `"好的，不过换成 Safari"` stays `AmbiguousOrNoise`).
-const PIVOT_MARKERS_CJK: &[&str] = &["但", "不过", "换", "改", "而是", "等", "慢"];
-const PIVOT_TOKENS_ASCII: &[&str] = &["but", "instead", "wait", "actually", "change", "switch"];
+/// Adversative / redirection / replacement markers that indicate either an ambiguous pivot
+/// (`"好的，不过换成 Safari"`) or a superseding re-instruction (`"不对，我是让你打开 Safari 不是 Mole"`)
+/// rather than a pure denial.
+const PIVOT_MARKERS_CJK: &[&str] = &[
+    "但", "不过", "换", "改", "而是", "等", "慢", "不是", "我是让你", "帮我打开", "给我打开",
+];
+const PIVOT_TOKENS_ASCII: &[&str] = &[
+    "but", "instead", "wait", "actually", "change", "switch", "rather", "else",
+];
 
 struct NormalizedTranscript {
     /// Lowercase text with punctuation stripped and ASCII whitespace collapsed to single spaces.
@@ -286,14 +299,17 @@ fn is_exact_deny(norm: &NormalizedTranscript) -> bool {
     DENY_EXACT.contains(&norm.spaced.as_str()) || DENY_EXACT.contains(&norm.compact.as_str())
 }
 
-fn is_short_predominant_deny(norm: &NormalizedTranscript, compact_len: usize) -> bool {
-    if compact_len == 0 || compact_len > MAX_SHORT_DENY_CHARS {
-        return false;
+/// Returns `true` for pure denial / cancellation expressions (including 11..=12 char phrases
+/// and longer polite refusals like `"算了吧我不想让你打开这个应用了"` or `"please don't open it"`),
+/// strictly excluding utterances with adversative/redirection/replacement pivots.
+fn is_pure_deny(norm: &NormalizedTranscript) -> bool {
+    if is_exact_deny(norm) {
+        return true;
     }
     if contains_pivot_marker(norm) {
         return false;
     }
-    if STRONG_SHORT_DENY_SUBSTRINGS_CJK
+    if STRONG_DENY_SUBSTRINGS_CJK
         .iter()
         .any(|kw| norm.compact.contains(kw))
     {
@@ -301,7 +317,7 @@ fn is_short_predominant_deny(norm: &NormalizedTranscript, compact_len: usize) ->
     }
     norm.tokens
         .iter()
-        .any(|tok| STRONG_SHORT_DENY_TOKENS_ASCII.contains(&tok.as_str()))
+        .any(|tok| STRONG_DENY_TOKENS_ASCII.contains(&tok.as_str()))
 }
 
 /// Classifies a spoken transcript against a pending tool approval using closed, deterministic,
@@ -319,7 +335,7 @@ pub fn classify_voice_approval(
     // Hard security gate (Sunna P0-1 + Phoenix P0-2):
     // Follow-up VAD can NEVER return `Approve` or `SupersedeNewTurn` regardless of transcript.
     if source == VoiceApprovalInputSource::FollowUpVad {
-        return if is_exact_deny(&norm) || is_short_predominant_deny(&norm, compact_len) {
+        return if is_pure_deny(&norm) {
             VoiceApprovalDecision::Deny
         } else {
             VoiceApprovalDecision::AmbiguousOrNoise
@@ -335,8 +351,10 @@ pub fn classify_voice_approval(
         return VoiceApprovalDecision::Approve;
     }
 
-    // 2. Exact explicit denial short phrases.
-    if is_exact_deny(&norm) {
+    // 2. Pure denial / cancellation expressions (evaluated BEFORE SupersedeNewTurn so medium
+    //    11..=12 char refusals and longer polite refusals never fall into AmbiguousOrNoise or
+    //    SupersedeNewTurn).
+    if is_pure_deny(&norm) {
         return VoiceApprovalDecision::Deny;
     }
 
@@ -345,12 +363,7 @@ pub fn classify_voice_approval(
         return VoiceApprovalDecision::SupersedeNewTurn;
     }
 
-    // 4. Short predominantly-negative phrases without redirection pivots (e.g. `"好…算了别打开"`).
-    if is_short_predominant_deny(&norm, compact_len) {
-        return VoiceApprovalDecision::Deny;
-    }
-
-    // 5. Fail-closed fallback: keep approval pending without killing the turn.
+    // 4. Fail-closed fallback: keep approval pending without killing the turn.
     VoiceApprovalDecision::AmbiguousOrNoise
 }
 
@@ -540,5 +553,66 @@ mod tests {
                 "noise `{noise}` under VAD should remain AmbiguousOrNoise"
             );
         }
+    }
+
+    #[test]
+    fn r1_medium_and_long_pure_denials_classify_as_deny_without_supersede_or_ambiguous_gap() {
+        let pure_refusals = [
+            // Long Chinese pure refusals (> 12 chars)
+            "算了吧我不想让你打开这个应用了",
+            "不用了不要帮我执行这个操作了",
+            "别打开了，我不需要打开这个软件",
+            // Medium 11..=12 char gap
+            "不要打开这个应用取消吧",
+            "please cancel",
+            // English uncontracted & polite refusals
+            "do not open",
+            "do not open this app",
+            "please don't open it",
+            "no please cancel this",
+            "no i don't want that",
+        ];
+
+        for source in [
+            VoiceApprovalInputSource::PhysicalPtt,
+            VoiceApprovalInputSource::FollowUpVad,
+        ] {
+            for text in pure_refusals {
+                assert_eq!(
+                    classify_voice_approval(text, source),
+                    VoiceApprovalDecision::Deny,
+                    "pure refusal `{text}` under {source:?} must classify as Deny"
+                );
+            }
+        }
+
+        // Redirection / replacement long instructions MUST still supersede under PhysicalPtt
+        // and stay AmbiguousOrNoise under FollowUpVad.
+        for redirect in [
+            "不对，我是让你打开 Safari 不是 Mole",
+            "别打开了，帮我打开 Safari 吧",
+            "Actually open Safari instead of Mole please",
+            "No, open Safari instead please",
+        ] {
+            assert_eq!(
+                classify_voice_approval(redirect, VoiceApprovalInputSource::PhysicalPtt),
+                VoiceApprovalDecision::SupersedeNewTurn,
+                "redirect `{redirect}` under PhysicalPtt must classify as SupersedeNewTurn"
+            );
+            assert_eq!(
+                classify_voice_approval(redirect, VoiceApprovalInputSource::FollowUpVad),
+                VoiceApprovalDecision::AmbiguousOrNoise,
+                "redirect `{redirect}` under FollowUpVad must never approve or supersede"
+            );
+        }
+
+        // Short ambiguous pivot remains AmbiguousOrNoise.
+        assert_eq!(
+            classify_voice_approval(
+                "好的，不过换成 Safari",
+                VoiceApprovalInputSource::PhysicalPtt
+            ),
+            VoiceApprovalDecision::AmbiguousOrNoise
+        );
     }
 }

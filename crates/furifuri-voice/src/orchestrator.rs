@@ -1041,6 +1041,20 @@ impl VoiceOrchestrator {
         build_status(&guard, media_activity)
     }
 
+    /// Returns `true` if an `AssistantTurn` playback handle is currently mounted (excluding
+    /// isolated `ApprovalPrompt` and `ManualBlock` channels).
+    pub fn has_active_assistant_turn_speech(&self) -> bool {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.active_speech.as_ref().is_some_and(|s| {
+            matches!(s.source, PlaybackSource::AssistantTurn { .. })
+                && (s.tts_active || s.had_speakable_segments)
+        })
+    }
+
     /// Returns the count of currently live background tasks tracked by this orchestrator.
     pub fn active_task_count(&self) -> usize {
         let mut guard = self
@@ -1899,8 +1913,8 @@ impl VoiceOrchestrator {
                 }
                 (guard.speech_generation, CancellationToken::new(), true, false)
             } else {
-                // 3. Clean up `paused_turn_speech` if a paused turn terminates directly
-                //    (TurnCompleted / TurnInterrupted / TurnFailed).
+                // 3. Clean up `paused_turn_speech` and stop any active `ApprovalPrompt` (including
+                //    hints or non-paused turns) when the turn reaches a terminal event (F2).
                 if matches!(
                     event,
                     AgentEvent::TurnCompleted { .. }
@@ -1908,18 +1922,25 @@ impl VoiceOrchestrator {
                         | AgentEvent::TurnFailed { .. }
                 ) {
                     let ev_turn_id = event.turn_id();
-                    if guard
-                        .paused_turn_speech
-                        .as_ref()
-                        .is_some_and(|p| p.turn_id == ev_turn_id)
-                    {
+                    let cleared_paused = !ev_turn_id.is_empty()
+                        && guard
+                            .paused_turn_speech
+                            .as_ref()
+                            .is_some_and(|p| p.turn_id == ev_turn_id);
+                    if cleared_paused {
                         guard.paused_turn_speech = None;
-                        let stop_approval_prompt = guard.active_speech.as_ref().is_some_and(|s| {
-                            matches!(&s.source, PlaybackSource::ApprovalPrompt { turn_id: t, .. } if t == ev_turn_id)
+                    }
+                    let stop_approval_prompt = !ev_turn_id.is_empty()
+                        && guard.active_speech.as_ref().is_some_and(|s| {
+                            matches!(
+                                &s.source,
+                                PlaybackSource::ApprovalPrompt { turn_id: t, .. } if t == ev_turn_id
+                            )
                         });
-                        if stop_approval_prompt {
-                            let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
-                        }
+                    if stop_approval_prompt {
+                        let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
+                    }
+                    if cleared_paused || stop_approval_prompt {
                         cancel_follow_up_locked(&mut guard, &mut pre_events);
                         push_status_if_changed(&mut guard, media_activity, &mut pre_events);
                     }
@@ -2498,7 +2519,18 @@ impl VoiceOrchestrator {
             None
         };
 
-        if let Ok(mut router) = self.inner.router.try_lock() {
+        // F1: If `pending_router_init` has not yet been applied for this active generation
+        // (e.g. a second ApprovalRequested arrives right after ApprovalResolved before any
+        // BlockDelta acquires the router lock), fall back directly to `active`'s own snapshot
+        // so `prefix_spoken_until` / `prefix_spoken_text` are never lost to stale router state.
+        let router_stale_for_gen = guard
+            .pending_router_init
+            .as_ref()
+            .is_some_and(|p| p.generation == active.generation);
+
+        if !router_stale_for_gen
+            && let Ok(mut router) = self.inner.router.try_lock()
+        {
             for rec in &active.emitted_segments {
                 if rec.synthesis_complete && rec.pushed_duration_ms > 0 {
                     router.register_segment_duration_ms(
@@ -2672,7 +2704,14 @@ impl VoiceOrchestrator {
                 None
             };
 
-            let snapshot = if let Ok(mut router) = self.inner.router.try_lock() {
+            let router_stale_for_gen = guard
+                .pending_router_init
+                .as_ref()
+                .is_some_and(|p| p.generation == active.generation);
+
+            let snapshot = if !router_stale_for_gen
+                && let Ok(mut router) = self.inner.router.try_lock()
+            {
                 // Flush all finalized segment durations to router before computing snapshot.
                 for rec in &active.emitted_segments {
                     if rec.synthesis_complete && rec.pushed_duration_ms > 0 {

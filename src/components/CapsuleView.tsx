@@ -808,7 +808,7 @@ export function CapsuleView(props: CapsuleViewProps) {
       }}
 
       {() =>
-        isExpanded() ? (
+        isExpanded() && currentPendingApproval() == null ? (
           <View
             testID="capsule-expanded-details"
             class="gap-1 pt-1.5 border-t border-border/60"

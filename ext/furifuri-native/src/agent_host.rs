@@ -700,14 +700,17 @@ impl From<PendingApprovalInfo> for BoundApprovalTarget {
 }
 
 /// Captures the authoritative pending approval target at the exact instant of PTT `keyDown`
-/// (prioritizing foreground `RunAxis::AwaitingApproval`, then active conversation approvals,
-/// then queued background approvals) so transcript commit NEVER binds to a swapped request.
+/// (prioritizing foreground `RunAxis::AwaitingApproval`, then active foreground barge-in over
+/// queued background approvals per Phoenix R2) so transcript commit NEVER binds to a swapped
+/// request or hijacks foreground speech/streaming barge-in.
 fn bind_pending_approval_target(
     runtime: &AgentRuntime,
     routing: &Mutex<ProjectionRoutingState>,
+    has_active_foreground_speech: bool,
 ) -> Option<BoundApprovalTarget> {
-    if let RunAxis::AwaitingApproval { request_id } = runtime.state_axes().run
-        && let Some(info) = runtime.pending_approval_info(&request_id)
+    let axes = runtime.state_axes();
+    if let RunAxis::AwaitingApproval { ref request_id } = axes.run
+        && let Some(info) = runtime.pending_approval_info(request_id)
     {
         return Some(info.into());
     }
@@ -716,6 +719,17 @@ fn bind_pending_approval_target(
         .unwrap_or_else(|p| p.into_inner())
         .active_conversation_id
         .clone();
+
+    // Phoenix R2: When the active conversation has an active non-approval foreground turn
+    // OR active foreground `AssistantTurn` speech, PTT MUST prioritize foreground barge-in
+    // rather than cross-binding to a queued background approval.
+    let fg_turn_running_non_approval = !active_conv.is_empty()
+        && runtime.active_turn_id(&active_conv).is_some()
+        && !matches!(axes.run, RunAxis::AwaitingApproval { .. });
+    if fg_turn_running_non_approval || has_active_foreground_speech {
+        return None;
+    }
+
     runtime
         .find_pending_approval_for_conversation(&active_conv)
         .map(Into::into)
@@ -1022,12 +1036,16 @@ impl AgentHost {
             let runtime_for_ptt = runtime.clone();
             ptt.subscribe(Arc::new(move |event| match event {
                 PttEvent::Started { .. } => {
-                    let bound_approval =
-                        bind_pending_approval_target(&runtime_for_ptt, &routing_for_ptt);
                     let active_voice = voice_slot_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone();
+                    let has_fg_speech = active_voice.has_active_assistant_turn_speech();
+                    let bound_approval = bind_pending_approval_target(
+                        &runtime_for_ptt,
+                        &routing_for_ptt,
+                        has_fg_speech,
+                    );
                     let hotwords = hotword_cache_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -2635,36 +2653,39 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                             == Some(b.turn_id.as_str())
                 });
 
-                // Phoenix P0-1 hard guard: when an approval is bound or the foreground turn is
-                // awaiting approval, ONLY stop the ApprovalPrompt TTS (already done synchronously
-                // on keyDown) and NEVER call `runtime.interrupt_turn`!
-                if !foreground_awaiting_approval && bound_approval.is_none() {
-                    // Hard M2-PR4 F1 ordering: record speech interruption FIRST, then interrupt
-                    // any still-active LLM turn.
-                    if let Some(rep) = report {
-                        let rep_conv =
-                            resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &rep.turn_id);
-                        if !rep_conv.is_empty() {
-                            let _ = ctx
-                                .runtime
-                                .record_speech_interruption(
-                                    &rep_conv,
-                                    &rep.turn_id,
-                                    rep.spoken_until,
-                                    rep.spoken_text,
-                                    rep.spoken_extras,
-                                    InterruptReason::UserBargeIn,
-                                )
-                                .await;
-                        }
-                    }
-                    if !active_conv.is_empty() && ctx.runtime.active_turn_id(&active_conv).is_some()
-                    {
+                // Phoenix R2: NEVER swallow `SpeechInterruptionReport`! Whenever
+                // `ptt_press_sync_dedup` produced an `AssistantTurn` interruption report (and
+                // incremented `sync_speech_interrupt_skips`), ALWAYS persist `spoken_until` via
+                // `record_speech_interruption` first.
+                if let Some(rep) = report {
+                    let rep_conv =
+                        resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &rep.turn_id);
+                    if !rep_conv.is_empty() {
                         let _ = ctx
                             .runtime
-                            .interrupt_turn(&active_conv, InterruptReason::UserBargeIn)
+                            .record_speech_interruption(
+                                &rep_conv,
+                                &rep.turn_id,
+                                rep.spoken_until,
+                                rep.spoken_text,
+                                rep.spoken_extras,
+                                InterruptReason::UserBargeIn,
+                            )
                             .await;
                     }
+                }
+
+                // Phoenix P0-1 + R2: Skip `interrupt_turn` ONLY when the active foreground turn
+                // itself is `AwaitingApproval`; never leave a non-approval foreground turn
+                // streaming silently!
+                if !foreground_awaiting_approval
+                    && !active_conv.is_empty()
+                    && ctx.runtime.active_turn_id(&active_conv).is_some()
+                {
+                    let _ = ctx
+                        .runtime
+                        .interrupt_turn(&active_conv, InterruptReason::UserBargeIn)
+                        .await;
                 }
 
                 if !active_conv.is_empty() {
@@ -2789,7 +2810,11 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         ),
                         TranscriptSource::FollowUp => (
                             VoiceApprovalInputSource::FollowUpVad,
-                            bind_pending_approval_target(&ctx.runtime, &ctx.routing),
+                            bind_pending_approval_target(
+                                &ctx.runtime,
+                                &ctx.routing,
+                                ctx.voice.has_active_assistant_turn_speech(),
+                            ),
                         ),
                     };
 
@@ -2868,37 +2893,47 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 continue;
                             }
                             VoiceApprovalDecision::SupersedeNewTurn => {
-                                let mut ev_rx = ctx.runtime.subscribe_events();
-                                let applied = ctx
-                                    .runtime
-                                    .supersede_approval(
-                                        &bound.request_id,
-                                        Some("superseded_by_new_voice_instruction".to_owned()),
-                                    )
-                                    .is_ok_and(|res| res.applied);
-                                if applied {
-                                    let target_req_id = bound.request_id.clone();
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(250),
-                                        async move {
-                                            loop {
-                                                match ev_rx.recv().await {
-                                                    Ok(AgentEvent::ApprovalResolved {
-                                                        request_id,
-                                                        ..
-                                                    }) if request_id == target_req_id => break,
-                                                    Ok(_)
-                                                    | Err(broadcast::error::RecvError::Lagged(_)) => {
-                                                        continue;
-                                                    }
-                                                    Err(broadcast::error::RecvError::Closed) => {
-                                                        break;
+                                // Phoenix R2: Only supersede foreground approvals (`!bound.is_background`).
+                                // When a background task is queued awaiting approval and the user speaks a
+                                // long foreground instruction, keep the background approval pending and
+                                // route the utterance as a fresh foreground UserVoice turn.
+                                if !bound.is_background {
+                                    let mut ev_rx = ctx.runtime.subscribe_events();
+                                    let applied = ctx
+                                        .runtime
+                                        .supersede_approval(
+                                            &bound.request_id,
+                                            Some("superseded_by_new_voice_instruction".to_owned()),
+                                        )
+                                        .is_ok_and(|res| res.applied);
+                                    if applied {
+                                        let target_req_id = bound.request_id.clone();
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(250),
+                                            async move {
+                                                loop {
+                                                    match ev_rx.recv().await {
+                                                        Ok(AgentEvent::ApprovalResolved {
+                                                            request_id,
+                                                            ..
+                                                        }) if request_id == target_req_id => break,
+                                                        Ok(_)
+                                                        | Err(
+                                                            broadcast::error::RecvError::Lagged(_),
+                                                        ) => {
+                                                            continue;
+                                                        }
+                                                        Err(
+                                                            broadcast::error::RecvError::Closed,
+                                                        ) => {
+                                                            break;
+                                                        }
                                                     }
                                                 }
-                                            }
-                                        },
-                                    )
-                                    .await;
+                                            },
+                                        )
+                                        .await;
+                                    }
                                 }
                                 // Fall through to submit `text` as a fresh UserVoice turn.
                             }
@@ -3630,7 +3665,7 @@ pub(crate) fn install_test_host(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn install_test_host_with_approval_timeouts(
     data_dir: PathBuf,
@@ -4123,11 +4158,12 @@ fn cleanup_whitelisted_test_dir(path: &Path) -> bool {
         return false;
     }
 
-    // Brief retry on Windows for transient antivirus/search-indexer handles, then give up silently.
+    // R4: Brief retries on BOTH Unix/macOS (transient ENOTEMPTY from async teardown) and
+    // Windows (antivirus/search-indexer handles) so test directories never leak in `/tmp`.
     let retry_delays_ms: &[u64] = if cfg!(target_os = "windows") {
-        &[20, 20, 20]
+        &[20, 25, 40]
     } else {
-        &[]
+        &[10, 20, 40]
     };
 
     for attempt in 0..=retry_delays_ms.len() {
@@ -4145,16 +4181,14 @@ fn cleanup_whitelisted_test_dir(path: &Path) -> bool {
 
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn reset_test_runtime_state() -> bool {
-    // Capture `(path, cleanup_owned)` first, close the global host (releasing SQLite handles),
-    // then clear the override slot and finally reclaim only whitelisted owned test directories.
+    // R4: Atomically take & clear OVERRIDE_DATA_DIR FIRST so no concurrent late JS/bridge
+    // callback calling `ensure_host()` during host teardown can re-initialize or write
+    // `settings.json` into the old test directory while `shutdown_global_host()` runs.
     let override_entry = OVERRIDE_DATA_DIR
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone();
+        .take();
     shutdown_global_host();
-    *OVERRIDE_DATA_DIR
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = None;
     *SHARED_BLOB_STORE
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = None;

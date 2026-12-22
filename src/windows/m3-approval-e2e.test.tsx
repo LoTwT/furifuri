@@ -103,9 +103,15 @@ for (const platform of ["macos", "windows"] as const) {
 
       // Verify outer Capsule height is 232 and the rendered approval surface is not clipped.
       expect(CAPSULE_WINDOW_SIZE.height).toBe(232);
+      // F3: Even if user toggles Expand while approval card is active, expanded details/meta stay
+      // collapsed so the Capsule never overflows 232px (especially on Windows bottom-aligned layout).
+      await app.press("id:capsule-toggle-expand");
+      expect(app.shows("id:capsule-expanded-details")).toBe(false);
+      expect(app.shows("id:capsule-expanded-meta")).toBe(false);
       const surfaceLayout = app.layout("id:capsule-view");
       expect(surfaceLayout).not.toBeNull();
       expect((surfaceLayout?.height ?? 0) <= CAPSULE_WINDOW_SIZE.height).toBe(true);
+      await app.press("id:capsule-toggle-expand");
 
       // Wait out 500ms guard and click Deny -> resolves cleanly.
       await app.waitUntil(() => !app.shows("id:capsule-approval-guard-badge"));
@@ -113,11 +119,15 @@ for (const platform of ["macos", "windows"] as const) {
 
       await app.waitUntil(() => {
         const snap = UiBridge.getSnapshot();
-        return snap.blocks.some(
+        const denied = snap.blocks.some(
           (b) =>
             b.meta?.metaType === "approval" &&
             b.meta.status === "denied",
         );
+        const replyDone = snap.blocks.some(
+          (b) => b.content.includes("静默模式下的审批已拒绝") && b.completed,
+        );
+        return denied && replyDone && snap.axes?.runState === "idle";
       });
     } finally {
       AgentBridge.resetTestRuntime();
@@ -428,10 +438,14 @@ for (const platform of ["macos", "windows"] as const) {
       ).toBe(true);
       expect(app.shows("id:capsule-approval-card")).toBe(true);
 
-      // Cleanly deny via Capsule UI button after 500ms guard lifts.
+      // Cleanly deny via Capsule UI button after 500ms guard lifts and wait for background task exit.
       await app.waitUntil(() => !app.shows("id:capsule-approval-guard-badge"));
       await app.press("id:capsule-approval-deny");
-      await app.waitUntil(() => !app.shows("id:capsule-approval-card"));
+      await app.waitUntil(
+        () =>
+          !app.shows("id:capsule-approval-card") &&
+          (UiBridge.getSnapshot().axes?.backgroundTasks.length ?? 0) === 0,
+      );
     } finally {
       AgentBridge.resetTestRuntime();
     }

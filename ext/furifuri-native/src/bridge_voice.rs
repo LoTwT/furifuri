@@ -2407,5 +2407,249 @@ mod tests {
             let _ = VoiceBridge::finish_test_voice_playback();
             assert!(AgentBridge::reset_test_runtime());
         }
+
+        /// [M3-PR1 R2-A] When a background task is queued awaiting approval AND a foreground
+        /// voice turn is actively streaming/speaking, pressing PTT MUST prioritize foreground
+        /// barge-in (recording `spoken_until` and interrupting the foreground turn) without
+        /// swallowing `SpeechInterruptionReport` or cross-binding/killing the background approval.
+        #[test]
+        fn m3_r2_bg_approval_coexists_with_active_fg_speech_ptt_barges_in_and_preserves_spoken_until() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-r2-fg-bargein");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Step 1 (background task): suspends on NeedsUserConfirm approval.
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-bg-r2a",
+                "read_environment_summary",
+                json!({ "scope": "bg" }),
+                None,
+            )]));
+            // Step 2 (foreground voice turn): emits audible prefix then stalls mid-stream.
+            mock_llm.push_step(MockStep::new(vec![
+                MockStreamChunk::Text("这是正在播报的前台第一段内容，请先听完。".into()),
+                MockStreamChunk::Delay(Duration::from_secs(5)),
+                MockStreamChunk::Text("这段未播出的后半段内容不应该被听见。".into()),
+            ]));
+            // Step 3 (new foreground voice turn after barge-in):
+            mock_llm.push_text_reply("收到插话，已切到新的前台问题。");
+            // Step 4 (background task final reply after cleanup deny):
+            mock_llm.push_text_reply("后台任务清理完成。");
+
+            let host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec!["换个话题说说".to_owned()]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(240),
+                    auto_finish_playback: Some(false),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            // 1. Start background task -> enters AwaitingApproval.
+            let _bg_ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "后台检查环境".to_owned(),
+                provenance: Some("user_typed".to_owned()),
+                concurrency_policy: Some("background".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .is_some_and(|a| {
+                        a.background_tasks
+                            .iter()
+                            .any(|t| t.pending_approval_id.is_some())
+                    })
+            }));
+            let bg_req_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .background_tasks
+                .into_iter()
+                .find_map(|t| t.pending_approval_id)
+                .unwrap();
+
+            // 2. Start foreground voice turn -> wait until foreground TTS is actively playing.
+            let fg_ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "讲一段长回复".to_owned(),
+                provenance: Some("user_voice".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+            let fg_turn_id = fg_ack.turn_id.clone();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                let snap = UiBridge::get_snapshot();
+                snap.speech_caption
+                    .as_ref()
+                    .is_some_and(|c| c.text.contains("前台第一段内容"))
+                    && VoiceBridge::get_voice_status().tts_active
+            }));
+
+            // 3. Press PTT while BOTH foreground speech/streaming AND background approval exist.
+            ptt_hold_and_release(0.35, 120, || {});
+
+            // Foreground turn MUST be interrupted WITH persisted `spoken_until` (never swallowed!),
+            // and the new foreground turn must complete!
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    host.store()
+                        .get_turn(&fg_turn_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|t| {
+                            t.status == TurnStatus::Interrupted
+                                && t.interrupted
+                                    .as_ref()
+                                    .is_some_and(|info| info.spoken_until.is_some())
+                        })
+                }),
+                "foreground turn must be interrupted with persisted spoken_until even when bg approval exists"
+            );
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot()
+                        .blocks
+                        .iter()
+                        .any(|b| b.content.contains("收到插话，已切到新的前台问题") && b.completed)
+                }),
+                "new foreground turn after barge-in must complete"
+            );
+
+            // Background approval MUST still be pending untouched!
+            assert!(
+                UiBridge::get_snapshot().axes.as_ref().is_some_and(|a| {
+                    a.background_tasks
+                        .iter()
+                        .any(|t| t.pending_approval_id.as_deref() == Some(bg_req_id.as_str()))
+                }),
+                "background queued approval must stay pending during foreground PTT barge-in"
+            );
+
+            let _ = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+                request_id: bg_req_id,
+                approved: false,
+                reason: Some("cleanup".to_owned()),
+            });
+            let _ = VoiceBridge::finish_test_voice_playback();
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M3-PR1 R2-B] When foreground is idle and a background task is queued awaiting
+        /// approval, pressing PTT and speaking a long (`> 12` chars) new foreground instruction
+        /// MUST NOT cancel the background approval; it keeps the background approval pending
+        /// and submits the utterance as a new foreground turn.
+        #[test]
+        fn m3_r2_bg_approval_with_idle_fg_long_utterance_does_not_cancel_bg_task() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-r2-bg-keep");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Step 1 (background task): suspends on NeedsUserConfirm approval.
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-bg-r2b",
+                "read_environment_summary",
+                json!({ "scope": "bg" }),
+                None,
+            )]));
+            // Step 2 (new foreground chat turn):
+            mock_llm.push_text_reply("好的，这是前台新闲聊回复，后台审批保持排队中。");
+            // Step 3 (background task final reply after cleanup deny):
+            mock_llm.push_text_reply("后台任务清理完成。");
+
+            let _host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec!["帮我讲一个关于太空探索的简短故事吧".to_owned()]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(120),
+                    auto_finish_playback: Some(true),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            // Start background task -> enters AwaitingApproval while foreground stays Idle.
+            let _bg_ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "后台检查环境".to_owned(),
+                provenance: Some("user_typed".to_owned()),
+                concurrency_policy: Some("background".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .is_some_and(|a| {
+                        a.run_state == "idle"
+                            && a.background_tasks
+                                .iter()
+                                .any(|t| t.pending_approval_id.is_some())
+                    })
+            }));
+            let bg_req_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .background_tasks
+                .into_iter()
+                .find_map(|t| t.pending_approval_id)
+                .unwrap();
+
+            // Press PTT and speak >12-char new foreground instruction.
+            ptt_hold_and_release(0.35, 120, || {});
+
+            // New foreground turn MUST complete cleanly.
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot().blocks.iter().any(|b| {
+                        b.content
+                            .contains("这是前台新闲聊回复，后台审批保持排队中")
+                            && b.completed
+                    })
+                }),
+                "foreground voice turn must complete while background approval stays queued"
+            );
+
+            // Background approval MUST still be pending (NEVER cancelled by SupersedeNewTurn!).
+            assert!(
+                UiBridge::get_snapshot().axes.as_ref().is_some_and(|a| {
+                    a.background_tasks
+                        .iter()
+                        .any(|t| t.pending_approval_id.as_deref() == Some(bg_req_id.as_str()))
+                }),
+                "long foreground PTT utterance must NOT supersede/cancel queued background approval"
+            );
+
+            let _ = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+                request_id: bg_req_id,
+                approved: false,
+                reason: Some("cleanup".to_owned()),
+            });
+            assert!(AgentBridge::reset_test_runtime());
+        }
     }
 }

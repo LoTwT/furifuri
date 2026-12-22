@@ -3262,3 +3262,184 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
 
     orch.shutdown(Duration::from_millis(50)).await;
 }
+
+/// M3-PR1 F1 + F2 regression:
+/// - F1: Sequential ApprovalRequested -> ApprovalResolved -> immediate second ApprovalRequested
+///   (with zero intervening BlockDelta) preserves `prefix_spoken_until` and `prefix_spoken_text`.
+/// - F2: Terminal events (`TurnInterrupted` / `TurnFailed` / `TurnCompleted`) stop an active
+///   `ApprovalPrompt` / `speak_approval_hint` even when `paused_turn_speech` is `None`.
+#[tokio::test(flavor = "current_thread")]
+async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_approval_hint() {
+    use furifuri_core::ApprovalStatus;
+
+    let clock = Arc::new(MockVoiceClock::new(4_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(ControlledPlaybackSink::new());
+    let stt = Arc::new(MockSttProvider::new(Vec::new()));
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::clone(&stt) as Arc<dyn SttProvider>,
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        VoiceOrchestratorConfig {
+            input_transport: AudioTransport::BuiltIn,
+            output_transport: AudioTransport::BuiltIn,
+            ..VoiceOrchestratorConfig::default()
+        },
+    );
+
+    let mut rx = orch.subscribe();
+    let mut events = Vec::new();
+    let prefix = "我先帮你准备一下多步审批的前半段内容。";
+
+    // --- Part 1 (F1): Nested approvals without intervening BlockDelta preserve prefix_spoken_until ---
+    orch.begin_voice_turn("t-f1-nested".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "t-f1-nested".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "t-f1-nested".into(),
+        seq: 2,
+        block_id: "b-pre".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: prefix.into(),
+        meta: None,
+    }))
+    .await;
+    playback.wait_writes_at_least(1).await;
+    let pre_seg = match recv_until(&mut rx, &mut events, |e| {
+        matches!(e, VoiceOrchestratorEvent::CaptionChanged { caption: Some(c) } if c.text.contains("多步审批"))
+    })
+    .await
+    {
+        VoiceOrchestratorEvent::CaptionChanged { caption: Some(c) } => c.segment_id,
+        _ => unreachable!(),
+    };
+    playback.set_cursor(Some(&pre_seg), 100, true);
+
+    // First approval pause + resolve.
+    orch.on_conversation_event(conv_event(AgentEvent::ApprovalRequested {
+        turn_id: "t-f1-nested".into(),
+        seq: 3,
+        block_id: "apr-1".into(),
+        request_id: "req-nested-1".into(),
+        tool_name: "open_app".into(),
+        summary: "步骤一确认".into(),
+        args_json: "{}".into(),
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
+        turn_id: "t-f1-nested".into(),
+        seq: 4,
+        block_id: "apr-1".into(),
+        request_id: "req-nested-1".into(),
+        tool_name: "open_app".into(),
+        summary: "步骤一确认".into(),
+        args_json: "{}".into(),
+        status: ApprovalStatus::Approved,
+        reason: None,
+    }))
+    .await;
+
+    // Immediate second approval BEFORE any new BlockDelta!
+    orch.on_conversation_event(conv_event(AgentEvent::ApprovalRequested {
+        turn_id: "t-f1-nested".into(),
+        seq: 5,
+        block_id: "apr-2".into(),
+        request_id: "req-nested-2".into(),
+        tool_name: "open_app".into(),
+        summary: "步骤二确认".into(),
+        args_json: "{}".into(),
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
+        turn_id: "t-f1-nested".into(),
+        seq: 6,
+        block_id: "apr-2".into(),
+        request_id: "req-nested-2".into(),
+        tool_name: "open_app".into(),
+        summary: "步骤二确认".into(),
+        args_json: "{}".into(),
+        status: ApprovalStatus::Approved,
+        reason: None,
+    }))
+    .await;
+
+    let writes_before_post = playback.write_count();
+    let suffix = "两步审批都已经顺利完成，继续处理后续任务。";
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "t-f1-nested".into(),
+        seq: 7,
+        block_id: "b-post".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Markdown,
+        initial_text: suffix.into(),
+        meta: None,
+    }))
+    .await;
+    playback.wait_writes_at_least(writes_before_post + 1).await;
+
+    let report = orch
+        .on_ptt_press(HotwordSet::empty(), None)
+        .expect("barge-in after nested approvals must preserve prefix spoken progress");
+    assert!(
+        report.spoken_until.is_some_and(|off| off >= prefix.len()),
+        "spoken_until ({:?}) must preserve pre-approval prefix bytes ({})",
+        report.spoken_until,
+        prefix.len()
+    );
+    assert!(
+        report
+            .spoken_text
+            .as_deref()
+            .is_some_and(|s| s.contains("多步审批")),
+        "spoken_text must preserve pre-approval prefix text: {:?}",
+        report.spoken_text
+    );
+    orch.on_ptt_cancel();
+
+    // --- Part 2 (F2): TurnInterrupted stops active speak_approval_hint even with paused_turn_speech == None ---
+    orch.clear_paused_turn_speech();
+    let writes_before_hint = playback.write_count();
+    assert!(
+        orch.speak_approval_hint(
+            "t-f2-hint".into(),
+            "req-f2".into(),
+            "未识别到明确确认，请点击按钮或按住说话说确认。".into(),
+        )
+        .accepted
+    );
+    playback.wait_writes_at_least(writes_before_hint + 1).await;
+    assert!(orch.status().tts_active);
+
+    let clears_before = playback.clear_count();
+    orch.on_conversation_event(conv_event(AgentEvent::TurnInterrupted {
+        turn_id: "t-f2-hint".into(),
+        seq: 1,
+        info: InterruptedTurnInfo {
+            generated: String::new(),
+            spoken_until: None,
+            reason: InterruptReason::UserCancel,
+            spoken_text: None,
+            spoken_extras: Vec::new(),
+        },
+    }))
+    .await;
+    assert!(playback.clear_count() > clears_before);
+    assert!(
+        !orch.status().tts_active,
+        "TurnInterrupted must stop active ApprovalPrompt/hint even when paused_turn_speech is None"
+    );
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
