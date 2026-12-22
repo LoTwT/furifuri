@@ -106,6 +106,85 @@ export const MIN_NEAR_FIELD_RMS_RATIO = 0.0;
 export const MAX_NEAR_FIELD_RMS_RATIO = 2.0;
 export const MIN_FIRST_SENTENCE_MIN_CHARS = 1;
 const VALID_TTS_BACKENDS = new Set(["gemini", "os_native", "mock"]);
+const VALID_SINGLE_MODIFIER_IDS = new Set([
+  "right_alt_option",
+  "right_option",
+  "right_alt",
+  "roption",
+  "ralt",
+  "left_alt_option",
+  "left_option",
+  "left_alt",
+  "loption",
+  "lalt",
+  "right_control",
+  "right_ctrl",
+  "rctrl",
+  "left_control",
+  "left_ctrl",
+  "lctrl",
+  "right_shift",
+  "rshift",
+  "left_shift",
+  "lshift",
+]);
+const VALID_COMBO_MODIFIERS = new Set([
+  "ctrl",
+  "control",
+  "alt",
+  "option",
+  "opt",
+  "shift",
+  "meta",
+  "cmd",
+  "command",
+  "super",
+  "win",
+]);
+
+function isValidPttComboKey(rawKey: string): boolean {
+  const upper = rawKey.trim().toUpperCase();
+  if (upper === "SPACE") return true;
+  if (/^(KEY)?[A-Z]$/.test(upper)) return true;
+  if (/^(DIGIT)?[0-9]$/.test(upper)) return true;
+  if (/^F([1-9]|1[0-2])$/.test(upper)) return true;
+  return false;
+}
+
+/**
+ * Validates `JsPttKeySetting` strictly matching Rust `furifuri-ptt` / `bridge_ptt::parse_binding`.
+ * Blank `combo.key` normalizes to `"Space"` and blank `single_modifier.modifier` normalizes
+ * to `"right_alt_option"`. Returns `null` when valid or a human-readable error message.
+ */
+export function validatePttBinding(binding: JsPttKeySetting): string | null {
+  const kind = (binding.kind ?? "").trim().toLowerCase();
+  if (kind === "single_modifier" || kind === "single" || kind === "modifier") {
+    const mod = (binding.modifier ?? "").trim().toLowerCase();
+    if (mod.length > 0 && !VALID_SINGLE_MODIFIER_IDS.has(mod)) {
+      return `Unsupported single modifier "${binding.modifier}".`;
+    }
+    return null;
+  }
+  if (kind === "combo" || kind === "hotkey") {
+    const cleanedMods = (binding.modifiers ?? [])
+      .map((m) => m.trim().toLowerCase())
+      .filter((m) => m.length > 0);
+    if (cleanedMods.length === 0) {
+      return "Combo binding must include at least one modifier.";
+    }
+    for (const mod of cleanedMods) {
+      if (!VALID_COMBO_MODIFIERS.has(mod)) {
+        return `Unsupported combo modifier "${mod}".`;
+      }
+    }
+    const normalizedKey = (binding.key ?? "").trim() || "Space";
+    if (!isValidPttComboKey(normalizedKey)) {
+      return `Unsupported combo key "${normalizedKey}" (supported: Space, A-Z, 0-9, F1-F12).`;
+    }
+    return null;
+  }
+  return `Unsupported PTT binding kind "${binding.kind}".`;
+}
 
 /**
  * Validates voice settings strictly matching Rust `VoiceSettings::validate` and
@@ -225,10 +304,11 @@ function cloneSettings(settings: JsSettingsView): JsSettingsView {
 function formatPttSummary(binding: JsPttKeySetting): string {
   if (binding.kind === "combo") {
     const parts = [...binding.modifiers];
-    if (binding.key) parts.push(binding.key);
+    const key = binding.key?.trim() || "Space";
+    parts.push(key);
     return parts.length > 0 ? parts.join("+") : "ctrl+shift+Space";
   }
-  return binding.modifier || "right_alt_option";
+  return binding.modifier?.trim() || "right_alt_option";
 }
 
 export interface SettingsPanelProps {
@@ -296,6 +376,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     (props.audioTransports !== undefined ? readMaybe(props.audioTransports) : null) ?? [];
   const currentPttDiagnostics = () =>
     props.pttDiagnostics !== undefined ? readMaybe(props.pttDiagnostics) : null;
+  const isComboPtt = computed(() => draft().pttBinding.kind === "combo");
   const inputAudioTransports = computed(() =>
     currentAudioTransports().filter((item) => item.kind === "input"),
   );
@@ -459,6 +540,25 @@ export function SettingsPanel(props: SettingsPanelProps) {
     payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
     payload.provider.primaryModel = payload.provider.primaryModel.trim();
     payload.provider.liteModel = payload.provider.liteModel.trim();
+
+    if (payload.pttBinding.kind === "combo") {
+      payload.pttBinding.modifier = null;
+      payload.pttBinding.modifiers = payload.pttBinding.modifiers
+        .map((m) => m.trim())
+        .filter((m) => m.length > 0);
+      payload.pttBinding.key = payload.pttBinding.key?.trim() || "Space";
+    } else {
+      payload.pttBinding.modifier =
+        payload.pttBinding.modifier?.trim() || "right_alt_option";
+      payload.pttBinding.modifiers = [];
+      payload.pttBinding.key = null;
+    }
+
+    const pttError = validatePttBinding(payload.pttBinding);
+    if (pttError) {
+      saveNotice.set(`Invalid PTT binding: ${pttError}`);
+      return;
+    }
 
     const voice = normalizeVoiceSettings(payload.voice);
     voice.sttModel = voice.sttModel.trim();
@@ -694,7 +794,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               <Input
                 testID="settings-primary-model-input"
                 value={draft().provider.primaryModel}
-                placeholder="gemini-2.5-flash"
+                placeholder="gemini-3.8-flash"
                 onChange={({ value }) =>
                   updateDraft((next) => {
                     next.provider.primaryModel = value;
@@ -709,7 +809,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               <Input
                 testID="settings-lite-model-input"
                 value={draft().provider.liteModel}
-                placeholder="gemini-2.5-flash-lite"
+                placeholder="gemini-3.5-flash-lite"
                 onChange={({ value }) =>
                   updateDraft((next) => {
                     next.provider.liteModel = value;
@@ -842,7 +942,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
             </View>
 
             {() =>
-              draft().pttBinding.kind === "combo" ? (
+              isComboPtt() ? (
                 <Input
                   testID="settings-ptt-combo-key-input"
                   value={draft().pttBinding.key ?? ""}
@@ -1423,8 +1523,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
                       </Text>
                     </View>
                   </View>
-                  {ptt.conflictError ? (
-                    <Text class="text-destructive text-[11px]">{ptt.conflictError}</Text>
+                  {ptt.conflictError ?? ptt.lastError ? (
+                    <Text
+                      testID="settings-ptt-diag-error"
+                      class="text-destructive text-[11px]"
+                    >
+                      {ptt.conflictError ?? ptt.lastError}
+                    </Text>
                   ) : null}
                 </View>
               );
@@ -1488,8 +1593,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
                     </Text>
                   </View>
                 </View>
-                {ptt.conflictError ? (
-                  <Text class="text-destructive text-[11px]">{ptt.conflictError}</Text>
+                {ptt.conflictError ?? ptt.lastError ? (
+                  <Text
+                    testID="settings-ptt-diag-error"
+                    class="text-destructive text-[11px]"
+                  >
+                    {ptt.conflictError ?? ptt.lastError}
+                  </Text>
                 ) : null}
               </View>
             );

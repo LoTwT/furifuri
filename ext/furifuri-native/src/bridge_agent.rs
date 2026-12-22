@@ -448,13 +448,46 @@ impl From<PttKeySetting> for JsPttKeySetting {
     }
 }
 
-impl From<JsPttKeySetting> for PttKeySetting {
-    fn from(value: JsPttKeySetting) -> Self {
-        Self {
-            kind: value.kind,
-            modifier: value.modifier,
-            modifiers: value.modifiers,
-            key: value.key,
+impl TryFrom<JsPttKeySetting> for PttKeySetting {
+    type Error = JsError;
+
+    fn try_from(value: JsPttKeySetting) -> Result<Self, Self::Error> {
+        let raw = Self {
+            kind: value.kind.trim().to_owned(),
+            modifier: value
+                .modifier
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty()),
+            modifiers: value
+                .modifiers
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect(),
+            key: value
+                .key
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty()),
+        };
+        let parsed = crate::bridge_ptt::parse_ptt_key_setting(&raw)
+            .map_err(|err| JsError::Type(err.to_string()))?;
+        match parsed {
+            furifuri_ptt::PttBinding::SingleModifier(m) => Ok(Self {
+                kind: "single_modifier".to_owned(),
+                modifier: Some(m.as_id().to_owned()),
+                modifiers: Vec::new(),
+                key: None,
+            }),
+            furifuri_ptt::PttBinding::Combo { modifiers, key } => Ok(Self {
+                kind: "combo".to_owned(),
+                modifier: None,
+                modifiers: modifiers
+                    .to_strings()
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect(),
+                key: Some(key.display_label().to_owned()),
+            }),
         }
     }
 }
@@ -542,6 +575,7 @@ impl TryFrom<JsSettingsView> for AppSettings {
                 ))
             },
         )?;
+        let ptt_binding = PttKeySetting::try_from(value.ptt_binding)?;
         let voice = match value.voice {
             Some(v) => VoiceSettings::try_from(v)?,
             None => VoiceSettings::default(),
@@ -549,7 +583,7 @@ impl TryFrom<JsSettingsView> for AppSettings {
         Ok(Self {
             provider: value.provider.into(),
             output_safety_mode,
-            ptt_binding: value.ptt_binding.into(),
+            ptt_binding,
             show_l0_badge: value.show_l0_badge,
             quick_ask_shortcut: value.quick_ask_shortcut,
             active_conversation_id: value.active_conversation_id,
@@ -2317,6 +2351,74 @@ mod tests {
         let reloaded = AgentBridge::get_settings();
         assert!(reloaded.show_l0_badge);
         assert_eq!(reloaded.voice.as_ref(), Some(&custom_voice));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn save_settings_validates_ptt_binding_and_normalizes_blank_combo_key() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("save-settings-ptt-validation");
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockLlmProvider::new()),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        // 1. Blank combo key ("   ") normalizes cleanly to "Space" on save.
+        let mut blank_combo = AgentBridge::get_settings();
+        blank_combo.ptt_binding = JsPttKeySetting {
+            kind: "combo".into(),
+            modifier: None,
+            modifiers: vec!["ctrl".into(), "shift".into()],
+            key: Some("   ".into()),
+        };
+        let saved_combo =
+            AgentBridge::save_settings(blank_combo).expect("blank combo key should normalize");
+        assert_eq!(saved_combo.ptt_binding.kind, "combo");
+        assert_eq!(saved_combo.ptt_binding.key.as_deref(), Some("Space"));
+        assert_eq!(
+            saved_combo.ptt_binding.modifiers,
+            vec!["ctrl".to_owned(), "shift".to_owned()]
+        );
+
+        // 2. Invalid combo key ("Enter") must be rejected without mutating persisted settings.
+        let mut invalid_key = saved_combo.clone();
+        invalid_key.ptt_binding.key = Some("Enter".into());
+        assert!(
+            AgentBridge::save_settings(invalid_key).is_err(),
+            "unsupported combo key must be rejected"
+        );
+
+        // 3. Combo without modifiers must be rejected.
+        let mut empty_mods = saved_combo.clone();
+        empty_mods.ptt_binding.modifiers = Vec::new();
+        assert!(
+            AgentBridge::save_settings(empty_mods).is_err(),
+            "modifierless combo must be rejected"
+        );
+
+        // 4. Invalid single modifier must be rejected.
+        let mut invalid_mod = saved_combo.clone();
+        invalid_mod.ptt_binding = JsPttKeySetting {
+            kind: "single_modifier".into(),
+            modifier: Some("caps_lock".into()),
+            modifiers: Vec::new(),
+            key: None,
+        };
+        assert!(
+            AgentBridge::save_settings(invalid_mod).is_err(),
+            "unknown single modifier must be rejected"
+        );
+
+        // Persisted settings must remain untouched at the last valid combo binding.
+        let persisted = AgentBridge::get_settings();
+        assert_eq!(persisted.ptt_binding, saved_combo.ptt_binding);
 
         assert!(AgentBridge::reset_test_runtime());
     }

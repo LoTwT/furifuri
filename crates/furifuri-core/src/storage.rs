@@ -19,9 +19,9 @@ use crate::protocol::{CancelPolicy, OutputSafetyMode};
 /// Default Gemini API base URL.
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 /// Default primary reasoning / multimodal model identifier.
-pub const DEFAULT_PRIMARY_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_PRIMARY_MODEL: &str = "gemini-3.8-flash";
 /// Default lightweight fast model identifier (summarization / tail handoff / quick replies).
-pub const DEFAULT_LITE_MODEL: &str = "gemini-2.5-flash-lite";
+pub const DEFAULT_LITE_MODEL: &str = "gemini-3.5-flash-lite";
 /// Default HTTP request timeout in milliseconds.
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 /// Default QuickAsk global shortcut (never hijacks Alt+Space).
@@ -1675,5 +1675,33 @@ mod tests {
         assert_eq!(fixed.follow_up_window_ms, MIN_FOLLOW_UP_WINDOW_MS);
         assert_eq!(fixed.first_sentence_min_chars, MIN_FIRST_SENTENCE_MIN_CHARS);
         assert_eq!(fixed.speech_budget_chars, MIN_FIRST_SENTENCE_MIN_CHARS);
+    }
+
+    #[test]
+    fn default_models_use_gemini_3_and_preserve_legacy_settings_compatibility() {
+        let defaults = ProviderConfig::default();
+        assert_eq!(defaults.primary_model, "gemini-3.8-flash");
+        assert_eq!(defaults.lite_model, "gemini-3.5-flash-lite");
+
+        // Legacy settings.json persisting custom or older model identifiers must deserialize untouched.
+        let legacy_json = serde_json::json!({
+            "provider": {
+                "provider_id": "gemini",
+                "api_base_url": DEFAULT_GEMINI_API_BASE_URL,
+                "primary_model": "gemini-2.5-flash",
+                "lite_model": "gemini-2.5-flash-lite",
+                "proxy_url": null,
+                "force_direct": false,
+                "request_timeout_ms": DEFAULT_REQUEST_TIMEOUT_MS
+            },
+            "output_safety_mode": "auto",
+            "ptt_binding": PttKeySetting::default(),
+            "show_l0_badge": false,
+            "quick_ask_shortcut": DEFAULT_QUICK_ASK_SHORTCUT,
+            "active_conversation_id": null
+        });
+        let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.provider.primary_model, "gemini-2.5-flash");
+        assert_eq!(legacy.provider.lite_model, "gemini-2.5-flash-lite");
     }
 }

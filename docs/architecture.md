@@ -216,7 +216,7 @@ flowchart LR
 
 | 层级 | 组合 | 用途与说明 |
 |---|---|---|
-| **云端主联调栈** | **Gemini API 一把 Key 全家桶**（吃 Google AI Ultra 订阅每月附带的 Google Cloud / Gemini API Credits，绑定 Paid Tier 避免训练数据条款）：<br>• STT：`gemini-transcribe-live-1`<br>• 主 LLM / 提炼器：Gemini 4（高配主模型 + 轻量快模型）<br>• TTS：`gemini-3.8-flash-lite-tts`（日常优先）/ `gemini-3.8-flash-tts`（高表现力可选）<br>• 未来 Talker 预留：`gemini-live-1` / `gemini-4-live` | 单把 Key 零额外开户成本打通全链路；开发期优先验证底座与交互闭环 |
+| **云端主联调栈** | **Gemini API 一把 Key 全家桶**（吃 Google AI Ultra 订阅每月附带的 Google Cloud / Gemini API Credits，绑定 Paid Tier 避免训练数据条款）：<br>• STT：`gemini-transcribe-live-1`<br>• 主 LLM / 提炼器：默认 `gemini-3.8-flash`（主模型）/ `gemini-3.5-flash-lite`（轻量快模型），可配置切换其他 Gemini 模型<br>• TTS：`gemini-3.8-flash-lite-tts`（日常优先）/ `gemini-3.8-flash-tts`（高表现力可选）<br>• 未来 Talker 预留：`gemini-live-1` / `gemini-4-live` | 单把 Key 零额外开户成本打通全链路；开发期优先验证底座与交互闭环 |
 | **本地零费用兜底** | `MockSttProvider` / `MockLlmProvider` + 黄金样本回放 + OS 原生 TTS（macOS `AVSpeechSynthesizer` / Windows WinRT TTS） | 离线开发、无网 UI 调试与 CI 自动化回归测试，0 API 消耗 |
 
 ---
