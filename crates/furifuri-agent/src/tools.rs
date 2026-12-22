@@ -7,15 +7,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use furifuri_core::CancelPolicy;
+use furifuri_core::{
+    ActionRisk, ApprovalPolicy, BlobAttachment, CancelPolicy, floor_char_boundary,
+};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
 use crate::gemini::ensure_json_object_response;
 use crate::provider::ToolDeclaration;
+
+/// Default maximum serialized UTF-8 byte budget for a single persisted / model-bound tool
+/// output JSON object (64 KiB). Oversized tool payloads are safely head+tail truncated.
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Execution context passed into [`AgentTool::execute`].
 #[derive(Debug, Clone)]
@@ -27,11 +33,14 @@ pub struct ToolContext {
 }
 
 /// Structured output returned by a tool execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
     /// Payload returned to the LLM (normalized to a JSON Object before persistence/wire replay).
     pub response: Value,
     pub is_error: bool,
+    /// Optional content-addressed binary attachments (e.g. screenshots) stored in `BlobStore`.
+    #[serde(default)]
+    pub attachments: Vec<BlobAttachment>,
 }
 
 impl ToolOutput {
@@ -40,7 +49,23 @@ impl ToolOutput {
         Self {
             response: ensure_json_object_response(response, false),
             is_error: false,
+            attachments: Vec::new(),
         }
+    }
+
+    /// Creates a successful JSON-Object tool result carrying content-addressed [`BlobAttachment`]s.
+    pub fn ok_with_attachments(response: Value, attachments: Vec<BlobAttachment>) -> Self {
+        Self {
+            response: ensure_json_object_response(response, false),
+            is_error: false,
+            attachments,
+        }
+    }
+
+    /// Builder helper attaching content-addressed [`BlobAttachment`]s to a [`ToolOutput`].
+    pub fn with_attachments(mut self, attachments: Vec<BlobAttachment>) -> Self {
+        self.attachments = attachments;
+        self
     }
 
     /// Creates an error JSON-Object tool result.
@@ -48,7 +73,89 @@ impl ToolOutput {
         Self {
             response: json!({ "error": message.into() }),
             is_error: true,
+            attachments: Vec::new(),
         }
+    }
+}
+
+fn ceil_char_boundary(text: &str, min_bytes: usize) -> usize {
+    let mut idx = min_bytes.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Normalizes a tool output to a JSON Object and enforces a UTF-8-safe head+tail byte ceiling
+/// (`max_bytes`), always returning a valid JSON Object without splitting multi-byte UTF-8
+/// characters.
+pub fn truncate_tool_output_json(response: Value, is_error: bool, max_bytes: usize) -> Value {
+    let obj = ensure_json_object_response(response, is_error);
+    let Ok(serialized) = serde_json::to_string(&obj) else {
+        return obj;
+    };
+    if serialized.len() <= max_bytes {
+        return obj;
+    }
+
+    let original_bytes = serialized.len();
+    let build_wrapper = |head: &str, tail: &str| -> Value {
+        let mut map = Map::new();
+        map.insert("_truncated".to_owned(), Value::Bool(true));
+        map.insert(
+            "_original_bytes".to_owned(),
+            Value::Number(serde_json::Number::from(original_bytes)),
+        );
+        if is_error {
+            map.insert("is_error".to_owned(), Value::Bool(true));
+        }
+        map.insert("_head".to_owned(), Value::String(head.to_owned()));
+        map.insert("_tail".to_owned(), Value::String(tail.to_owned()));
+        Value::Object(map)
+    };
+
+    let empty_wrapper = build_wrapper("", "");
+    let empty_len = serde_json::to_string(&empty_wrapper)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if max_bytes <= empty_len {
+        let mut minimal = Map::new();
+        minimal.insert("_truncated".to_owned(), Value::Bool(true));
+        minimal.insert(
+            "_original_bytes".to_owned(),
+            Value::Number(serde_json::Number::from(original_bytes)),
+        );
+        if is_error {
+            minimal.insert("is_error".to_owned(), Value::Bool(true));
+        }
+        return Value::Object(minimal);
+    }
+
+    let mut content_budget = max_bytes - empty_len;
+    loop {
+        let head_budget = (content_budget * 3) / 5;
+        let tail_budget = content_budget - head_budget;
+
+        let head_end = floor_char_boundary(&serialized, head_budget);
+        let tail_start = ceil_char_boundary(
+            &serialized,
+            serialized.len().saturating_sub(tail_budget).max(head_end),
+        );
+
+        let head = &serialized[..head_end];
+        let tail = &serialized[tail_start..];
+        let candidate = build_wrapper(head, tail);
+        let candidate_len = serde_json::to_string(&candidate)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
+
+        if candidate_len <= max_bytes || content_budget == 0 {
+            return candidate;
+        }
+
+        // JSON string escaping (e.g. `"` -> `\"`) can expand bytes; shrink budget proportionally.
+        let overshoot = candidate_len - max_bytes;
+        content_budget = content_budget.saturating_sub(overshoot.max(content_budget / 4).max(1));
     }
 }
 
@@ -59,7 +166,30 @@ pub trait AgentTool: Send + Sync {
     fn parameters_schema(&self) -> Value;
     fn cancel_policy(&self) -> CancelPolicy;
 
-    /// Human-readable approval card summary used when `cancel_policy() == CancelPolicy::NeedsUserConfirm`.
+    /// Determines when explicit user approval is required before executing this tool.
+    ///
+    /// Defaults to [`ApprovalPolicy::Always`] when `cancel_policy() == CancelPolicy::NeedsUserConfirm`,
+    /// and [`ApprovalPolicy::Never`] otherwise.
+    fn approval_policy(&self) -> ApprovalPolicy {
+        if self.cancel_policy() == CancelPolicy::NeedsUserConfirm {
+            ApprovalPolicy::Always
+        } else {
+            ApprovalPolicy::Never
+        }
+    }
+
+    /// Lightweight structured risk descriptor for M4 policy evolution (defaults to read-only).
+    fn action_risk(&self) -> ActionRisk {
+        ActionRisk::default()
+    }
+
+    /// Returns `true` when this tool injects untrusted external observations (e.g. screen capture
+    /// or external page content) that taint the active LLM context.
+    fn taints_context(&self) -> bool {
+        false
+    }
+
+    /// Human-readable approval card summary used when approval is required.
     fn approval_summary(&self, _args: &Value) -> String {
         format!("Allow tool `{}` to run", self.name())
     }
@@ -446,5 +576,54 @@ mod tests {
             format_unix_secs_iso8601_utc(1_709_164_800),
             "2024-02-29T00:00:00Z"
         );
+    }
+
+    #[test]
+    fn default_approval_policy_action_risk_and_taints_context_match_builtin_tools() {
+        let reg = ToolRegistry::with_builtin_tools();
+        let time = reg.get("get_current_time").unwrap();
+        let env = reg.get("read_environment_summary").unwrap();
+        let ckpt = reg.get("record_turn_checkpoint").unwrap();
+
+        assert_eq!(time.approval_policy(), ApprovalPolicy::Never);
+        assert_eq!(env.approval_policy(), ApprovalPolicy::Always);
+        assert_eq!(ckpt.approval_policy(), ApprovalPolicy::Never);
+        assert_eq!(time.action_risk(), ActionRisk::default());
+        assert!(!time.taints_context());
+        assert!(!env.taints_context());
+    }
+
+    #[test]
+    fn truncate_tool_output_json_preserves_small_and_truncates_utf8_safely_with_head_and_tail() {
+        let small = json!({ "ok": true, "text": "hello 世界" });
+        assert_eq!(
+            truncate_tool_output_json(small.clone(), false, DEFAULT_MAX_TOOL_OUTPUT_BYTES),
+            small
+        );
+
+        // Oversized mixed Chinese + English + emoji + quotes payload must never panic on UTF-8
+        // boundaries, must stay <= max_bytes, remain a valid JSON Object, and preserve head & tail.
+        let head_marker = "HEAD_开头_🎉_";
+        let tail_marker = "_结尾_🚀_TAIL";
+        let middle = "中文内容与\"引号\"测试✨".repeat(800);
+        let oversized = json!({
+            "content": format!("{head_marker}{middle}{tail_marker}")
+        });
+        let max_bytes = 512;
+        let truncated = truncate_tool_output_json(oversized, false, max_bytes);
+
+        assert!(truncated.is_object());
+        assert_eq!(truncated["_truncated"], json!(true));
+        assert!(truncated["_original_bytes"].as_u64().unwrap() > max_bytes as u64);
+        let serialized = serde_json::to_string(&truncated).unwrap();
+        assert!(
+            serialized.len() <= max_bytes,
+            "truncated JSON ({} bytes) exceeded max_bytes ({max_bytes})",
+            serialized.len()
+        );
+        let head = truncated["_head"].as_str().unwrap();
+        let tail = truncated["_tail"].as_str().unwrap();
+        assert!(head.contains("HEAD_开头_🎉"), "expected head marker in `{head}`");
+        assert!(tail.contains("_结尾_🚀_TAIL"), "expected tail marker in `{tail}`");
     }
 }

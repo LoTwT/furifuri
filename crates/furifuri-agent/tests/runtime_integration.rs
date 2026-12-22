@@ -575,6 +575,7 @@ async fn parallel_tool_calls_roundtrip_into_single_gemini_user_content() {
             config: ProviderConfig::default(),
             api_key: Some("k".into()),
             blob_store: None,
+            max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         },
         None,
     )
@@ -1217,6 +1218,7 @@ async fn multimodal_image_turn_persists_blob_refs_and_encodes_gemini_inline_data
             config: ProviderConfig::default(),
             api_key: Some("k".into()),
             blob_store: Some(blobs),
+            max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         },
         None,
     )
@@ -1558,6 +1560,7 @@ async fn r2_background_concurrency_preserves_foreground_and_shuts_down_cleanly()
             config: ProviderConfig::default(),
             api_key: Some("k".into()),
             blob_store: None,
+            max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         },
         None,
     )
@@ -2516,6 +2519,7 @@ async fn m2_pr4_history_reconstruction_preserves_thought_signature_and_appends_m
             config: ProviderConfig::default(),
             api_key: Some("k".into()),
             blob_store: None,
+            max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         },
         None,
     )
@@ -2835,4 +2839,689 @@ async fn m2_pr4_summarize_tail_uses_lite_model_handles_cancel_truncation_and_zer
     assert!(store.list_turns("conv-tail").unwrap().is_empty(), "summarize_tail must not pollute DB");
     assert!(store.list_items("conv-tail").unwrap().is_empty(), "summarize_tail must not pollute DB");
     assert!(collect_events(&mut rx).is_empty(), "summarize_tail must not emit conversation events");
+}
+
+struct TaintingCaptureTool {
+    blobs: Arc<BlobStore>,
+}
+
+impl AgentTool for TaintingCaptureTool {
+    fn name(&self) -> &str {
+        "capture_screen_stub"
+    }
+
+    fn description(&self) -> &str {
+        "Captures a stub screenshot attachment and taints context."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> furifuri_core::ApprovalPolicy {
+        furifuri_core::ApprovalPolicy::Never
+    }
+
+    fn taints_context(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            let png = vec![
+                0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D',
+                b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0x77,
+            ];
+            let rec = self.blobs.put(&png, "image/png").unwrap();
+            Ok(ToolOutput::ok_with_attachments(
+                json!({ "captured": true }),
+                vec![furifuri_core::BlobAttachment {
+                    blob_id: rec.blob_id,
+                    mime: "image/png".into(),
+                    width: Some(2),
+                    height: Some(2),
+                    byte_len: rec.byte_len,
+                    screen_capture: Some(furifuri_core::ScreenCaptureMeta {
+                        display_id: 1,
+                        capture_rect: furifuri_core::ScreenRect::new(0.0, 0.0, 1440.0, 900.0),
+                        image_width_px: 2,
+                        image_height_px: 2,
+                        scale_factor: 2.0,
+                        target_window_id: None,
+                        captured_at_ms: 1000,
+                    }),
+                }],
+            ))
+        })
+    }
+}
+
+struct TaintedPolicyActionTool {
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AgentTool for TaintedPolicyActionTool {
+    fn name(&self) -> &str {
+        "tainted_action"
+    }
+
+    fn description(&self) -> &str {
+        "Tool guarded by ApprovalPolicy::Tainted."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> furifuri_core::ApprovalPolicy {
+        furifuri_core::ApprovalPolicy::Tainted
+    }
+
+    fn action_risk(&self) -> furifuri_core::ActionRisk {
+        furifuri_core::ActionRisk {
+            reversibility: furifuri_core::ActionReversibility::Reversible,
+            egress: furifuri_core::ActionEgress::Local,
+            scope: furifuri_core::ActionScope::App,
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            let count = self
+                .executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Ok(ToolOutput::ok(json!({ "executed": true, "count": count })))
+        })
+    }
+}
+
+struct OversizedOutputTool;
+
+impl AgentTool for OversizedOutputTool {
+    fn name(&self) -> &str {
+        "oversized_ax_tree"
+    }
+
+    fn description(&self) -> &str {
+        "Returns an oversized UTF-8 payload to test truncation guard."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            let big = format!("START_前缀_{}_后缀_END", "节点树内容🚀".repeat(500));
+            Ok(ToolOutput::ok(json!({ "tree": big })))
+        })
+    }
+}
+
+/// M3-PR0: Closed-loop `ApprovalPolicy::Tainted` + taint propagation across:
+/// (a) clean voice/text turn -> executes without approval;
+/// (b) same turn after `taints_context() == true` tool -> forces approval;
+/// (c) next clean text turn while previous screenshot is still in the 3-image rolling window -> forces approval;
+/// (d) clean turn once historical screenshot slides out of the rolling window (omitted) -> executes without approval again!
+/// Also verifies runtime tool-output truncation guard persists bounded UTF-8 JSON.
+#[tokio::test]
+async fn m3_pr0_approval_policy_and_closed_loop_taint_propagation() {
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-agent-taint-loop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+
+    let store = InMemoryStore::new_with_conversation("conv-taint");
+    let mock = MockLlmProvider::new();
+    let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(TaintingCaptureTool {
+        blobs: Arc::clone(&blobs),
+    }));
+    reg.register(Arc::new(TaintedPolicyActionTool {
+        executions: Arc::clone(&exec_count),
+    }));
+    reg.register(Arc::new(OversizedOutputTool));
+    let reg = Arc::new(reg);
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs.clone(),
+        Arc::new(mock.clone()),
+        Arc::clone(&reg),
+        AgentRuntimeConfig {
+            max_inline_history_images: 3,
+            max_tool_output_bytes: 512,
+            ..AgentRuntimeConfig::default()
+        },
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // --- (a) Clean voice turn calling `tainted_action` executes WITHOUT approval ---
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-clean",
+        "tainted_action",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Clean executed directly.");
+    let out_a = runtime
+        .send_turn(
+            "conv-taint",
+            TurnInput::text("帮我整理一下笔记", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(out_a, TurnOutcome::Completed { .. }));
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let evs_a = collect_events(&mut rx);
+    assert!(
+        !evs_a
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })),
+        "(a) clean voice turn must NOT require approval for Tainted tool"
+    );
+
+    // --- (b) Same turn: `capture_screen_stub` (taints_context=true) -> `tainted_action` MUST prompt approval ---
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-cap-1",
+        "capture_screen_stub",
+        json!({}),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-act-same-turn",
+        "tainted_action",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Approved after capture.");
+
+    let handle_b = runtime
+        .send_turn(
+            "conv-taint",
+            TurnInput::text("先看屏幕再操作", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    let req_id_b = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) => {
+                    assert_eq!(tool_name, "tainted_action");
+                    return request_id;
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("event channel closed before ApprovalRequested"),
+            }
+        }
+    })
+    .await
+    .expect("(b) tainted_action after capture_screen_stub in same turn MUST emit ApprovalRequested");
+
+    let res_b = runtime
+        .resolve_approval(&req_id_b, true, Some("approved_b".into()))
+        .unwrap();
+    assert!(res_b.applied);
+    let out_b = handle_b.wait().await.unwrap();
+    assert!(matches!(out_b, TurnOutcome::Completed { .. }));
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let _ = collect_events(&mut rx);
+
+    // --- (c) Next clean text turn while previous screenshot is STILL in the 3-image rolling window -> MUST prompt approval ---
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-act-next-turn",
+        "tainted_action",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Approved while screenshot still in window.");
+
+    let handle_c = runtime
+        .send_turn(
+            "conv-taint",
+            TurnInput::text("继续刚才的操作", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    let req_id_c = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    ..
+                }) => {
+                    assert_eq!(tool_name, "tainted_action");
+                    return request_id;
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("event channel closed before ApprovalRequested"),
+            }
+        }
+    })
+    .await
+    .expect("(c) clean turn with in-window historical screenshot MUST still require approval");
+
+    runtime
+        .resolve_approval(&req_id_c, true, Some("approved_c".into()))
+        .unwrap();
+    let out_c = handle_c.wait().await.unwrap();
+    assert!(matches!(out_c, TurnOutcome::Completed { .. }));
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // --- (d) Once historical screenshot slides out of the inline window (omitted), clean turn resumes auto-execution ---
+    let runtime_window_omitted = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs.clone(),
+        Arc::new(mock.clone()),
+        Arc::clone(&reg),
+        AgentRuntimeConfig {
+            max_inline_history_images: 0,
+            max_tool_output_bytes: 512,
+            ..AgentRuntimeConfig::default()
+        },
+    );
+    let mut rx_d = runtime_window_omitted.subscribe_events();
+
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-act-after-evict",
+        "tainted_action",
+        json!({}),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-big-out",
+        "oversized_ax_tree",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Executed cleanly after eviction and truncated oversized output.");
+
+    let out_d = runtime_window_omitted
+        .send_turn(
+            "conv-taint",
+            TurnInput::text("现在执行无图新指令", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(out_d, TurnOutcome::Completed { .. }));
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let evs_d = collect_events(&mut rx_d);
+    assert!(
+        !evs_d
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })),
+        "(d) clean turn after historical screenshot is omitted must NOT trigger approval"
+    );
+
+    // Verify oversized tool output was truncated safely before persisting to ConversationStore.
+    let items = store.list_items("conv-taint").unwrap();
+    let big_fr = items
+        .iter()
+        .find_map(|i| match i.decode_content().ok() {
+            Some(ItemContent::FunctionResponse {
+                name, response, ..
+            }) if name == "oversized_ax_tree" => Some(response),
+            _ => None,
+        })
+        .expect("oversized_ax_tree response must be persisted");
+    assert_eq!(big_fr["_truncated"], json!(true));
+    assert!(serde_json::to_string(&big_fr).unwrap().len() <= 512);
+
+    // Verify Gemini wire builder omits the evicted screenshot for runtime_window_omitted.
+    let reqs = mock.recorded_requests();
+    let last_req = reqs.last().unwrap();
+    let wire_body = build_gemini_request_body(
+        &furifuri_agent::LlmTurnRequest {
+            conversation_id: "conv-taint".into(),
+            turn_id: last_req.turn_id.clone(),
+            model: None,
+            system_instruction: None,
+            items: last_req.items.clone(),
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: Some(blobs),
+            max_inline_history_images: 0,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        wire_body
+            .to_string()
+            .contains("historical screenshot omitted"),
+        "evicted screenshot must carry `_omitted_media` marker on wire: {wire_body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M3-PR0 F-07: `ConcurrencyPolicy::Background` turn triggering tool approval MUST NOT silently
+/// auto-deny; it must persist the approval, emit `ApprovalRequested`, reflect `AwaitingApproval`
+/// + `pending_approval_id` on `OverlayAxis::BackgroundTasks`, and cleanly resume when approved
+/// (or cleanly cancel when stopped).
+#[tokio::test]
+async fn m3_pr0_f07_background_approval_queues_cleanly_without_silent_deny_and_resumes_or_cancels()
+{
+    let store = InMemoryStore::new_with_conversation("conv-bg-apr");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Background turn 1: triggers NeedsUserConfirm tool -> user approves -> completes.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "bg-call-1",
+        "read_environment_summary",
+        json!({ "section": "platform" }),
+        None,
+    )]));
+    mock.push_text_reply("Background approved and finished.");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    let mut bg_input = TurnInput::text("Background env check", InputProvenance::UserTyped);
+    bg_input.concurrency_policy = ConcurrencyPolicy::Background;
+    let handle1 = runtime.send_turn("conv-bg-apr", bg_input).await.unwrap();
+    let bg_turn_id = handle1.turn_id.clone();
+
+    // Wait for `ApprovalRequested` emitted from the background task.
+    let req_id1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(AgentEvent::ApprovalRequested {
+                    turn_id,
+                    request_id,
+                    tool_name,
+                    ..
+                }) if turn_id == bg_turn_id => {
+                    assert_eq!(tool_name, "read_environment_summary");
+                    return request_id;
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("background task MUST emit ApprovalRequested instead of silently denying");
+
+    assert!(runtime.pending_approval_ids().contains(&req_id1));
+
+    // Verify `OverlayAxis::BackgroundTasks` surfaces `AwaitingApproval` + `pending_approval_id`.
+    let axes = runtime.state_axes();
+    match axes.overlay {
+        furifuri_core::OverlayAxis::BackgroundTasks { tasks } => {
+            let task = tasks
+                .iter()
+                .find(|t| t.task_id == bg_turn_id)
+                .expect("background task must remain visible while awaiting approval");
+            assert_eq!(task.status, furifuri_core::TaskStatus::AwaitingApproval);
+            assert_eq!(task.pending_approval_id.as_deref(), Some(req_id1.as_str()));
+            assert_eq!(task.source, furifuri_core::TaskSource::Internal);
+        }
+        other => panic!("expected OverlayAxis::BackgroundTasks, got {other:?}"),
+    }
+
+    // Approve -> background task resumes, executes tool, and completes cleanly.
+    let res = runtime
+        .resolve_approval(&req_id1, true, Some("ok".into()))
+        .unwrap();
+    assert!(res.applied);
+    let outcome1 = handle1.wait().await.unwrap();
+    assert!(matches!(outcome1, TurnOutcome::Completed { .. }));
+    let evs1 = collect_events(&mut rx);
+    assert!(evs1.iter().any(|e| matches!(
+        e,
+        AgentEvent::ApprovalResolved {
+            request_id,
+            status: ApprovalStatus::Approved,
+            ..
+        } if request_id == &req_id1
+    )));
+
+    // Background turn 2: triggers approval, then gets cancelled -> closes approval cleanly as Cancelled.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "bg-call-2",
+        "read_environment_summary",
+        json!({ "section": "runtime" }),
+        None,
+    )]));
+    let mut bg_input2 = TurnInput::text("Background cancel check", InputProvenance::UserTyped);
+    bg_input2.concurrency_policy = ConcurrencyPolicy::Background;
+    let handle2 = runtime.send_turn("conv-bg-apr", bg_input2).await.unwrap();
+    let bg_turn_id2 = handle2.turn_id.clone();
+
+    let req_id2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(AgentEvent::ApprovalRequested {
+                    turn_id,
+                    request_id,
+                    ..
+                }) if turn_id == bg_turn_id2 => return request_id,
+                Ok(_) => continue,
+                Err(_) => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("second background task must emit ApprovalRequested");
+
+    let cancel_summary = runtime
+        .cancel_background_task(&bg_turn_id2, InterruptReason::UserCancel)
+        .await
+        .unwrap();
+    assert!(cancel_summary.interrupted);
+    assert_eq!(cancel_summary.closed_approvals, 1);
+    let outcome2 = handle2.wait().await.unwrap();
+    assert!(matches!(outcome2, TurnOutcome::Interrupted { .. }));
+    let evs2 = collect_events(&mut rx);
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        AgentEvent::ApprovalResolved {
+            request_id,
+            status: ApprovalStatus::Cancelled,
+            ..
+        } if request_id == &req_id2
+    )));
+}
+
+/// M3-PR0: `ControlAction::EmergencyStop` halts active foreground turns AND running background
+/// tasks in one shot while keeping `AgentRuntime` alive for subsequent turns.
+#[tokio::test]
+async fn m3_pr0_emergency_stop_halts_foreground_and_background_turns_and_keeps_runtime_alive() {
+    let store = InMemoryStore::new_with_conversation("conv-estop");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Two slow streaming steps (one foreground, one background), plus one clean reply afterward.
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Text("FG part 1 ".into()),
+        MockStreamChunk::Delay(Duration::from_millis(500)),
+        MockStreamChunk::Text("FG part 2".into()),
+    ]));
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::Text("BG part 1 ".into()),
+        MockStreamChunk::Delay(Duration::from_millis(500)),
+        MockStreamChunk::Text("BG part 2".into()),
+    ]));
+    mock.push_text_reply("Back to normal after emergency stop.");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let fg_handle = runtime
+        .send_turn(
+            "conv-estop",
+            TurnInput::text("Slow foreground", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let mut bg_input = TurnInput::text("Slow background", InputProvenance::UserTyped);
+    bg_input.concurrency_policy = ConcurrencyPolicy::Background;
+    let bg_handle = runtime.send_turn("conv-estop", bg_input).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(runtime.active_turn_id("conv-estop").is_some());
+    assert_eq!(runtime.active_background_task_ids().len(), 1);
+
+    // Trigger via TurnIntent::Control { action: ControlAction::EmergencyStop }.
+    let estop_input = TurnInput {
+        intent: furifuri_core::TurnIntent::Control {
+            action: furifuri_core::ControlAction::EmergencyStop,
+        },
+        concurrency_policy: ConcurrencyPolicy::Interrupt,
+        parts: Vec::new(),
+        provenance: InputProvenance::SystemEvent,
+        sensitivity: furifuri_core::SensitivityLevel::Normal,
+        foreground: None,
+        client_turn_id: None,
+    };
+    let res = runtime.send_turn("conv-estop", estop_input).await;
+    assert!(matches!(res, Err(AgentError::Cancelled)));
+
+    let fg_out = fg_handle.wait().await.unwrap();
+    let bg_out = bg_handle.wait().await.unwrap();
+    assert!(matches!(fg_out, TurnOutcome::Interrupted { .. }));
+    assert!(matches!(bg_out, TurnOutcome::Interrupted { .. }));
+    assert!(runtime.active_turn_id("conv-estop").is_none());
+    assert!(runtime.active_background_task_ids().is_empty());
+
+    // Runtime remains healthy for subsequent turns.
+    let recovery = runtime
+        .send_turn(
+            "conv-estop",
+            TurnInput::text("Are you still alive?", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(recovery, TurnOutcome::Completed { .. }));
+}
+
+/// M3-PR0: Non-empty `ForegroundContext` (including `bundle_id`) is injected as a compact safe
+/// read-only system snippet into `LlmTurnRequest.system_instruction`, while empty /
+/// handle-token-only foreground contexts leave `system_instruction` completely unpolluted.
+#[tokio::test]
+async fn m3_pr0_foreground_context_bundle_id_injected_into_system_instruction_only_when_non_empty()
+{
+    let store = InMemoryStore::new_with_conversation("conv-fg-sys");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_text_reply("Reply 1");
+    mock.push_text_reply("Reply 2");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let mut fg = furifuri_core::ForegroundContext::new("Safari", "Rust Docs", "macos:pid:888");
+    fg.bundle_id = Some("com.apple.Safari".into());
+    fg.window_id = Some(42);
+    let mut input1 = TurnInput::text("Summarize page", InputProvenance::QuickAsk);
+    input1.foreground = Some(fg);
+    runtime
+        .send_turn("conv-fg-sys", input1)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    // Empty foreground context (only handle_token) must NOT pollute system_instruction.
+    let mut input2 = TurnInput::text("Clean chat", InputProvenance::UserTyped);
+    input2.foreground = Some(furifuri_core::ForegroundContext::new("", "", "macos:pid:1"));
+    runtime
+        .send_turn("conv-fg-sys", input2)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let sys1 = reqs[0]
+        .system_instruction
+        .as_deref()
+        .expect("non-empty foreground must inject system snippet");
+    assert!(sys1.contains("[Foreground Context]"));
+    assert!(sys1.contains("App: Safari"));
+    assert!(sys1.contains("Bundle: com.apple.Safari"));
+    assert!(sys1.contains("Window: Rust Docs"));
+    assert!(!sys1.contains("macos:pid:888"));
+
+    assert_eq!(
+        reqs[1].system_instruction, None,
+        "empty foreground must NOT pollute system_instruction"
+    );
 }

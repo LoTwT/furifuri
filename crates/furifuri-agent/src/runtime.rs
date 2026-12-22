@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    AgentEvent, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind, BlockMeta, BlockRole,
-    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, ConversationAgentEvent,
-    ConversationItem, ConversationStore, ForegroundContext, InFlightTurnState, InputAxis,
-    InputProvenance, InterruptReason, InterruptedTurnClosure, InterruptedTurnInfo, ItemContent,
-    ItemRole, OutputSafetyMode, OverlayAxis, PendingApproval, PendingToolCall, RunAxis, SecretKey,
-    SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSummary,
-    TurnFailureKind, TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
+    AgentEvent, ApprovalPolicy, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind, BlockMeta,
+    BlockRole, CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction,
+    ConversationAgentEvent, ConversationItem, ConversationStore, ForegroundContext,
+    InFlightTurnState, InputAxis, InputProvenance, InterruptReason, InterruptedTurnClosure,
+    InterruptedTurnInfo, ItemContent, ItemRole, OutputSafetyMode, OverlayAxis, PendingApproval,
+    PendingToolCall, RunAxis, SecretKey, SecretStore, SettingsStore, SpeechAxis,
+    StateAxesSnapshot, StorageError, TaskSource, TaskStatus, TaskSummary, TurnFailureKind,
+    TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
     close_interrupted_turn, floor_char_boundary,
 };
 use futures_util::StreamExt;
@@ -30,12 +31,17 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
-use crate::gemini::ensure_json_object_response;
+use crate::gemini::{
+    DEFAULT_MAX_INLINE_HISTORY_IMAGES, select_inline_history_image_slots,
+};
 use crate::provider::{
     AgentLlmProvider, ConnectivityReport, ConnectivityRequest, LlmTurnRequest,
     ProviderFunctionCall, ProviderStreamEvent,
 };
-use crate::tools::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
+use crate::tools::{
+    AgentTool, DEFAULT_MAX_TOOL_OUTPUT_BYTES, ToolContext, ToolOutput, ToolRegistry,
+    truncate_tool_output_json,
+};
 
 /// Dynamic A-lite soft style prompt appended to `system_instruction` ONLY for turns that will
 /// be spoken aloud (`OutputSafetyMode::VoiceFirst`, or `OutputSafetyMode::Auto` with
@@ -77,23 +83,80 @@ pub fn build_effective_system_instruction(
     }
 }
 
+/// Composes the effective `system_instruction` including an optional compact read-only
+/// foreground context snippet when `foreground` carries non-empty app/bundle/window metadata.
+pub fn build_effective_system_instruction_with_foreground(
+    base_instruction: Option<&str>,
+    safety_mode: OutputSafetyMode,
+    provenance: InputProvenance,
+    foreground: Option<&ForegroundContext>,
+) -> Option<String> {
+    let mut composed =
+        build_effective_system_instruction(base_instruction, safety_mode, provenance);
+    if let Some(fg) = foreground
+        && let Some(snippet) = format_foreground_context(fg)
+    {
+        composed = match composed.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(existing) => Some(format!("{existing}\n\n{snippet}")),
+            None => Some(snippet),
+        };
+    }
+    composed
+}
+
+/// Returns `true` when a [`TurnInput`] introduces untrusted external media/files or provenance
+/// that taints the active LLM context for [`ApprovalPolicy::Tainted`] evaluation.
+pub fn is_turn_input_tainted(input: &TurnInput) -> bool {
+    if matches!(
+        input.provenance,
+        InputProvenance::UserPaste
+            | InputProvenance::UserFileDrop
+            | InputProvenance::ScreenCapture
+            | InputProvenance::SystemEvent
+            | InputProvenance::ToolOutput
+    ) {
+        return true;
+    }
+    input.parts.iter().any(|part| {
+        matches!(
+            part,
+            ContentPart::ImageBlob { .. } | ContentPart::FileBlob { .. }
+        )
+    })
+}
+
 fn sanitize_inline_context(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Formats a non-empty [`ForegroundContext`] (app name and optional window title) into a
-/// controlled single-line context snippet suitable for LLM input injection.
+/// Formats a non-empty [`ForegroundContext`] (app name, optional bundle ID, and optional
+/// window title) into a controlled single-line context snippet suitable for LLM injection.
 ///
-/// Returns `None` when both `app_name` and `window_title` are blank (ignoring OS-internal
-/// `handle_token`).
+/// Returns `None` when `app_name`, `bundle_id`, and `window_title` are all blank (ignoring
+/// OS-internal `handle_token`).
 pub fn format_foreground_context(fg: &ForegroundContext) -> Option<String> {
     let app = sanitize_inline_context(&fg.app_name);
+    let bundle = fg
+        .bundle_id
+        .as_deref()
+        .map(sanitize_inline_context)
+        .unwrap_or_default();
     let title = sanitize_inline_context(&fg.window_title);
-    match (app.is_empty(), title.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(format!("[Foreground Context] App: {app}")),
-        (true, false) => Some(format!("[Foreground Context] Window: {title}")),
-        (false, false) => Some(format!("[Foreground Context] App: {app} | Window: {title}")),
+
+    let mut segments = Vec::with_capacity(3);
+    if !app.is_empty() {
+        segments.push(format!("App: {app}"));
+    }
+    if !bundle.is_empty() {
+        segments.push(format!("Bundle: {bundle}"));
+    }
+    if !title.is_empty() {
+        segments.push(format!("Window: {title}"));
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(format!("[Foreground Context] {}", segments.join(" | ")))
     }
 }
 
@@ -177,6 +240,12 @@ pub struct AgentRuntimeConfig {
     pub system_instruction: Option<String>,
     /// Grace window applied to in-flight `MustComplete` tools *only after* turn cancellation.
     pub must_complete_grace: Duration,
+    /// Maximum number of recent historical images (`ImageRef` + `FunctionResponse` `image/*`
+    /// attachments) Base64-inlined into a single LLM request body (default `3`).
+    pub max_inline_history_images: usize,
+    /// Maximum serialized UTF-8 byte size for a single persisted tool response JSON object
+    /// before UTF-8-safe head+tail truncation is applied (default `64 KiB`).
+    pub max_tool_output_bytes: usize,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -186,12 +255,14 @@ impl Default for AgentRuntimeConfig {
             event_channel_capacity: 512,
             system_instruction: None,
             must_complete_grace: Duration::from_secs(30),
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
         }
     }
 }
 
 /// Terminal outcome of an executed agent turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TurnOutcome {
     Completed {
         turn_id: String,
@@ -225,7 +296,7 @@ impl TurnHandle {
 }
 
 /// Summary returned by [`AgentRuntime::interrupt_turn`] and [`AgentRuntime::shutdown`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InterruptSummary {
     pub interrupted: bool,
     pub turn_id: Option<String>,
@@ -525,6 +596,17 @@ impl RuntimeInner {
         conversation_id: &str,
         progress: Option<u8>,
     ) {
+        self.mutate_background_summary(task_id, conversation_id, |summary| {
+            summary.progress = progress;
+        });
+    }
+
+    fn mutate_background_summary(
+        &self,
+        task_id: &str,
+        conversation_id: &str,
+        mutate: impl FnOnce(&mut TaskSummary),
+    ) {
         let updated = {
             let mut map = self
                 .background_tasks
@@ -533,7 +615,7 @@ impl RuntimeInner {
             let Some(ctrl) = map.get_mut(task_id) else {
                 return;
             };
-            ctrl.summary.progress = progress;
+            mutate(&mut ctrl.summary);
             ctrl.summary.clone()
         };
         self.emit_conversation_event(conversation_id, |seq| AgentEvent::TaskUpdated {
@@ -705,6 +787,17 @@ impl AgentRuntime {
             .clone()
     }
 
+    /// Returns all currently pending approval request IDs across foreground and background turns.
+    pub fn pending_approval_ids(&self) -> Vec<String> {
+        self.inner
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Submits a normalized [`TurnInput`] to `conversation_id`.
     ///
     /// - `ConcurrencyPolicy::Interrupt`: atomically supersedes any active foreground turn first.
@@ -731,6 +824,12 @@ impl AgentRuntime {
                 let _ = self
                     .interrupt_turn(&conversation_id, InterruptReason::UserCancel)
                     .await?;
+                return Err(AgentError::Cancelled);
+            }
+            TurnIntent::Control {
+                action: ControlAction::EmergencyStop,
+            } => {
+                let _ = self.emergency_stop().await?;
                 return Err(AgentError::Cancelled);
             }
             TurnIntent::Steer { turn_id } => {
@@ -1034,6 +1133,10 @@ impl AgentRuntime {
             task_id: turn_id.clone(),
             label,
             progress: Some(0),
+            status: TaskStatus::Running,
+            pending_approval_id: None,
+            tainted: is_turn_input_tainted(&input),
+            source: TaskSource::Internal,
         };
 
         let cancel_token = CancellationToken::new();
@@ -1093,8 +1196,18 @@ impl AgentRuntime {
             // Remove background task registration & update OverlayAxis BEFORE sending `closed_tx`.
             if let Some((conv_id, mut summary)) = inner.finish_background_registration(&turn_id_task)
             {
-                if matches!(result, Ok(TurnOutcome::Completed { .. })) {
-                    summary.progress = Some(100);
+                summary.pending_approval_id = None;
+                match &result {
+                    Ok(TurnOutcome::Completed { .. }) => {
+                        summary.progress = Some(100);
+                        summary.status = TaskStatus::Completed;
+                    }
+                    Ok(TurnOutcome::Interrupted { .. }) => {
+                        summary.status = TaskStatus::Interrupted;
+                    }
+                    Ok(TurnOutcome::Failed { .. }) | Err(_) => {
+                        summary.status = TaskStatus::Failed;
+                    }
                 }
                 inner.emit_conversation_event(&conv_id, |seq| AgentEvent::TaskUpdated {
                     turn_id: turn_id_task.clone(),
@@ -1415,6 +1528,7 @@ impl AgentRuntime {
             config: settings.provider,
             api_key,
             blob_store: None,
+            max_inline_history_images: 0,
         };
 
         let mut stream = self
@@ -1506,11 +1620,25 @@ impl AgentRuntime {
         }
     }
 
+    /// Atomically halts all queued foreground turns, active foreground turns, and active
+    /// background tasks across all conversations with [`InterruptReason::UserCancel`], leaving
+    /// the runtime alive for subsequent turns.
+    pub async fn emergency_stop(&self) -> Result<Vec<InterruptSummary>, AgentError> {
+        self.stop_all_turns(InterruptReason::UserCancel).await
+    }
+
     /// Atomically closes all queued foreground turns, active foreground turns, and active
     /// background tasks across all conversations with [`InterruptReason::AppQuit`].
     pub async fn shutdown(&self) -> Result<Vec<InterruptSummary>, AgentError> {
+        self.stop_all_turns(InterruptReason::AppQuit).await
+    }
+
+    async fn stop_all_turns(
+        &self,
+        reason: InterruptReason,
+    ) -> Result<Vec<InterruptSummary>, AgentError> {
         // 1. Drain and cancel any queued foreground turns first so closing active turns won't
-        //    promote queued turns during shutdown.
+        //    promote queued turns during stop/shutdown.
         let mut queued_waiters = Vec::new();
         {
             let mut sched = self
@@ -1522,7 +1650,7 @@ impl AgentRuntime {
                 while let Some(entry) = q.pop_front() {
                     set_interrupt_metadata(
                         &entry.control.interrupt_metadata,
-                        InterruptMetadata::reason_only(InterruptReason::AppQuit),
+                        InterruptMetadata::reason_only(reason),
                     );
                     entry.control.cancel_token.cancel();
                     queued_waiters.push(entry.control.closed_rx);
@@ -1541,10 +1669,7 @@ impl AgentRuntime {
         };
         let mut summaries = Vec::new();
         for conv_id in fg_conv_ids {
-            summaries.push(
-                self.interrupt_turn(&conv_id, InterruptReason::AppQuit)
-                    .await?,
-            );
+            summaries.push(self.interrupt_turn(&conv_id, reason).await?);
         }
 
         // 3. Cancel and await all active background tasks.
@@ -1557,9 +1682,7 @@ impl AgentRuntime {
             order.clone()
         };
         for task_id in bg_task_ids {
-            let summary = self
-                .cancel_background_task(&task_id, InterruptReason::AppQuit)
-                .await?;
+            let summary = self.cancel_background_task(&task_id, reason).await?;
             if summary.turn_id.is_some() {
                 summaries.push(summary);
             }
@@ -1785,6 +1908,7 @@ struct TurnExecutionTracker {
     conversation_id: String,
     turn_id: String,
     is_background: bool,
+    tainted_by_input_or_tool: bool,
     next_item_ord: u64,
     generated_text: String,
     accumulated_usage: Option<UsageStats>,
@@ -1793,11 +1917,17 @@ struct TurnExecutionTracker {
 }
 
 impl TurnExecutionTracker {
-    fn new(conversation_id: String, turn_id: String, is_background: bool) -> Self {
+    fn new(
+        conversation_id: String,
+        turn_id: String,
+        is_background: bool,
+        tainted_by_input_or_tool: bool,
+    ) -> Self {
         Self {
             conversation_id,
             turn_id,
             is_background,
+            tainted_by_input_or_tool,
             next_item_ord: 0,
             generated_text: String::new(),
             accumulated_usage: None,
@@ -1859,7 +1989,12 @@ async fn execute_foreground_turn(
     interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
     steer_queue: Arc<Mutex<VecDeque<TurnInput>>>,
 ) -> Result<TurnOutcome, AgentError> {
-    let mut tracker = TurnExecutionTracker::new(conversation_id.clone(), turn_record.id.clone(), false);
+    let mut tracker = TurnExecutionTracker::new(
+        conversation_id.clone(),
+        turn_record.id.clone(),
+        false,
+        is_turn_input_tainted(&initial_input),
+    );
 
     inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::TurnStarted {
         turn_id: turn_record.id.clone(),
@@ -1900,7 +2035,12 @@ async fn execute_background_turn(
     cancel_token: CancellationToken,
     interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
 ) -> Result<TurnOutcome, AgentError> {
-    let mut tracker = TurnExecutionTracker::new(conversation_id, turn_record.id.clone(), true);
+    let mut tracker = TurnExecutionTracker::new(
+        conversation_id,
+        turn_record.id.clone(),
+        true,
+        is_turn_input_tainted(&initial_input),
+    );
 
     match run_turn_body(
         &inner,
@@ -1971,10 +2111,22 @@ async fn run_turn_body(
         let api_key = inner.secrets.get_secret(SecretKey::GeminiApiKey)?;
         let history_items =
             load_isolated_turn_history(inner.store.as_ref(), &conversation_id, turn_record)?;
-        let system_instruction = build_effective_system_instruction(
+        let has_in_window_images = !select_inline_history_image_slots(
+            &history_items,
+            inner.config.max_inline_history_images,
+        )
+        .is_empty();
+        let step_context_tainted = tracker.tainted_by_input_or_tool || has_in_window_images;
+        if tracker.is_background && step_context_tainted {
+            inner.mutate_background_summary(&turn_id, &conversation_id, |summary| {
+                summary.tainted = true;
+            });
+        }
+        let system_instruction = build_effective_system_instruction_with_foreground(
             inner.config.system_instruction.as_deref(),
             settings.output_safety_mode,
             initial_input.provenance,
+            initial_input.foreground.as_ref(),
         );
 
         let request = LlmTurnRequest {
@@ -1987,6 +2139,7 @@ async fn run_turn_body(
             config: settings.provider,
             api_key,
             blob_store: Some(inner.blobs.clone()),
+            max_inline_history_images: inner.config.max_inline_history_images,
         };
 
         let mut stream = inner
@@ -2254,6 +2407,9 @@ async fn run_turn_body(
                 let pending_steers = drain_steer_queue(q);
                 if !pending_steers.is_empty() {
                     for steer_input in pending_steers {
+                        if is_turn_input_tainted(&steer_input) {
+                            tracker.tainted_by_input_or_tool = true;
+                        }
                         persist_and_emit_user_input(inner, tracker, &steer_input)?;
                     }
                     if !tracker.is_background {
@@ -2295,7 +2451,9 @@ async fn run_turn_body(
             (0..step_calls.len()).map(|_| None).collect();
         let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
 
-        for (idx, (fc, _block_id, cancel_policy)) in step_calls.iter().enumerate() {
+        let is_context_tainted = step_context_tainted || tracker.tainted_by_input_or_tool;
+
+        for (idx, (fc, _block_id, _cancel_policy)) in step_calls.iter().enumerate() {
             let Some(tool) = inner.tools.get(&fc.name) else {
                 slot_results[idx] = Some(SlotToolResult::Immediate(ToolOutput::err(format!(
                     "unknown tool `{}`",
@@ -2304,7 +2462,13 @@ async fn run_turn_body(
                 continue;
             };
 
-            if *cancel_policy == CancelPolicy::NeedsUserConfirm {
+            let needs_approval = match tool.approval_policy() {
+                ApprovalPolicy::Never => false,
+                ApprovalPolicy::Always => true,
+                ApprovalPolicy::Tainted => is_context_tainted,
+            };
+
+            if needs_approval {
                 let request_id = format!("{}-apr-{}", turn_id, inner.next_nonce());
                 let approval_block_id = format!("{}-apr-card-{}", turn_id, inner.next_nonce());
                 let summary = tool.approval_summary(&fc.args);
@@ -2347,18 +2511,27 @@ async fn run_turn_body(
                     map.insert(request_id.clone(), PendingApprovalChannel { sender: tx });
                 }
 
-                if !tracker.is_background {
-                    inner.emit_conversation_event(&conversation_id, |seq| {
-                        AgentEvent::ApprovalRequested {
-                            turn_id: turn_id.clone(),
-                            seq,
-                            block_id: approval_block_id.clone(),
-                            request_id: request_id.clone(),
-                            tool_name: fc.name.clone(),
-                            summary: summary.clone(),
-                            args_json: args_json.clone(),
-                        }
+                // F-07 fix: ALWAYS surface ApprovalRequested (for both foreground AND background
+                // turns) so background tasks never silently auto-deny or deadlock invisibly.
+                inner.emit_conversation_event(&conversation_id, |seq| {
+                    AgentEvent::ApprovalRequested {
+                        turn_id: turn_id.clone(),
+                        seq,
+                        block_id: approval_block_id.clone(),
+                        request_id: request_id.clone(),
+                        tool_name: fc.name.clone(),
+                        summary: summary.clone(),
+                        args_json: args_json.clone(),
+                    }
+                });
+
+                if tracker.is_background {
+                    inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                        task.status = TaskStatus::AwaitingApproval;
+                        task.pending_approval_id = Some(request_id.clone());
+                        task.tainted = task.tainted || is_context_tainted;
                     });
+                } else {
                     inner.update_run_axis(
                         &conversation_id,
                         &turn_id,
@@ -2408,19 +2581,23 @@ async fn run_turn_body(
                         )?;
                         inner.store.append_item(&dec_item)?;
 
-                        if !tracker.is_background {
-                            inner.emit_conversation_event(&conversation_id, |seq| {
-                                AgentEvent::ApprovalResolved {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: approval_block_id,
-                                    request_id,
-                                    tool_name: fc.name.clone(),
-                                    summary,
-                                    args_json,
-                                    status: ApprovalStatus::Approved,
-                                    reason,
-                                }
+                        inner.emit_conversation_event(&conversation_id, |seq| {
+                            AgentEvent::ApprovalResolved {
+                                turn_id: turn_id.clone(),
+                                seq,
+                                block_id: approval_block_id,
+                                request_id,
+                                tool_name: fc.name.clone(),
+                                summary,
+                                args_json,
+                                status: ApprovalStatus::Approved,
+                                reason,
+                            }
+                        });
+                        if tracker.is_background {
+                            inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                                task.status = TaskStatus::Running;
+                                task.pending_approval_id = None;
                             });
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
@@ -2449,19 +2626,23 @@ async fn run_turn_body(
                         )?;
                         inner.store.append_item(&dec_item)?;
 
-                        if !tracker.is_background {
-                            inner.emit_conversation_event(&conversation_id, |seq| {
-                                AgentEvent::ApprovalResolved {
-                                    turn_id: turn_id.clone(),
-                                    seq,
-                                    block_id: approval_block_id,
-                                    request_id,
-                                    tool_name: fc.name.clone(),
-                                    summary,
-                                    args_json,
-                                    status: ApprovalStatus::Denied,
-                                    reason: reason.clone(),
-                                }
+                        inner.emit_conversation_event(&conversation_id, |seq| {
+                            AgentEvent::ApprovalResolved {
+                                turn_id: turn_id.clone(),
+                                seq,
+                                block_id: approval_block_id,
+                                request_id,
+                                tool_name: fc.name.clone(),
+                                summary,
+                                args_json,
+                                status: ApprovalStatus::Denied,
+                                reason: reason.clone(),
+                            }
+                        });
+                        if tracker.is_background {
+                            inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                                task.status = TaskStatus::Running;
+                                task.pending_approval_id = None;
                             });
                         }
 
@@ -2472,6 +2653,7 @@ async fn run_turn_body(
                                 "reason": reason,
                             }),
                             is_error: true,
+                            attachments: Vec::new(),
                         };
                         slot_results[idx] = Some(SlotToolResult::Immediate(denied_out));
                     }
@@ -2490,6 +2672,7 @@ async fn run_turn_body(
         }
 
         if !ready_to_run.is_empty() {
+            let ran_tainting_tool = ready_to_run.iter().any(|(_, tool)| tool.taints_context());
             if !tracker.is_background {
                 let tool_ids: Vec<String> = ready_to_run
                     .iter()
@@ -2563,6 +2746,15 @@ async fn run_turn_body(
             for (idx, outcome) in join_all(futs).await {
                 slot_results[idx] = Some(outcome);
             }
+
+            if ran_tainting_tool {
+                tracker.tainted_by_input_or_tool = true;
+                if tracker.is_background {
+                    inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                        task.tainted = true;
+                    });
+                }
+            }
         }
 
         // [R1 + R3] Persist and broadcast all tool results strictly in `step_calls` order.
@@ -2609,6 +2801,9 @@ async fn run_turn_body(
         // Apply any queued Steer inputs at the tool step boundary before the next LLM call.
         if let Some(q) = steer_queue {
             for steer_input in drain_steer_queue(q) {
+                if is_turn_input_tainted(&steer_input) {
+                    tracker.tainted_by_input_or_tool = true;
+                }
                 persist_and_emit_user_input(inner, tracker, &steer_input)?;
             }
         }
@@ -2979,13 +3174,31 @@ fn persist_and_emit_tool_result(
     output: ToolOutput,
     cancelled: bool,
 ) -> Result<(), AgentError> {
-    let response_obj = ensure_json_object_response(output.response, output.is_error);
+    let response_obj = truncate_tool_output_json(
+        output.response,
+        output.is_error,
+        inner.config.max_tool_output_bytes,
+    );
     let result_json = response_obj.to_string();
     let ord = tracker.alloc_ord();
     let now = now_unix_ms();
+    let item_id = format!("{}-res-{}", tracker.turn_id, inner.next_nonce());
+
+    let blob_refs: Vec<BlobRefRecord> = output
+        .attachments
+        .iter()
+        .filter(|att| !att.blob_id.trim().is_empty())
+        .map(|att| BlobRefRecord {
+            blob_id: att.blob_id.clone(),
+            conversation_id: tracker.conversation_id.clone(),
+            turn_id: tracker.turn_id.clone(),
+            item_id: Some(item_id.clone()),
+            created_at_ms: now,
+        })
+        .collect();
 
     let item = ConversationItem::from_content(
-        format!("{}-res-{}", tracker.turn_id, inner.next_nonce()),
+        item_id,
         tracker.turn_id.clone(),
         ord,
         ItemRole::Tool,
@@ -2995,12 +3208,16 @@ fn persist_and_emit_tool_result(
             response: response_obj,
             is_error: output.is_error,
             cancelled,
+            attachments: output.attachments,
         },
         None,
         None,
         now,
     )?;
     inner.store.append_item(&item)?;
+    if !blob_refs.is_empty() {
+        inner.store.add_blob_refs(&blob_refs)?;
+    }
     tracker.mark_call_responded(&fc.call_id);
 
     if !tracker.is_background {
@@ -3089,29 +3306,31 @@ fn finalize_interrupted_best_effort(
         &update,
     );
 
-    if !tracker.is_background {
-        for closed_ap in &closure.closed_approvals {
-            if let Some(tracked) = tracker
-                .tracked_approvals
-                .iter()
-                .find(|a| a.request_id == closed_ap.request_id)
-            {
-                inner.emit_conversation_event(&tracker.conversation_id, |seq| {
-                    AgentEvent::ApprovalResolved {
-                        turn_id: tracker.turn_id.clone(),
-                        seq,
-                        block_id: tracked.block_id.clone(),
-                        request_id: closed_ap.request_id.clone(),
-                        tool_name: closed_ap.tool_name.clone(),
-                        summary: tracked.summary.clone(),
-                        args_json: tracked.args_json.clone(),
-                        status: closed_ap.status,
-                        reason: Some(reason.as_str().to_owned()),
-                    }
-                });
-            }
+    // Always resolve open approval cards (both foreground and background) so UI cards never
+    // remain stuck in Pending after interruption or EmergencyStop.
+    for closed_ap in &closure.closed_approvals {
+        if let Some(tracked) = tracker
+            .tracked_approvals
+            .iter()
+            .find(|a| a.request_id == closed_ap.request_id)
+        {
+            inner.emit_conversation_event(&tracker.conversation_id, |seq| {
+                AgentEvent::ApprovalResolved {
+                    turn_id: tracker.turn_id.clone(),
+                    seq,
+                    block_id: tracked.block_id.clone(),
+                    request_id: closed_ap.request_id.clone(),
+                    tool_name: closed_ap.tool_name.clone(),
+                    summary: tracked.summary.clone(),
+                    args_json: tracked.args_json.clone(),
+                    status: closed_ap.status,
+                    reason: Some(reason.as_str().to_owned()),
+                }
+            });
         }
+    }
 
+    if !tracker.is_background {
         for synth in &closure.synthetic_tool_results {
             if let Some(tracked) = tracker
                 .tracked_calls
@@ -3317,6 +3536,37 @@ mod tests {
             )),
             Some("[Foreground Context] App: VS Code | Window: runtime.rs — furifuri".to_owned())
         );
+
+        let mut with_bundle = ForegroundContext::new("Safari", "Rust Docs", "macos:pid:5");
+        with_bundle.bundle_id = Some("com.apple.Safari".into());
+        assert_eq!(
+            format_foreground_context(&with_bundle),
+            Some(
+                "[Foreground Context] App: Safari | Bundle: com.apple.Safari | Window: Rust Docs"
+                    .to_owned()
+            )
+        );
+
+        // System instruction injection includes foreground ONLY when non-empty.
+        assert_eq!(
+            build_effective_system_instruction_with_foreground(
+                None,
+                OutputSafetyMode::Auto,
+                InputProvenance::UserTyped,
+                Some(&ForegroundContext::new("", "", "macos:pid:1")),
+            ),
+            None
+        );
+        let injected = build_effective_system_instruction_with_foreground(
+            Some("Base."),
+            OutputSafetyMode::Auto,
+            InputProvenance::UserTyped,
+            Some(&with_bundle),
+        )
+        .unwrap();
+        assert!(injected.starts_with("Base.\n\n"));
+        assert!(injected.contains("Bundle: com.apple.Safari"));
+        assert!(!injected.contains("macos:pid:5"));
     }
 
     #[test]

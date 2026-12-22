@@ -1138,7 +1138,7 @@ impl VoiceOrchestrator {
                 finalize_timeout_ms: guard.config.stt_finalize_timeout_ms,
                 activity_mode: ActivityMode::Manual,
                 hotwords: effective_hotwords,
-                provider: guard.config.provider.clone(),
+                provider: effective_voice_provider(&guard.config),
                 api_key: guard.config.api_key.clone(),
             };
 
@@ -1280,7 +1280,7 @@ impl VoiceOrchestrator {
                                     finalize_timeout_ms: guard.config.stt_finalize_timeout_ms,
                                     activity_mode: ActivityMode::AutoEndpoint,
                                     hotwords: effective_hotwords,
-                                    provider: guard.config.provider.clone(),
+                                    provider: effective_voice_provider(&guard.config),
                                     api_key: guard.config.api_key.clone(),
                                 };
 
@@ -3479,6 +3479,15 @@ fn apply_router_init(
     let _ = router.begin_turn(pending.ctx.clone());
 }
 
+fn effective_voice_provider(config: &VoiceOrchestratorConfig) -> ProviderConfig {
+    let mut provider = config.provider.clone();
+    provider.api_base_url = config
+        .voice_settings
+        .effective_api_base_url(&config.provider)
+        .to_owned();
+    provider
+}
+
 fn build_tts_config(
     config: &VoiceOrchestratorConfig,
     language_hint: Option<String>,
@@ -3489,7 +3498,7 @@ fn build_tts_config(
         language_hint,
         sample_rate_hz: DEFAULT_TTS_SAMPLE_RATE_HZ,
         request_timeout_ms: config.tts_request_timeout_ms,
-        provider: config.provider.clone(),
+        provider: effective_voice_provider(config),
         api_key: config.api_key.clone(),
     }
 }
@@ -3973,5 +3982,32 @@ mod tests {
         push_ring_samples(&mut ring, &[1, 2, 3, 4], 5);
         push_ring_samples(&mut ring, &[5, 6, 7], 5);
         assert_eq!(ring.into_iter().collect::<Vec<_>>(), vec![3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn voice_api_base_url_overrides_provider_base_url_or_falls_back_cleanly() {
+        let mut cfg = VoiceOrchestratorConfig::default();
+        cfg.provider.api_base_url = "https://primary.example.com".to_owned();
+        cfg.voice_settings.api_base_url = None;
+        assert_eq!(
+            effective_voice_provider(&cfg).api_base_url,
+            "https://primary.example.com"
+        );
+
+        cfg.voice_settings.api_base_url = Some("   ".to_owned());
+        assert_eq!(
+            effective_voice_provider(&cfg).api_base_url,
+            "https://primary.example.com"
+        );
+
+        cfg.voice_settings.api_base_url = Some("https://voice-edge.example.com".to_owned());
+        assert_eq!(
+            effective_voice_provider(&cfg).api_base_url,
+            "https://voice-edge.example.com"
+        );
+        assert_eq!(
+            build_tts_config(&cfg, None).provider.api_base_url,
+            "https://voice-edge.example.com"
+        );
     }
 }

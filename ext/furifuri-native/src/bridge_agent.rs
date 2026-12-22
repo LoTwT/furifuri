@@ -13,8 +13,8 @@ use furifuri_core::{
     AppSettings, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy, ContentPart,
     ConversationSummary, ForegroundContext, InputAxis, InputProvenance, InterruptReason,
     OutputSafetyMode, OverlayAxis, ProviderConfig, PttKeySetting, RunAxis, SecretStatus,
-    SensitivityLevel, SpeechAxis, StateAxesSnapshot, TaskSummary, ToolCallStatus, TurnFailureKind,
-    TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
+    SensitivityLevel, SpeechAxis, StateAxesSnapshot, TaskSource, TaskStatus, TaskSummary,
+    ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
 };
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
@@ -32,24 +32,55 @@ pub struct JsTaskSummary {
     pub task_id: String,
     pub label: String,
     pub progress: Option<u32>,
+    /// `"running" | "awaiting_approval" | "completed" | "interrupted" | "failed"`
+    pub status: Option<String>,
+    pub pending_approval_id: Option<String>,
+    pub tainted: Option<bool>,
+    /// `"internal" | "external"`
+    pub source_kind: Option<String>,
+    pub source_agent: Option<String>,
 }
 
 impl From<TaskSummary> for JsTaskSummary {
     fn from(value: TaskSummary) -> Self {
+        let (source_kind, source_agent) = match value.source {
+            TaskSource::Internal => (Some("internal".to_owned()), None),
+            TaskSource::External { agent } => (Some("external".to_owned()), Some(agent)),
+        };
         Self {
             task_id: value.task_id,
             label: value.label,
             progress: value.progress.map(u32::from),
+            status: Some(value.status.as_str().to_owned()),
+            pending_approval_id: value.pending_approval_id,
+            tainted: Some(value.tainted),
+            source_kind,
+            source_agent,
         }
     }
 }
 
 impl From<JsTaskSummary> for TaskSummary {
     fn from(value: JsTaskSummary) -> Self {
+        let status = value
+            .status
+            .as_deref()
+            .and_then(TaskStatus::parse)
+            .unwrap_or_default();
+        let source = match value.source_kind.as_deref() {
+            Some("external") => TaskSource::External {
+                agent: value.source_agent.unwrap_or_default(),
+            },
+            _ => TaskSource::Internal,
+        };
         Self {
             task_id: value.task_id,
             label: value.label,
             progress: value.progress.map(|p| p.min(100) as u8),
+            status,
+            pending_approval_id: value.pending_approval_id,
+            tainted: value.tainted.unwrap_or(false),
+            source,
         }
     }
 }
@@ -503,6 +534,9 @@ pub struct JsProviderConfigView {
     pub proxy_url: Option<String>,
     pub force_direct: bool,
     pub request_timeout_ms: u64,
+    pub planner_model: Option<String>,
+    pub vision_model: Option<String>,
+    pub summarizer_model: Option<String>,
 }
 
 impl From<ProviderConfig> for JsProviderConfigView {
@@ -515,12 +549,21 @@ impl From<ProviderConfig> for JsProviderConfigView {
             proxy_url: value.proxy_url,
             force_direct: value.force_direct,
             request_timeout_ms: value.request_timeout_ms,
+            planner_model: value.planner_model,
+            vision_model: value.vision_model,
+            summarizer_model: value.summarizer_model,
         }
     }
 }
 
 impl From<JsProviderConfigView> for ProviderConfig {
     fn from(value: JsProviderConfigView) -> Self {
+        let trim_opt = |opt: Option<String>| {
+            opt.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            })
+        };
         Self {
             provider_id: value.provider_id,
             api_base_url: value.api_base_url,
@@ -529,6 +572,9 @@ impl From<JsProviderConfigView> for ProviderConfig {
             proxy_url: value.proxy_url,
             force_direct: value.force_direct,
             request_timeout_ms: value.request_timeout_ms,
+            planner_model: trim_opt(value.planner_model),
+            vision_model: trim_opt(value.vision_model),
+            summarizer_model: trim_opt(value.summarizer_model),
         }
     }
 }
@@ -666,6 +712,14 @@ pub struct JsInterruptTurnResult {
     pub turn_id: Option<String>,
     pub synthetic_tool_results: u32,
     pub closed_approvals: u32,
+}
+
+/// Summary returned by `AgentBridge.emergencyStop()`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsEmergencyStopResult {
+    pub stopped_turns: u32,
+    pub stopped_background_tasks: u32,
+    pub stopped_speech: bool,
 }
 
 /// User decision submitted to `AgentBridge.resolveApproval(...)`.
@@ -988,13 +1042,24 @@ fn build_turn_input(
     }
 
     let foreground = input.foreground.and_then(|fg| {
-        if fg.app_name.is_empty() && fg.window_title.is_empty() && fg.handle_token.is_empty() {
+        let bundle_id = fg.bundle_id.and_then(|b| {
+            let trimmed = b.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        if fg.app_name.is_empty()
+            && fg.window_title.is_empty()
+            && fg.handle_token.is_empty()
+            && bundle_id.is_none()
+        {
             None
         } else {
             Some(ForegroundContext {
                 app_name: fg.app_name,
                 window_title: fg.window_title,
                 handle_token: fg.handle_token,
+                bundle_id,
+                window_id: fg.window_id,
+                window_frame: None,
             })
         }
     });
@@ -1202,6 +1267,25 @@ impl AgentBridge {
             synthetic_tool_results: u32::try_from(summary.synthetic_tool_results)
                 .unwrap_or(u32::MAX),
             closed_approvals: u32::try_from(summary.closed_approvals).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Unified emergency stop (`ControlAction::EmergencyStop`): immediately halts active
+    /// foreground turns, all running background tasks, and speech/TTS output.
+    pub(crate) fn emergency_stop() -> JsEmergencyStopResult {
+        let Ok(host) = agent_host::ensure_host() else {
+            return JsEmergencyStopResult {
+                stopped_turns: 0,
+                stopped_background_tasks: 0,
+                stopped_speech: false,
+            };
+        };
+        let report = host.emergency_stop();
+        JsEmergencyStopResult {
+            stopped_turns: u32::try_from(report.stopped_turns).unwrap_or(u32::MAX),
+            stopped_background_tasks: u32::try_from(report.stopped_background_tasks)
+                .unwrap_or(u32::MAX),
+            stopped_speech: report.stopped_speech,
         }
     }
 
@@ -1464,6 +1548,7 @@ mod tests {
                     task_id: "bg-1".into(),
                     label: "Index".into(),
                     progress: Some(75),
+                    ..TaskSummary::default()
                 }],
             },
         };
@@ -1565,6 +1650,7 @@ mod tests {
                 config: ProviderConfig::default(),
                 api_key: None,
                 blob_store: Some(Arc::clone(host.blobs())),
+                max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
             },
             None,
         )
@@ -2419,6 +2505,115 @@ mod tests {
         // Persisted settings must remain untouched at the last valid combo binding.
         let persisted = AgentBridge::get_settings();
         assert_eq!(persisted.ptt_binding, saved_combo.ptt_binding);
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m3_pr0_emergency_stop_bridge_halts_foreground_background_and_speech() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("estop-bridge");
+        let mock = Arc::new(MockLlmProvider::new());
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::Text("Slow foreground ".into()),
+            MockStreamChunk::Delay(Duration::from_millis(500)),
+            MockStreamChunk::Text("tail".into()),
+        ]));
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::Text("Slow background ".into()),
+            MockStreamChunk::Delay(Duration::from_millis(500)),
+            MockStreamChunk::Text("tail".into()),
+        ]));
+
+        let host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+            ToolRegistry::with_builtin_tools(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let fg_ack = AgentBridge::send_turn(JsSendTurnInput {
+            text: "Start foreground".into(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        let bg_ack = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(fg_ack.conversation_id.clone()),
+            text: "Start background".into(),
+            concurrency_policy: Some("background".into()),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(40));
+
+        let stopped = AgentBridge::emergency_stop();
+        assert!(stopped.stopped_turns >= 2);
+        assert_eq!(stopped.stopped_background_tasks, 1);
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let fg_done = host
+                .store()
+                .get_turn(&fg_ack.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Interrupted);
+            let bg_done = host
+                .store()
+                .get_turn(&bg_ack.turn_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Interrupted);
+            fg_done && bg_done
+        }));
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m3_pr0_settings_bridge_roundtrips_m4_role_overrides_and_voice_api_base_url() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-settings-bridge");
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockLlmProvider::new()),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        let mut settings = AgentBridge::get_settings();
+        settings.provider.planner_model = Some("gemini-3.8-pro".into());
+        settings.provider.vision_model = Some("gemini-3.8-flash".into());
+        settings.provider.summarizer_model = Some("gemini-3.5-flash-lite".into());
+        if let Some(voice) = settings.voice.as_mut() {
+            voice.api_base_url = Some("https://voice-custom.example.com".into());
+        }
+
+        let saved = AgentBridge::save_settings(settings.clone()).unwrap();
+        assert_eq!(saved.provider.planner_model.as_deref(), Some("gemini-3.8-pro"));
+        assert_eq!(saved.provider.vision_model.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(
+            saved.provider.summarizer_model.as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+        assert_eq!(
+            saved
+                .voice
+                .as_ref()
+                .and_then(|v| v.api_base_url.as_deref()),
+            Some("https://voice-custom.example.com")
+        );
+
+        let reloaded = AgentBridge::get_settings();
+        assert_eq!(reloaded, saved);
 
         assert!(AgentBridge::reset_test_runtime());
     }

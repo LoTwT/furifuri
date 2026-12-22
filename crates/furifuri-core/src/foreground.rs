@@ -2,13 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::desktop::ScreenRect;
+
 /// Platform-neutral snapshot of the foreground application/window captured
 /// immediately before presenting a focus-taking surface such as `QuickAsk`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ForegroundContext {
     pub app_name: String,
     pub window_title: String,
     pub handle_token: String,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub window_id: Option<u32>,
+    #[serde(default)]
+    pub window_frame: Option<ScreenRect>,
 }
 
 impl ForegroundContext {
@@ -22,12 +30,21 @@ impl ForegroundContext {
             app_name: app_name.into(),
             window_title: window_title.into(),
             handle_token: handle_token.into(),
+            bundle_id: None,
+            window_id: None,
+            window_frame: None,
         }
     }
 
     /// Returns `true` when no identifying metadata or handle token is present.
     pub fn is_empty(&self) -> bool {
-        self.app_name.is_empty() && self.window_title.is_empty() && self.handle_token.is_empty()
+        self.app_name.is_empty()
+            && self.window_title.is_empty()
+            && self.handle_token.is_empty()
+            && self
+                .bundle_id
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
     }
 
     /// Human-readable label for compact UI badges.
@@ -119,5 +136,23 @@ mod tests {
             ForegroundContext::new("Code", "App.tsx", "macos:pid:99").display_label(),
             "Code — App.tsx"
         );
+    }
+
+    #[test]
+    fn foreground_context_deserializes_legacy_json_and_roundtrips_extended_fields() {
+        let legacy = r#"{"app_name":"Safari","window_title":"Docs","handle_token":"macos:pid:7"}"#;
+        let parsed: ForegroundContext = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.app_name, "Safari");
+        assert_eq!(parsed.bundle_id, None);
+        assert_eq!(parsed.window_id, None);
+        assert_eq!(parsed.window_frame, None);
+
+        let mut extended = ForegroundContext::new("Safari", "Docs", "macos:pid:7");
+        extended.bundle_id = Some("com.apple.Safari".into());
+        extended.window_id = Some(42);
+        extended.window_frame = Some(ScreenRect::new(10.0, 20.0, 1280.0, 800.0));
+        let json = serde_json::to_string(&extended).unwrap();
+        let roundtrip: ForegroundContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, extended);
     }
 }

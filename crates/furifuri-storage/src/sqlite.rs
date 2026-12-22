@@ -1180,7 +1180,7 @@ fn insert_items_in_tx(
             return Err(StorageError::NotFound(format!("turn `{}`", item.turn_id)));
         };
 
-        let blob_id = extract_item_blob_id(item)?;
+        let blob_ids = extract_item_blob_ids(item)?;
 
         tx.execute(
             "INSERT INTO items (
@@ -1201,7 +1201,7 @@ fn insert_items_in_tx(
         )
         .map_err(map_sqlite_err)?;
 
-        if let Some(blob_id) = blob_id {
+        for blob_id in blob_ids {
             tx.execute(
                 "INSERT OR IGNORE INTO blob_refs (
                     blob_id, conversation_id, turn_id, item_id, created_at_ms
@@ -1222,26 +1222,42 @@ fn insert_items_in_tx(
     Ok(())
 }
 
-fn extract_item_blob_id(item: &ConversationItem) -> Result<Option<String>, StorageError> {
+fn extract_item_blob_ids(item: &ConversationItem) -> Result<Vec<String>, StorageError> {
     let decoded = item.decode_content().map_err(|err| {
         StorageError::Serialization(format!(
             "failed to decode item `{}` content_json: {err}",
             item.id
         ))
     })?;
-    let candidate = match decoded {
-        ItemContent::ImageRef { blob_id, .. } => Some(blob_id),
-        ItemContent::AudioTranscript { blob_id, .. } => blob_id,
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_id = |raw: String| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    match decoded {
+        ItemContent::ImageRef { blob_id, .. } => push_id(blob_id),
+        ItemContent::AudioTranscript { blob_id, .. } => {
+            if let Some(id) = blob_id {
+                push_id(id);
+            }
+        }
+        ItemContent::FunctionResponse { attachments, .. } => {
+            for att in attachments {
+                push_id(att.blob_id);
+            }
+        }
         ItemContent::Text { .. }
         | ItemContent::Thought { .. }
         | ItemContent::FunctionCall { .. }
-        | ItemContent::FunctionResponse { .. }
         | ItemContent::ApprovalRequest { .. }
         | ItemContent::ApprovalDecision { .. }
         | ItemContent::ErrorNotice { .. }
-        | ItemContent::SystemNotice { .. } => None,
-    };
-    Ok(candidate.filter(|id| !id.trim().is_empty()))
+        | ItemContent::SystemNotice { .. } => {}
+    }
+    Ok(out)
 }
 
 fn exec_add_blob_refs(conn: &mut Connection, refs: &[BlobRefRecord]) -> Result<(), StorageError> {
@@ -2117,6 +2133,7 @@ mod tests {
                 response: json!({"cancelled": true}),
                 is_error: true,
                 cancelled: true,
+                attachments: Vec::new(),
             },
             None,
             None,
@@ -2617,5 +2634,118 @@ mod tests {
         );
         // With is_file_backed = false, in-memory succeeds cleanly.
         configure_writer_pragmas(&mem, false).expect("in-memory pragmas succeed");
+    }
+
+    #[test]
+    fn m3_pr0_function_response_attachments_survive_24h_blob_gc_while_orphans_reclaim() {
+        use std::time::{Duration, SystemTime};
+        use furifuri_core::{BlobAttachment, BlobStore, ScreenCaptureMeta, ScreenRect};
+
+        let dir = TempDir::new("tool-attachment-gc");
+        let db_path = dir.path.join("furifuri.sqlite");
+        let blobs = BlobStore::open(dir.path.join("blobs")).unwrap();
+
+        let png_a = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 4, 0, 0, 0, 4, 8, 6, 0, 0, 0, 0xaa,
+        ];
+        let png_b = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 8, 0, 0, 0, 8, 8, 6, 0, 0, 0, 0xbb,
+        ];
+        let orphan_bytes = b"stale unreferenced draft blob".to_vec();
+
+        let rec_a = blobs.put(&png_a, "image/png").unwrap();
+        let rec_b = blobs.put(&png_b, "image/png").unwrap();
+        let rec_orphan = blobs.put(&orphan_bytes, "application/octet-stream").unwrap();
+
+        let store = SqliteConversationStore::open(&db_path).unwrap();
+        store.create_conversation("c-att", "Attachments", 100).unwrap();
+        store
+            .start_turn(&sample_turn("t-att", "c-att", 0, TurnStatus::Running, 110))
+            .unwrap();
+
+        // Persist ONE FunctionResponse referencing TWO distinct blobs plus a duplicate of the first.
+        let fr_item = ConversationItem::from_content(
+            "fr-screen",
+            "t-att",
+            0,
+            ItemRole::Tool,
+            &ItemContent::FunctionResponse {
+                call_id: "call-screen".into(),
+                name: "capture_screen".into(),
+                response: json!({"ok": true}),
+                is_error: false,
+                cancelled: false,
+                attachments: vec![
+                    BlobAttachment {
+                        blob_id: rec_a.blob_id.clone(),
+                        mime: "image/png".into(),
+                        width: Some(4),
+                        height: Some(4),
+                        byte_len: rec_a.byte_len,
+                        screen_capture: Some(ScreenCaptureMeta {
+                            display_id: 1,
+                            capture_rect: ScreenRect::new(0.0, 0.0, 1440.0, 900.0),
+                            image_width_px: 1440,
+                            image_height_px: 900,
+                            scale_factor: 2.0,
+                            target_window_id: Some(99),
+                            captured_at_ms: 115,
+                        }),
+                    },
+                    BlobAttachment {
+                        blob_id: rec_b.blob_id.clone(),
+                        mime: "image/png".into(),
+                        width: Some(8),
+                        height: Some(8),
+                        byte_len: rec_b.byte_len,
+                        screen_capture: None,
+                    },
+                    // Duplicate blob_id in the same item must deduplicate cleanly without error.
+                    BlobAttachment {
+                        blob_id: rec_a.blob_id.clone(),
+                        mime: "image/png".into(),
+                        width: Some(4),
+                        height: Some(4),
+                        byte_len: rec_a.byte_len,
+                        screen_capture: None,
+                    },
+                ],
+            },
+            None,
+            None,
+            120,
+        )
+        .unwrap();
+        store.append_item(&fr_item).unwrap();
+
+        let referenced = store.list_referenced_blob_ids().unwrap();
+        assert!(referenced.contains(&rec_a.blob_id));
+        assert!(referenced.contains(&rec_b.blob_id));
+        assert!(!referenced.contains(&rec_orphan.blob_id));
+
+        // Simulate startup 24h BlobStore GC (matching `agent_host.rs` `BLOB_GC_STAGING_GRACE`)
+        // at `now = SystemTime::now() + 25h`.
+        let grace = Duration::from_secs(24 * 60 * 60);
+        let future_now = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
+        let gc = blobs
+            .gc_unreferenced(&referenced, grace, future_now)
+            .unwrap();
+        assert_eq!(gc.kept_referenced, 2);
+        assert_eq!(gc.deleted_blobs, 1);
+        assert_eq!(blobs.read_bytes(&rec_a.blob_id).unwrap(), png_a);
+        assert_eq!(blobs.read_bytes(&rec_b.blob_id).unwrap(), png_b);
+        assert!(blobs.get(&rec_orphan.blob_id).is_none());
+
+        // Deleting the conversation cascades `blob_refs`, allowing subsequent GC to reclaim them.
+        assert!(store.delete_conversation("c-att").unwrap());
+        let referenced_after = store.list_referenced_blob_ids().unwrap();
+        assert!(referenced_after.is_empty());
+        let gc2 = blobs
+            .gc_unreferenced(&referenced_after, grace, future_now)
+            .unwrap();
+        assert_eq!(gc2.deleted_blobs, 2);
+        store.shutdown().unwrap();
     }
 }

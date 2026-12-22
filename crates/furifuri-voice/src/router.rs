@@ -101,6 +101,10 @@ impl SpeechRouterConfig {
 
 /// Input context provided at turn start for safety-valve gating and `FastTrack` vs `Guarded`
 /// lane pre-classification.
+///
+/// Invariant (Sunna P0-3): `has_heavy_tools` MUST be `true` ONLY when the current turn itself
+/// carries image/screenshot/file attachments (or explicitly heavy turn-scoped media), NEVER set
+/// globally merely because desktop tools are registered in `ToolRegistry`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TurnSpeechContext {
     pub turn_id: String,

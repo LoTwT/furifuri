@@ -913,11 +913,11 @@ mod tests {
         assert!(disabled.sensitivity_filtered);
 
         let api_key = "AIzaSyD-987654321AbCdEfGhIjKLMN";
-        let sensitive_fg = ForegroundContext {
-            app_name: "1Password".to_owned(),
-            window_title: "Vault - Bank Passwords".to_owned(),
-            handle_token: "tok-1".to_owned(),
-        };
+        let sensitive_fg = ForegroundContext::new(
+            "1Password",
+            "Vault - Bank Passwords",
+            "tok-1",
+        );
         let hw = build_filtered_hotword_set(
             true,
             Some("Debug AIzaSyD-987654321AbCdEfGhIjKLMN Rust"),

@@ -7,6 +7,7 @@
 
 pub mod barge_in;
 pub mod blob_store;
+pub mod desktop;
 pub mod events;
 pub mod foreground;
 pub mod patch_coalescer;
@@ -25,6 +26,9 @@ pub use blob_store::{
     BlobGcReport, BlobRecord, BlobStore, BlobStoreError, DEFAULT_MAX_BLOB_BYTES, decode_file_uri,
     decode_file_uri_for_target, infer_mime_from_path,
 };
+pub use desktop::{
+    BlobAttachment, ObservationSource, ScreenCaptureMeta, ScreenObservation, ScreenRect,
+};
 pub use events::{
     AgentEvent, ApprovalStatus, BlockMeta, BlockRole, ConversationAgentEvent, ToolCallStatus,
     TurnFailureKind, project_agent_event,
@@ -37,12 +41,13 @@ pub use patch_coalescer::{
     apply_patch_batch,
 };
 pub use protocol::{
-    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, DraftTurn, InputProvenance,
-    OutputSafetyMode, SensitivityLevel, TurnInput, TurnIntent,
+    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, CancelPolicy,
+    ConcurrencyPolicy, ContentPart, ControlAction, DraftTurn, InputProvenance, OutputSafetyMode,
+    SensitivityLevel, TurnInput, TurnIntent,
 };
 pub use state_axes::{
-    CompanionPhase, InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSummary,
-    derive_companion_phase,
+    CompanionPhase, InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSource,
+    TaskStatus, TaskSummary, derive_companion_phase,
 };
 pub use storage::{
     AppSettings, BlobRefRecord, ConversationItem, ConversationRecord, ConversationStore,

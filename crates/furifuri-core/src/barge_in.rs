@@ -55,7 +55,7 @@ pub struct InFlightTurnState {
 }
 
 /// Synthesized cancelled `ToolResult` pairing an interrupted `functionCall`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyntheticToolResult {
     pub call_id: String,
     pub name: String,
@@ -66,7 +66,7 @@ pub struct SyntheticToolResult {
 }
 
 /// Deterministically closed pending approval entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClosedApproval {
     pub request_id: String,
     pub tool_name: String,
@@ -76,7 +76,7 @@ pub struct ClosedApproval {
 }
 
 /// Complete atomic closure artifact produced by [`close_interrupted_turn`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterruptedTurnClosure {
     pub turn_id: String,
     pub interrupted_info: InterruptedTurnInfo,
@@ -175,6 +175,7 @@ pub fn close_interrupted_turn(state: InFlightTurnState) -> InterruptedTurnClosur
             response: response.clone(),
             is_error: true,
             cancelled: true,
+            attachments: Vec::new(),
         };
         let item = ConversationItem::from_content(
             format!("{}-synth-tool-{}", state.turn_id, call.call_id),
@@ -958,6 +959,7 @@ mod tests {
                     response: json!({"ok": true}),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
                 None,
                 None,

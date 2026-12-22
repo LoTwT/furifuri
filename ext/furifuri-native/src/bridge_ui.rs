@@ -42,6 +42,8 @@ pub struct JsForegroundContext {
     pub app_name: String,
     pub window_title: String,
     pub handle_token: String,
+    pub bundle_id: Option<String>,
+    pub window_id: Option<u32>,
 }
 
 impl From<ForegroundContext> for JsForegroundContext {
@@ -50,6 +52,8 @@ impl From<ForegroundContext> for JsForegroundContext {
             app_name: value.app_name,
             window_title: value.window_title,
             handle_token: value.handle_token,
+            bundle_id: value.bundle_id,
+            window_id: value.window_id,
         }
     }
 }
@@ -1033,9 +1037,11 @@ mod platform_foreground {
         }
 
         let sel_name = unsafe { sel_registerName(c"localizedName".as_ptr()) };
+        let sel_bundle = unsafe { sel_registerName(c"bundleIdentifier".as_ptr()) };
         let sel_pid = unsafe { sel_registerName(c"processIdentifier".as_ptr()) };
 
         let app_name = nsstring_to_rust(msg_send_id(app, sel_name));
+        let bundle_id = nsstring_to_rust(msg_send_id(app, sel_bundle));
         let pid = msg_send_i32(app, sel_pid);
         let handle_token = if pid > 0 {
             ForegroundToken::MacOsPid(pid).encode()
@@ -1048,7 +1054,9 @@ mod platform_foreground {
             String::new()
         };
 
-        ForegroundContext::new(app_name, window_title, handle_token)
+        let mut ctx = ForegroundContext::new(app_name, window_title, handle_token);
+        ctx.bundle_id = (!bundle_id.is_empty()).then_some(bundle_id);
+        ctx
     }
 
     pub fn restore_foreground(token: &str) -> bool {

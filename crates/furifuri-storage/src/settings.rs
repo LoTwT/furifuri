@@ -189,6 +189,9 @@ struct BackwardCompatibleProviderConfig {
     proxy_url: Option<String>,
     force_direct: bool,
     request_timeout_ms: u64,
+    planner_model: Option<String>,
+    vision_model: Option<String>,
+    summarizer_model: Option<String>,
 }
 
 impl Default for BackwardCompatibleProviderConfig {
@@ -202,6 +205,9 @@ impl Default for BackwardCompatibleProviderConfig {
             proxy_url: d.proxy_url,
             force_direct: d.force_direct,
             request_timeout_ms: d.request_timeout_ms,
+            planner_model: d.planner_model,
+            vision_model: d.vision_model,
+            summarizer_model: d.summarizer_model,
         }
     }
 }
@@ -216,6 +222,9 @@ impl BackwardCompatibleProviderConfig {
             proxy_url: self.proxy_url,
             force_direct: self.force_direct,
             request_timeout_ms: self.request_timeout_ms,
+            planner_model: self.planner_model,
+            vision_model: self.vision_model,
+            summarizer_model: self.summarizer_model,
         }
     }
 }
@@ -260,6 +269,7 @@ impl BackwardCompatiblePttKeySetting {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct BackwardCompatibleVoiceSettings {
+    api_base_url: Option<String>,
     stt_model: String,
     tts_model: String,
     tts_voice: String,
@@ -279,6 +289,7 @@ impl Default for BackwardCompatibleVoiceSettings {
     fn default() -> Self {
         let d = VoiceSettings::default();
         Self {
+            api_base_url: d.api_base_url,
             stt_model: d.stt_model,
             tts_model: d.tts_model,
             tts_voice: d.tts_voice,
@@ -304,6 +315,7 @@ impl BackwardCompatibleVoiceSettings {
             f32::NAN
         };
         VoiceSettings {
+            api_base_url: self.api_base_url,
             stt_model: self.stt_model,
             tts_model: self.tts_model,
             tts_voice: self.tts_voice,

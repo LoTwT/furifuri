@@ -89,12 +89,66 @@ impl SpeechAxis {
     }
 }
 
+/// Origin of a background task tracked on the overlay axis.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskSource {
+    #[default]
+    Internal,
+    External {
+        agent: String,
+    },
+}
+
+/// Lifecycle status of a background task surfaced in [`TaskSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    #[default]
+    Running,
+    AwaitingApproval,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "running" => Some(Self::Running),
+            "awaiting_approval" => Some(Self::AwaitingApproval),
+            "completed" => Some(Self::Completed),
+            "interrupted" => Some(Self::Interrupted),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// Compact descriptor for an active background task surfaced on the overlay axis.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub task_id: String,
     pub label: String,
     pub progress: Option<u8>,
+    #[serde(default)]
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub pending_approval_id: Option<String>,
+    #[serde(default)]
+    pub tainted: bool,
+    #[serde(default)]
+    pub source: TaskSource,
 }
 
 /// Overlay / window presentation and background task axis (`docs/architecture.md` §2.2).
@@ -371,9 +425,18 @@ mod tests {
                     task_id: "t1".into(),
                     label: "Indexing".into(),
                     progress: Some(50),
+                    ..TaskSummary::default()
                 }],
             },
         };
         assert_eq!(derive_companion_phase(&muted_with_tasks), CompanionPhase::Idle);
+
+        // Legacy TaskSummary JSON without M3/M4 seam fields must deserialize cleanly.
+        let legacy_task: TaskSummary =
+            serde_json::from_str(r#"{"task_id":"bg-1","label":"Work","progress":40}"#).unwrap();
+        assert_eq!(legacy_task.status, TaskStatus::Running);
+        assert_eq!(legacy_task.pending_approval_id, None);
+        assert!(!legacy_task.tainted);
+        assert_eq!(legacy_task.source, TaskSource::Internal);
     }
 }

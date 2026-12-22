@@ -612,6 +612,40 @@ pub(crate) struct VoiceRuntimeNoticeRecord {
     pub(crate) timestamp_ms: u64,
 }
 
+/// Builds the per-turn [`TurnSpeechContext`] for [`VoiceOrchestrator`].
+///
+/// Sunna P0-3 invariant: `has_heavy_tools` is `true` ONLY when this turn actually carries
+/// image/screenshot/file attachments (never globally just because desktop tools are registered
+/// in `ToolRegistry`), keeping ordinary voice turns on `SpeechLane::FastTrack`.
+pub(crate) fn build_turn_speech_context(turn_id: String, input: &TurnInput) -> TurnSpeechContext {
+    let has_media_or_file = input.provenance == InputProvenance::ScreenCapture
+        || input.parts.iter().any(|part| {
+            matches!(
+                part,
+                ContentPart::ImageBlob { .. } | ContentPart::FileBlob { .. }
+            )
+        });
+    let has_attachments = has_media_or_file
+        || input
+            .parts
+            .iter()
+            .any(|part| matches!(part, ContentPart::ContextRef { .. }));
+
+    let mut ctx = TurnSpeechContext::new(turn_id, input.provenance);
+    ctx.user_prompt_text = input.primary_text();
+    ctx.has_attachments = has_attachments;
+    ctx.has_heavy_tools = has_media_or_file;
+    ctx
+}
+
+/// Summary returned by [`AgentHost::emergency_stop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmergencyStopReport {
+    pub(crate) stopped_turns: usize,
+    pub(crate) stopped_background_tasks: usize,
+    pub(crate) stopped_speech: bool,
+}
+
 /// Host audio transport summary returned by [`AgentHost::list_audio_transports`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostAudioTransportInfo {
@@ -1463,23 +1497,13 @@ impl AgentHost {
         // Silent text turns (`Auto`/`Silent` + non-voice) stay unregistered so they never disturb
         // manual `speak_block` playback or consume router resources.
         if is_voice_turn {
-            let has_attachments = input.parts.iter().any(|part| {
-                matches!(
-                    part,
-                    ContentPart::ImageBlob { .. }
-                        | ContentPart::FileBlob { .. }
-                        | ContentPart::ContextRef { .. }
-                )
-            });
             {
                 let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
                 r.voice_eligible_turns.insert(turn_id.clone());
                 r.active_speech_turn_id = Some(turn_id.clone());
             }
             let _enter = self.rt_handle.enter();
-            let mut ctx = TurnSpeechContext::new(turn_id.clone(), input.provenance);
-            ctx.user_prompt_text = input.primary_text();
-            ctx.has_attachments = has_attachments;
+            let ctx = build_turn_speech_context(turn_id.clone(), &input);
             self.voice().begin_turn_with_context(ctx, None);
         }
 
@@ -1674,6 +1698,63 @@ impl AgentHost {
         reason: Option<String>,
     ) -> Result<ApprovalResolution, AgentError> {
         self.runtime.resolve_approval(request_id, approved, reason)
+    }
+
+    /// Unified emergency stop (`ControlAction::EmergencyStop`): immediately halts active speech
+    /// & TTS playback, cancels follow-up capture, and atomically cancels all active/queued
+    /// foreground turns and running background tasks across all conversations.
+    pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
+        let mut stopped_speech = self.voice().status().tts_active;
+        if let Some(report) = self.stop_speech_sync() {
+            stopped_speech = true;
+            self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
+        }
+        let _ = self.cancel_follow_up();
+        let _ = self.audio.clear_playback();
+
+        let bg_before: HashSet<String> = self
+            .runtime
+            .active_background_task_ids()
+            .into_iter()
+            .collect();
+        let runtime = self.runtime.clone();
+        let summaries = self
+            .block_on(async move { runtime.emergency_stop().await })
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+
+        let mut stopped_turns = 0usize;
+        let mut stopped_background_tasks = 0usize;
+        for summary in &summaries {
+            if summary.interrupted {
+                stopped_turns += 1;
+            }
+            if summary
+                .turn_id
+                .as_ref()
+                .is_some_and(|tid| bg_before.contains(tid))
+            {
+                stopped_background_tasks += 1;
+            }
+        }
+
+        let active_conv = self
+            .routing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_conversation_id
+            .clone();
+        if !active_conv.is_empty() {
+            self.runtime
+                .update_speech_axis(&active_conv, SpeechAxis::Silent);
+        }
+
+        EmergencyStopReport {
+            stopped_turns,
+            stopped_background_tasks,
+            stopped_speech,
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2661,13 +2742,6 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         r.active_speech_turn_id = Some(turn_id.clone());
                     }
 
-                    // Arm VoiceOrchestrator with `user_prompt_text` BEFORE submitting to AgentRuntime
-                    // so `ProgressiveSpeechRouter` pre-classifies `FastTrack` vs `Guarded` accurately.
-                    let mut speech_ctx =
-                        TurnSpeechContext::new(turn_id.clone(), InputProvenance::UserVoice);
-                    speech_ctx.user_prompt_text = text.clone();
-                    ctx.voice.begin_turn_with_context(speech_ctx, None);
-
                     let turn_input = TurnInput {
                         intent: TurnIntent::NewTurn,
                         concurrency_policy: ConcurrencyPolicy::Interrupt,
@@ -2677,6 +2751,12 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         foreground: None,
                         client_turn_id: Some(turn_id.clone()),
                     };
+
+                    // Arm VoiceOrchestrator via `build_turn_speech_context` BEFORE submitting so
+                    // `ProgressiveSpeechRouter` pre-classifies `FastTrack` vs `Guarded` accurately
+                    // and `has_heavy_tools` stays `false` for plain voice turns (Sunna P0-3).
+                    let speech_ctx = build_turn_speech_context(turn_id.clone(), &turn_input);
+                    ctx.voice.begin_turn_with_context(speech_ctx, None);
 
                     if let Err(err) = ctx.runtime.send_turn(conv_id.clone(), turn_input).await {
                         let mut r = ctx.routing.lock().unwrap_or_else(|p| p.into_inner());
@@ -4068,5 +4148,117 @@ mod tests {
             "install_test_host directories (cleanup_owned=false) must be left to Rust RAII"
         );
         let _ = fs::remove_dir_all(&unowned_dir);
+    }
+
+    /// M3-PR0 Sunna P0-3 regression guard: registering multiple desktop-style tools in
+    /// `ToolRegistry` MUST NEVER globally set `has_heavy_tools = true`; ordinary voice turns
+    /// still enter `SpeechLane::FastTrack`, while turns carrying image/screenshot/file
+    /// attachments set `has_heavy_tools = true` and enter `SpeechLane::Guarded`.
+    #[test]
+    fn m3_pr0_has_heavy_tools_stays_false_for_plain_voice_turn_even_with_desktop_tools_registered()
+    {
+        use furifuri_agent::{AgentTool, MockLlmProvider, ToolContext, ToolOutput};
+        use furifuri_core::CancelPolicy;
+        use furifuri_voice::router::{SpeechLane, classify_lane};
+        use serde_json::{Value, json};
+
+        struct StubDesktopTool(&'static str);
+        impl AgentTool for StubDesktopTool {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                "Stub desktop tool"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object", "properties": {} })
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+                Box::pin(async { Ok(ToolOutput::ok(json!({ "ok": true }))) })
+            }
+        }
+
+        let _lock = test_bridge_lock();
+        let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-test-heavy-tools-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut registry = ToolRegistry::with_builtin_tools();
+        for name in [
+            "capture_screen",
+            "click_element",
+            "type_text",
+            "read_accessibility_tree",
+        ] {
+            registry.register(Arc::new(StubDesktopTool(name)));
+        }
+        assert!(registry.list_names().len() >= 7);
+
+        let _host = install_test_host(
+            dir.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockLlmProvider::new()),
+            registry,
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        // 1. Plain voice chat turn -> has_heavy_tools MUST be false -> SpeechLane::FastTrack!
+        let plain_voice = TurnInput::text("今天天气怎么样？", InputProvenance::UserVoice);
+        let ctx_plain = build_turn_speech_context("t-plain".into(), &plain_voice);
+        assert!(!ctx_plain.has_heavy_tools);
+        assert!(!ctx_plain.has_attachments);
+        assert_eq!(
+            classify_lane(OutputSafetyMode::Auto, &ctx_plain),
+            SpeechLane::FastTrack
+        );
+
+        // 2. Voice turn with an attached screenshot/image -> has_heavy_tools MUST be true -> Guarded!
+        let mut image_voice = TurnInput::text("看看这张图", InputProvenance::UserVoice);
+        image_voice.parts.push(ContentPart::ImageBlob {
+            blob_id: "a".repeat(64),
+            mime: "image/png".into(),
+            width: Some(1280),
+            height: Some(720),
+            byte_len: 1024,
+        });
+        let ctx_img = build_turn_speech_context("t-img".into(), &image_voice);
+        assert!(ctx_img.has_heavy_tools);
+        assert!(ctx_img.has_attachments);
+        assert_eq!(
+            classify_lane(OutputSafetyMode::Auto, &ctx_img),
+            SpeechLane::Guarded
+        );
+
+        // 3. Voice turn with a FileBlob -> has_heavy_tools MUST be true -> Guarded!
+        let mut file_voice = TurnInput::text("帮我看下文件", InputProvenance::UserVoice);
+        file_voice.parts.push(ContentPart::FileBlob {
+            blob_id: "b".repeat(64),
+            file_name: "spec.pdf".into(),
+            mime: "application/pdf".into(),
+            byte_len: 2048,
+        });
+        let ctx_file = build_turn_speech_context("t-file".into(), &file_voice);
+        assert!(ctx_file.has_heavy_tools);
+        assert!(ctx_file.has_attachments);
+        assert_eq!(
+            classify_lane(OutputSafetyMode::Auto, &ctx_file),
+            SpeechLane::Guarded
+        );
+
+        assert!(reset_test_runtime_state());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

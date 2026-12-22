@@ -39,6 +39,9 @@ pub struct LlmTurnRequest {
     pub api_key: Option<String>,
     /// Optional content-addressed blob store used to read `ImageRef` bytes for multimodal turns.
     pub blob_store: Option<Arc<BlobStore>>,
+    /// Maximum number of recent historical images (`ImageRef` + `FunctionResponse.attachments`)
+    /// Base64-inlined into a single LLM request body; older images degrade in memory only.
+    pub max_inline_history_images: usize,
 }
 
 impl LlmTurnRequest {
@@ -64,6 +67,7 @@ impl fmt::Debug for LlmTurnRequest {
             .field("config", &self.config)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("has_blob_store", &self.blob_store.is_some())
+            .field("max_inline_history_images", &self.max_inline_history_images)
             .finish()
     }
 }
@@ -179,6 +183,7 @@ pub trait AgentLlmProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gemini::DEFAULT_MAX_INLINE_HISTORY_IMAGES;
 
     #[test]
     fn request_debug_redacts_api_key() {
@@ -193,6 +198,7 @@ mod tests {
             config: ProviderConfig::default(),
             api_key: Some(secret.into()),
             blob_store: None,
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         };
         let debug_str = format!("{req:?}");
         assert!(!debug_str.contains(secret));

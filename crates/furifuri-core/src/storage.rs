@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::desktop::BlobAttachment;
 use crate::events::{ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind};
 use crate::patch_coalescer::{BlockKind, BlockSnapshot};
 use crate::protocol::{CancelPolicy, OutputSafetyMode};
@@ -180,7 +181,7 @@ pub struct ConversationSummary {
 }
 
 /// Full hydrated conversation including ordered turns and conversation items.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationRecord {
     pub id: String,
     pub title: String,
@@ -290,7 +291,7 @@ impl ItemKind {
 ///
 /// Covers all [`ItemKind`] variants so `furifuri-storage`, `furifuri-agent`, `barge_in`,
 /// and `furifuri-native` share a single lossless schema without ad-hoc JSON key lookups.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemContent {
     Text {
@@ -335,6 +336,8 @@ pub enum ItemContent {
         is_error: bool,
         #[serde(default)]
         cancelled: bool,
+        #[serde(default)]
+        attachments: Vec<BlobAttachment>,
     },
     ApprovalRequest {
         request_id: String,
@@ -389,7 +392,7 @@ impl ItemContent {
 /// Preserves exact `ord` ordering plus optional `provider_raw_json` and `thought_signature`
 /// so Gemini 3/4 multi-turn `functionCall` and `thought: true` parts roundtrip without losing
 /// required signatures or part ordering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationItem {
     pub id: String,
     pub turn_id: String,
@@ -576,6 +579,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                 response,
                 is_error,
                 cancelled,
+                ..
             } => {
                 let status = if cancelled {
                     ToolCallStatus::Cancelled
@@ -953,6 +957,41 @@ pub struct ProviderConfig {
     /// When `true`, bypasses system/configured proxies and connects directly.
     pub force_direct: bool,
     pub request_timeout_ms: u64,
+    /// Optional M4 role model override for planning (falls back to `primary_model`).
+    #[serde(default)]
+    pub planner_model: Option<String>,
+    /// Optional M4 role model override for vision / screen grounding (falls back to `primary_model`).
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    /// Optional M4 role model override for summarization / tail handoff (falls back to `lite_model`).
+    #[serde(default)]
+    pub summarizer_model: Option<String>,
+}
+
+impl ProviderConfig {
+    pub fn effective_planner_model(&self) -> &str {
+        self.planner_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(self.primary_model.as_str())
+    }
+
+    pub fn effective_vision_model(&self) -> &str {
+        self.vision_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(self.primary_model.as_str())
+    }
+
+    pub fn effective_summarizer_model(&self) -> &str {
+        self.summarizer_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(self.lite_model.as_str())
+    }
 }
 
 impl Default for ProviderConfig {
@@ -965,6 +1004,9 @@ impl Default for ProviderConfig {
             proxy_url: None,
             force_direct: false,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            planner_model: None,
+            vision_model: None,
+            summarizer_model: None,
         }
     }
 }
@@ -1026,6 +1068,10 @@ impl TtsBackendKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceSettings {
+    /// Optional dedicated API base URL for STT/TTS (falls back to `ProviderConfig.api_base_url`
+    /// when `None` or blank, decoupling voice endpoints from the primary LLM endpoint).
+    #[serde(default)]
+    pub api_base_url: Option<String>,
     pub stt_model: String,
     pub tts_model: String,
     pub tts_voice: String,
@@ -1042,6 +1088,16 @@ pub struct VoiceSettings {
 }
 
 impl VoiceSettings {
+    /// Resolves the effective API base URL for voice endpoints, falling back to
+    /// `provider.api_base_url` when `self.api_base_url` is unset or blank.
+    pub fn effective_api_base_url<'a>(&'a self, provider: &'a ProviderConfig) -> &'a str {
+        self.api_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(provider.api_base_url.as_str())
+    }
+
     /// Strictly validates all persisted/DTO voice settings bounds and required strings.
     pub fn validate(&self) -> Result<(), String> {
         if self.stt_model.trim().is_empty() {
@@ -1084,6 +1140,11 @@ impl VoiceSettings {
     /// Normalizes hand-edited or legacy deserialized voice settings into valid bounds,
     /// replacing blank required strings or non-finite floats with defaults and clamping ranges.
     pub fn normalized(mut self) -> Self {
+        self.api_base_url = self.api_base_url.and_then(|url| {
+            let trimmed = url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+
         let stt = self.stt_model.trim();
         self.stt_model = if stt.is_empty() {
             DEFAULT_STT_MODEL.to_owned()
@@ -1135,6 +1196,7 @@ impl VoiceSettings {
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
+            api_base_url: None,
             stt_model: DEFAULT_STT_MODEL.to_owned(),
             tts_model: DEFAULT_TTS_MODEL.to_owned(),
             tts_voice: DEFAULT_TTS_VOICE.to_owned(),
@@ -1289,6 +1351,7 @@ mod tests {
                     response: serde_json::json!({"ok": true}),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
             ),
             (
@@ -1423,6 +1486,7 @@ mod tests {
                     response: serde_json::json!({"healthy": true}),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
                 None,
                 None,
@@ -1568,6 +1632,7 @@ mod tests {
                 response: serde_json::json!({"cancelled": true}),
                 is_error: true,
                 cancelled: true,
+                attachments: Vec::new(),
             },
             None,
             None,
@@ -1703,5 +1768,49 @@ mod tests {
         let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy.provider.primary_model, "gemini-2.5-flash");
         assert_eq!(legacy.provider.lite_model, "gemini-2.5-flash-lite");
+        assert_eq!(legacy.provider.planner_model, None);
+        assert_eq!(legacy.provider.vision_model, None);
+        assert_eq!(legacy.provider.summarizer_model, None);
+        assert_eq!(legacy.provider.effective_planner_model(), "gemini-2.5-flash");
+        assert_eq!(legacy.provider.effective_vision_model(), "gemini-2.5-flash");
+        assert_eq!(legacy.provider.effective_summarizer_model(), "gemini-2.5-flash-lite");
+        assert_eq!(legacy.voice.api_base_url, None);
+        assert_eq!(
+            legacy.voice.effective_api_base_url(&legacy.provider),
+            DEFAULT_GEMINI_API_BASE_URL
+        );
+
+        let mut custom_provider = legacy.provider.clone();
+        custom_provider.planner_model = Some("gemini-3.8-pro".into());
+        custom_provider.vision_model = Some("gemini-3.8-vision".into());
+        custom_provider.summarizer_model = Some("gemini-3.5-flash-lite".into());
+        assert_eq!(custom_provider.effective_planner_model(), "gemini-3.8-pro");
+        assert_eq!(custom_provider.effective_vision_model(), "gemini-3.8-vision");
+        assert_eq!(
+            custom_provider.effective_summarizer_model(),
+            "gemini-3.5-flash-lite"
+        );
+
+        let custom_voice = VoiceSettings {
+            api_base_url: Some("  https://voice.example.com  ".into()),
+            ..VoiceSettings::default()
+        };
+        assert_eq!(
+            custom_voice.effective_api_base_url(&custom_provider),
+            "https://voice.example.com"
+        );
+        let normalized_voice = custom_voice.normalized();
+        assert_eq!(
+            normalized_voice.api_base_url.as_deref(),
+            Some("https://voice.example.com")
+        );
+
+        // Legacy SQLite FunctionResponse JSON without `attachments` must deserialize cleanly.
+        let legacy_fr_json = r#"{"type":"function_response","call_id":"c1","name":"time","response":{"ok":true},"is_error":false,"cancelled":false}"#;
+        let legacy_fr: ItemContent = serde_json::from_str(legacy_fr_json).unwrap();
+        assert!(matches!(
+            legacy_fr,
+            ItemContent::FunctionResponse { ref attachments, .. } if attachments.is_empty()
+        ));
     }
 }

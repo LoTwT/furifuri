@@ -12,13 +12,14 @@
 //!   `functionResponse` parts into one `"role": "user"` `Content` with JSON-Object responses;
 //! - Enforces `<= 14 MiB` total raw `inlineData` image bytes before Base64 encoding.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use furifuri_core::{
-    BlobStore, ItemContent, ItemRole, ProviderConfig, TurnFailureKind, UsageStats,
+    BlobStore, ConversationItem, ItemContent, ItemRole, ProviderConfig, TurnFailureKind,
+    UsageStats,
 };
 use furifuri_net::NetError;
 pub use furifuri_net::{
@@ -41,6 +42,72 @@ use crate::sse::{SseEvent, SseFrameDecoder};
 /// Maximum total raw image bytes allowed in a single Gemini REST request (14 MiB),
 /// leaving headroom under Gemini's 20 MB REST body ceiling after ~33% Base64 expansion.
 pub const MAX_INLINE_IMAGE_BYTES: usize = 14 * 1024 * 1024;
+
+/// Default rolling window ceiling for historical images (`ImageRef` + `FunctionResponse`
+/// `image/*` attachments) inlined as Base64 into a single LLM request body.
+pub const DEFAULT_MAX_INLINE_HISTORY_IMAGES: usize = 3;
+
+/// Identifies a specific inline-eligible image slot inside `LlmTurnRequest::items`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InlineImageSlot {
+    pub item_index: usize,
+    /// `None` for `ItemContent::ImageRef`; `Some(idx)` for `FunctionResponse.attachments[idx]`.
+    pub attachment_index: Option<usize>,
+}
+
+/// Reverse-scans `items` and selects at most `max_images` most recent image slots across both
+/// `ItemRole::User` `ImageRef` items and `ItemRole::Tool` `FunctionResponse` `image/*`
+/// attachments.
+///
+/// Shared by [`build_gemini_request_body`] (rolling window degradation) and
+/// [`crate::AgentRuntime`] (closed-loop taint detection) so both layers agree identically on
+/// which historical images are actually sent to the model.
+pub fn select_inline_history_image_slots(
+    items: &[ConversationItem],
+    max_images: usize,
+) -> HashSet<InlineImageSlot> {
+    let mut selected = HashSet::new();
+    if max_images == 0 {
+        return selected;
+    }
+
+    for (item_index, item) in items.iter().enumerate().rev() {
+        if selected.len() >= max_images {
+            break;
+        }
+        match item.role {
+            ItemRole::User => {
+                if let Ok(ItemContent::ImageRef { blob_id, .. }) = item.decode_content()
+                    && !blob_id.trim().is_empty()
+                {
+                    selected.insert(InlineImageSlot {
+                        item_index,
+                        attachment_index: None,
+                    });
+                }
+            }
+            ItemRole::Tool => {
+                if let Ok(ItemContent::FunctionResponse { attachments, .. }) = item.decode_content()
+                {
+                    for (att_idx, att) in attachments.iter().enumerate().rev() {
+                        if selected.len() >= max_images {
+                            break;
+                        }
+                        if att.is_image() && !att.blob_id.trim().is_empty() {
+                            selected.insert(InlineImageSlot {
+                                item_index,
+                                attachment_index: Some(att_idx),
+                            });
+                        }
+                    }
+                }
+            }
+            ItemRole::Model | ItemRole::System => {}
+        }
+    }
+
+    selected
+}
 
 /// Default TCP/TLS connection timeout for Gemini HTTP requests.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 20;
@@ -117,15 +184,24 @@ struct PendingToolResponse {
     call_id: String,
     name: String,
     response_obj: Value,
+    parts: Vec<Value>,
 }
 
-fn build_function_response_part(wire_id: Option<&str>, name: String, response_obj: Value) -> Value {
+fn build_function_response_part(
+    wire_id: Option<&str>,
+    name: String,
+    response_obj: Value,
+    parts: Vec<Value>,
+) -> Value {
     let mut fr = Map::new();
     if let Some(id) = wire_id.filter(|s| !s.is_empty()) {
         fr.insert("id".to_owned(), Value::String(id.to_owned()));
     }
     fr.insert("name".to_owned(), Value::String(name));
     fr.insert("response".to_owned(), response_obj);
+    if !parts.is_empty() {
+        fr.insert("parts".to_owned(), Value::Array(parts));
+    }
 
     // M1-PR0 F1 invariant: NEVER attach `thoughtSignature` to `functionResponse`.
     let mut part = Map::new();
@@ -168,6 +244,7 @@ fn flush_pending_tool_responses(
                     mc.wire_id.as_deref(),
                     resp.name.clone(),
                     resp.response_obj.clone(),
+                    resp.parts.clone(),
                 );
                 push_content_part(contents, "user", part);
             }
@@ -186,7 +263,7 @@ fn flush_pending_tool_responses(
         } else {
             (!resp.call_id.is_empty()).then_some(resp.call_id.as_str())
         };
-        let part = build_function_response_part(wire_id, resp.name, resp.response_obj);
+        let part = build_function_response_part(wire_id, resp.name, resp.response_obj, resp.parts);
         push_content_part(contents, "user", part);
     }
 
@@ -225,8 +302,10 @@ pub fn build_gemini_request_body(
     let mut total_inline_image_bytes: usize = 0;
     let mut pending_model_calls: Vec<ModelCallWireInfo> = Vec::new();
     let mut pending_tool_responses: Vec<PendingToolResponse> = Vec::new();
+    let kept_images =
+        select_inline_history_image_slots(&request.items, request.max_inline_history_images);
 
-    for item in &request.items {
+    for (item_index, item) in request.items.iter().enumerate() {
         match item.role {
             ItemRole::System => {
                 // Control/UI records (ApprovalRequest, ApprovalDecision, ErrorNotice, SystemNotice)
@@ -256,6 +335,19 @@ pub fn build_gemini_request_body(
                         byte_len,
                         ..
                     } => {
+                        let slot = InlineImageSlot {
+                            item_index,
+                            attachment_index: None,
+                        };
+                        if !kept_images.contains(&slot) {
+                            push_content_part(
+                                &mut contents,
+                                "user",
+                                json!({ "text": "[historical image omitted]" }),
+                            );
+                            continue;
+                        }
+
                         let declared_len = usize::try_from(byte_len).unwrap_or(usize::MAX);
                         let declared_total = total_inline_image_bytes.saturating_add(declared_len);
                         if declared_total > MAX_INLINE_IMAGE_BYTES {
@@ -395,14 +487,79 @@ pub fn build_gemini_request_body(
                     name,
                     response,
                     is_error,
+                    attachments,
                     ..
                 } = decoded
                 {
-                    let response_obj = ensure_json_object_response(response, is_error);
+                    let mut response_obj = ensure_json_object_response(response, is_error);
+                    let mut parts = Vec::new();
+                    let mut omitted_any_media = false;
+
+                    for (att_idx, att) in attachments.iter().enumerate() {
+                        if !att.is_image() || att.blob_id.trim().is_empty() {
+                            continue;
+                        }
+                        let slot = InlineImageSlot {
+                            item_index,
+                            attachment_index: Some(att_idx),
+                        };
+                        if !kept_images.contains(&slot) {
+                            omitted_any_media = true;
+                            continue;
+                        }
+
+                        let declared_len = usize::try_from(att.byte_len).unwrap_or(usize::MAX);
+                        let declared_total = total_inline_image_bytes.saturating_add(declared_len);
+                        if declared_total > MAX_INLINE_IMAGE_BYTES {
+                            return Err(AgentError::InlineImageLimitExceeded {
+                                total_bytes: declared_total,
+                                limit_bytes: MAX_INLINE_IMAGE_BYTES,
+                            });
+                        }
+
+                        let store = request
+                            .blob_store
+                            .as_deref()
+                            .or(fallback_blob_store)
+                            .ok_or_else(|| {
+                                AgentError::InvalidInput(format!(
+                                    "blob store is required to encode tool attachment blob `{}`",
+                                    att.blob_id
+                                ))
+                            })?;
+                        let bytes = store.read_bytes(&att.blob_id)?;
+                        let actual_total = total_inline_image_bytes.saturating_add(bytes.len());
+                        if actual_total > MAX_INLINE_IMAGE_BYTES {
+                            return Err(AgentError::InlineImageLimitExceeded {
+                                total_bytes: actual_total,
+                                limit_bytes: MAX_INLINE_IMAGE_BYTES,
+                            });
+                        }
+                        total_inline_image_bytes = actual_total;
+
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": att.mime,
+                                "data": encoded,
+                            }
+                        }));
+                    }
+
+                    if omitted_any_media
+                        && let Value::Object(map) = &mut response_obj
+                    {
+                        map.insert(
+                            "_omitted_media".to_owned(),
+                            Value::String("historical screenshot omitted".to_owned()),
+                        );
+                    }
+
                     pending_tool_responses.push(PendingToolResponse {
                         call_id,
                         name,
                         response_obj,
+                        parts,
                     });
                 }
             }
@@ -1409,6 +1566,7 @@ mod tests {
                     response: json!("2026-12-21T03:00:00Z"),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
                 None,
                 Some("sig-call-001".into()),
@@ -1426,6 +1584,7 @@ mod tests {
                     response: json!({ "recorded": true }),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
                 None,
                 None,
@@ -1444,6 +1603,7 @@ mod tests {
             config: ProviderConfig::default(),
             api_key: Some("AIzaSy-test".into()),
             blob_store: None,
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         };
 
         let body = build_gemini_request_body(&req, None).expect("request body should build");
@@ -1573,6 +1733,7 @@ mod tests {
                     response: json!({ "order": 2 }),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
                 None,
                 None,
@@ -1590,6 +1751,7 @@ mod tests {
                     response: json!({ "order": 1 }),
                     is_error: false,
                     cancelled: false,
+                    attachments: Vec::new(),
                 },
                 None,
                 None,
@@ -1608,6 +1770,7 @@ mod tests {
             config: ProviderConfig::default(),
             api_key: Some("k".into()),
             blob_store: None,
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         };
 
         let body = build_gemini_request_body(&req, None).unwrap();
@@ -1674,6 +1837,7 @@ mod tests {
             config: ProviderConfig::default(),
             api_key: Some("AIzaSy-test".into()),
             blob_store: Some(blobs.clone()),
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         };
         let body = build_gemini_request_body(&req_ok, None).expect("14 MiB exact should pass");
         assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 2);
@@ -1868,6 +2032,7 @@ mod tests {
             config: config.clone(),
             api_key: Some("secret-test-key-xyz".into()),
             blob_store: None,
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
         };
         let mut stream = provider
             .stream_turn(req.clone(), CancellationToken::new())
@@ -1900,5 +2065,475 @@ mod tests {
         assert!(!err.to_string().contains("secret-test-key-xyz"));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn m3_pr0_function_response_parts_wire_format_no_ref_no_thought_signature_and_wire_id_rule() {
+        use furifuri_core::{BlobAttachment, ScreenCaptureMeta, ScreenRect};
+
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-agent-fr-parts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+        let png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0x11,
+        ];
+        let rec = blobs.put(&png, "image/png").unwrap();
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+
+        let att = BlobAttachment {
+            blob_id: rec.blob_id.clone(),
+            mime: "image/png".into(),
+            width: Some(2),
+            height: Some(2),
+            byte_len: rec.byte_len,
+            screen_capture: Some(ScreenCaptureMeta {
+                display_id: 1,
+                capture_rect: ScreenRect::new(0.0, 0.0, 1440.0, 900.0),
+                image_width_px: 2,
+                image_height_px: 2,
+                scale_factor: 2.0,
+                target_window_id: Some(77),
+                captured_at_ms: 1234,
+            }),
+        };
+
+        // Two parallel functionCalls: first WITH wire `"id"`, second WITHOUT wire `"id"`.
+        let items = vec![
+            ConversationItem::from_content(
+                "u0",
+                "t-mm",
+                0,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: "Take two screenshots".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fc-with-id",
+                "t-mm",
+                1,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "wire-id-1".into(),
+                    name: "capture_screen".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                Some(r#"{"functionCall":{"id":"wire-id-1","name":"capture_screen","args":{}},"thoughtSignature":"sig-1"}"#.into()),
+                Some("sig-1".into()),
+                2,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fc-no-id",
+                "t-mm",
+                2,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "internal-call-2".into(),
+                    name: "capture_window".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                Some(r#"{"functionCall":{"name":"capture_window","args":{}}}"#.into()),
+                None,
+                3,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr-1",
+                "t-mm",
+                3,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "wire-id-1".into(),
+                    name: "capture_screen".into(),
+                    response: json!({ "ok": true, "display_id": 1 }),
+                    is_error: false,
+                    cancelled: false,
+                    attachments: vec![att.clone()],
+                },
+                None,
+                // Even if ConversationItem.thought_signature is populated, M1-PR0 F1 forbids it on wire.
+                Some("sig-must-be-stripped".into()),
+                4,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr-2",
+                "t-mm",
+                4,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "internal-call-2".into(),
+                    name: "capture_window".into(),
+                    response: json!({ "ok": true, "window_id": 77 }),
+                    is_error: false,
+                    cancelled: false,
+                    attachments: vec![att],
+                },
+                None,
+                None,
+                5,
+            )
+            .unwrap(),
+        ];
+
+        let req = LlmTurnRequest {
+            conversation_id: "c-mm".into(),
+            turn_id: "t-mm".into(),
+            model: None,
+            system_instruction: None,
+            items,
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: Some(blobs),
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+        };
+
+        let body = build_gemini_request_body(&req, None).unwrap();
+        let body_str = body.to_string();
+        assert!(!body_str.contains("$ref"), "wire body must NEVER inject $ref: {body_str}");
+
+        let fr_parts = body["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(fr_parts.len(), 2);
+
+        // Part 0: has wire `"id"`, `"name"`, `"response"`, `"parts": [{ "inlineData": ... }]`, NO `thoughtSignature`.
+        assert!(fr_parts[0].get("thoughtSignature").is_none());
+        let fr0 = &fr_parts[0]["functionResponse"];
+        assert_eq!(fr0["id"], "wire-id-1");
+        assert_eq!(fr0["name"], "capture_screen");
+        assert_eq!(fr0["response"], json!({ "ok": true, "display_id": 1 }));
+        assert_eq!(
+            fr0["parts"],
+            json!([{ "inlineData": { "mimeType": "image/png", "data": expected_b64 } }])
+        );
+
+        // Part 1: NO wire `"id"`, has `"parts"`.
+        assert!(fr_parts[1].get("thoughtSignature").is_none());
+        let fr1 = &fr_parts[1]["functionResponse"];
+        assert!(fr1.get("id").is_none());
+        assert_eq!(fr1["name"], "capture_window");
+        assert_eq!(fr1["parts"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_pr0_rolling_window_evicts_old_images_in_memory_without_mutating_items() {
+        use furifuri_core::BlobAttachment;
+
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-agent-rolling-win-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+
+        let mk_blob = |tag: u8| {
+            let data = vec![tag; 64];
+            let rec = blobs.put(&data, "image/png").unwrap();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+            (rec, b64)
+        };
+        let (b1, _b64_1) = mk_blob(1);
+        let (b2, _b64_2) = mk_blob(2);
+        let (b3, b64_3) = mk_blob(3);
+        let (b4, b64_4) = mk_blob(4);
+        let (b5, b64_5) = mk_blob(5);
+
+        let items = vec![
+            // Image #1 (oldest ImageRef -> EVICTED)
+            ConversationItem::from_content(
+                "img-1",
+                "t1",
+                0,
+                ItemRole::User,
+                &ItemContent::ImageRef {
+                    blob_id: b1.blob_id.clone(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    byte_len: b1.byte_len,
+                    caption: None,
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fc-1",
+                "t1",
+                1,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "c1".into(),
+                    name: "capture_screen".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                None,
+                None,
+                2,
+            )
+            .unwrap(),
+            // Image #2 (old FunctionResponse screenshot -> EVICTED)
+            ConversationItem::from_content(
+                "fr-1",
+                "t1",
+                2,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "c1".into(),
+                    name: "capture_screen".into(),
+                    response: json!({ "shot": 2 }),
+                    is_error: false,
+                    cancelled: false,
+                    attachments: vec![BlobAttachment {
+                        blob_id: b2.blob_id.clone(),
+                        mime: "image/png".into(),
+                        width: None,
+                        height: None,
+                        byte_len: b2.byte_len,
+                        screen_capture: None,
+                    }],
+                },
+                None,
+                None,
+                3,
+            )
+            .unwrap(),
+            // Image #3 (kept)
+            ConversationItem::from_content(
+                "img-3",
+                "t2",
+                0,
+                ItemRole::User,
+                &ItemContent::ImageRef {
+                    blob_id: b3.blob_id.clone(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    byte_len: b3.byte_len,
+                    caption: None,
+                },
+                None,
+                None,
+                4,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fc-2",
+                "t2",
+                1,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "c2".into(),
+                    name: "capture_screen".into(),
+                    args_json: "{}".into(),
+                    cancel_policy: CancelPolicy::Abortable,
+                },
+                None,
+                None,
+                5,
+            )
+            .unwrap(),
+            // Image #4 (kept FunctionResponse screenshot)
+            ConversationItem::from_content(
+                "fr-2",
+                "t2",
+                2,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "c2".into(),
+                    name: "capture_screen".into(),
+                    response: json!({ "shot": 4 }),
+                    is_error: false,
+                    cancelled: false,
+                    attachments: vec![BlobAttachment {
+                        blob_id: b4.blob_id.clone(),
+                        mime: "image/png".into(),
+                        width: None,
+                        height: None,
+                        byte_len: b4.byte_len,
+                        screen_capture: None,
+                    }],
+                },
+                None,
+                None,
+                6,
+            )
+            .unwrap(),
+            // Image #5 (newest ImageRef -> kept)
+            ConversationItem::from_content(
+                "img-5",
+                "t3",
+                0,
+                ItemRole::User,
+                &ItemContent::ImageRef {
+                    blob_id: b5.blob_id.clone(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    byte_len: b5.byte_len,
+                    caption: None,
+                },
+                None,
+                None,
+                7,
+            )
+            .unwrap(),
+        ];
+
+        let original_fr1_snapshot = items[2].clone();
+
+        let req = LlmTurnRequest {
+            conversation_id: "c-win".into(),
+            turn_id: "t3".into(),
+            model: None,
+            system_instruction: None,
+            items: items.clone(),
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: Some(blobs),
+            max_inline_history_images: 3,
+        };
+
+        let body = build_gemini_request_body(&req, None).unwrap();
+        let contents = body["contents"].as_array().unwrap();
+
+        // 0: user(img-1 omitted) -> 1: model(fc-1) -> 2: user(fr-1 omitted + img-3 kept)
+        // -> 3: model(fc-2) -> 4: user(fr-2 kept + img-5 kept)
+        assert_eq!(
+            contents[0]["parts"][0],
+            json!({ "text": "[historical image omitted]" })
+        );
+
+        let fr1_wire = &contents[2]["parts"][0]["functionResponse"];
+        assert!(fr1_wire.get("parts").is_none(), "evicted screenshot must omit `parts`");
+        assert_eq!(
+            fr1_wire["response"],
+            json!({ "shot": 2, "_omitted_media": "historical screenshot omitted" })
+        );
+
+        let img3_wire = &contents[2]["parts"][1];
+        assert_eq!(img3_wire["inlineData"]["data"], b64_3);
+
+        let fr2_wire = &contents[4]["parts"][0]["functionResponse"];
+        assert_eq!(fr2_wire["parts"][0]["inlineData"]["data"], b64_4);
+        assert!(fr2_wire["response"].get("_omitted_media").is_none());
+
+        let img5_wire = &contents[4]["parts"][1];
+        assert_eq!(img5_wire["inlineData"]["data"], b64_5);
+
+        // Source ConversationItem remains untouched (in-memory degradation only).
+        assert_eq!(items[2], original_fr1_snapshot);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_pr0_inline_image_14mib_gate_counts_function_response_attachments_and_ignores_evicted() {
+        use furifuri_core::BlobAttachment;
+
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-agent-fr-14mib-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+
+        let huge_evicted = blobs.put(&vec![0x11u8; 10 * 1024 * 1024], "image/png").unwrap();
+        let seven_mib = blobs.put(&vec![0x22u8; 7 * 1024 * 1024], "image/png").unwrap();
+        let seven_mib_plus = blobs
+            .put(&vec![0x33u8; 7 * 1024 * 1024 + 1], "image/png")
+            .unwrap();
+        let tiny = blobs.put(&[0x44u8; 32], "image/png").unwrap();
+
+        // Evicted 10 MiB image + 3 tiny images inside window => passes (evicted bytes NOT counted).
+        let mk_img = |id: &str, rec: &furifuri_core::BlobRecord| {
+            ConversationItem::from_content(
+                id,
+                "t1",
+                0,
+                ItemRole::User,
+                &ItemContent::ImageRef {
+                    blob_id: rec.blob_id.clone(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    byte_len: rec.byte_len,
+                    caption: None,
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap()
+        };
+        let req_evicted_ok = LlmTurnRequest {
+            conversation_id: "c1".into(),
+            turn_id: "t1".into(),
+            model: None,
+            system_instruction: None,
+            items: vec![
+                mk_img("old-10m", &huge_evicted),
+                mk_img("new-1", &tiny),
+                mk_img("new-2", &tiny),
+                mk_img("new-3", &tiny),
+            ],
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: Some(blobs.clone()),
+            max_inline_history_images: 3,
+        };
+        assert!(build_gemini_request_body(&req_evicted_ok, None).is_ok());
+
+        // 7 MiB ImageRef + 7 MiB+1 FunctionResponse attachment in window => InlineImageLimitExceeded.
+        let fr_big = ConversationItem::from_content(
+            "fr-big",
+            "t1",
+            1,
+            ItemRole::Tool,
+            &ItemContent::FunctionResponse {
+                call_id: "c1".into(),
+                name: "capture_screen".into(),
+                response: json!({ "ok": true }),
+                is_error: false,
+                cancelled: false,
+                attachments: vec![BlobAttachment {
+                    blob_id: seven_mib_plus.blob_id.clone(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    byte_len: seven_mib_plus.byte_len,
+                    screen_capture: None,
+                }],
+            },
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+        let req_over_limit = LlmTurnRequest {
+            items: vec![mk_img("u-7m", &seven_mib), fr_big],
+            ..req_evicted_ok
+        };
+        let err = build_gemini_request_body(&req_over_limit, None).unwrap_err();
+        assert!(matches!(err, AgentError::InlineImageLimitExceeded { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
