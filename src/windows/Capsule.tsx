@@ -25,6 +25,7 @@ import {
   capsuleOpen,
   capsuleStatus,
   capsuleSubtitle,
+  clearScreenCapturePrivacyNotice,
   closeCapsule,
   computeCapsulePlacement,
   currentPlatformLabel,
@@ -104,6 +105,7 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
 
   cleanup(() => {
     clearAutoHideTimer();
+    clearScreenCapturePrivacyNotice();
   });
 
   const placementOrigin = () => {
@@ -204,6 +206,7 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
   };
 
   let lastEffectApprovalId: string | null = null;
+  let lastEffectCaptureToken: number | null = null;
 
   // Smart non-focus-stealing auto-show on voice/approval/screen-capture activity & configurable auto-hide on idle.
   effect(() => {
@@ -220,14 +223,18 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
     const newApprovalArrived =
       pendingApprovalId !== null && pendingApprovalId !== lastEffectApprovalId;
     lastEffectApprovalId = pendingApprovalId;
+    const captureToken = captureNotice?.token ?? null;
+    const newCaptureArrived =
+      captureToken !== null && captureToken !== lastEffectCaptureToken;
+    lastEffectCaptureToken = captureToken;
 
     if (shouldAutoShowCapsule(proj) || blockSpeaking !== null || captureNotice !== null) {
       clearAutoHideTimer();
-      if (!isOpen && (!suppressed || newApprovalArrived || captureNotice !== null)) {
+      if (!isOpen && (!suppressed || newApprovalArrived || newCaptureArrived)) {
         queueMicrotask(() => {
           const latest = untracked(sessionProjection);
           const latestCapture = untracked(screenCaptureNotice);
-          if ((newApprovalArrived || latestCapture !== null) && untracked(capsuleAutoSuppressed)) {
+          if ((newApprovalArrived || newCaptureArrived) && untracked(capsuleAutoSuppressed)) {
             capsuleAutoSuppressed.set(false);
           }
           if (

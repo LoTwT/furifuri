@@ -3,7 +3,7 @@
 //! [`furifuri_agent::ToolRegistry`] without exposing any app-listing tool.
 
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use furifuri_agent::{AgentError, AgentTool, ToolContext, ToolOutput, ToolRegistry};
 use furifuri_core::{
@@ -636,19 +636,65 @@ impl AgentTool for CaptureScreenTool {
             let executor = Arc::clone(&self.executor);
             let blobs = Arc::clone(&self.blobs);
             let timeout = self.timeout;
+            let started = Instant::now();
+            let worker_cancel = ctx.cancel_token.child_token();
+            let cancel_for_worker = worker_cancel.clone();
             let capture_handle = tokio::task::spawn_blocking(move || {
-                let frame = executor.capture_single_frame(timeout)?;
+                if cancel_for_worker.is_cancelled() {
+                    return Err(DesktopError::TimedOut(
+                        "screen capture cancelled before execution".to_owned(),
+                    ));
+                }
+                let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                };
+                if remaining.is_zero() {
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+
+                let frame = executor.capture_single_frame(remaining)?;
+
+                // Re-check cancellation and timeout BEFORE writing to BlobStore so a detached
+                // blocking worker never silently persists bytes after cancel/timeout.
+                if cancel_for_worker.is_cancelled() || started.elapsed() >= timeout {
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture cancelled or timed out after {}ms before persistence",
+                        started.elapsed().as_millis()
+                    )));
+                }
+
                 let record = blobs.put(&frame.jpeg_bytes, frame.mime()).map_err(|err| {
                     DesktopError::ExecutionFailed(format!(
                         "failed to store captured screenshot in BlobStore: {err}"
                     ))
                 })?;
+
+                // Roll back newly created blob if cancel/timeout raced with disk write.
+                if cancel_for_worker.is_cancelled() || started.elapsed() >= timeout {
+                    if !record.deduplicated {
+                        let _ = blobs.remove(&record.blob_id);
+                    }
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture cancelled or timed out during persistence after {}ms",
+                        started.elapsed().as_millis()
+                    )));
+                }
+
                 Ok::<_, DesktopError>((frame, record))
             });
 
             let timed_result = tokio::select! {
                 biased;
-                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                _ = ctx.cancel_token.cancelled() => {
+                    worker_cancel.cancel();
+                    return Err(AgentError::Cancelled);
+                }
                 res = tokio::time::timeout(timeout, capture_handle) => res,
             };
 
@@ -683,6 +729,7 @@ impl AgentTool for CaptureScreenTool {
                     )));
                 }
                 Err(_elapsed) => {
+                    worker_cancel.cancel();
                     return Ok(ToolOutput::err(format!(
                         "screen capture timed out after {}ms",
                         timeout.as_millis()
@@ -691,6 +738,9 @@ impl AgentTool for CaptureScreenTool {
             };
 
             if ctx.cancel_token.is_cancelled() {
+                if !record.deduplicated {
+                    let _ = self.blobs.remove(&record.blob_id);
+                }
                 return Err(AgentError::Cancelled);
             }
 

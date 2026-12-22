@@ -287,6 +287,7 @@ struct MockScreenCaptureState {
 pub struct MockScreenCaptureExecutor {
     state: Mutex<MockScreenCaptureState>,
     capture_calls: AtomicUsize,
+    completed_capture_calls: AtomicUsize,
     request_calls: AtomicUsize,
 }
 
@@ -319,6 +320,7 @@ impl MockScreenCaptureExecutor {
                 failure: None,
             }),
             capture_calls: AtomicUsize::new(0),
+            completed_capture_calls: AtomicUsize::new(0),
             request_calls: AtomicUsize::new(0),
         }
     }
@@ -359,6 +361,10 @@ impl MockScreenCaptureExecutor {
         self.capture_calls.load(Ordering::SeqCst)
     }
 
+    pub fn completed_capture_call_count(&self) -> usize {
+        self.completed_capture_calls.load(Ordering::SeqCst)
+    }
+
     pub fn request_permission_call_count(&self) -> usize {
         self.request_calls.load(Ordering::SeqCst)
     }
@@ -390,6 +396,13 @@ impl ScreenCaptureExecutor for MockScreenCaptureExecutor {
     }
 
     fn capture_single_frame(&self, timeout: Duration) -> Result<CapturedFrame, DesktopError> {
+        struct CompletionGuard<'a>(&'a AtomicUsize);
+        impl Drop for CompletionGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _done = CompletionGuard(&self.completed_capture_calls);
         self.capture_calls.fetch_add(1, Ordering::SeqCst);
         let (permission, delay, failure, mut frame) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());

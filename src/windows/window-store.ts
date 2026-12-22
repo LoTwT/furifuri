@@ -1161,7 +1161,10 @@ export async function refreshVoiceDiagnostics(): Promise<void> {
  */
 export async function stopSpeechOnly(): Promise<JsVoiceActionResult> {
   speakingBlockId.set(null);
-  if (!shouldAutoShowCapsule(untracked(sessionProjection))) {
+  if (
+    !shouldAutoShowCapsule(untracked(sessionProjection)) &&
+    untracked(screenCaptureNotice) === null
+  ) {
     capsuleAutoSuppressed.set(false);
   }
   let result: JsVoiceActionResult = { accepted: false, reason: "voice_bridge_unavailable" };
@@ -1407,7 +1410,9 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
       hasTurnStarted ||
       newCaptureStarted ||
       newApprovalArrived ||
-      (!shouldAutoShowCapsule(next) && speakingBlockId() === null)
+      (!shouldAutoShowCapsule(next) &&
+        speakingBlockId() === null &&
+        screenCaptureNotice() === null)
     ) {
       capsuleAutoSuppressed.set(false);
     }

@@ -555,13 +555,19 @@ export function CapsuleView(props: CapsuleViewProps) {
     props.onInterrupt?.();
   };
 
+  const hasDualBannerAndApproval = computed(
+    () => currentScreenCaptureNotice() != null && currentPendingApproval() != null,
+  );
+
   return (
     <View
       testID={props.testID ?? "capsule-view"}
       class={
-        isExpanded() || currentPendingApproval() != null || currentScreenCaptureNotice() != null
-          ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
-          : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
+        hasDualBannerAndApproval()
+          ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1.5`
+          : isExpanded() || currentPendingApproval() != null || currentScreenCaptureNotice() != null
+            ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
+            : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
       }
     >
       {() => {
@@ -570,7 +576,11 @@ export function CapsuleView(props: CapsuleViewProps) {
         return (
           <View
             testID="capsule-screen-capture-badge"
-            class="flex-row items-center justify-between gap-2 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/40"
+            class={
+              hasDualBannerAndApproval()
+                ? "flex-row items-center justify-between gap-2 px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40"
+                : "flex-row items-center justify-between gap-2 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/40"
+            }
           >
             <View class="flex-row items-center gap-1.5 flex-1">
               <View class="w-2 h-2 rounded-full bg-sky-500" />
@@ -725,7 +735,10 @@ export function CapsuleView(props: CapsuleViewProps) {
         <Text
           testID="capsule-subtitle-text"
           class="text-muted-foreground text-xs flex-1"
-          style={{ numberOfLines: isExpanded() ? 3 : 1 }}
+          style={{
+            numberOfLines:
+              isExpanded() && currentPendingApproval() == null ? 3 : 1,
+          }}
         >
           {captionDisplay().text}
         </Text>
@@ -740,7 +753,11 @@ export function CapsuleView(props: CapsuleViewProps) {
         return (
           <View
             testID="capsule-approval-card"
-            class="rounded-xl border border-orange-500/40 bg-orange-500/10 px-3 py-2 gap-1.5"
+            class={
+              hasDualBannerAndApproval()
+                ? "rounded-xl border border-orange-500/40 bg-orange-500/10 px-2.5 py-1.5 gap-1"
+                : "rounded-xl border border-orange-500/40 bg-orange-500/10 px-3 py-2 gap-1.5"
+            }
           >
             <View class="flex-row items-center justify-between gap-2">
               <Text
@@ -812,7 +829,7 @@ export function CapsuleView(props: CapsuleViewProps) {
       }}
 
       {() => {
-        if (!isFollowUpActive()) return null;
+        if (!isFollowUpActive() || currentPendingApproval() != null) return null;
         const countdown = formatFollowUpCountdown(currentFollowUpRemainingMs());
         return (
           <View

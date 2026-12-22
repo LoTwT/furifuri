@@ -1493,21 +1493,79 @@ impl AgentHost {
         let executor = Arc::clone(&self.screen_capture);
         let blobs = Arc::clone(&self.blobs);
         let last_slot = Arc::clone(&self.last_screen_capture);
+        let cancel_token = self.shutdown_token.child_token();
         let timeout = DEFAULT_SCREEN_CAPTURE_TIMEOUT;
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         handle.spawn(async move {
+            let started = Instant::now();
+            let cancel_for_worker = cancel_token.clone();
             let work = tokio::task::spawn_blocking(move || {
-                let frame = executor.capture_single_frame(timeout)?;
+                if cancel_for_worker.is_cancelled() {
+                    return Err(DesktopError::TimedOut(
+                        "screen capture cancelled before execution".to_owned(),
+                    ));
+                }
+                let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                };
+                if remaining.is_zero() {
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+
+                let frame = executor.capture_single_frame(remaining)?;
+
+                // Prevent detached blocking worker from persisting bytes after shutdown/timeout.
+                if cancel_for_worker.is_cancelled() || started.elapsed() >= timeout {
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture cancelled or timed out after {}ms before persistence",
+                        started.elapsed().as_millis()
+                    )));
+                }
+
                 let record = blobs.put(&frame.jpeg_bytes, frame.mime()).map_err(|err| {
                     DesktopError::ExecutionFailed(format!(
                         "failed to store screenshot in BlobStore: {err}"
                     ))
                 })?;
+
+                // Roll back newly created blob if shutdown/timeout raced with disk write.
+                if cancel_for_worker.is_cancelled() || started.elapsed() >= timeout {
+                    if !record.deduplicated {
+                        let _ = blobs.remove(&record.blob_id);
+                    }
+                    return Err(DesktopError::TimedOut(format!(
+                        "screen capture cancelled or timed out during persistence after {}ms",
+                        started.elapsed().as_millis()
+                    )));
+                }
+
                 Ok::<_, DesktopError>((frame, record))
             });
 
-            let outcome = match tokio::time::timeout(timeout, work).await {
+            let raced = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    Err(true)
+                }
+                res = tokio::time::timeout(timeout, work) => {
+                    match res {
+                        Ok(inner) => Ok(inner),
+                        Err(_) => {
+                            cancel_token.cancel();
+                            Err(false)
+                        }
+                    }
+                }
+            };
+
+            let outcome = match raced {
                 Ok(Ok(Ok((frame, record)))) => {
                     *last_slot.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(ScreenCapturePrivacyEvent {
@@ -1588,7 +1646,20 @@ impl AgentHost {
                     display_id: None,
                     captured_at_ms: None,
                 },
-                Err(_) => ComposerScreenCaptureOutcome {
+                Err(true) => ComposerScreenCaptureOutcome {
+                    ok: false,
+                    status: "error".to_owned(),
+                    message: Some("Screen capture cancelled during shutdown.".to_owned()),
+                    blob_id: None,
+                    mime: None,
+                    width: None,
+                    height: None,
+                    byte_len: None,
+                    file_url: None,
+                    display_id: None,
+                    captured_at_ms: None,
+                },
+                Err(false) => ComposerScreenCaptureOutcome {
                     ok: false,
                     status: "error".to_owned(),
                     message: Some(format!(

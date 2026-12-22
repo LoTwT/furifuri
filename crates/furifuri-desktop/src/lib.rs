@@ -890,8 +890,12 @@ mod tests {
         );
 
         // (b) Timeout bound returns structured error cleanly when capture hangs.
-        let short_timeout_tool = CaptureScreenTool::new(executor, blobs, policy)
-            .with_timeout(Duration::from_millis(60));
+        let short_timeout_tool = CaptureScreenTool::new(
+            Arc::clone(&executor) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            policy,
+        )
+        .with_timeout(Duration::from_millis(60));
         let timed_out = short_timeout_tool
             .execute(json!({}), make_ctx())
             .await
@@ -903,6 +907,35 @@ mod tests {
             timed_out.response
         );
 
-        let _ = fs::remove_dir_all(&blob_dir);
+        // (c) Required-3: Wait until BOTH detached blocking threads finish, then assert ZERO
+        // files were written into BlobStore (neither .jpg nor .tmp) and zero late dir recreation.
+        let wait_start = Instant::now();
+        while executor.completed_capture_call_count() < 2
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            executor.completed_capture_call_count(),
+            2,
+            "both mock blocking capture threads must complete within 2s"
+        );
+        // Give post-return cancel/timeout guards a brief settle window to verify zero late writes.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let entries: Vec<_> = fs::read_dir(&blob_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "cancelled/timed-out captures must persist 0 files to BlobStore, found: {entries:?}"
+        );
+
+        fs::remove_dir_all(&blob_dir).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !blob_dir.exists(),
+            "blob_dir must not be recreated after cancelled/timed-out captures exit"
+        );
     }
 }

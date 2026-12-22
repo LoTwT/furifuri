@@ -13,6 +13,7 @@ import { MainWindow } from "./src/windows/Main";
 import { QuickAskWindow } from "./src/windows/QuickAsk";
 import {
   appSettings,
+  clearScreenCapturePrivacyNotice,
   hydrateFromNative,
   isCapsuleVisible,
   isSpeechActiveInProjection,
@@ -48,12 +49,14 @@ function App() {
       hideMain,
     });
   const quitApp = () => {
+    clearScreenCapturePrivacyNotice();
     AgentBridge.shutdown();
     Application.quit();
   };
 
   const offReopen = Application.on("reopen", openMain);
   const offQuit = Application.on("quit", () => {
+    clearScreenCapturePrivacyNotice();
     AgentBridge.shutdown();
   });
   const stopPatches = subscribeToAgentPatches();
@@ -107,6 +110,7 @@ function App() {
   });
 
   cleanup(() => {
+    clearScreenCapturePrivacyNotice();
     stopPatches();
     offQuit();
     offReopen();
