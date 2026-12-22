@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
-    AppSettings, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy, ContentPart,
-    ConversationSummary, ForegroundContext, InputAxis, InputProvenance, InterruptReason,
-    OutputSafetyMode, OverlayAxis, ProviderConfig, PttKeySetting, RunAxis, SecretStatus,
-    SensitivityLevel, SpeechAxis, StateAxesSnapshot, TaskSource, TaskStatus, TaskSummary,
-    ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
+    AppSettings, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy,
+    ContentPart, ConversationSummary, DesktopSettings, ForegroundContext, InputAxis,
+    InputProvenance, InterruptReason, OutputSafetyMode, OverlayAxis, ProviderConfig,
+    PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis, StateAxesSnapshot,
+    TaskSource, TaskStatus, TaskSummary, ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent,
+    VoiceSettings, derive_companion_phase,
 };
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
@@ -579,10 +580,52 @@ impl From<JsProviderConfigView> for ProviderConfig {
     }
 }
 
+/// Desktop action approval policy settings exposed inside [`JsSettingsView`].
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsDesktopSettingsView {
+    /// `"tainted" | "always"`
+    pub open_app_approval: String,
+    /// `"tainted" | "always"`
+    pub open_url_approval: String,
+}
+
+impl From<DesktopSettings> for JsDesktopSettingsView {
+    fn from(value: DesktopSettings) -> Self {
+        let normalized = value.normalized();
+        Self {
+            open_app_approval: normalized.open_app_approval.as_str().to_owned(),
+            open_url_approval: normalized.open_url_approval.as_str().to_owned(),
+        }
+    }
+}
+
+impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
+    type Error = JsError;
+
+    fn try_from(value: JsDesktopSettingsView) -> Result<Self, Self::Error> {
+        let parse_desktop_policy = |field: &str, raw: &str| -> Result<ApprovalPolicy, JsError> {
+            match ApprovalPolicy::parse(raw.trim()) {
+                Some(ApprovalPolicy::Tainted) => Ok(ApprovalPolicy::Tainted),
+                Some(ApprovalPolicy::Always) => Ok(ApprovalPolicy::Always),
+                Some(ApprovalPolicy::Never) => Err(JsError::Type(format!(
+                    "{field} cannot be `never`; use `tainted` or `always`"
+                ))),
+                None => Err(JsError::Type(format!("unknown {field} `{raw}`"))),
+            }
+        };
+        let settings = Self {
+            open_app_approval: parse_desktop_policy("openAppApproval", &value.open_app_approval)?,
+            open_url_approval: parse_desktop_policy("openUrlApproval", &value.open_url_approval)?,
+        };
+        settings.validate().map_err(JsError::Type)?;
+        Ok(settings)
+    }
+}
+
 /// Non-secret user settings view exchanged with TSX (`AgentBridge.getSettings` / `saveSettings`).
 ///
-/// `voice` is `Option` so existing M1 TSX callers omitting `voice` remain 100% compatible
-/// and automatically fall back to [`VoiceSettings::default()`].
+/// `voice` and `desktop` are `Option` so existing TSX callers omitting them remain 100%
+/// compatible and preserve persisted settings cleanly.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct JsSettingsView {
     pub provider: JsProviderConfigView,
@@ -593,6 +636,7 @@ pub struct JsSettingsView {
     pub quick_ask_shortcut: String,
     pub active_conversation_id: Option<String>,
     pub voice: Option<JsVoiceSettingsView>,
+    pub desktop: Option<JsDesktopSettingsView>,
 }
 
 impl From<AppSettings> for JsSettingsView {
@@ -605,6 +649,7 @@ impl From<AppSettings> for JsSettingsView {
             quick_ask_shortcut: value.quick_ask_shortcut,
             active_conversation_id: value.active_conversation_id,
             voice: Some(value.voice.into()),
+            desktop: Some(value.desktop.into()),
         }
     }
 }
@@ -626,6 +671,10 @@ impl TryFrom<JsSettingsView> for AppSettings {
             Some(v) => VoiceSettings::try_from(v)?,
             None => VoiceSettings::default(),
         };
+        let desktop = match value.desktop {
+            Some(d) => DesktopSettings::try_from(d)?,
+            None => DesktopSettings::default(),
+        };
         Ok(Self {
             provider: value.provider.into(),
             output_safety_mode,
@@ -634,6 +683,7 @@ impl TryFrom<JsSettingsView> for AppSettings {
             quick_ask_shortcut: value.quick_ask_shortcut,
             active_conversation_id: value.active_conversation_id,
             voice,
+            desktop,
         })
     }
 }
@@ -1093,14 +1143,21 @@ impl AgentBridge {
 
     /// Validates and persists updated non-secret settings.
     ///
-    /// When `settings.voice` is `None` (legacy M1 TSX callers that do not pass `voice`),
-    /// preserves the currently persisted `VoiceSettings` instead of overwriting them with defaults.
+    /// When `settings.voice` or `settings.desktop` is `None` (legacy TSX callers omitting newer
+    /// nested sections), preserves the currently persisted values instead of overwriting with defaults.
     pub(crate) fn save_settings(settings: JsSettingsView) -> Result<JsSettingsView, JsError> {
         let voice_omitted = settings.voice.is_none();
+        let desktop_omitted = settings.desktop.is_none();
         let mut parsed = AppSettings::try_from(settings)?;
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
-        if voice_omitted {
-            parsed.voice = host.get_settings().voice;
+        if voice_omitted || desktop_omitted {
+            let current = host.get_settings();
+            if voice_omitted {
+                parsed.voice = current.voice;
+            }
+            if desktop_omitted {
+                parsed.desktop = current.desktop;
+            }
         }
         let saved = host.save_settings(parsed).map_err(JsError::Error)?;
         Ok(saved.into())
@@ -2782,6 +2839,69 @@ mod tests {
         );
         let _ = crate::bridge_ptt::Ptt::cancel();
         let _ = crate::bridge_ptt::Ptt::simulate_key_up();
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m3_pr2a_js_desktop_settings_dto_roundtrip_preserves_on_omit_and_rejects_never() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("desktop-settings-dto");
+        let _host = install_test_host(
+            dir.path.clone(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockLlmProvider::new()),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            None,
+            BLOB_GC_STAGING_GRACE,
+        )
+        .unwrap();
+
+        // Default desktop settings roundtrip via AgentBridge::get_settings.
+        let initial = AgentBridge::get_settings();
+        assert_eq!(
+            initial.desktop,
+            Some(JsDesktopSettingsView {
+                open_app_approval: "tainted".to_owned(),
+                open_url_approval: "tainted".to_owned(),
+            })
+        );
+
+        // Save `always` for open_app and `tainted` for open_url.
+        let mut next = initial.clone();
+        next.desktop = Some(JsDesktopSettingsView {
+            open_app_approval: "always".to_owned(),
+            open_url_approval: "tainted".to_owned(),
+        });
+        let saved = AgentBridge::save_settings(next).unwrap();
+        assert_eq!(
+            saved.desktop,
+            Some(JsDesktopSettingsView {
+                open_app_approval: "always".to_owned(),
+                open_url_approval: "tainted".to_owned(),
+            })
+        );
+
+        // Legacy caller omitting `desktop: None` preserves previously persisted values.
+        let mut legacy = saved.clone();
+        legacy.desktop = None;
+        let preserved = AgentBridge::save_settings(legacy).unwrap();
+        assert_eq!(
+            preserved.desktop,
+            Some(JsDesktopSettingsView {
+                open_app_approval: "always".to_owned(),
+                open_url_approval: "tainted".to_owned(),
+            })
+        );
+
+        // Attempting to weaken policy to `never` is rejected with JsError::Type.
+        let mut invalid = preserved;
+        invalid.desktop = Some(JsDesktopSettingsView {
+            open_app_approval: "never".to_owned(),
+            open_url_approval: "tainted".to_owned(),
+        });
+        assert!(AgentBridge::save_settings(invalid).is_err());
 
         assert!(AgentBridge::reset_test_runtime());
     }

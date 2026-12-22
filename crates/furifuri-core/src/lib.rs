@@ -55,12 +55,12 @@ pub use storage::{
     DEFAULT_FOLLOW_UP_WINDOW_MS, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_LITE_MODEL,
     DEFAULT_NEAR_FIELD_RMS_RATIO, DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT,
     DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPEECH_BUDGET_CHARS, DEFAULT_STT_MODEL, DEFAULT_TTS_MODEL,
-    DEFAULT_TTS_VOICE, InterruptReason, InterruptedTurnInfo, ItemContent, ItemKind, ItemRole,
-    MAX_FOLLOW_UP_WINDOW_MS, MAX_NEAR_FIELD_RMS_RATIO, MIN_FIRST_SENTENCE_MIN_CHARS,
-    MIN_FOLLOW_UP_WINDOW_MS, MIN_NEAR_FIELD_RMS_RATIO, ProviderConfig, PttKeySetting, SecretKey,
-    SecretSource, SecretStatus, SecretStore, SettingsStore, StorageError, TtsBackendKind,
-    TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats, VoiceSettings, mask_secret_hint,
-    project_items_to_blocks,
+    DEFAULT_TTS_VOICE, DesktopSettings, InterruptReason, InterruptedTurnInfo, ItemContent,
+    ItemKind, ItemRole, MAX_FOLLOW_UP_WINDOW_MS, MAX_NEAR_FIELD_RMS_RATIO,
+    MIN_FIRST_SENTENCE_MIN_CHARS, MIN_FOLLOW_UP_WINDOW_MS, MIN_NEAR_FIELD_RMS_RATIO,
+    ProviderConfig, PttKeySetting, SecretKey, SecretSource, SecretStatus, SecretStore,
+    SettingsStore, StorageError, TtsBackendKind, TurnRecord, TurnStatus, TurnStatusUpdate,
+    UsageStats, VoiceSettings, mask_secret_hint, project_items_to_blocks,
 };
 pub use voice::{
     AudioTransport, FollowUpEnvironment, MediaActivity, SegmentKind, SpeechCaptionSnapshot,

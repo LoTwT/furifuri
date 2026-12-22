@@ -16,8 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 use furifuri_core::{
-    AppSettings, OutputSafetyMode, ProviderConfig, PttKeySetting, SettingsStore, StorageError,
-    TtsBackendKind, VoiceSettings,
+    AppSettings, ApprovalPolicy, DesktopSettings, OutputSafetyMode, ProviderConfig, PttKeySetting,
+    SettingsStore, StorageError, TtsBackendKind, VoiceSettings,
 };
 use serde::Deserialize;
 
@@ -334,6 +334,35 @@ impl BackwardCompatibleVoiceSettings {
     }
 }
 
+/// Backward-tolerant mirror of [`DesktopSettings`] supplying fail-safe defaults for omitted
+/// fields and upgrading hand-edited `"never"` back to `Tainted`.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BackwardCompatibleDesktopSettings {
+    open_app_approval: ApprovalPolicy,
+    open_url_approval: ApprovalPolicy,
+}
+
+impl Default for BackwardCompatibleDesktopSettings {
+    fn default() -> Self {
+        let d = DesktopSettings::default();
+        Self {
+            open_app_approval: d.open_app_approval,
+            open_url_approval: d.open_url_approval,
+        }
+    }
+}
+
+impl BackwardCompatibleDesktopSettings {
+    fn into_desktop_settings(self) -> DesktopSettings {
+        DesktopSettings {
+            open_app_approval: self.open_app_approval,
+            open_url_approval: self.open_url_approval,
+        }
+        .normalized()
+    }
+}
+
 /// Backward-tolerant mirror of [`AppSettings`] supplying defaults for any missing fields
 /// while silently ignoring unknown future fields (and never deserializing/storing secrets).
 #[derive(Debug, Deserialize)]
@@ -346,6 +375,7 @@ struct BackwardCompatibleAppSettings {
     quick_ask_shortcut: String,
     active_conversation_id: Option<String>,
     voice: BackwardCompatibleVoiceSettings,
+    desktop: BackwardCompatibleDesktopSettings,
 }
 
 impl Default for BackwardCompatibleAppSettings {
@@ -359,6 +389,7 @@ impl Default for BackwardCompatibleAppSettings {
             quick_ask_shortcut: d.quick_ask_shortcut,
             active_conversation_id: d.active_conversation_id,
             voice: BackwardCompatibleVoiceSettings::default(),
+            desktop: BackwardCompatibleDesktopSettings::default(),
         }
     }
 }
@@ -373,6 +404,7 @@ impl BackwardCompatibleAppSettings {
             quick_ask_shortcut: self.quick_ask_shortcut,
             active_conversation_id: self.active_conversation_id,
             voice: self.voice.into_voice_settings(),
+            desktop: self.desktop.into_desktop_settings(),
         }
     }
 }
@@ -475,6 +507,29 @@ mod tests {
         assert_eq!(loaded.quick_ask_shortcut, defaults.quick_ask_shortcut);
         assert_eq!(loaded.ptt_binding, defaults.ptt_binding);
         assert_eq!(loaded.voice, defaults.voice);
+        assert_eq!(loaded.desktop, defaults.desktop);
+
+        // Partial `desktop` object and hand-edited `"never"` fail-safe upgrade to `Tainted`.
+        fs::write(
+            &path,
+            r#"{
+                "desktop": {
+                    "open_app_approval": "always",
+                    "open_url_approval": "never",
+                    "unknown_desktop_field": 123
+                }
+            }"#,
+        )
+        .unwrap();
+        let desktop_loaded = store.load_settings().expect("load desktop settings");
+        assert_eq!(
+            desktop_loaded.desktop.open_app_approval,
+            ApprovalPolicy::Always
+        );
+        assert_eq!(
+            desktop_loaded.desktop.open_url_approval,
+            ApprovalPolicy::Tainted
+        );
 
         // Partial `voice` object from an upgraded M1/M2 settings.json fills omitted voice fields.
         fs::write(
