@@ -17,6 +17,7 @@ import {
   CAPSULE_WINDOW_SIZE,
   appSettings,
   cancelFollowUpWindow,
+  capsuleApprovalGuardMs,
   capsuleAutoHideDelayMs,
   capsuleAutoShown,
   capsuleAutoSuppressed,
@@ -29,11 +30,14 @@ import {
   currentPlatformLabel,
   deriveAutoCapsuleStatus,
   deriveCapsuleSubtitle,
+  findPendingCapsuleApproval,
+  getPendingApprovalId,
   interruptActiveTurn,
   isActiveTurnRunning,
   isCapsuleVisible,
   isVoiceAndRunIdle,
   openCapsule,
+  resolveApproval,
   resolvePrimaryDisplay,
   sessionProjection,
   shouldAutoShowCapsule,
@@ -185,7 +189,22 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
     return capsuleAutoHideDelayMs();
   };
 
-  // Smart non-focus-stealing auto-show on voice activity & configurable auto-hide on idle.
+  const effectiveApprovalGuardMs = () => {
+    const paramGuard = (host.params as Record<string, unknown> | undefined)
+      ?.capsuleApprovalGuardMs;
+    if (
+      typeof paramGuard === "number" &&
+      Number.isFinite(paramGuard) &&
+      paramGuard >= 0
+    ) {
+      return Math.round(paramGuard);
+    }
+    return capsuleApprovalGuardMs();
+  };
+
+  let lastEffectApprovalId: string | null = null;
+
+  // Smart non-focus-stealing auto-show on voice/approval activity & configurable auto-hide on idle.
   effect(() => {
     const proj = sessionProjection();
     const blockSpeaking = speakingBlockId();
@@ -195,12 +214,19 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
     const isOpen = capsuleOpen();
     const wasAutoShown = capsuleAutoShown();
     const suppressed = capsuleAutoSuppressed();
+    const pendingApprovalId = getPendingApprovalId(proj);
+    const newApprovalArrived =
+      pendingApprovalId !== null && pendingApprovalId !== lastEffectApprovalId;
+    lastEffectApprovalId = pendingApprovalId;
 
     if (shouldAutoShowCapsule(proj) || blockSpeaking !== null) {
       clearAutoHideTimer();
-      if (!isOpen && !suppressed) {
+      if (!isOpen && (!suppressed || newApprovalArrived)) {
         queueMicrotask(() => {
           const latest = untracked(sessionProjection);
+          if (newApprovalArrived && untracked(capsuleAutoSuppressed)) {
+            capsuleAutoSuppressed.set(false);
+          }
           if (
             (shouldAutoShowCapsule(latest) || untracked(speakingBlockId) !== null) &&
             !untracked(capsuleAutoSuppressed) &&
@@ -379,6 +405,11 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
             }
             audioMeter={audioMeter}
             followUpRemainingMs={followUpRemainingMs}
+            pendingApproval={() => findPendingCapsuleApproval(sessionProjection())}
+            approvalGuardMs={effectiveApprovalGuardMs}
+            onResolveApproval={(decision) => {
+              void resolveApproval(decision);
+            }}
             expanded={capsuleExpanded}
             platformLabel={currentPlatformLabel}
             onToggleExpand={toggleCapsuleExpanded}

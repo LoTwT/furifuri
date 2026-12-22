@@ -7,6 +7,7 @@
 //! Submodule re-exports are intentionally omitted from `lib.rs` so parallel M2 PRs
 //! (`PR2`, `PR3`, `PR5a`) can implement their respective submodules with zero merge conflicts.
 
+pub mod approval;
 pub mod chunker;
 pub mod error;
 pub mod follow_up;
@@ -20,6 +21,8 @@ pub mod sanitizer;
 pub mod traits;
 pub mod types;
 pub mod ws_proxy;
+
+pub use approval::{VoiceApprovalDecision, VoiceApprovalInputSource, classify_voice_approval};
 
 pub const CRATE_NAME: &str = "furifuri-voice";
 

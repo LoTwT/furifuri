@@ -659,8 +659,13 @@ mod tests {
         use serde_json::json;
 
         use super::*;
-        use crate::agent_host::{BLOB_GC_STAGING_GRACE, install_test_host, test_bridge_lock};
-        use crate::bridge_agent::{AgentBridge, JsSendTurnInput};
+        use crate::agent_host::{
+            BLOB_GC_STAGING_GRACE, install_test_host, install_test_host_with_approval_timeouts,
+            test_bridge_lock,
+        };
+        use crate::bridge_agent::{
+            AgentBridge, JsApprovalDecisionInput, JsSendTurnInput,
+        };
         use crate::bridge_ptt::Ptt;
         use crate::bridge_ui::UiBridge;
 
@@ -1804,6 +1809,602 @@ mod tests {
             );
 
             assert!(VoiceBridge::finish_test_voice_playback().accepted);
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M3-PR1 Native E2E 1] PTT `keyDown` during `AwaitingApproval` stops only the
+        /// `ApprovalPrompt` TTS and NEVER kills the awaiting turn; speaking `"确认"` over
+        /// `PhysicalPtt` approves the exact request and resumes post-approval streaming speech.
+        #[test]
+        fn m3_voice_approval_1_ptt_does_not_kill_awaiting_turn_and_confirm_resumes_speech() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-apr-confirm");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Step 1: brief pre-approval prose + NeedsUserConfirm tool call.
+            mock_llm.push_step(MockStep::new(vec![
+                MockStreamChunk::Text("我先帮你准备读取环境信息。".into()),
+                MockStreamChunk::function_call(
+                    "call-env-1",
+                    "read_environment_summary",
+                    json!({ "scope": "host" }),
+                    None,
+                ),
+            ]));
+            // Step 2: post-approval confirmation after tool result returns.
+            mock_llm.push_text_reply("环境信息已经读取完成了，当前系统运行正常。");
+
+            let host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec![
+                        "帮我看一下当前环境".to_owned(),
+                        "确认".to_owned(),
+                    ]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(200),
+                    auto_finish_playback: Some(false),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            // 1. User speaks initial voice turn.
+            ptt_hold_and_release(0.35, 120, || {});
+
+            // Wait for AwaitingApproval + isolated ApprovalPrompt caption.
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    let snap = UiBridge::get_snapshot();
+                    let awaiting = snap
+                        .axes
+                        .as_ref()
+                        .is_some_and(|a| a.run_state == "awaiting_approval" && a.awaiting_approval_id.is_some());
+                    let prompt_caption = snap
+                        .speech_caption
+                        .as_ref()
+                        .is_some_and(|c| c.text.contains("需要确认"));
+                    awaiting && prompt_caption
+                }),
+                "expected awaiting_approval axis and spoken ApprovalPrompt caption"
+            );
+            let turn_id = UiBridge::get_snapshot().active_turn_id.unwrap();
+
+            // 2. Press PTT while ApprovalPrompt is still speaking -> MUST NOT kill awaiting turn!
+            ptt_hold_and_release(0.35, 120, || {
+                assert!(
+                    wait_until(Duration::from_secs(2), || {
+                        let snap = UiBridge::get_snapshot();
+                        snap.axes.as_ref().is_some_and(|a| {
+                            a.input_state == "ptt_listening"
+                                && a.run_state == "awaiting_approval"
+                        })
+                    }),
+                    "PTT keyDown must NOT interrupt AwaitingApproval turn"
+                );
+            });
+
+            // 3. Spoken "确认" resolves approval as Approved and resumes post-approval speech.
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    let snap = UiBridge::get_snapshot();
+                    let approved_block = snap.blocks.iter().any(|b| {
+                        b.meta.as_ref().is_some_and(|m| {
+                            m.meta_type == "approval"
+                                && m.status.as_deref() == Some("approved")
+                                && m.reason.as_deref() == Some("voice_ptt_confirmed")
+                        })
+                    });
+                    let resumed_caption = snap.speech_caption.as_ref().is_some_and(|c| {
+                        c.text.contains("环境信息已经读取完成了")
+                            || c.text.contains("当前系统运行正常")
+                    });
+                    approved_block && resumed_caption
+                }),
+                "expected voice_ptt_confirmed approval and resumed post-approval caption"
+            );
+
+            // Turn completes cleanly (NOT Interrupted).
+            assert!(wait_until(Duration::from_secs(2), || {
+                host.store()
+                    .get_turn(&turn_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.status == TurnStatus::Completed)
+            }));
+
+            assert!(VoiceBridge::finish_test_voice_playback().accepted);
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M3-PR1 Native E2E 2] Ambiguous pivot keeps approval pending without killing the turn,
+        /// explicit denial cleanly denies & resumes, and long new instruction supersedes.
+        #[test]
+        fn m3_voice_approval_2_ambiguous_keeps_pending_then_deny_and_supersede_flows() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-apr-branches");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Turn 1: asks approval -> ambiguous keeps pending -> "算了" denies -> model acknowledges.
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-env-a",
+                "read_environment_summary",
+                json!({ "scope": "host" }),
+                None,
+            )]));
+            mock_llm.push_text_reply("好的，我已经取消读取环境信息了。");
+            // Turn 2: asks approval -> long supersede instruction denies & cancels old turn cleanly
+            // without consuming a wasted Step 2 LLM call, then runs Turn 3!
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-env-b",
+                "read_environment_summary",
+                json!({ "scope": "host" }),
+                None,
+            )]));
+            // Turn 3 (superseded fresh voice turn):
+            mock_llm.push_text_reply("明白，已切换到新指令帮你打开 Safari。");
+
+            let host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec![
+                        "查一下环境".to_owned(),
+                        "好的，不过换成 Safari".to_owned(),
+                        "算了".to_owned(),
+                        "再查一下环境".to_owned(),
+                        "不对，我是让你打开 Safari 不是 Mole".to_owned(),
+                    ]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(120),
+                    auto_finish_playback: Some(true),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            // Turn 1 triggers approval.
+            ptt_hold_and_release(0.35, 120, || {});
+            assert!(wait_until(Duration::from_secs(3), || {
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .is_some_and(|a| a.run_state == "awaiting_approval")
+            }));
+            let req1_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .awaiting_approval_id
+                .unwrap();
+
+            // Ambiguous pivot "好的，不过换成 Safari" keeps req1 pending and emits non-fatal notice.
+            ptt_hold_and_release(0.35, 120, || {});
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    host.recent_voice_notices()
+                        .iter()
+                        .any(|n| n.code == "voice_approval_ambiguous")
+                }),
+                "expected voice_approval_ambiguous notice"
+            );
+            assert_eq!(
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .and_then(|a| a.awaiting_approval_id.as_deref()),
+                Some(req1_id.as_str()),
+                "ambiguous utterance must keep exact approval card pending"
+            );
+
+            // Explicit denial "算了" denies req1 and lets model finish with denial reply.
+            ptt_hold_and_release(0.35, 120, || {});
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    let snap = UiBridge::get_snapshot();
+                    let denied = snap.blocks.iter().any(|b| {
+                        b.meta.as_ref().is_some_and(|m| {
+                            m.request_id.as_deref() == Some(req1_id.as_str())
+                                && m.status.as_deref() == Some("denied")
+                                && m.reason.as_deref() == Some("voice_denied")
+                        })
+                    });
+                    let done = snap.blocks.iter().any(|b| {
+                        b.content.contains("我已经取消读取环境信息了") && b.completed
+                    });
+                    denied && done
+                }),
+                "expected voice_denied approval and denial acknowledgement"
+            );
+
+            // Turn 2 triggers a second approval, then long new instruction supersedes it.
+            ptt_hold_and_release(0.35, 120, || {});
+            assert!(wait_until(Duration::from_secs(3), || {
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .is_some_and(|a| a.run_state == "awaiting_approval")
+            }));
+            let req2_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .awaiting_approval_id
+                .unwrap();
+
+            ptt_hold_and_release(0.35, 120, || {});
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    let snap = UiBridge::get_snapshot();
+                    let superseded_denied = snap.blocks.iter().any(|b| {
+                        b.meta.as_ref().is_some_and(|m| {
+                            m.request_id.as_deref() == Some(req2_id.as_str())
+                                && m.status.as_deref() == Some("denied")
+                                && m.reason.as_deref()
+                                    == Some("superseded_by_new_voice_instruction")
+                        })
+                    });
+                    let new_turn_reply = snap.blocks.iter().any(|b| {
+                        b.content.contains("已切换到新指令帮你打开 Safari") && b.completed
+                    });
+                    superseded_denied && new_turn_reply
+                }),
+                "expected SupersedeNewTurn to deny original approval and run fresh voice turn"
+            );
+
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M3-PR1 Native E2E 3] PTT `keyDown` locks the exact `request_id`; if that request is
+        /// resolved and replaced by a SECOND approval BEFORE transcript commits `"确认"`, the
+        /// stale confirmation is safely ignored and NEVER cross-approves the second request.
+        #[test]
+        fn m3_voice_approval_3_keydown_binding_prevents_swapped_request_approval() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-apr-swap-guard");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Single step with two sequential NeedsUserConfirm calls so denying #1 immediately
+            // surfaces #2 while PTT is still held down!
+            mock_llm.push_step(MockStep::new(vec![
+                MockStreamChunk::function_call(
+                    "call-swap-1",
+                    "read_environment_summary",
+                    json!({ "scope": "first" }),
+                    None,
+                ),
+                MockStreamChunk::function_call(
+                    "call-swap-2",
+                    "read_environment_summary",
+                    json!({ "scope": "second" }),
+                    None,
+                ),
+            ]));
+            mock_llm.push_text_reply("全部处理完毕。");
+
+            let host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec!["确认".to_owned()]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(120),
+                    auto_finish_playback: Some(true),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            let _ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "执行两个需要审批的操作".to_owned(),
+                provenance: Some("user_voice".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .is_some_and(|a| a.run_state == "awaiting_approval")
+            }));
+            let req1_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .awaiting_approval_id
+                .unwrap();
+
+            // Press PTT keyDown -> binds strictly to `req1_id`!
+            let down = Ptt::simulate_key_down();
+            assert_eq!(down.state, "pressing");
+            assert!(VoiceBridge::simulate_voice_capture_frame(0.35, true, 120).accepted);
+
+            // While PTT is still held, deny `req1_id` via UI -> `req2_id` becomes pending!
+            let ui_deny = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+                request_id: req1_id.clone(),
+                approved: false,
+                reason: Some("ui_denied_before_ptt_commit".to_owned()),
+            })
+            .unwrap();
+            assert!(ui_deny.applied);
+
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot()
+                        .axes
+                        .as_ref()
+                        .and_then(|a| a.awaiting_approval_id.as_deref())
+                        .is_some_and(|id| id != req1_id)
+                }),
+                "expected second approval request to replace req1 while PTT is held"
+            );
+            let req2_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .awaiting_approval_id
+                .unwrap();
+            assert_ne!(req2_id, req1_id);
+
+            // Now release PTT -> STT commits "确认", which was bound to `req1_id` (now gone)!
+            std::thread::sleep(Duration::from_millis(265));
+            let up = Ptt::simulate_key_up();
+            assert_eq!(up.state, "idle");
+
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    host.recent_voice_notices()
+                        .iter()
+                        .any(|n| n.code == "approval_target_expired_or_resolved")
+                }),
+                "expected stale keyDown approval target to be safely ignored"
+            );
+            // CRITICAL: `req2_id` MUST STILL BE PENDING (never cross-approved!).
+            assert_eq!(
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .and_then(|a| a.awaiting_approval_id.as_deref()),
+                Some(req2_id.as_str()),
+                "swapped approval req2 MUST stay pending and never be approved by req1's PTT press"
+            );
+
+            // Cleanly deny req2 so test ends cleanly.
+            let _ = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+                request_id: req2_id,
+                approved: false,
+                reason: Some("cleanup".to_owned()),
+            });
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M3-PR1 Native E2E 4] `FollowUpVad` transcript `"好的"` is strictly intercepted and
+        /// NEVER approves a pending approval (Sunna P0-1 + Phoenix P0-2).
+        #[test]
+        fn m3_voice_approval_4_follow_up_vad_blocked_from_approving_pending_approval() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-apr-vad-block");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Turn 1: quick voice reply that opens Follow-up window.
+            mock_llm.push_text_reply("第一轮语音回答已经完成了，随时可以追问。");
+            // Background task: requests approval while Follow-up VAD is capturing!
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-bg-vad",
+                "read_environment_summary",
+                json!({ "scope": "bg" }),
+                None,
+            )]));
+            mock_llm.push_text_reply("后台任务完成。");
+
+            let host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec!["你好".to_owned(), "好的".to_owned()]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(120),
+                    input_transport: Some("built_in".to_owned()),
+                    output_transport: Some("built_in".to_owned()),
+                    media_activity: Some("inactive".to_owned()),
+                    auto_finish_playback: Some(true),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            // Turn 1 -> finishes speaking -> enters Follow-up window.
+            ptt_hold_and_release(0.35, 120, || {});
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    VoiceBridge::get_voice_status().follow_up_active
+                }),
+                "expected Follow-up window to arm after Turn 1"
+            );
+
+            // Start a background task that suspends on NeedsUserConfirm approval.
+            let _bg_ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "后台检查环境".to_owned(),
+                provenance: Some("user_typed".to_owned()),
+                concurrency_policy: Some("background".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot()
+                        .axes
+                        .as_ref()
+                        .is_some_and(|a| {
+                            a.background_tasks
+                                .iter()
+                                .any(|t| t.pending_approval_id.is_some())
+                        })
+                }),
+                "expected background task pending approval"
+            );
+            let bg_req_id = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .background_tasks
+                .into_iter()
+                .find_map(|t| t.pending_approval_id)
+                .unwrap();
+
+            // Drive Follow-up VAD onset (300ms) + hangover (700ms) -> commits "好的" via FollowUpVad!
+            for _ in 0..30 {
+                assert!(VoiceBridge::simulate_voice_capture_frame(0.35, true, 10).accepted);
+            }
+            for _ in 0..75 {
+                assert!(VoiceBridge::simulate_voice_capture_frame(0.0, false, 10).accepted);
+            }
+
+            // FollowUpVad "好的" MUST be classified as AmbiguousOrNoise -> NEVER approves `bg_req_id`!
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    host.recent_voice_notices()
+                        .iter()
+                        .any(|n| n.code == "voice_approval_ambiguous")
+                }),
+                "FollowUpVad '好的' must be intercepted as voice_approval_ambiguous"
+            );
+            assert!(
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .is_some_and(|a| {
+                        a.background_tasks
+                            .iter()
+                            .any(|t| t.pending_approval_id.as_deref() == Some(bg_req_id.as_str()))
+                    }),
+                "background approval must remain pending after FollowUpVad '好的'"
+            );
+
+            let _ = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+                request_id: bg_req_id,
+                approved: false,
+                reason: Some("cleanup".to_owned()),
+            });
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M3-PR1 Native E2E 5] Approval timeout starts strictly AFTER `ApprovalPromptFinished`
+        /// (never expires while `ApprovalPrompt` is still playing, then expires cleanly once the
+        /// post-prompt timeout elapses).
+        #[test]
+        fn m3_voice_approval_5_timeout_starts_strictly_after_approval_prompt_finishes() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m3-apr-timeout");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-timeout-1",
+                "read_environment_summary",
+                json!({ "scope": "host" }),
+                None,
+            )]));
+            mock_llm.push_text_reply("审批已超时，本次操作未执行。");
+
+            let _host = install_test_host_with_approval_timeouts(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                Some(Duration::from_millis(180)),
+                Some(Duration::from_millis(2_500)),
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    tts_chunk_duration_ms: Some(200),
+                    auto_finish_playback: Some(false),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            let _ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "帮我检查环境".to_owned(),
+                provenance: Some("user_voice".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+
+            // Wait until ApprovalPrompt is actively speaking.
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    let snap = UiBridge::get_snapshot();
+                    snap.axes
+                        .as_ref()
+                        .is_some_and(|a| a.run_state == "awaiting_approval")
+                        && snap
+                            .speech_caption
+                            .as_ref()
+                            .is_some_and(|c| c.text.contains("需要确认"))
+                }),
+                "expected active ApprovalPrompt playback"
+            );
+
+            // Hold ApprovalPrompt playback for 280ms (> 180ms post-prompt timeout):
+            // approval MUST STILL BE PENDING because timeout hasn't started yet!
+            std::thread::sleep(Duration::from_millis(280));
+            assert_eq!(
+                UiBridge::get_snapshot()
+                    .axes
+                    .as_ref()
+                    .map(|a| a.run_state.as_str()),
+                Some("awaiting_approval"),
+                "approval must NOT expire while ApprovalPrompt is still playing"
+            );
+
+            // Now finish ApprovalPrompt playback -> ApprovalPromptFinished arms the 180ms timeout!
+            assert!(VoiceBridge::finish_test_voice_playback().accepted);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    UiBridge::get_snapshot().blocks.iter().any(|b| {
+                        b.meta.as_ref().is_some_and(|m| {
+                            m.meta_type == "approval"
+                                && m.status.as_deref() == Some("expired")
+                                && m.reason.as_deref() == Some("approval_timeout")
+                        })
+                    })
+                }),
+                "approval must expire cleanly after ApprovalPromptFinished + 180ms"
+            );
+
+            // Finish post-expiry reply playback cleanly.
+            let _ = VoiceBridge::finish_test_voice_playback();
             assert!(AgentBridge::reset_test_runtime());
         }
     }

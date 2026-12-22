@@ -46,7 +46,7 @@ use crate::tools::{
 /// Dynamic A-lite soft style prompt appended to `system_instruction` ONLY for turns that will
 /// be spoken aloud (`OutputSafetyMode::VoiceFirst`, or `OutputSafetyMode::Auto` with
 /// `InputProvenance::UserVoice`). Never introduces custom XML/speech tags.
-pub const VOICE_ALITE_SOFT_PROMPT: &str = "语音输出风格指引：请先用一两句自然口语直接给出核心结论，再按需展开细节或代码，不要使用任何自定义 XML 或播报标签。";
+pub const VOICE_ALITE_SOFT_PROMPT: &str = "语音输出风格指引：请先用一两句自然口语直接给出核心结论，再按需展开细节或代码，不要使用任何自定义 XML 或播报标签。执行桌面动作或调用工具时，在收到工具的 FunctionResponse 结果之前，严禁口头宣称动作已经完成或已打开；需要执行动作时直接发起工具调用，等结果返回后再做简短确认。";
 
 /// System instruction used for ephemeral `summarize_tail` calls via `lite_model`.
 const TAIL_SUMMARY_SYSTEM_INSTRUCTION: &str = "你正在为桌面语音助手生成口语收尾接续语。请严格遵守：1）只用 1 到 2 句自然口语接续收尾并引导用户查看文字面板中的完整内容；2）严禁重复或复述已经播报过的内容（already_spoken）；3）不要输出 Markdown、代码、列表符号或任何自定义 XML/播报标签；4）总长度严格不超过指定字符数上限。";
@@ -377,6 +377,12 @@ pub struct AgentRuntimeConfig {
     /// Maximum serialized UTF-8 byte size for a single persisted tool response JSON object
     /// before UTF-8-safe head+tail truncation is applied (default `64 KiB`).
     pub max_tool_output_bytes: usize,
+    /// Timeout measured strictly AFTER `notify_approval_prompt_finished(request_id)` fires
+    /// (default `60s`; `None` disables post-prompt timeout).
+    pub approval_timeout: Option<Duration>,
+    /// Fallback ceiling timeout from `ApprovalRequested` in case `notify_approval_prompt_finished`
+    /// never arrives (default `120s`; prevents permanent hangs).
+    pub approval_fallback_timeout: Option<Duration>,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -388,6 +394,8 @@ impl Default for AgentRuntimeConfig {
             must_complete_grace: Duration::from_secs(30),
             max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
             max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            approval_timeout: Some(Duration::from_secs(60)),
+            approval_fallback_timeout: Some(Duration::from_secs(120)),
         }
     }
 }
@@ -436,6 +444,17 @@ pub struct InterruptSummary {
     pub closure: Option<InterruptedTurnClosure>,
 }
 
+/// Metadata snapshot describing a currently suspended tool approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalInfo {
+    pub request_id: String,
+    pub turn_id: String,
+    pub conversation_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub is_background: bool,
+}
+
 /// Result returned by [`AgentRuntime::resolve_approval`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalResolution {
@@ -447,10 +466,13 @@ pub struct ApprovalResolution {
 struct ApprovalDecisionPayload {
     approved: bool,
     reason: Option<String>,
+    cancel_after_deny: bool,
 }
 
 struct PendingApprovalChannel {
+    info: PendingApprovalInfo,
     sender: oneshot::Sender<ApprovalDecisionPayload>,
+    prompt_finished_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -539,6 +561,7 @@ struct RuntimeInner {
     background_tasks: Mutex<HashMap<String, BackgroundTaskControl>>,
     background_order: Mutex<Vec<String>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalChannel>>,
+    pending_approval_order: Mutex<VecDeque<String>>,
     turn_alloc_lock: Mutex<()>,
     next_id_nonce: AtomicU64,
 }
@@ -821,6 +844,7 @@ impl AgentRuntime {
                 background_tasks: Mutex::new(HashMap::new()),
                 background_order: Mutex::new(Vec::new()),
                 pending_approvals: Mutex::new(HashMap::new()),
+                pending_approval_order: Mutex::new(VecDeque::new()),
                 turn_alloc_lock: Mutex::new(()),
                 next_id_nonce: AtomicU64::new(1),
             }),
@@ -923,12 +947,79 @@ impl AgentRuntime {
     /// Returns all currently pending approval request IDs across foreground and background turns.
     pub fn pending_approval_ids(&self) -> Vec<String> {
         self.inner
+            .pending_approval_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns metadata for an active pending approval matching `request_id`, if still pending.
+    pub fn pending_approval_info(&self, request_id: &str) -> Option<PendingApprovalInfo> {
+        self.inner
             .pending_approvals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+            .get(request_id)
+            .map(|ch| ch.info.clone())
+    }
+
+    /// Selects the highest-priority currently pending approval for `conversation_id`:
+    /// 1. Foreground pending approval in `conversation_id` (FIFO);
+    /// 2. Queued background pending approval in `conversation_id` (FIFO);
+    /// 3. Any other queued pending approval across conversations (FIFO).
+    pub fn find_pending_approval_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Option<PendingApprovalInfo> {
+        let order = self
+            .inner
+            .pending_approval_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let map = self
+            .inner
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let ordered: Vec<&PendingApprovalInfo> = order
+            .iter()
+            .filter_map(|id| map.get(id).map(|ch| &ch.info))
+            .collect();
+
+        if !conversation_id.is_empty() {
+            if let Some(fg) = ordered
+                .iter()
+                .find(|info| info.conversation_id == conversation_id && !info.is_background)
+            {
+                return Some((*fg).clone());
+            }
+            if let Some(bg) = ordered
+                .iter()
+                .find(|info| info.conversation_id == conversation_id && info.is_background)
+            {
+                return Some((*bg).clone());
+            }
+        }
+        ordered.first().map(|info| (*info).clone())
+    }
+
+    /// Signals that the spoken approval prompt for `request_id` has finished playing (or was
+    /// skipped in silent mode), arming or resetting the post-prompt approval countdown.
+    pub fn notify_approval_prompt_finished(&self, request_id: &str) -> bool {
+        let map = self
+            .inner
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(ch) = map.get(request_id) else {
+            return false;
+        };
+        let _ = ch
+            .prompt_finished_tx
+            .send(Some(tokio::time::Instant::now()));
+        true
     }
 
     /// Submits a normalized [`TurnInput`] to `conversation_id`.
@@ -1426,23 +1517,73 @@ impl AgentRuntime {
             ApprovalStatus::Denied
         };
         let channel = {
+            let mut order = self
+                .inner
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut pending = self
                 .inner
                 .pending_approvals
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            order.retain(|id| id != request_id);
             pending.remove(request_id)
         };
         let applied = match channel {
             Some(ch) => ch
                 .sender
-                .send(ApprovalDecisionPayload { approved, reason })
+                .send(ApprovalDecisionPayload {
+                    approved,
+                    reason,
+                    cancel_after_deny: false,
+                })
                 .is_ok(),
             None => false,
         };
         Ok(ApprovalResolution {
             request_id: request_id.to_owned(),
             status,
+            applied,
+        })
+    }
+
+    /// Denies a suspended approval request and immediately cancels the turn after persisting
+    /// the denied decision + synthetic denied `FunctionResponse` (preventing a wasted follow-up
+    /// LLM step when the user supersedes the approval with a brand-new voice instruction).
+    pub fn supersede_approval(
+        &self,
+        request_id: &str,
+        reason: Option<String>,
+    ) -> Result<ApprovalResolution, AgentError> {
+        let channel = {
+            let mut order = self
+                .inner
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut pending = self
+                .inner
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.retain(|id| id != request_id);
+            pending.remove(request_id)
+        };
+        let applied = match channel {
+            Some(ch) => ch
+                .sender
+                .send(ApprovalDecisionPayload {
+                    approved: false,
+                    reason,
+                    cancel_after_deny: true,
+                })
+                .is_ok(),
+            None => false,
+        };
+        Ok(ApprovalResolution {
+            request_id: request_id.to_owned(),
+            status: ApprovalStatus::Denied,
             applied,
         })
     }
@@ -2327,14 +2468,47 @@ async fn run_tool_approval_gate(
         resolved: false,
     });
 
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = oneshot::channel();
+    let (prompt_finished_tx, mut prompt_finished_rx) = watch::channel(None);
     {
+        let mut order = inner
+            .pending_approval_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut map = inner
             .pending_approvals
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        map.insert(request_id.clone(), PendingApprovalChannel { sender: tx });
+        order.push_back(request_id.clone());
+        map.insert(
+            request_id.clone(),
+            PendingApprovalChannel {
+                info: PendingApprovalInfo {
+                    request_id: request_id.clone(),
+                    turn_id: turn_id.clone(),
+                    conversation_id: conversation_id.clone(),
+                    tool_name: fc.name.clone(),
+                    summary: summary.clone(),
+                    is_background: tracker.is_background,
+                },
+                sender: tx,
+                prompt_finished_tx,
+            },
+        );
     }
+
+    let remove_pending = |req_id: &str| {
+        let mut order = inner
+            .pending_approval_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut map = inner
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        order.retain(|id| id != req_id);
+        map.remove(req_id);
+    };
 
     // F-07 fix: ALWAYS surface ApprovalRequested (for both foreground AND background turns)
     // so background tasks never silently auto-deny or deadlock invisibly.
@@ -2364,68 +2538,81 @@ async fn run_tool_approval_gate(
         );
     }
 
-    let decision = tokio::select! {
-        _ = cancel_token.cancelled() => {
+    // Approval timeout starts strictly AFTER `notify_approval_prompt_finished(request_id)` fires,
+    // guarded by a fallback total ceiling so approvals never hang permanently if no prompt event arrives.
+    let mut active_deadline: Option<tokio::time::Instant> = inner
+        .config
+        .approval_fallback_timeout
+        .or_else(|| {
             inner
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&request_id);
-            return Ok(ApprovalGateOutcome::Interrupted(
-                finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
-            ));
+                .config
+                .approval_timeout
+                .map(|d| d.saturating_add(Duration::from_secs(30)))
+        })
+        .map(|d| tokio::time::Instant::now() + d);
+
+    enum ApprovalWaitResult {
+        Decision(Result<ApprovalDecisionPayload, oneshot::error::RecvError>),
+        Expired,
+        Cancelled,
+    }
+
+    let wait_result = loop {
+        enum Step {
+            Cancelled,
+            Decision(Result<ApprovalDecisionPayload, oneshot::error::RecvError>),
+            PromptFinished(Result<(), watch::error::RecvError>),
+            TimedOut,
         }
-        res = rx => res,
+
+        let step = match active_deadline {
+            Some(deadline) => {
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => Step::Cancelled,
+                    res = &mut rx => Step::Decision(res),
+                    changed = prompt_finished_rx.changed() => Step::PromptFinished(changed),
+                    _ = &mut sleep => Step::TimedOut,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => Step::Cancelled,
+                    res = &mut rx => Step::Decision(res),
+                    changed = prompt_finished_rx.changed() => Step::PromptFinished(changed),
+                }
+            }
+        };
+
+        match step {
+            Step::Cancelled => break ApprovalWaitResult::Cancelled,
+            Step::Decision(res) => break ApprovalWaitResult::Decision(res),
+            Step::PromptFinished(Ok(())) => {
+                if let Some(finished_at) = *prompt_finished_rx.borrow()
+                    && let Some(post_prompt) = inner.config.approval_timeout
+                {
+                    active_deadline = Some(finished_at + post_prompt);
+                }
+            }
+            Step::PromptFinished(Err(_)) => {}
+            Step::TimedOut => break ApprovalWaitResult::Expired,
+        }
     };
 
-    match decision {
-        Ok(ApprovalDecisionPayload {
-            approved: true,
-            reason,
-        }) => {
-            tracker.mark_approval_resolved(&request_id);
-            let dec_ord = tracker.alloc_ord();
-            let dec_item = ConversationItem::from_content(
-                format!("{approval_block_id}-dec"),
-                turn_id.clone(),
-                dec_ord,
-                ItemRole::System,
-                &ItemContent::ApprovalDecision {
-                    request_id: request_id.clone(),
-                    tool_name: fc.name.clone(),
-                    status: ApprovalStatus::Approved,
-                    reason: reason.clone(),
-                },
-                None,
-                None,
-                now_unix_ms(),
-            )?;
-            inner.store.append_item(&dec_item)?;
-
-            inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalResolved {
-                turn_id: turn_id.clone(),
-                seq,
-                block_id: approval_block_id,
-                request_id,
-                tool_name: fc.name.clone(),
-                summary,
-                args_json,
-                status: ApprovalStatus::Approved,
-                reason,
-            });
-            if tracker.is_background {
-                inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
-                    task.status = TaskStatus::Running;
-                    task.pending_approval_id = None;
-                });
-            }
-            Ok(ApprovalGateOutcome::Approved)
+    match wait_result {
+        ApprovalWaitResult::Cancelled => {
+            remove_pending(&request_id);
+            Ok(ApprovalGateOutcome::Interrupted(
+                finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
+            ))
         }
-        Ok(ApprovalDecisionPayload {
-            approved: false,
-            reason,
-        }) => {
+        ApprovalWaitResult::Expired => {
+            remove_pending(&request_id);
             tracker.mark_approval_resolved(&request_id);
+            let reason = Some("approval_timeout".to_owned());
             let dec_ord = tracker.alloc_ord();
             let dec_item = ConversationItem::from_content(
                 format!("{approval_block_id}-dec"),
@@ -2435,7 +2622,7 @@ async fn run_tool_approval_gate(
                 &ItemContent::ApprovalDecision {
                     request_id: request_id.clone(),
                     tool_name: fc.name.clone(),
-                    status: ApprovalStatus::Denied,
+                    status: ApprovalStatus::Expired,
                     reason: reason.clone(),
                 },
                 None,
@@ -2452,7 +2639,7 @@ async fn run_tool_approval_gate(
                 tool_name: fc.name.clone(),
                 summary,
                 args_json,
-                status: ApprovalStatus::Denied,
+                status: ApprovalStatus::Expired,
                 reason: reason.clone(),
             });
             if tracker.is_background {
@@ -2464,16 +2651,125 @@ async fn run_tool_approval_gate(
             Ok(ApprovalGateOutcome::Denied(ToolOutput {
                 response: json!({
                     "denied": true,
-                    "error": "Tool execution denied by user",
+                    "expired": true,
+                    "error": "Tool approval timed out",
                     "reason": reason,
                 }),
                 is_error: true,
                 attachments: Vec::new(),
             }))
         }
-        Err(_) => Ok(ApprovalGateOutcome::Interrupted(
-            finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
-        )),
+        ApprovalWaitResult::Decision(decision) => match decision {
+            Ok(ApprovalDecisionPayload {
+                approved: true,
+                reason,
+                ..
+            }) => {
+                remove_pending(&request_id);
+                tracker.mark_approval_resolved(&request_id);
+                let dec_ord = tracker.alloc_ord();
+                let dec_item = ConversationItem::from_content(
+                    format!("{approval_block_id}-dec"),
+                    turn_id.clone(),
+                    dec_ord,
+                    ItemRole::System,
+                    &ItemContent::ApprovalDecision {
+                        request_id: request_id.clone(),
+                        tool_name: fc.name.clone(),
+                        status: ApprovalStatus::Approved,
+                        reason: reason.clone(),
+                    },
+                    None,
+                    None,
+                    now_unix_ms(),
+                )?;
+                inner.store.append_item(&dec_item)?;
+
+                inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalResolved {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    block_id: approval_block_id,
+                    request_id,
+                    tool_name: fc.name.clone(),
+                    summary,
+                    args_json,
+                    status: ApprovalStatus::Approved,
+                    reason,
+                });
+                if tracker.is_background {
+                    inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                        task.status = TaskStatus::Running;
+                        task.pending_approval_id = None;
+                    });
+                }
+                Ok(ApprovalGateOutcome::Approved)
+            }
+            Ok(ApprovalDecisionPayload {
+                approved: false,
+                reason,
+                cancel_after_deny,
+            }) => {
+                remove_pending(&request_id);
+                tracker.mark_approval_resolved(&request_id);
+                let dec_ord = tracker.alloc_ord();
+                let dec_item = ConversationItem::from_content(
+                    format!("{approval_block_id}-dec"),
+                    turn_id.clone(),
+                    dec_ord,
+                    ItemRole::System,
+                    &ItemContent::ApprovalDecision {
+                        request_id: request_id.clone(),
+                        tool_name: fc.name.clone(),
+                        status: ApprovalStatus::Denied,
+                        reason: reason.clone(),
+                    },
+                    None,
+                    None,
+                    now_unix_ms(),
+                )?;
+                inner.store.append_item(&dec_item)?;
+
+                inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalResolved {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    block_id: approval_block_id,
+                    request_id,
+                    tool_name: fc.name.clone(),
+                    summary,
+                    args_json,
+                    status: ApprovalStatus::Denied,
+                    reason: reason.clone(),
+                });
+                if tracker.is_background {
+                    inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                        task.status = TaskStatus::Running;
+                        task.pending_approval_id = None;
+                    });
+                }
+                if cancel_after_deny {
+                    set_interrupt_metadata(
+                        interrupt_metadata,
+                        InterruptMetadata::reason_only(InterruptReason::Superseded),
+                    );
+                    cancel_token.cancel();
+                }
+                Ok(ApprovalGateOutcome::Denied(ToolOutput {
+                    response: json!({
+                        "denied": true,
+                        "error": "Tool execution denied by user",
+                        "reason": reason,
+                    }),
+                    is_error: true,
+                    attachments: Vec::new(),
+                }))
+            }
+            Err(_) => {
+                remove_pending(&request_id);
+                Ok(ApprovalGateOutcome::Interrupted(
+                    finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
+                ))
+            }
+        },
     }
 }
 
@@ -3830,6 +4126,14 @@ mod tests {
         .unwrap();
         assert!(merged.starts_with("Base rule.\n\n"));
         assert!(merged.contains(VOICE_ALITE_SOFT_PROMPT));
+    }
+
+    #[test]
+    fn voice_alite_soft_prompt_enforces_action_response_before_claiming_completion() {
+        assert!(VOICE_ALITE_SOFT_PROMPT.contains("FunctionResponse"));
+        assert!(VOICE_ALITE_SOFT_PROMPT.contains("严禁口头宣称动作已经完成或已打开"));
+        assert!(VOICE_ALITE_SOFT_PROMPT.contains("直接发起工具调用"));
+        assert!(VOICE_ALITE_SOFT_PROMPT.contains("等结果返回后再做简短确认"));
     }
 
     #[test]

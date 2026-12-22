@@ -1,9 +1,30 @@
-import { type Accessor, computed, Text, View } from "nsh";
+import {
+  type Accessor,
+  computed,
+  effect,
+  linkedSignal,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import type {
   AudioMeterSnapshot,
+  JsApprovalDecisionInput,
   JsSpeechCaptionSnapshot,
   JsStateAxesSnapshot,
 } from "furifuri-native";
+
+export interface CapsulePendingApprovalView {
+  requestId: string;
+  toolName: string;
+  summary: string;
+  argsJson?: string;
+  isBackground?: boolean;
+  taskLabel?: string | null;
+}
+
+/** Default 500ms accidental-click protection window for Capsule approval buttons (Sunna P0-1). */
+export const CAPSULE_APPROVAL_CLICK_GUARD_MS = 500;
 
 export type MaybeAccessor<T> = T | Accessor<T>;
 
@@ -352,6 +373,9 @@ export interface CapsuleViewProps {
   speechCaption?: MaybeAccessor<JsSpeechCaptionSnapshot | null | undefined>;
   ttsFallbackActive?: MaybeAccessor<boolean | null | undefined>;
   followUpRemainingMs?: MaybeAccessor<number | null | undefined>;
+  pendingApproval?: MaybeAccessor<CapsulePendingApprovalView | null | undefined>;
+  approvalGuardMs?: MaybeAccessor<number | null | undefined>;
+  onResolveApproval?: (decision: JsApprovalDecisionInput) => void | Promise<void>;
   onToggleExpand?: () => void;
   onOpenMain?: () => void;
   onInterrupt?: () => void;
@@ -384,10 +408,94 @@ export function CapsuleView(props: CapsuleViewProps) {
     props.followUpRemainingMs !== undefined
       ? readMaybe(props.followUpRemainingMs)
       : null;
+  const currentPendingApproval = () =>
+    props.pendingApproval !== undefined
+      ? (readMaybe(props.pendingApproval) ?? null)
+      : null;
+  const currentApprovalGuardMs = () => {
+    const raw =
+      props.approvalGuardMs !== undefined ? readMaybe(props.approvalGuardMs) : null;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return Math.round(raw);
+    }
+    return CAPSULE_APPROVAL_CLICK_GUARD_MS;
+  };
 
-  const visual = computed(() =>
-    deriveCapsuleVisualState(currentAxes(), currentPhaseProp()),
+  const pendingApprovalId = computed(
+    () => currentPendingApproval()?.requestId?.trim() ?? "",
   );
+
+  // Sunna P0-1: 500ms accidental-click protection window automatically resets to `true`
+  // on every newly surfaced `requestId` via `linkedSignal` (zero synchronous signal writes
+  // inside `effect`, avoiding `effect-write-signal`).
+  const approvalGuarded = linkedSignal<boolean>(() => {
+    const reqId = pendingApprovalId();
+    const guardMs = currentApprovalGuardMs();
+    return reqId.length > 0 && guardMs > 0;
+  });
+
+  const approvalSubmitted = linkedSignal<boolean>(() => {
+    pendingApprovalId();
+    return false;
+  });
+
+  effect(() => {
+    const reqId = pendingApprovalId();
+    const guardMs = currentApprovalGuardMs();
+    if (!reqId || guardMs <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (untracked(pendingApprovalId) === reqId) {
+        approvalGuarded.set(false);
+      }
+    }, guardMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  });
+
+  const canResolveApproval = computed(
+    () =>
+      pendingApprovalId().length > 0 &&
+      !approvalGuarded() &&
+      !approvalSubmitted(),
+  );
+
+  const submitCapsuleApproval = (approved: boolean) => {
+    const reqId = pendingApprovalId();
+    if (!reqId || approvalGuarded() || approvalSubmitted()) return;
+    if (!props.onResolveApproval) return;
+    approvalSubmitted.set(true);
+    try {
+      const maybePromise = props.onResolveApproval({
+        requestId: reqId,
+        approved,
+      });
+      if (
+        maybePromise &&
+        typeof (maybePromise as Promise<void>).then === "function"
+      ) {
+        void (maybePromise as Promise<void>).catch(() => {
+          if (untracked(pendingApprovalId) === reqId) {
+            approvalSubmitted.set(false);
+          }
+        });
+      }
+    } catch {
+      if (untracked(pendingApprovalId) === reqId) {
+        approvalSubmitted.set(false);
+      }
+    }
+  };
+
+  const visual = computed(() => {
+    const pending = currentPendingApproval();
+    if (pending && !currentPhaseProp()) {
+      return deriveCapsuleVisualState(currentAxes(), "awaiting_approval");
+    }
+    return deriveCapsuleVisualState(currentAxes(), currentPhaseProp());
+  });
 
   const meterBars = computed(() => computeAudioMeterBars(currentMeter()));
 
@@ -440,7 +548,7 @@ export function CapsuleView(props: CapsuleViewProps) {
     <View
       testID={props.testID ?? "capsule-view"}
       class={
-        isExpanded()
+        isExpanded() || currentPendingApproval() != null
           ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
           : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
       }
@@ -589,6 +697,86 @@ export function CapsuleView(props: CapsuleViewProps) {
           {captionDisplay().text}
         </Text>
       </View>
+
+      {() => {
+        const approval = currentPendingApproval();
+        if (!approval) return null;
+        const guarded = approvalGuarded();
+        const submitting = approvalSubmitted();
+        const enabled = canResolveApproval();
+        return (
+          <View
+            testID="capsule-approval-card"
+            class="rounded-xl border border-orange-500/40 bg-orange-500/10 px-3 py-2 gap-1.5"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text
+                testID="capsule-approval-tool-name"
+                class="text-foreground text-[11px] font-mono font-semibold flex-1"
+                style={{ numberOfLines: 1 }}
+              >
+                {approval.isBackground
+                  ? `[后台] ${approval.toolName}`
+                  : approval.toolName}
+              </Text>
+              {guarded ? (
+                <View
+                  testID="capsule-approval-guard-badge"
+                  class="px-1.5 py-0.5 rounded bg-orange-500/20"
+                >
+                  <Text class="text-orange-600 text-[10px] font-medium">
+                    请确认…
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <Text
+              testID="capsule-approval-summary"
+              class="text-foreground text-xs"
+              style={{ numberOfLines: 2 }}
+            >
+              {approval.summary}
+            </Text>
+
+            <View class="flex-row items-center justify-between gap-2 pt-0.5">
+              <Text
+                testID="capsule-approval-hint"
+                class="text-muted-foreground text-[10px] flex-1"
+                style={{ numberOfLines: 1 }}
+              >
+                按住说话说「确认」或点击按钮
+              </Text>
+              <View class="flex-row items-center gap-1.5">
+                <View
+                  testID="capsule-approval-approve"
+                  class={
+                    enabled
+                      ? "px-2.5 py-1 rounded-md bg-primary"
+                      : "px-2.5 py-1 rounded-md bg-primary/40"
+                  }
+                  onPress={() => submitCapsuleApproval(true)}
+                >
+                  <Text class="text-primary-foreground text-[11px] font-medium">
+                    {submitting ? "处理中…" : "确认"}
+                  </Text>
+                </View>
+                <View
+                  testID="capsule-approval-deny"
+                  class={
+                    enabled
+                      ? "px-2.5 py-1 rounded-md bg-destructive"
+                      : "px-2.5 py-1 rounded-md bg-destructive/40"
+                  }
+                  onPress={() => submitCapsuleApproval(false)}
+                >
+                  <Text class="text-white text-[11px] font-medium">取消</Text>
+                </View>
+              </View>
+            </View>
+          </View>
+        );
+      }}
 
       {() => {
         if (!isFollowUpActive()) return null;

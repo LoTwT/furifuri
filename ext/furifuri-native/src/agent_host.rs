@@ -30,7 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use furifuri_agent::{
     AgentError, AgentLlmProvider, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
-    ConnectivityReport, GeminiProvider, InterruptSummary, ToolRegistry, redact_secrets,
+    ConnectivityReport, GeminiProvider, InterruptSummary, PendingApprovalInfo, ToolRegistry,
+    redact_secrets,
 };
 #[cfg(debug_assertions)]
 use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk, RecordTurnCheckpointTool};
@@ -63,6 +64,9 @@ use furifuri_voice::os_tts::OsNativeTtsProvider;
 use furifuri_voice::router::TurnSpeechContext;
 use furifuri_voice::traits::{SystemVoiceClock, TtsProvider};
 use furifuri_voice::types::HotwordSet;
+use furifuri_voice::{
+    VoiceApprovalDecision, VoiceApprovalInputSource, classify_voice_approval,
+};
 #[cfg(debug_assertions)]
 use furifuri_voice::types::TranscriptEvent;
 #[cfg(debug_assertions)]
@@ -676,9 +680,51 @@ pub(crate) struct TestVoiceRuntimeOptions {
     pub(crate) auto_finish_playback: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundApprovalTarget {
+    request_id: String,
+    turn_id: String,
+    conversation_id: String,
+    is_background: bool,
+}
+
+impl From<PendingApprovalInfo> for BoundApprovalTarget {
+    fn from(value: PendingApprovalInfo) -> Self {
+        Self {
+            request_id: value.request_id,
+            turn_id: value.turn_id,
+            conversation_id: value.conversation_id,
+            is_background: value.is_background,
+        }
+    }
+}
+
+/// Captures the authoritative pending approval target at the exact instant of PTT `keyDown`
+/// (prioritizing foreground `RunAxis::AwaitingApproval`, then active conversation approvals,
+/// then queued background approvals) so transcript commit NEVER binds to a swapped request.
+fn bind_pending_approval_target(
+    runtime: &AgentRuntime,
+    routing: &Mutex<ProjectionRoutingState>,
+) -> Option<BoundApprovalTarget> {
+    if let RunAxis::AwaitingApproval { request_id } = runtime.state_axes().run
+        && let Some(info) = runtime.pending_approval_info(&request_id)
+    {
+        return Some(info.into());
+    }
+    let active_conv = routing
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_conversation_id
+        .clone();
+    runtime
+        .find_pending_approval_for_conversation(&active_conv)
+        .map(Into::into)
+}
+
 enum PttBridgeCmd {
     Started {
         report: Option<SpeechInterruptionReport>,
+        bound_approval: Option<BoundApprovalTarget>,
     },
     Ended,
     Cancelled,
@@ -771,6 +817,36 @@ impl AgentHost {
         blob_gc_grace: Duration,
         use_headless_audio: bool,
     ) -> Result<Self, String> {
+        let runtime_config = AgentRuntimeConfig {
+            event_channel_capacity: 2048,
+            system_instruction,
+            ..AgentRuntimeConfig::default()
+        };
+        Self::open_with_runtime_config(
+            data_dir,
+            blobs,
+            coalescer,
+            secrets,
+            provider,
+            tools,
+            runtime_config,
+            blob_gc_grace,
+            use_headless_audio,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_runtime_config(
+        data_dir: PathBuf,
+        blobs: Arc<BlobStore>,
+        coalescer: Arc<Mutex<UiPatchCoalescer>>,
+        secrets: Arc<dyn SecretStore>,
+        provider: Arc<dyn AgentLlmProvider>,
+        tools: ToolRegistry,
+        runtime_config: AgentRuntimeConfig,
+        blob_gc_grace: Duration,
+        use_headless_audio: bool,
+    ) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|err| {
             format!(
                 "failed to create data_dir `{}`: {err}",
@@ -827,12 +903,6 @@ impl AgentHost {
             .build()
             .map_err(|err| format!("failed to build Tokio runtime: {err}"))?;
         let rt_handle = tokio_rt.handle().clone();
-
-        let runtime_config = AgentRuntimeConfig {
-            event_channel_capacity: 2048,
-            system_instruction,
-            ..AgentRuntimeConfig::default()
-        };
 
         let runtime = AgentRuntime::new(
             Arc::clone(&store) as Arc<dyn ConversationStore>,
@@ -941,7 +1011,7 @@ impl AgentHost {
         let ptt_cmd_tx_slot = Arc::new(Mutex::new(ptt_cmd_tx));
 
         // Wire PttRuntime events with strictly O(1) in-memory hotword snapshot lookup
-        // (zero disk, SQLite, or OS Keychain I/O on the OS hotkey thread).
+        // and keyDown approval target binding (zero disk, SQLite, or OS Keychain I/O).
         let ptt_sub_id = {
             let voice_slot_for_ptt = Arc::clone(&voice_slot);
             let rt_for_ptt = rt_handle.clone();
@@ -949,8 +1019,11 @@ impl AgentHost {
             let hotword_cache_for_ptt = Arc::clone(&hotword_cache);
             let skips_for_ptt = Arc::clone(&sync_speech_interrupt_skips);
             let routing_for_ptt = Arc::clone(&routing);
+            let runtime_for_ptt = runtime.clone();
             ptt.subscribe(Arc::new(move |event| match event {
                 PttEvent::Started { .. } => {
+                    let bound_approval =
+                        bind_pending_approval_target(&runtime_for_ptt, &routing_for_ptt);
                     let active_voice = voice_slot_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -968,7 +1041,10 @@ impl AgentHost {
                         None,
                     );
                     if let Ok(tx) = cmd_tx_slot.lock() {
-                        let _ = tx.send(PttBridgeCmd::Started { report });
+                        let _ = tx.send(PttBridgeCmd::Started {
+                            report,
+                            bound_approval,
+                        });
                     }
                 }
                 PttEvent::Ended { .. } => {
@@ -1008,6 +1084,7 @@ impl AgentHost {
         let voice_conv_rx = runtime.subscribe_conversation_events();
         let voice_forwarder_handle = tokio_rt.spawn(run_voice_event_forwarder(
             voice_conv_rx,
+            runtime.clone(),
             Arc::clone(&voice_slot),
             Arc::clone(&routing),
             shutdown_token.clone(),
@@ -1709,6 +1786,7 @@ impl AgentHost {
     /// within a bounded [`EMERGENCY_STOP_CAP`] (`<= 80ms`) engine-thread budget.
     pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
         let mut stopped_speech = self.voice().status().tts_active;
+        self.voice().clear_paused_turn_speech();
         if let Some(report) = self.stop_speech_sync() {
             stopped_speech = true;
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
@@ -2354,6 +2432,7 @@ fn should_forward_to_voice(ev: &AgentEvent) -> bool {
 
 async fn run_voice_event_forwarder(
     mut conv_rx: broadcast::Receiver<ConversationAgentEvent>,
+    runtime: AgentRuntime,
     voice_slot: Arc<Mutex<Arc<VoiceOrchestrator>>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
     shutdown: CancellationToken,
@@ -2388,6 +2467,11 @@ async fn run_voice_event_forwarder(
                     eligible
                 };
                 if !should_route {
+                    // Non-voice turns (e.g. QuickAsk / typed / background) do not play a spoken
+                    // ApprovalPrompt, so start their post-prompt approval countdown immediately.
+                    if let AgentEvent::ApprovalRequested { ref request_id, .. } = conv_ev.event {
+                        let _ = runtime.notify_approval_prompt_finished(request_id);
+                    }
                     continue;
                 }
                 let voice = voice_slot
@@ -2507,6 +2591,7 @@ fn spawn_stop_capture_if_live(audio: &Arc<AudioEngine>, voice_mock_mode: &Arc<At
 async fn run_voice_actor(mut ctx: VoiceActorCtx) {
     let mut active_draft_turn_id: Option<String> = None;
     let mut ptt_released = false;
+    let mut active_ptt_bound_approval: Option<BoundApprovalTarget> = None;
 
     loop {
         enum ActorWake {
@@ -2516,8 +2601,8 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
         }
 
         // Strict `biased;` priority guarantees `PttBridgeCmd::Started` (which executes
-        // `record_speech_interruption` BEFORE `interrupt_turn`) is ALWAYS processed ahead of
-        // any subsequent `VoiceOrchestratorEvent` (such as `TranscriptCommitted`).
+        // `record_speech_interruption` BEFORE `interrupt_turn` and locks `bound_approval`)
+        // is ALWAYS processed ahead of any subsequent `VoiceOrchestratorEvent`.
         let wake = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => ActorWake::Cancel,
@@ -2527,8 +2612,12 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
 
         match wake {
             ActorWake::Cancel | ActorWake::Ptt(None) => break,
-            ActorWake::Ptt(Some(PttBridgeCmd::Started { report })) => {
+            ActorWake::Ptt(Some(PttBridgeCmd::Started {
+                report,
+                bound_approval,
+            })) => {
                 ptt_released = false;
+                active_ptt_bound_approval = bound_approval.clone();
                 let active_conv = ctx
                     .routing
                     .lock()
@@ -2536,29 +2625,46 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                     .active_conversation_id
                     .clone();
 
-                // Hard M2-PR4 F1 ordering: record speech interruption FIRST, then interrupt any
-                // still-active LLM turn.
-                if let Some(rep) = report {
-                    let rep_conv = resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &rep.turn_id);
-                    if !rep_conv.is_empty() {
+                let foreground_awaiting_approval = matches!(
+                    ctx.runtime.state_axes().run,
+                    RunAxis::AwaitingApproval { .. }
+                ) || bound_approval.as_ref().is_some_and(|b| {
+                    !b.is_background
+                        && b.conversation_id == active_conv
+                        && ctx.runtime.active_turn_id(&active_conv).as_deref()
+                            == Some(b.turn_id.as_str())
+                });
+
+                // Phoenix P0-1 hard guard: when an approval is bound or the foreground turn is
+                // awaiting approval, ONLY stop the ApprovalPrompt TTS (already done synchronously
+                // on keyDown) and NEVER call `runtime.interrupt_turn`!
+                if !foreground_awaiting_approval && bound_approval.is_none() {
+                    // Hard M2-PR4 F1 ordering: record speech interruption FIRST, then interrupt
+                    // any still-active LLM turn.
+                    if let Some(rep) = report {
+                        let rep_conv =
+                            resolve_turn_conv_for_actor(&ctx.routing, &ctx.store, &rep.turn_id);
+                        if !rep_conv.is_empty() {
+                            let _ = ctx
+                                .runtime
+                                .record_speech_interruption(
+                                    &rep_conv,
+                                    &rep.turn_id,
+                                    rep.spoken_until,
+                                    rep.spoken_text,
+                                    rep.spoken_extras,
+                                    InterruptReason::UserBargeIn,
+                                )
+                                .await;
+                        }
+                    }
+                    if !active_conv.is_empty() && ctx.runtime.active_turn_id(&active_conv).is_some()
+                    {
                         let _ = ctx
                             .runtime
-                            .record_speech_interruption(
-                                &rep_conv,
-                                &rep.turn_id,
-                                rep.spoken_until,
-                                rep.spoken_text,
-                                rep.spoken_extras,
-                                InterruptReason::UserBargeIn,
-                            )
+                            .interrupt_turn(&active_conv, InterruptReason::UserBargeIn)
                             .await;
                     }
-                }
-                if !active_conv.is_empty() && ctx.runtime.active_turn_id(&active_conv).is_some() {
-                    let _ = ctx
-                        .runtime
-                        .interrupt_turn(&active_conv, InterruptReason::UserBargeIn)
-                        .await;
                 }
 
                 if !active_conv.is_empty() {
@@ -2587,6 +2693,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
             }
             ActorWake::Ptt(Some(PttBridgeCmd::Cancelled)) => {
                 ptt_released = false;
+                active_ptt_bound_approval = None;
                 let active_conv = ctx
                     .routing
                     .lock()
@@ -2672,9 +2779,132 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                 VoiceOrchestratorEvent::TranscriptCommitted {
                     text,
                     language_code: _,
-                    source: _,
+                    source,
                 } => {
                     ptt_released = false;
+                    let (approval_source, bound_approval) = match source {
+                        TranscriptSource::Ptt => (
+                            VoiceApprovalInputSource::PhysicalPtt,
+                            active_ptt_bound_approval.take(),
+                        ),
+                        TranscriptSource::FollowUp => (
+                            VoiceApprovalInputSource::FollowUpVad,
+                            bind_pending_approval_target(&ctx.runtime, &ctx.routing),
+                        ),
+                    };
+
+                    if let Some(bound) = bound_approval {
+                        let draft_conv = ctx
+                            .routing
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .active_conversation_id
+                            .clone();
+                        if !draft_conv.is_empty() {
+                            if let Some(draft_id) = active_draft_turn_id.take() {
+                                ctx.runtime.emit_conversation_event(&draft_conv, |seq| {
+                                    AgentEvent::DraftCommitted {
+                                        turn_id: draft_id,
+                                        seq,
+                                    }
+                                });
+                            }
+                            ctx.runtime.update_input_axis(&draft_conv, InputAxis::Off);
+                        }
+                        let status = ctx.voice.status();
+                        if !status.follow_up_active && !status.stt_active {
+                            spawn_stop_capture_if_live(&ctx.audio, &ctx.voice_mock_mode);
+                        }
+
+                        // Verify exact `request_id` bound at keyDown is STILL pending so a
+                        // timeout/UI resolution/swapped request can NEVER be cross-approved.
+                        if ctx.runtime.pending_approval_info(&bound.request_id).is_none() {
+                            push_redacted_voice_notice(
+                                &ctx.voice_notices,
+                                &ctx.settings,
+                                ctx.secrets.as_ref(),
+                                RuntimeNoticeLevel::Info,
+                                "approval_target_expired_or_resolved".to_owned(),
+                                format!(
+                                    "Ignored spoken approval because `{}` is no longer pending",
+                                    bound.request_id
+                                ),
+                            );
+                            continue;
+                        }
+
+                        match classify_voice_approval(&text, approval_source) {
+                            VoiceApprovalDecision::Approve => {
+                                let _ = ctx.runtime.resolve_approval(
+                                    &bound.request_id,
+                                    true,
+                                    Some("voice_ptt_confirmed".to_owned()),
+                                );
+                                continue;
+                            }
+                            VoiceApprovalDecision::Deny => {
+                                let _ = ctx.runtime.resolve_approval(
+                                    &bound.request_id,
+                                    false,
+                                    Some("voice_denied".to_owned()),
+                                );
+                                continue;
+                            }
+                            VoiceApprovalDecision::AmbiguousOrNoise => {
+                                let hint = "未识别到明确确认，请点击按钮或按住说话说「确认」/「取消」";
+                                push_redacted_voice_notice(
+                                    &ctx.voice_notices,
+                                    &ctx.settings,
+                                    ctx.secrets.as_ref(),
+                                    RuntimeNoticeLevel::Info,
+                                    "voice_approval_ambiguous".to_owned(),
+                                    hint.to_owned(),
+                                );
+                                let _ = ctx.voice.speak_approval_hint(
+                                    bound.turn_id.clone(),
+                                    bound.request_id.clone(),
+                                    hint.to_owned(),
+                                );
+                                continue;
+                            }
+                            VoiceApprovalDecision::SupersedeNewTurn => {
+                                let mut ev_rx = ctx.runtime.subscribe_events();
+                                let applied = ctx
+                                    .runtime
+                                    .supersede_approval(
+                                        &bound.request_id,
+                                        Some("superseded_by_new_voice_instruction".to_owned()),
+                                    )
+                                    .is_ok_and(|res| res.applied);
+                                if applied {
+                                    let target_req_id = bound.request_id.clone();
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(250),
+                                        async move {
+                                            loop {
+                                                match ev_rx.recv().await {
+                                                    Ok(AgentEvent::ApprovalResolved {
+                                                        request_id,
+                                                        ..
+                                                    }) if request_id == target_req_id => break,
+                                                    Ok(_)
+                                                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                                        continue;
+                                                    }
+                                                    Err(broadcast::error::RecvError::Closed) => {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .await;
+                                }
+                                // Fall through to submit `text` as a fresh UserVoice turn.
+                            }
+                        }
+                    }
+
                     let conv_id = {
                         let current = ctx
                             .routing
@@ -2813,6 +3043,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                 }
                 VoiceOrchestratorEvent::TranscriptEmpty { .. } => {
                     ptt_released = false;
+                    active_ptt_bound_approval = None;
                     let active_conv = ctx
                         .routing
                         .lock()
@@ -2888,6 +3119,12 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                             ctx.runtime.update_speech_axis(&active_conv, next_speech);
                         }
                     }
+                }
+                VoiceOrchestratorEvent::ApprovalPromptFinished {
+                    turn_id: _,
+                    request_id,
+                } => {
+                    let _ = ctx.runtime.notify_approval_prompt_finished(&request_id);
                 }
                 VoiceOrchestratorEvent::SpeechInterrupted(report) => {
                     let already_handled_sync = {
@@ -3132,6 +3369,10 @@ pub(crate) struct TestMockRuntimeConfig {
     pub coalesce_window_ms: Option<u64>,
     /// Optional simulated delay for `record_turn_checkpoint` (`MustComplete`) in milliseconds.
     pub checkpoint_delay_ms: Option<u64>,
+    /// Optional post-prompt approval timeout in milliseconds (debug test hook).
+    pub approval_timeout_ms: Option<u64>,
+    /// Optional fallback approval timeout ceiling in milliseconds (debug test hook).
+    pub approval_fallback_timeout_ms: Option<u64>,
     /// Scripted FIFO steps for `MockLlmProvider`.
     pub steps: Vec<MockStepSpec>,
     /// Optional custom report returned by `test_connectivity`.
@@ -3338,12 +3579,26 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
             .map_err(|err| redact_secrets(&err.to_string(), &[key]))?;
     }
 
-    install_test_host_with_cleanup(
+    let runtime_config = AgentRuntimeConfig {
+        event_channel_capacity: 2048,
+        system_instruction: config.system_instruction,
+        approval_timeout: config
+            .approval_timeout_ms
+            .map(Duration::from_millis)
+            .or(AgentRuntimeConfig::default().approval_timeout),
+        approval_fallback_timeout: config
+            .approval_fallback_timeout_ms
+            .map(Duration::from_millis)
+            .or(AgentRuntimeConfig::default().approval_fallback_timeout),
+        ..AgentRuntimeConfig::default()
+    };
+
+    install_test_host_with_runtime_config(
         data_dir,
         secrets,
         mock,
         tools,
-        config.system_instruction,
+        runtime_config,
         config.coalesce_window_ms,
         BLOB_GC_STAGING_GRACE,
         true,
@@ -3375,6 +3630,34 @@ pub(crate) fn install_test_host(
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_test_host_with_approval_timeouts(
+    data_dir: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    provider: Arc<dyn AgentLlmProvider>,
+    tools: ToolRegistry,
+    approval_timeout: Option<Duration>,
+    approval_fallback_timeout: Option<Duration>,
+) -> Result<Arc<AgentHost>, String> {
+    let runtime_config = AgentRuntimeConfig {
+        event_channel_capacity: 2048,
+        approval_timeout,
+        approval_fallback_timeout,
+        ..AgentRuntimeConfig::default()
+    };
+    install_test_host_with_runtime_config(
+        data_dir,
+        secrets,
+        provider,
+        tools,
+        runtime_config,
+        Some(20),
+        BLOB_GC_STAGING_GRACE,
+        false,
+    )
+}
+
 #[cfg(any(debug_assertions, test))]
 #[allow(clippy::too_many_arguments)]
 fn install_test_host_with_cleanup(
@@ -3383,6 +3666,35 @@ fn install_test_host_with_cleanup(
     provider: Arc<dyn AgentLlmProvider>,
     tools: ToolRegistry,
     system_instruction: Option<String>,
+    coalesce_window_ms: Option<u64>,
+    blob_gc_grace: Duration,
+    cleanup_owned: bool,
+) -> Result<Arc<AgentHost>, String> {
+    let runtime_config = AgentRuntimeConfig {
+        event_channel_capacity: 2048,
+        system_instruction,
+        ..AgentRuntimeConfig::default()
+    };
+    install_test_host_with_runtime_config(
+        data_dir,
+        secrets,
+        provider,
+        tools,
+        runtime_config,
+        coalesce_window_ms,
+        blob_gc_grace,
+        cleanup_owned,
+    )
+}
+
+#[cfg(any(debug_assertions, test))]
+#[allow(clippy::too_many_arguments)]
+fn install_test_host_with_runtime_config(
+    data_dir: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    provider: Arc<dyn AgentLlmProvider>,
+    tools: ToolRegistry,
+    runtime_config: AgentRuntimeConfig,
     coalesce_window_ms: Option<u64>,
     blob_gc_grace: Duration,
     cleanup_owned: bool,
@@ -3418,14 +3730,14 @@ fn install_test_host_with_cleanup(
         }
     }
 
-    let host = Arc::new(AgentHost::open_with_components(
+    let host = Arc::new(AgentHost::open_with_runtime_config(
         data_dir,
         blobs,
         coalescer,
         secrets,
         provider,
         tools,
-        system_instruction,
+        runtime_config,
         blob_gc_grace,
         true,
     )?);
