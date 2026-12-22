@@ -1243,3 +1243,50 @@ test("M3-PR2a Follow-up-2: window-store saveSettings preserves persisted desktop
     AgentBridge.resetTestRuntime();
   }
 });
+
+test("M3-PR3: window-store saveSettings preserves persisted persona when next.persona is omitted", async () => {
+  const dataDir = makeTempDataDir("persona-settings-omit");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({
+      data_dir: dataDir,
+      steps: [],
+    }),
+  );
+  try {
+    await hydrateFromNative();
+    const initial = appSettings();
+    const savedCustom = await saveSettings({
+      ...initial,
+      persona: {
+        companionName: "Mochi",
+        userNickname: "Lo",
+        personaPrompt: "Concise & friendly.",
+        memoryEnabled: false,
+      },
+    });
+    expect(savedCustom.persona).toMatchObject({
+      companionName: "Mochi",
+      userNickname: "Lo",
+      personaPrompt: "Concise & friendly.",
+      memoryEnabled: false,
+    });
+
+    const withoutPersona = { ...appSettings() };
+    delete withoutPersona.persona;
+    const preserved = await saveSettings(withoutPersona);
+    expect(preserved.persona).toMatchObject({
+      companionName: "Mochi",
+      userNickname: "Lo",
+      personaPrompt: "Concise & friendly.",
+      memoryEnabled: false,
+    });
+    expect(AgentBridge.getSettings().persona).toMatchObject({
+      companionName: "Mochi",
+      userNickname: "Lo",
+      personaPrompt: "Concise & friendly.",
+      memoryEnabled: false,
+    });
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
+});

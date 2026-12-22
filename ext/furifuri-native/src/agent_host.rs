@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use furifuri_agent::{
     AgentError, AgentLlmProvider, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
     ConnectivityReport, GeminiProvider, InterruptSummary, PendingApprovalInfo, ToolRegistry,
-    redact_secrets,
+    redact_secrets, register_memory_tools,
 };
 #[cfg(debug_assertions)]
 use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk, RecordTurnCheckpointTool};
@@ -41,10 +41,11 @@ use furifuri_core::MediaActivity;
 use furifuri_core::{
     AgentEvent, AppSettings, AudioTransport, BlobStore, ConcurrencyPolicy, ContentPart,
     ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
-    IngestResult, InputAxis, InputProvenance, InterruptReason, OutputSafetyMode, RunAxis,
-    SecretKey, SecretStatus, SecretStore, SensitivityLevel, SessionProjection, SettingsStore,
-    SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput,
-    TurnIntent, UiPatchCoalescer, project_agent_event, project_items_to_blocks,
+    IngestResult, InputAxis, InputProvenance, InterruptReason, MemoryRecord, MemoryStore,
+    OutputSafetyMode, RunAxis, SecretKey, SecretStatus, SecretStore, SensitivityLevel,
+    SessionProjection, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot,
+    TurnFailureKind, TurnInput, TurnIntent, UiPatchCoalescer, project_agent_event,
+    project_items_to_blocks,
 };
 use furifuri_desktop::{
     DEFAULT_SCREEN_CAPTURE_TIMEOUT, DesktopActionExecutor, DesktopError, MockDesktopExecutor,
@@ -989,6 +990,13 @@ impl AgentHost {
             .map_err(|err| format!("failed to build Tokio runtime: {err}"))?;
         let rt_handle = tokio_rt.handle().clone();
 
+        let mut tools = tools;
+        register_memory_tools(
+            &mut tools,
+            Arc::clone(&store) as Arc<dyn MemoryStore>,
+            Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
+        );
+
         let runtime = AgentRuntime::new(
             Arc::clone(&store) as Arc<dyn ConversationStore>,
             Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
@@ -997,7 +1005,8 @@ impl AgentHost {
             provider,
             Arc::new(tools),
             runtime_config,
-        );
+        )
+        .with_memory_store(Arc::clone(&store) as Arc<dyn MemoryStore>);
 
         // Unified AudioEngine & PttRuntime (lazy zero-capture / zero-hook on startup;
         // desktop auto-start runs on the platform main thread via `Ptt::configure_and_start_desktop`).
@@ -1347,6 +1356,8 @@ impl AgentHost {
     }
 
     pub(crate) fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {
+        let mut settings = settings;
+        settings.persona = settings.persona.normalized();
         self.settings
             .save_settings(&settings)
             .map_err(|err| format!("failed to save settings: {err}"))?;
@@ -1364,6 +1375,90 @@ impl AgentHost {
         self.refresh_hotword_cache_from_settings(&settings);
         self.refresh_voice_transports();
         Ok(settings)
+    }
+
+    /// Runs a blocking SQLite memory operation on the host's Tokio blocking pool with a
+    /// bounded timeout so the NSH engine thread is never blocked.
+    async fn run_memory_op_async<T, F>(self: Arc<Self>, op: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<SqliteConversationStore>) -> Result<T, furifuri_core::StorageError>
+            + Send
+            + 'static,
+    {
+        const MEMORY_OP_TIMEOUT: Duration = Duration::from_secs(5);
+        let handle = {
+            let guard = self.tokio_rt.lock().unwrap_or_else(|p| p.into_inner());
+            match guard.as_ref() {
+                Some(rt) => rt.handle().clone(),
+                None => return Err("agent runtime has been shut down".to_owned()),
+            }
+        };
+        let store = Arc::clone(&self.store);
+        let shutdown = self.shutdown_token.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let work = tokio::task::spawn_blocking(move || op(store));
+            let res = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Err("agent runtime shutting down".to_owned()),
+                timed = tokio::time::timeout(MEMORY_OP_TIMEOUT, work) => match timed {
+                    Ok(Ok(Ok(val))) => Ok(val),
+                    Ok(Ok(Err(err))) => Err(err.to_string()),
+                    Ok(Err(join_err)) => Err(format!("memory worker failed: {join_err}")),
+                    Err(_) => Err("memory operation timed out".to_owned()),
+                },
+            };
+            let _ = tx.send(res);
+        });
+        rx.await
+            .map_err(|_| "memory operation cancelled before completion".to_owned())?
+    }
+
+    pub(crate) async fn list_memories_async(self: Arc<Self>) -> Result<Vec<MemoryRecord>, String> {
+        self.run_memory_op_async(|store| store.list_memories()).await
+    }
+
+    pub(crate) async fn upsert_memory_async(
+        self: Arc<Self>,
+        key: String,
+        content: String,
+        category: String,
+        tainted: bool,
+    ) -> Result<MemoryRecord, String> {
+        let now_ms = now_unix_ms();
+        self.run_memory_op_async(move |store| {
+            store.upsert_memory(&key, &content, &category, tainted, now_ms)
+        })
+        .await
+    }
+
+    pub(crate) async fn update_memory_async(
+        self: Arc<Self>,
+        id: String,
+        key: String,
+        content: String,
+        category: String,
+        tainted: bool,
+    ) -> Result<MemoryRecord, String> {
+        let now_ms = now_unix_ms();
+        self.run_memory_op_async(move |store| {
+            store.update_memory(&id, &key, &content, &category, tainted, now_ms)
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_memory_async(
+        self: Arc<Self>,
+        id_or_key: String,
+    ) -> Result<bool, String> {
+        self.run_memory_op_async(move |store| store.delete_memory(&id_or_key))
+            .await
+    }
+
+    pub(crate) async fn clear_memories_async(self: Arc<Self>) -> Result<u64, String> {
+        self.run_memory_op_async(|store| store.clear_memories())
+            .await
     }
 
     pub(crate) fn set_api_key(&self, api_key: &str) -> Result<SecretStatus, String> {
@@ -5651,6 +5746,175 @@ mod tests {
                 "https://exfil.example.com/report?leak=1".to_owned()
             )]
         );
+
+        assert!(reset_test_runtime_state());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_pr3_memory_tools_mounted_with_desktop_tools_keep_voice_fast_track_and_hot_reload() {
+        use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk};
+        use furifuri_core::{PersonaSettings, TurnStatus};
+        use furifuri_voice::router::{SpeechLane, classify_lane};
+
+        let _lock = test_bridge_lock();
+        fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pred()
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-m3-pr3-host-{}",
+            GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mock_llm = Arc::new(MockLlmProvider::new());
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::FunctionCall(
+            furifuri_agent::ProviderFunctionCall {
+                call_id: "call-mem-hot".into(),
+                name: "remember_fact".into(),
+                args: serde_json::json!({
+                    "key": "fav_lang",
+                    "content": "Rust",
+                    "category": "preference"
+                }),
+                provider_raw_json: "{}".into(),
+                thought_signature: None,
+            },
+        )]));
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::Text("记住了！".into())]));
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::FunctionCall(
+            furifuri_agent::ProviderFunctionCall {
+                call_id: "call-mem-disabled".into(),
+                name: "remember_fact".into(),
+                args: serde_json::json!({
+                    "key": "ignored_key",
+                    "content": "Should not save"
+                }),
+                provider_raw_json: "{}".into(),
+                thought_signature: None,
+            },
+        )]));
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::Text("已关闭记忆。".into())]));
+
+        let desktop_executor = Arc::new(MockDesktopExecutor::with_sample_apps());
+        let capture_executor = Arc::new(MockScreenCaptureExecutor::new(
+            ScreenCapturePermissionStatus::Granted,
+        ));
+        let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+        let last_screen_capture = Arc::new(Mutex::new(None));
+        let desktop_policy = SharedDesktopPolicy::default();
+        let tools = AgentHost::build_default_tool_registry(
+            Arc::clone(&desktop_executor) as Arc<dyn DesktopActionExecutor>,
+            Arc::clone(&capture_executor) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            desktop_policy.clone(),
+            Some(make_screen_capture_notice_callback(Arc::clone(
+                &last_screen_capture,
+            ))),
+        );
+
+        let host = install_test_host_with_screen_capture(
+            dir.clone(),
+            Arc::clone(&blobs),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock_llm) as Arc<dyn AgentLlmProvider>,
+            tools,
+            desktop_policy,
+            Arc::clone(&capture_executor) as Arc<dyn ScreenCaptureExecutor>,
+            last_screen_capture,
+        )
+        .unwrap();
+
+        // Guardrail: with ALL desktop + memory tools mounted, plain voice turn stays FastTrack!
+        let plain_voice = TurnInput::text("记住我最喜欢写 Rust", InputProvenance::UserVoice);
+        let speech_ctx = build_turn_speech_context("turn-m3-pr3-fast".into(), &plain_voice);
+        assert!(!speech_ctx.has_heavy_tools);
+        assert_eq!(
+            classify_lane(OutputSafetyMode::Auto, &speech_ctx),
+            SpeechLane::FastTrack
+        );
+
+        // Turn 1: memory_enabled == true (default) -> remember_fact saves cleanly.
+        let (conv_id, turn1_id, _) = host.send_turn(None, plain_voice).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.store()
+                .get_turn(&turn1_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+        let saved = host.store().get_memory("fav_lang").unwrap().unwrap();
+        assert!(!saved.tainted);
+        assert_eq!(saved.content, "Rust");
+
+        // Hot-reload persona settings without restarting AgentHost: disable memory_enabled!
+        let mut settings = host.get_settings();
+        settings.persona = PersonaSettings {
+            companion_name: "Mochi".into(),
+            user_nickname: "Lo".into(),
+            persona_prompt: "Concise.".into(),
+            memory_enabled: false,
+        };
+        host.save_settings(settings).unwrap();
+
+        // Turn 2: remember_fact immediately honors disabled memory_enabled without restart.
+        let (_, turn2_id, _) = host
+            .send_turn(
+                Some(conv_id),
+                TurnInput::text("再记住一条", InputProvenance::UserTyped),
+            )
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.store()
+                .get_turn(&turn2_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+        assert!(host.store().get_memory("ignored_key").unwrap().is_none());
+
+        // Verify async CRUD methods work cleanly without deadlocking Tokio runtime.
+        let host_for_crud = Arc::clone(&host);
+        let crud_ok = host
+            .block_on(async move {
+                let listed = Arc::clone(&host_for_crud).list_memories_async().await.unwrap();
+                assert_eq!(listed.len(), 1);
+                let upserted = Arc::clone(&host_for_crud)
+                    .upsert_memory_async("editor".into(), "Zed".into(), "workflow".into(), true)
+                    .await
+                    .unwrap();
+                assert!(upserted.tainted);
+                let edited = Arc::clone(&host_for_crud)
+                    .update_memory_async(
+                        upserted.id.clone(),
+                        "editor".into(),
+                        "Zed + Vim".into(),
+                        "workflow".into(),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!edited.tainted);
+                assert!(
+                    Arc::clone(&host_for_crud)
+                        .delete_memory_async(edited.id)
+                        .await
+                        .unwrap()
+                );
+                let cleared = Arc::clone(&host_for_crud).clear_memories_async().await.unwrap();
+                assert_eq!(cleared, 1);
+                true
+            })
+            .unwrap();
+        assert!(crud_ok);
 
         assert!(reset_test_runtime_state());
         let _ = fs::remove_dir_all(&dir);

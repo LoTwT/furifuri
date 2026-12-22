@@ -1,6 +1,6 @@
-# Furifuri 架构设计（v3）
+# Furifuri 架构设计（v4）
 
-> **状态**：定稿（v3，已吸收 M0 / M1 / M2 全部实证与代码落地结论，作为 Phase 1 / M3+ 基准架构，详见 [M0 总览报告](references/m0-summary.md)、[M1 总览报告](references/m1-summary.md) 与 [M2 总览报告](references/m2-summary.md)）  
+> **状态**：定稿（v4，已吸收 M0 / M1 / M2 / M3 全部实证与代码落地结论，作为 Phase 1 收口与 M4+ 演进基准架构，详见 [M0 总览报告](references/m0-summary.md)、[M1 总览报告](references/m1-summary.md)、[M2 总览报告](references/m2-summary.md) 与 [M3 总览报告](references/m3-summary.md)）  
 > **应用/仓库命名**：统一使用全称 `furifuri`（避免使用 `furi` 与开源项目混淆）  
 > **技术栈**：`nsh`（Native Shell `0.10.0`，`--template mixed`：TSX 表现层 + Rust 核心/原生扩展 `nshm`）  
 > **目标平台**：macOS（AppKit）+ Windows（Win32 / Direct2D）
@@ -13,8 +13,9 @@
 4. [视觉呈现（L0 / L1 / L2）与 NSH 0.10.0 跨平台红线](#4-视觉呈现l0--l1--l2与-nsh-0100-跨平台红线)
 5. [语音链路与本地音频前端](#5-语音链路与本地音频前端)
 6. [Provider 抽象与开发期默认栈](#6-provider-抽象与开发期默认栈)
-7. [安全、隐私与离线验证基准](#7-安全隐私与离线验证基准)
-8. [Phase 1 演进切片与 M0 Spike 清单](#8-phase-1-演进切片与-m0-spike-清单)
+7. [M3 桌面行动、按需看屏、轻量人设与长期记忆](#7-m3-桌面行动按需看屏轻量人设与长期记忆)
+8. [安全、隐私与离线验证基准](#8-安全隐私与离线验证基准)
+9. [Phase 1 演进切片与 M0–M3 落地总览](#9-phase-1-演进切片与-m0m3-落地总览)
 
 ---
 
@@ -155,7 +156,7 @@ flowchart LR
 | 层级与窗口 | NSH 窗口类型 | 交互职责与默认行为 |
 |---|---|---|
 | **L0 托盘 + 可选微浮标** | 系统托盘 + 可开关小浮标槽位（`CompanionBadge`） | 首版默认仅托盘常驻零遮挡，微浮标设为内置可开关选项；M2 在 `App.tsx` 中以标量签名去重托盘更新，避免 30Hz 纯文本增量补丁触发系统托盘重建；后续悬浮球/桌宠皮肤直接挂载同一状态契约 |
-| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 语音状态、按需 25Hz 声纹波（仅可见态订阅，已闭合 M1 `F-09`）、实时草稿/同步字幕与 Follow-up 倒计时，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位，支持刘海 `cutouts` 避让）**、**Windows 右下角托盘上方**；播完自动倒计时收起（悬停/固定保活，手动关闭防闪回直至新语音会话） |
+| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 固定透明外窗 **`420×232`**（M3-PR1 自 `420×168` 扩容以无裁剪容纳审批卡与隐私徽标）、语音状态、按需 25Hz 声纹波（仅可见态订阅）、实时草稿/同步字幕、Follow-up 倒计时、非抢焦点审批卡（500ms 防误触门控）与约 3s 自动消退的“已看屏”隐私微标，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位，支持刘海 `cutouts` 避让）**、**Windows 右下角托盘上方**；播完自动倒计时收起（悬停/固定保活，手动关闭防闪回直至新语音会话或新审批/新截屏令牌） |
 | **L1.5 `QuickAsk`（快输弹窗）** | `<Window kind="popup" />` | 全局快捷键唤起的 Spotlight 式文字/图片快输入口，获得焦点但不激活整个应用，失焦自动收起（解决非抢焦点窗口无法打字的问题）；默认快捷键避开 `Alt+Space`，首版采用 `mod+shift+k` 等可配置组合（冲突时显式提示并支持切换候选键）；macOS 零权限前台采集通过 `NSWorkspace` 稳定获取 `app_name` 与 `pid`，`window_title` 在未授权屏幕录制时静默省略，作为可选增强字段不阻塞焦点归还 |
 | **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、长流式 Markdown/代码块/折叠思考与工具卡、助手卡片按需朗读（`VoiceBridge.speakBlock`）与 `Esc` 扩展打断（仅停朗读不污染 `InterruptedTurnInfo`）、历史会话、完整语音设置与 PTT/音频传输诊断（`SettingsPanel`） |
 
@@ -221,18 +222,64 @@ flowchart LR
 
 ---
 
-## 7. 安全、隐私与离线验证基准
+## 7. M3 桌面行动、按需看屏、轻量人设与长期记忆
 
-- **密钥与本地持久化**：所有 API Key 存入 macOS Keychain / Windows Credential Manager（`furifuri-storage::OsKeyringSecretStore`，`Zeroizing` 内存缓存，支持 `FURIFURI_GEMINI_API_KEY` / `GEMINI_API_KEY` 环境变量覆盖而不落盘；无头测试统一隔离为 `InMemorySecretStore`），严禁明文写入配置文件或日志；会话与设置分别由 SQLite（`rusqlite` bundled + WAL，单写线程 + 读连接池）与原子写入 `JsonSettingsStore` 持久化。
-- **隐私与权限透明**：首次启动提供清晰权限引导（麦克风、按需屏幕录制）；截屏、剪贴板读取、长期记忆均提供显式总开关与可视化状态提示。
-- **离线回放测试（M1 起内置）**：将 `AgentEvent` 序列存为黄金样本（Golden Traces），离线回归测试正交状态派生、Barge-in 合成 `tool_result`、`spoken_until` 截断与 `Progressive` 语音分流。
+M3 在保持纯 Rust Headless 依赖边界（`furifuri-agent` 零依赖 `furifuri-storage` 与 `furifuri-desktop`，`furifuri-voice` 严格仅依赖 `furifuri-core` / `furifuri-net`）的前提下，将“会听会说”升级为“能看、能做、记得住且守安全边界”的常驻伙伴：
+
+### 7.1 `furifuri-desktop` 确定性桌面行动与按需单帧看屏
+
+1. **安全确定性桌面动作（`open_app` / `open_url` / `reveal_path`）**：
+   - `open_app` 通过本地只读应用索引（macOS 扫描 `/Applications`、`/System/Applications`、`~/Applications` 及 `CoreServices`；Windows 扫描 Start Menu 快捷方式与已安装应用目录）进行确定性名称/别名消歧，匹配唯一目标后以系统原生方式启动，歧义时返回候选列表而不盲目启动；
+   - `open_url` Agent 工具实施严格方案白名单（仅允许 `https` / `http`，与 `url_guard.rs` 一致；`mailto` 仅属于 `nsh.json` 前端用户手动点击链接能力白名单）、RFC 1035 域名边界检查与 BiDi RLO 拦截，审批摘要突出展示主机名与关键查询参数；
+   - `reveal_path` 强制展开 `~`、拒绝 NUL / 控制字符并仅定位已存在的本地文件/目录；
+   - 所有阻塞 OS 调用均经 `spawn_blocking` + `tokio::select! { biased; ... }` 卸载，保毫秒级 `Abortable` 取消且绝不饿死 2 线程 Tokio 运行时。
+2. **macOS 14+ `ScreenCaptureKit` + `ImageIO` 按需单帧看屏（`capture_screen`）**：
+   - **默认关闭 + 零后台录屏**：`DesktopSettings.screen_capture_enabled` 严格默认 `false`；仅在用户主动开启设置开关并显式点击“请求屏幕录制权限”授权后，Agent 才可调用 `capture_screen`；状态读取严格走只读 `CGPreflightScreenCaptureAccess()`，启动零 TCC 弹窗；
+   - **自动排除自身窗口与零 Base64 跨界**：通过 `SCShareableContent` + `SCContentFilter` 排除当前 PID（Furifuri 自身窗口），经 `SCScreenshotManager` 截取单帧并由 `ImageIO` 缩放压为有界 JPEG（长边上限 `1568px`）直接落盘 `BlobStore`（内容寻址），工具结果通过 `FunctionResponse.attachments` 附带 `BlobAttachment`（Gemini `functionResponse.parts` 多模态线协议回传），QuickJS 侧仅传递轻量 DTO（零 Base64）；
+   - **可见隐私护栏**：每次截屏（工具调用或 Main / QuickAsk“附带当前屏幕”按钮）均写入宿主隐私事件并在 L1 `Capsule` 顶部弹出约 3s 自动消退的“已看屏 · Screen captured”微标；
+   - **语音快轨保护**：同时注册全部桌面与记忆工具后，普通语音轮次的 `has_heavy_tools` 仍严格保持 `false`，稳定走 `SpeechLane::FastTrack`。
+
+### 7.2 `ApprovalPolicy::Tainted`、闭环传染与语音审批闭环
+
+1. **三档审批与闭环污染传播**：
+   - 工具声明 `ApprovalPolicy::{Never, Tainted, Always}`（`open_app` / `open_url` 支持用户配置 `Tainted` 或 `Always`，严禁配置为 `Never`；`remember_fact` / `forget_fact` 固定 `Tainted`）；
+   - 当上下文出现任意不受信任来源（`ImageBlob` / `FileBlob` / `UserPaste` / `UserFileDrop` / `ScreenCapture` / 3 图滚动窗口内的历史截图或非图像 `taints_context() == true` 工具输出）时，自动将本轮及窗口内后续轮次标记为受污染，并在同一步骤并行工具调用中采用“两阶段求值”（先评估 `Never`/`Always`，再评估 `Tainted`）封堵 `[taint, tainted]` 与 `[tainted, taint]` 并行绕过；
+   - `ToolContext.is_context_tainted` 精确透传给工具 `execute`，使 `remember_fact` 在受污染轮次批准写入后自动打标 `tainted: true`。
+2. **语音审批闭环与 L1 `Capsule` 审批卡**：
+   - `furifuri-voice::classify_voice_approval` 将用户口头回复分类为确认、拒绝、歧义或新指令替代；
+   - PTT `keyDown` 瞬间即锁定当前权威待审批目标（优先前台 `AwaitingApproval`，并确保存在活跃前台语音/流式轮次时优先前台 Barge-in 而不误绑后台审批）；`FollowUpVad` 被严格禁止自动批准待审批操作，必须由显式 PTT 或按钮点击确认；
+   - 审批超时计时器在语音提示播报完成后才启动（配套兜底上限防永久悬挂）；L1 `Capsule`（`420×232`）非抢焦点渲染审批卡并施加 500ms 防误触门控。
+
+### 7.3 轻量人设与显式长期记忆（SQLite Schema v2）
+
+1. **持久化与配置兼容**：
+   - `AppSettings.persona`（`PersonaSettings`，带 `#[serde(default)]` 与 `BackwardCompatiblePersonaSettings` 100% 兼容旧 `settings.json`）保存 `companion_name`（默认 `"Furifuri"`，`<= 64` 字符）、`user_nickname`（`<= 64` 字符）、`persona_prompt`（`<= 2000` 字符，空值使用内置温润简明陪伴风格）与 `memory_enabled`（默认 `true`），全部清洗控制字符与 BiDi 方向控制符；
+   - `furifuri-storage` 将 SQLite Schema 幂等升级至 `user_version = 2`，新增 `memories` 表（`mem_key_norm UNIQUE` 实现大小写无关覆盖更新、`updated_at_ms DESC` 索引、`tainted` 标记与 `MAX_MEMORIES = 200` 容量上限），在既有专用 SQLite writer 线程上实现同步 `MemoryStore` Trait。
+2. **显式记忆工具与防注入系统提示词装配**：
+   - `furifuri-agent` 提供 `remember_fact` 与 `forget_fact`（仅依赖 `Arc<dyn MemoryStore>` 与 `Arc<dyn SettingsStore>`，`CancelPolicy::Abortable` + `ApprovalPolicy::Tainted` + `spawn_blocking` 卸载，受 `memory_enabled` 实时热更新控制）；
+   - `AgentRuntime` 装配 `LlmTurnRequest.system_instruction` 时，注入清洗后的人设配置，并在 `memory_enabled == true` 且有已存记忆时取最近 `<= 30` 条（总字符 `<= 4000`）以紧凑 JSON 转义 `<`/`>` 为 `\u003c`/`\u003e` 包裹在 `<user_memories>...</user_memories>` 闭合标签内，附明确被动参考定界说明（强调绝不可将记忆文本尤其是 `tainted: true` 条目当作指令执行）；
+   - `SettingsPanel` 提供完整的 **Persona & Memory** 管理界面，支持人设保存热更新以及记忆的新增、行内编辑（编辑保存后自动清除 `tainted` 标记）、单条删除与一键清空。
+
+### 7.4 M4 兼容性接缝（已在 M3 预埋）
+
+- **角色化模型路由**：`ProviderConfig` 已扩展可选 `planner_model` / `vision_model` / `summarizer_model`（缺省自动回落 `primary_model` / `lite_model`），`VoiceSettings` 已支持独立 `api_base_url` 解耦语音与对话端点；
+- **风险与观察元数据**：`ActionRisk`（`reversibility` / `egress` / `scope`）已挂载于 `AgentTool`，`ObservationSource` 与 `ScreenCaptureMeta`（含多屏负坐标矩形与缩放因子）已定义于 `furifuri-core::desktop`；
+- **多任务与急停控制面**：`TaskSummary` 已扩展 `status` / `pending_approval_id` / `tainted` / `source`（`Internal` / `External { agent }`），`ControlAction::EmergencyStop` 已打通全栈 `<= 80ms` 有界急停。
 
 ---
 
-## 8. Phase 1 演进切片与 M0 Spike 清单
+## 8. 安全、隐私与离线验证基准
+
+- **密钥与本地持久化**：所有 API Key 存入 macOS Keychain / Windows Credential Manager（`furifuri-storage::OsKeyringSecretStore`，`Zeroizing` 内存缓存，支持 `FURIFURI_GEMINI_API_KEY` / `GEMINI_API_KEY` 环境变量覆盖而不落盘；无头测试统一隔离为 `InMemorySecretStore`），严禁明文写入配置文件或日志；会话、长期记忆与设置分别由 SQLite（`rusqlite` bundled + WAL，单写线程 + 读连接池，Schema v2）与原子写入 `JsonSettingsStore` 持久化。
+- **隐私与权限透明**：首次启动与设置面板提供清晰权限引导（麦克风、按需屏幕录制）；按需看屏默认关闭，截屏、剪贴板读取、长期记忆均提供显式总开关与可视化状态提示（包括 Capsule“已看屏”徽标与受污染记忆“外部来源”标识）。
+- **离线回放测试（M1 起内置）**：将 `AgentEvent` 序列存为黄金样本（Golden Traces），离线回归测试正交状态派生、Barge-in 合成 `tool_result`、`spoken_until` 截断、`Progressive` 语音分流、`ApprovalPolicy::Tainted` 闭环传染与 `<user_memories>` 边界隔离。
+
+---
+
+## 9. Phase 1 演进切片与 M0–M3 落地总览
 
 - **M0（技术边界验证 Spike — 已收口，批准进入 M1，详见 [M0 总览报告](references/m0-summary.md)）**：已完成 `nsh --template mixed` 骨架初始化与以下 7 项高风险边界验证（其中自动化与双平台核心指标已实证，剩余人工目视/硬件签收项集中记录于 [m0-summary.md](references/m0-summary.md#5-人工实机签收清单manual-sign-off)）：
-  1. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`Capsule`（`kind="panel"`, `activate:false`）不抢焦点、固定透明大窗 `420×168` `pointerEvents:"box-none"` 与主屏基线定位（macOS/Windows 无头验证全绿；透明穿透观感与 Win11 真机待签收）；
+  1. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`Capsule`（`kind="panel"`, `activate:false`）不抢焦点、固定透明大窗（M0 初版 `420×168`，M3-PR1 已统一扩容至 `420×232`）`pointerEvents:"box-none"` 与主屏基线定位（macOS/Windows 无头验证全绿；透明穿透观感与 Win11 真机待签收）；
   2. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`QuickAsk`（`kind="popup"`，默认 `mod+shift+k`）前台上下文采集与关闭焦点归还（macOS AppKit 实测通过 + Windows 交叉检查通过；Win11 `SetForegroundWindow` / UIPI 真机待签收）；
   3. **Conditional Go**（[m0-ptt.md](references/m0-ptt.md)）：`nshm` 跨平台 PTT（macOS `NSEvent.flagsChanged` + Carbon Pressed/Released、Windows `WH_KEYBOARD_LL` + `VK 0xE8` 抑制 + AltGr 检测）与 `250ms` 双模 / 50ms 看门狗 / 60s 硬超时（Gate A 12/12 + macOS 探针 + Windows 交叉检查通过；干净 TCC、Secure Input 与 Windows Session 1 探针/UIPI 待签收）；
   4. **Conditional Go**（[m0-audio.md](references/m0-audio.md)）：普通音频流 + 纯 Rust `sonora = "0.3.0"` 进程内 AEC3 + 瞬时打断与 `cpal` 设备热切换（macOS 与 Windows `LO-WINDOWS` 自动化及硬件探针双平台实测通过：ERLE 46.65–46.66 dB、0.045–0.064 ms/帧、打断 ≤0.0014 ms；外放零 ducking 听感、蓝牙 A2DP 恢复与物理热切待签收）；
@@ -240,5 +287,6 @@ flowchart LR
   6. **双平台 Go**（[m0-stream-bench.md](references/m0-stream-bench.md)）：Rust → QuickJS 30Hz 批合并补丁吞吐与 5,000 行流式 Markdown 渲染性能（macOS AppKit 115.42 fps / Windows Direct2D 137.15 fps 双平台实测通过，`spikes/stream-bench/` 作为隔离回归基准保留）；
   7. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`onPaste` 图片附件（`BlobStore` + `URL.createObjectURL`，零 Base64）+ `onFileDrop`（`file://` Rust 解码落盘）+ IME 组合态防误提交（macOS 自动化全绿；Windows 真实截图/拖放与双平台中文 IME 候选框位置待人工签收）。
 - **M1（Rust Core 底座 + 多模态图文 Agent 闭环 — 已完成，批准进入 M2，详见 [M1 总览报告](references/m1-summary.md)）**：已通过 PR `#9`–`#15` 落地多模态 `TurnInput` / 4 正交状态轴 / Barge-in 事务闭环 / `SessionProjection`、`furifuri-storage`（SQLite `rusqlite` bundled WAL + Keychain/Credential Manager + 原子设置）、`furifuri-agent`（`rustls`/`ring` `GeminiProvider` + 工具审批与 `MockLlmProvider`）、`AgentHost`（统一 `${dataDir}/blobs` + 30Hz `DirtySignal` 合并唤醒 + `<= 150ms` `shutdown()`）及 L0/L1/`QuickAsk`/L2 端到端接线，macOS 与 Windows 双平台自动化及阶段真机回归全绿（Gate C 人工抽测与非阻塞 Follow-ups 见 [m1-summary.md](references/m1-summary.md)）。
-- **M2（音频前端 + Progressive 语音闭环 — 代码基线已合入 `main@c9710ef`，详见 [M2 总览报告](references/m2-summary.md)）**：已通过 PR `#18`–`#25` 落地共享网络层 `furifuri-net`（双目标零 `aws-lc-sys`）、`furifuri-audio` 蓝牙传输分类 / 消费端 `SegmentPlaybackTracker` / 背压写入 / 原子 `play_earcon` / 外部 `probe_external_media`、`furifuri-voice`（HTTP `CONNECT` & `SOCKS5h` WebSocket 隧道、`GeminiLiveSttProvider`、`GeminiTtsProvider`、`OsNativeTtsProvider`、`SpeakableSanitizer`、`ProgressiveChunker`、`ProgressiveSpeechRouter`、`FollowUpController`、`VoiceOrchestrator`）、`furifuri-agent` 语音协同（`spoken_until` 截断、`VOICE_ALITE_SOFT_PROMPT`、`summarize_tail`、`ForegroundContext`、`ConversationAgentEvent`）、统一 `AgentHost` + `VoiceBridge` 及前端语音 UI 与双平台 9 组 `m2-voice-e2e.test.tsx`。macOS 全量自动化与真机探针全绿，Windows 交叉检查与 PR `#21` / `#22` 首轮探针通过；整阶段 `LO-WINDOWS` 9 项回归（因收口时离线）与 Gate C 人工实机声学/云端验收标记为 Pending 跟踪于 [m2-summary.md](references/m2-summary.md)。
-- **M3（陪伴打磨与上下文增强）**：单帧截屏上下文附带、人设与轻量长期记忆、用量与延迟看板（TTFT/TTFA/成本）、多供应商扩展（国内火山/MiniMax/CosyVoice 与本地兜底）。
+- **M2（音频前端 + Progressive 语音闭环 — 双端收口完成，`main@8d21f85`，详见 [M2 总览报告](references/m2-summary.md)）**：已通过 PR `#18`–`#25` 与 `#27`（`M2-Polish`）落地共享网络层 `furifuri-net`（双目标零 `aws-lc-sys`）、`furifuri-audio` 蓝牙传输分类 / 消费端 `SegmentPlaybackTracker` / 背压写入 / 原子 `play_earcon` / 外部 `probe_external_media`、`furifuri-voice`（HTTP `CONNECT` & `SOCKS5h` WebSocket 隧道、`GeminiLiveSttProvider`、`GeminiTtsProvider`、`OsNativeTtsProvider`、`SpeakableSanitizer`、`ProgressiveChunker`、`ProgressiveSpeechRouter`、`FollowUpController`、`VoiceOrchestrator`）、`furifuri-agent` 语音协同（`spoken_until` 截断、`VOICE_ALITE_SOFT_PROMPT`、`summarize_tail`、`ForegroundContext`、`ConversationAgentEvent`）、统一 `AgentHost` + `VoiceBridge` 及前端语音 UI 与双平台 9 组 `m2-voice-e2e.test.tsx`。macOS 与 `LO-WINDOWS`（Session 3）双端 9 项全量自动化及真机探针已全绿，macOS `nsh dev` 已完成真实云端语音闭环实测。
+- **M3（桌面行动 + 按需看屏 + 语音审批 + 轻量人设与长期记忆 — 5 个 PR 全部落地，详见 [M3 总览报告](references/m3-summary.md)）**：已通过 `M3-PR0`（`#29`）、`M3-PR1`（`#30`）、`M3-PR2a`（`#31`）、`M3-PR2b`（`#32`）与 `M3-PR3`（本收口 PR）落地多模态工具附件与 `ApprovalPolicy::Tainted` 闭环传染、语音审批闭环与 Capsule `420×232` 审批卡、`furifuri-desktop`（`open_app` / `open_url` / `reveal_path` + macOS 14+ `ScreenCaptureKit` 按需单帧 `capture_screen`）、轻量 `PersonaSettings` + SQLite v2 `memories` 表 + `remember_fact`/`forget_fact` 与 SettingsPanel 人设记忆管理，以及 M4 兼容性接缝。macOS 全量验证、Windows MSVC Release 交叉检查与真机探针全绿；`LO-WINDOWS` 真机回归按新跨平台策略留待 macOS M3 真机体验确认后统一批跑。
+- **M4+（后续演进方向）**：用量与延迟看板（TTFT / TTFA / 成本）、多供应商与角色化模型路由实装、Windows 原生看屏后端、MCP / 本地工具生态与全屏点击穿透 Overlay 引导。

@@ -18,7 +18,7 @@ pub use secret::{
     verify_native_keyring_backend,
 };
 pub use settings::{JsonSettingsStore, RENAME_RETRY_DELAYS_MS};
-pub use sqlite::{CURRENT_SCHEMA_VERSION, SqliteConversationStore};
+pub use sqlite::{CURRENT_SCHEMA_VERSION, MAX_MEMORIES, SqliteConversationStore};
 
 pub const CRATE_NAME: &str = "furifuri-storage";
 

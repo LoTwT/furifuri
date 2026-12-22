@@ -79,6 +79,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             call_id: "call-1".to_owned(),
             cancel_token: CancellationToken::new(),
+            is_context_tainted: false,
         }
     }
 
@@ -547,6 +548,7 @@ mod tests {
                 turn_id: "turn-cancel".to_owned(),
                 call_id: "call-cancel".to_owned(),
                 cancel_token,
+                is_context_tainted: false,
             };
             let started = Instant::now();
             let err = open_app
@@ -879,6 +881,7 @@ mod tests {
             turn_id: "turn-sc-cancel".into(),
             call_id: "call-sc-cancel".into(),
             cancel_token,
+            is_context_tainted: false,
         };
         let started = Instant::now();
         let err = tool.execute(json!({}), ctx).await.unwrap_err();

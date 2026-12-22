@@ -16,8 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 use furifuri_core::{
-    AppSettings, ApprovalPolicy, DesktopSettings, OutputSafetyMode, ProviderConfig, PttKeySetting,
-    SettingsStore, StorageError, TtsBackendKind, VoiceSettings,
+    AppSettings, ApprovalPolicy, DesktopSettings, OutputSafetyMode, PersonaSettings,
+    ProviderConfig, PttKeySetting, SettingsStore, StorageError, TtsBackendKind, VoiceSettings,
 };
 use serde::Deserialize;
 
@@ -367,6 +367,41 @@ impl BackwardCompatibleDesktopSettings {
     }
 }
 
+/// Backward-tolerant mirror of [`PersonaSettings`] supplying defaults for omitted fields
+/// and normalizing control/BiDi characters and field lengths.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BackwardCompatiblePersonaSettings {
+    companion_name: String,
+    user_nickname: String,
+    persona_prompt: String,
+    memory_enabled: bool,
+}
+
+impl Default for BackwardCompatiblePersonaSettings {
+    fn default() -> Self {
+        let d = PersonaSettings::default();
+        Self {
+            companion_name: d.companion_name,
+            user_nickname: d.user_nickname,
+            persona_prompt: d.persona_prompt,
+            memory_enabled: d.memory_enabled,
+        }
+    }
+}
+
+impl BackwardCompatiblePersonaSettings {
+    fn into_persona_settings(self) -> PersonaSettings {
+        PersonaSettings {
+            companion_name: self.companion_name,
+            user_nickname: self.user_nickname,
+            persona_prompt: self.persona_prompt,
+            memory_enabled: self.memory_enabled,
+        }
+        .normalized()
+    }
+}
+
 /// Backward-tolerant mirror of [`AppSettings`] supplying defaults for any missing fields
 /// while silently ignoring unknown future fields (and never deserializing/storing secrets).
 #[derive(Debug, Deserialize)]
@@ -380,6 +415,7 @@ struct BackwardCompatibleAppSettings {
     active_conversation_id: Option<String>,
     voice: BackwardCompatibleVoiceSettings,
     desktop: BackwardCompatibleDesktopSettings,
+    persona: BackwardCompatiblePersonaSettings,
 }
 
 impl Default for BackwardCompatibleAppSettings {
@@ -394,6 +430,7 @@ impl Default for BackwardCompatibleAppSettings {
             active_conversation_id: d.active_conversation_id,
             voice: BackwardCompatibleVoiceSettings::default(),
             desktop: BackwardCompatibleDesktopSettings::default(),
+            persona: BackwardCompatiblePersonaSettings::default(),
         }
     }
 }
@@ -409,6 +446,7 @@ impl BackwardCompatibleAppSettings {
             active_conversation_id: self.active_conversation_id,
             voice: self.voice.into_voice_settings(),
             desktop: self.desktop.into_desktop_settings(),
+            persona: self.persona.into_persona_settings(),
         }
     }
 }
@@ -512,6 +550,26 @@ mod tests {
         assert_eq!(loaded.ptt_binding, defaults.ptt_binding);
         assert_eq!(loaded.voice, defaults.voice);
         assert_eq!(loaded.desktop, defaults.desktop);
+        assert_eq!(loaded.persona, defaults.persona);
+
+        // Partial `persona` object with BiDi/control chars normalizes cleanly and fills defaults.
+        fs::write(
+            &path,
+            r#"{
+                "persona": {
+                    "companion_name": "  Mochi\u202E  ",
+                    "user_nickname": "Lo",
+                    "memory_enabled": false,
+                    "future_persona_flag": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let persona_loaded = store.load_settings().expect("load partial persona settings");
+        assert_eq!(persona_loaded.persona.companion_name, "Mochi");
+        assert_eq!(persona_loaded.persona.user_nickname, "Lo");
+        assert_eq!(persona_loaded.persona.persona_prompt, "");
+        assert!(!persona_loaded.persona.memory_enabled);
 
         // Partial `desktop` object and hand-edited `"never"` fail-safe upgrade to `Tainted`.
         fs::write(
