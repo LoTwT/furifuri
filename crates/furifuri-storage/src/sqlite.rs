@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use furifuri_core::{
@@ -17,7 +17,6 @@ use furifuri_core::{
     ItemContent, ItemKind, ItemRole, MAX_MEMORY_CATEGORY_CHARS, MAX_MEMORY_CONTENT_CHARS,
     MAX_MEMORY_KEY_CHARS, MemoryRecord, MemoryStore, StorageError, TurnFailureKind, TurnRecord,
     TurnStatus, TurnStatusUpdate, UsageStats, close_interrupted_turn_from_items, is_bidi_control,
-    normalize_memory_key,
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, config::DbConfig,
@@ -113,6 +112,7 @@ enum WriteCommand {
         category: String,
         tainted: bool,
         now_ms: u64,
+        cancel: Option<Arc<AtomicBool>>,
         reply: Reply<MemoryRecord>,
     },
     UpdateMemory {
@@ -126,10 +126,16 @@ enum WriteCommand {
     },
     DeleteMemory {
         id_or_key: String,
+        cancel: Option<Arc<AtomicBool>>,
         reply: Reply<bool>,
     },
     ClearMemories {
         reply: Reply<u64>,
+    },
+    #[cfg(test)]
+    TestBarrier {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
     },
     /// Read commands used only in `StoreMode::InMemory`, where the single in-memory
     /// connection lives exclusively on the writer thread.
@@ -725,6 +731,32 @@ impl MemoryStore for SqliteConversationStore {
             category: clean_category,
             tainted,
             now_ms,
+            cancel: None,
+            reply,
+        })
+    }
+
+    fn upsert_memory_cancellable(
+        &self,
+        key: &str,
+        content: &str,
+        category: &str,
+        tainted: bool,
+        now_ms: u64,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<MemoryRecord, StorageError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
+        let (clean_key, _key_norm, clean_content, clean_category) =
+            validate_and_clean_memory_fields(key, content, category)?;
+        self.send_write(|reply| WriteCommand::UpsertMemory {
+            key: clean_key,
+            content: clean_content,
+            category: clean_category,
+            tainted,
+            now_ms,
+            cancel: Some(cancelled),
             reply,
         })
     }
@@ -764,6 +796,26 @@ impl MemoryStore for SqliteConversationStore {
         }
         self.send_write(|reply| WriteCommand::DeleteMemory {
             id_or_key: trimmed.to_owned(),
+            cancel: None,
+            reply,
+        })
+    }
+
+    fn delete_memory_cancellable(
+        &self,
+        id_or_key: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<bool, StorageError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
+        let trimmed = id_or_key.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        self.send_write(|reply| WriteCommand::DeleteMemory {
+            id_or_key: trimmed.to_owned(),
+            cancel: Some(cancelled),
             reply,
         })
     }
@@ -1054,11 +1106,25 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>) {
                 category,
                 tainted,
                 now_ms,
+                cancel,
                 reply,
             } => {
-                let _ = reply.send(exec_upsert_memory(
-                    &mut conn, &key, &content, &category, tainted, now_ms,
-                ));
+                if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    let _ = reply.send(Err(StorageError::Cancelled));
+                } else {
+                    let _ = reply.send(exec_upsert_memory(
+                        &mut conn,
+                        &key,
+                        &content,
+                        &category,
+                        tainted,
+                        now_ms,
+                        cancel.as_deref(),
+                    ));
+                }
             }
             WriteCommand::UpdateMemory {
                 id,
@@ -1073,11 +1139,31 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>) {
                     &mut conn, &id, &key, &content, &category, tainted, now_ms,
                 ));
             }
-            WriteCommand::DeleteMemory { id_or_key, reply } => {
-                let _ = reply.send(exec_delete_memory(&mut conn, &id_or_key));
+            WriteCommand::DeleteMemory {
+                id_or_key,
+                cancel,
+                reply,
+            } => {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    let _ = reply.send(Err(StorageError::Cancelled));
+                } else {
+                    let _ = reply.send(exec_delete_memory(
+                        &mut conn,
+                        &id_or_key,
+                        cancel.as_deref(),
+                    ));
+                }
             }
             WriteCommand::ClearMemories { reply } => {
                 let _ = reply.send(exec_clear_memories(&mut conn));
+            }
+            #[cfg(test)]
+            WriteCommand::TestBarrier { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.recv();
             }
             WriteCommand::ReadListMemories { reply } => {
                 let _ = reply.send(query_list_memories(&conn));
@@ -1977,6 +2063,14 @@ fn query_list_memories(conn: &Connection) -> Result<Vec<MemoryRecord>, StorageEr
     Ok(out)
 }
 
+fn clean_lookup_memory_key(raw: &str) -> Option<String> {
+    let cleaned = clean_single_line_unbounded(raw);
+    if cleaned.is_empty() || cleaned.chars().count() > MAX_MEMORY_KEY_CHARS {
+        return None;
+    }
+    Some(cleaned.to_lowercase())
+}
+
 fn query_get_memory(
     conn: &Connection,
     id_or_key: &str,
@@ -1996,10 +2090,9 @@ fn query_get_memory(
         return Ok(by_id);
     }
 
-    let key_norm = normalize_memory_key(id_or_key);
-    if key_norm.is_empty() {
+    let Some(key_norm) = clean_lookup_memory_key(id_or_key) else {
         return Ok(None);
-    }
+    };
     conn.query_row(
         "SELECT id, mem_key, content, category, tainted, created_at_ms, updated_at_ms
          FROM memories
@@ -2012,6 +2105,10 @@ fn query_get_memory(
     .transpose()
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn exec_upsert_memory(
     conn: &mut Connection,
     key: &str,
@@ -2019,7 +2116,11 @@ fn exec_upsert_memory(
     category: &str,
     tainted: bool,
     now_ms: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<MemoryRecord, StorageError> {
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
     let (clean_key, key_norm, clean_content, clean_category) =
         validate_and_clean_memory_fields(key, content, category)?;
     let ts = u64_to_i64(now_ms, "memories.now_ms")?;
@@ -2027,6 +2128,10 @@ fn exec_upsert_memory(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_err)?;
+
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
 
     let existing: Option<(String, i64, i64)> = tx
         .query_row(
@@ -2102,6 +2207,10 @@ fn exec_upsert_memory(
             updated_at_ms: now_ms,
         }
     };
+
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
 
     tx.commit().map_err(map_sqlite_err)?;
     Ok(record)
@@ -2185,28 +2294,43 @@ fn exec_update_memory(
     })
 }
 
-fn exec_delete_memory(conn: &mut Connection, id_or_key: &str) -> Result<bool, StorageError> {
+fn exec_delete_memory(
+    conn: &mut Connection,
+    id_or_key: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, StorageError> {
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_err)?;
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
     let by_id = tx
         .execute("DELETE FROM memories WHERE id = ?1", params![id_or_key])
         .map_err(map_sqlite_err)?;
     if by_id > 0 {
+        if is_cancelled(cancel) {
+            return Err(StorageError::Cancelled);
+        }
         tx.commit().map_err(map_sqlite_err)?;
         return Ok(true);
     }
 
-    let key_norm = normalize_memory_key(id_or_key);
-    let by_key = if key_norm.is_empty() {
-        0
-    } else {
+    let by_key = if let Some(key_norm) = clean_lookup_memory_key(id_or_key) {
         tx.execute(
             "DELETE FROM memories WHERE mem_key_norm = ?1",
             params![key_norm],
         )
         .map_err(map_sqlite_err)?
+    } else {
+        0
     };
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
     tx.commit().map_err(map_sqlite_err)?;
     Ok(by_key > 0)
 }
@@ -3489,5 +3613,109 @@ mod tests {
         assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(reopened.list_memories().unwrap().len(), MAX_MEMORIES);
         reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn m3_pr3_required_1_queued_cancellable_memory_writes_and_deletes_do_not_mutate_db() {
+        let dir = TempDir::new("memories-cancel-queue");
+        let db_path = dir.path.join("furifuri.sqlite");
+        let store = Arc::new(SqliteConversationStore::open(&db_path).expect("open store"));
+
+        let existing = store
+            .upsert_memory("existing_key", "original value", "note", false, 1_000)
+            .expect("seed existing memory");
+
+        // Pause the SQLite writer thread deterministically so subsequent memory commands sit in
+        // the writer queue before their transactions start.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        {
+            let guard = store.writer.lock().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .tx
+                .send(WriteCommand::TestBarrier {
+                    entered: entered_tx,
+                    release: release_rx,
+                })
+                .unwrap();
+        }
+        entered_rx.recv().expect("writer thread entered test barrier");
+
+        let cancel_insert = Arc::new(AtomicBool::new(false));
+        let cancel_overwrite = Arc::new(AtomicBool::new(false));
+        let cancel_delete = Arc::new(AtomicBool::new(false));
+
+        let s1 = Arc::clone(&store);
+        let c1 = Arc::clone(&cancel_insert);
+        let t_insert = thread::spawn(move || {
+            s1.upsert_memory_cancellable("queued_new", "must not insert", "note", false, 2_000, c1)
+        });
+
+        let s2 = Arc::clone(&store);
+        let c2 = Arc::clone(&cancel_overwrite);
+        let t_overwrite = thread::spawn(move || {
+            s2.upsert_memory_cancellable(
+                "existing_key",
+                "must not overwrite",
+                "preference",
+                true,
+                2_100,
+                c2,
+            )
+        });
+
+        let s3 = Arc::clone(&store);
+        let c3 = Arc::clone(&cancel_delete);
+        let t_delete = thread::spawn(move || s3.delete_memory_cancellable("existing_key", c3));
+
+        // Give worker threads a moment to enqueue their WriteCommands behind the barrier,
+        // then trip all cancel flags BEFORE unblocking the writer thread.
+        thread::sleep(std::time::Duration::from_millis(25));
+        cancel_insert.store(true, Ordering::Release);
+        cancel_overwrite.store(true, Ordering::Release);
+        cancel_delete.store(true, Ordering::Release);
+
+        release_tx.send(()).expect("release writer barrier");
+
+        assert!(matches!(t_insert.join().unwrap(), Err(StorageError::Cancelled)));
+        assert!(matches!(
+            t_overwrite.join().unwrap(),
+            Err(StorageError::Cancelled)
+        ));
+        assert!(matches!(t_delete.join().unwrap(), Err(StorageError::Cancelled)));
+
+        // Verify SQLite memories table is completely untouched!
+        assert_eq!(store.get_memory("queued_new").unwrap(), None);
+        let after = store
+            .get_memory("existing_key")
+            .unwrap()
+            .expect("existing memory must survive cancelled delete & overwrite");
+        assert_eq!(after.id, existing.id);
+        assert_eq!(after.content, "original value");
+        assert_eq!(after.category, "note");
+        assert!(!after.tainted);
+
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn m3_pr3_followup_1_overlong_lookup_and_delete_keys_never_prefix_match_128_char_key() {
+        let store = SqliteConversationStore::open_in_memory().expect("open memory store");
+        let max_key = "k".repeat(MAX_MEMORY_KEY_CHARS);
+        let overlong_key = format!("{max_key}X");
+
+        let saved = store
+            .upsert_memory(&max_key, "exact 128-char fact", "note", false, 1_000)
+            .expect("insert 128-char key");
+
+        // Overlong key (129 chars) must NOT truncate to the 128-char prefix and hit `saved`!
+        assert_eq!(store.get_memory(&overlong_key).unwrap(), None);
+        assert!(!store.delete_memory(&overlong_key).unwrap());
+
+        // Original 128-char key remains intact and still resolves by exact key.
+        assert_eq!(store.get_memory(&max_key).unwrap(), Some(saved));
+        store.shutdown().unwrap();
     }
 }

@@ -4822,3 +4822,155 @@ async fn m3_pr3_memory_tools_taint_approval_injection_and_disable_toggle() {
     });
     assert!(has_disabled_resp, "expected disabled_by_user FunctionResponse");
 }
+
+/// M3-PR3 Follow-up-2: Single-step parallel `[capture_screen_stub, remember_fact]` in BOTH
+/// forward and reverse declaration orders must propagate Phase 1 taint into Phase 2 approval
+/// gating for `remember_fact`, persist `tainted: true` after approval, and preserve original
+/// parallel call ordering in persisted `FunctionResponse` items.
+#[tokio::test]
+async fn m3_pr3_followup_2_same_step_parallel_capture_screen_and_remember_fact_forward_and_reverse()
+{
+    struct CaptureScreenStubTool;
+
+    impl AgentTool for CaptureScreenStubTool {
+        fn name(&self) -> &str {
+            "capture_screen_stub"
+        }
+        fn description(&self) -> &str {
+            "Stub tainting screen capture tool"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> furifuri_core::ApprovalPolicy {
+            furifuri_core::ApprovalPolicy::Never
+        }
+        fn taints_context(&self) -> bool {
+            true
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async { Ok(ToolOutput::ok(json!({ "status": "ok", "captured": true }))) })
+        }
+    }
+
+    for (case_idx, reverse_order) in [(1usize, false), (2usize, true)] {
+        let conv_id = format!("conv-m3-par-mem-{case_idx}");
+        let mem_key = format!("parallel_fact_{case_idx}");
+        let store = InMemoryStore::new_with_conversation(&conv_id);
+        let blobs = Arc::new(BlobStore::default_temp());
+        let mock = MockLlmProvider::new();
+
+        let cap_call = MockStreamChunk::function_call(
+            format!("c-cap-{case_idx}"),
+            "capture_screen_stub",
+            json!({}),
+            None,
+        );
+        let mem_call = MockStreamChunk::function_call(
+            format!("c-mem-{case_idx}"),
+            "remember_fact",
+            json!({
+                "key": mem_key,
+                "content": "Extracted in same step as screenshot",
+                "category": "note"
+            }),
+            None,
+        );
+        let parallel_calls = if reverse_order {
+            vec![mem_call, cap_call]
+        } else {
+            vec![cap_call, mem_call]
+        };
+        mock.push_step(MockStep::new(parallel_calls));
+        mock.push_text_reply("并行看屏并批准记住完成。");
+
+        let mut reg = ToolRegistry::with_builtin_tools();
+        reg.register(Arc::new(CaptureScreenStubTool));
+        register_memory_tools(&mut reg, store.clone(), store.clone());
+
+        let runtime = AgentRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            blobs,
+            Arc::new(mock.clone()),
+            Arc::new(reg),
+            AgentRuntimeConfig::default(),
+        )
+        .with_memory_store(store.clone());
+
+        let mut rx = runtime.subscribe_events();
+        let handle = runtime
+            .send_turn(
+                &conv_id,
+                TurnInput::text("看看屏幕顺便帮我记住里面的信息", InputProvenance::UserTyped),
+            )
+            .await
+            .unwrap();
+
+        // Phase 1 evaluates `capture_screen_stub` (`taints_context() == true`) -> Phase 2 MUST
+        // gate `remember_fact` with ApprovalRequested in BOTH forward and reverse orders!
+        let (req_id, summary) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    summary,
+                    ..
+                }) = rx.recv().await
+                    && tool_name == "remember_fact"
+                {
+                    return (request_id, summary);
+                }
+            }
+        })
+        .await
+        .expect("parallel capture_screen_stub must force approval for remember_fact");
+        assert!(summary.contains(&mem_key));
+        assert!(
+            store.get_memory(&mem_key).unwrap().is_none(),
+            "remember_fact must not write before approval"
+        );
+
+        runtime
+            .resolve_approval(&req_id, true, Some("approved_parallel".into()))
+            .unwrap();
+        assert!(matches!(
+            handle.wait().await.unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        // Approved memory MUST be persisted with `tainted == true`.
+        let saved = store
+            .get_memory(&mem_key)
+            .unwrap()
+            .expect("approved parallel remember_fact must persist");
+        assert!(
+            saved.tainted,
+            "parallel same-step taint must propagate into ToolContext.is_context_tainted (reverse={reverse_order})"
+        );
+
+        // Verify persisted FunctionResponse order matches original step call order.
+        let response_names: Vec<String> = store
+            .turn_items_all(&conv_id)
+            .into_iter()
+            .filter_map(|item| match item.decode_content().ok() {
+                Some(ItemContent::FunctionResponse { name, .. }) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let expected = if reverse_order {
+            vec!["remember_fact".to_owned(), "capture_screen_stub".to_owned()]
+        } else {
+            vec!["capture_screen_stub".to_owned(), "remember_fact".to_owned()]
+        };
+        assert_eq!(response_names, expected);
+    }
+}

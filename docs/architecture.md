@@ -230,7 +230,7 @@ M3 在保持纯 Rust Headless 依赖边界（`furifuri-agent` 零依赖 `furifur
 
 1. **安全确定性桌面动作（`open_app` / `open_url` / `reveal_path`）**：
    - `open_app` 通过本地只读应用索引（macOS 扫描 `/Applications`、`/System/Applications`、`~/Applications` 及 `CoreServices`；Windows 扫描 Start Menu 快捷方式与已安装应用目录）进行确定性名称/别名消歧，匹配唯一目标后以系统原生方式启动，歧义时返回候选列表而不盲目启动；
-   - `open_url` 实施严格方案白名单（仅允许 `https` / `http` / `mailto`）、RFC 1035 域名边界检查与 BiDi RLO 拦截，审批摘要突出展示主机名与关键查询参数；
+   - `open_url` Agent 工具实施严格方案白名单（仅允许 `https` / `http`，与 `url_guard.rs` 一致；`mailto` 仅属于 `nsh.json` 前端用户手动点击链接能力白名单）、RFC 1035 域名边界检查与 BiDi RLO 拦截，审批摘要突出展示主机名与关键查询参数；
    - `reveal_path` 强制展开 `~`、拒绝 NUL / 控制字符并仅定位已存在的本地文件/目录；
    - 所有阻塞 OS 调用均经 `spawn_blocking` + `tokio::select! { biased; ... }` 卸载，保毫秒级 `Abortable` 取消且绝不饿死 2 线程 Tokio 运行时。
 2. **macOS 14+ `ScreenCaptureKit` + `ImageIO` 按需单帧看屏（`capture_screen`）**：

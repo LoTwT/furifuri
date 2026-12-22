@@ -24,7 +24,7 @@ M3 围绕“安全桌面行动 + 语音审批闭环 + 按需单帧看屏 + 轻�
 |---|---:|---|---|
 | **M3-PR0** | `#29` | 已合入 `main` `@5d0268f` | `furifuri-core` 桌面与多模态附件契约（`BlobAttachment` / `ScreenCaptureMeta` / `ObservationSource` / `ApprovalPolicy::Tainted` / `ActionRisk` / `TaskSummary` 扩展 / `ProviderConfig` M4 角色模型覆写 / `VoiceSettings.api_base_url`）；Gemini `functionResponse.parts` 多模态回传与 3 图滚动窗口 / 14 MiB 内联门控；闭环污染传播与两阶段同轮并行审批求值；`ControlAction::EmergencyStop` 全栈 `<= 80ms` 急停 |
 | **M3-PR1** | `#30` | 已合入 `main` `@654942a` | 语音审批闭环（`classify_voice_approval`、PTT `keyDown` 审批目标锁定、`FollowUpVad` 审批拦截、提示语播完起算审批超时 + 兜底上限）；`<untrusted_foreground_context>` 提示词隔离；L1 `Capsule` 扩容至 `420×232` 非抢焦点审批卡与 500ms 防误触门控；`m3-approval-e2e.test.tsx` 双平台无头 E2E |
-| **M3-PR2a** | `#31` | 已合入 `main` `@8c00706` | 新增 `crates/furifuri-desktop` crate（Workspace 第 9 成员）；确定性安全桌面动作 `open_app`（本地只读应用索引 + 名称/别名消歧 + `app_index_probe`）、`open_url`（`https`/`http`/`mailto` 白名单 + RFC 1035 + BiDi 防护）、`reveal_path`；`DesktopSettings`（`Tainted` / `Always`，禁止 `Never`）与 SettingsPanel 配置热更新；`spawn_blocking` 毫秒级可取消卸载 |
+| **M3-PR2a** | `#31` | 已合入 `main` `@8c00706` | 新增 `crates/furifuri-desktop` crate（Workspace 第 9 成员）；确定性安全桌面动作 `open_app`（本地只读应用索引 + 名称/别名消歧 + `app_index_probe`）、`open_url`（`https` / `http` 白名单 + RFC 1035 + BiDi 防护）、`reveal_path`；`DesktopSettings`（`Tainted` / `Always`，禁止 `Never`）与 SettingsPanel 配置热更新；`spawn_blocking` 毫秒级可取消卸载 |
 | **M3-PR2b** | `#32` | 已合入 `main` `@328e5e8` | macOS 14+ `ScreenCaptureKit`（`SCScreenshotManager`）+ `ImageIO` 按需单帧 `capture_screen`（自动排除 Furifuri 自身窗口、有界 JPEG 落盘 `BlobStore` 零 Base64、默认关闭总开关、只读 `CGPreflightScreenCaptureAccess` + 显式请求权限按钮 + `screen_capture_probe`）；Main / QuickAsk“附带当前屏幕”按钮；Capsule 顶部约 3s 自动消退“已看屏 · Screen captured”隐私微标；`m3-screen-capture-e2e.test.tsx` 双平台无头 E2E |
 | **M3-PR3** | 本 PR（Draft） | 分支 `m3/pr3-persona-memory-closeout`（待审合并） | `PersonaSettings`（100% 向后兼容旧 `settings.json`）+ `MemoryRecord` / `MemoryStore`；SQLite Schema v2 `memories` 表迁移（大小写无关 upsert、`tainted` 标记、`MAX_MEMORIES = 200`）；`remember_fact` / `forget_fact` 工具（`ApprovalPolicy::Tainted`、`ToolContext.is_context_tainted`、`memory_enabled` 热更新、`spawn_blocking` 卸载）；人设与 `<user_memories>` JSON 转义防注入提示词装配；SettingsPanel **Persona & Memory** 全量管理与 `m3-persona-memory-e2e.test.tsx` 双平台 E2E；M3 全量文档收口 |
 
@@ -39,7 +39,7 @@ M3 围绕“安全桌面行动 + 语音审批闭环 + 按需单帧看屏 + 轻�
 | 1 | macOS 零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --locked` | **PASS（0 匹配）** |
 | 2 | Windows 零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --target x86_64-pc-windows-msvc --locked` | **PASS（0 匹配）** |
 | 3 | 单一 `objc2` 版本核验 | `cargo tree -i objc2 --locked` | **PASS（单一 `objc2 v0.6.5`）** |
-| 4 | Rust Workspace 全量单测 | `cargo test --workspace --locked` | **337 / 337 passed**（`furifuri-core` 51 / `furifuri-net` 8 / `furifuri-storage` 24 / `furifuri-agent` 60 [26 lib + 34 integration] / `furifuri-voice` 73 [27 lib + 19 orchestrator + 9 providers + 18 router_golden] / `furifuri-ptt` 17 / `furifuri-audio` 30 / `furifuri-desktop` 11 / `furifuri-native` 63；隔离 `$TMPDIR` 无任何新增测试目录残留） |
+| 4 | Rust Workspace 全量单测 | `cargo test --workspace --locked` | **340 / 340 passed**（`furifuri-core` 51 / `furifuri-net` 8 / `furifuri-storage` 26 / `furifuri-agent` 61 [26 lib + 35 integration] / `furifuri-voice` 73 [27 lib + 19 orchestrator + 9 providers + 18 router_golden] / `furifuri-ptt` 17 / `furifuri-audio` 30 / `furifuri-desktop` 11 / `furifuri-native` 63；隔离 `$TMPDIR` 零 `furifuri-test-*` / `furifuri-mock-data-*` 残留，既有共享 `furifuri-blobs` 与 `F-10` `furifuri-data-<pid>` 见 §5.2） |
 | 5 | Clippy 严格检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **PASS（0 warnings）** |
 | 6 | Release 全目标编译检查 | `cargo check --workspace --all-targets --release --locked` | **PASS（0 warnings）** |
 | 7 | Windows MSVC Release 交叉检查 | `cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` | **PASS（0 warnings）** |
@@ -119,5 +119,5 @@ M3 围绕“安全桌面行动 + 语音审批闭环 + 按需单帧看屏 + 轻�
 
 M3 规划的全部 5 个切片（`M3-PR0`–`M3-PR3`）已完成代码实现、全栈双平台无头 E2E 覆盖、macOS 真机探针验证与项目文档全量同步：
 
-- **macOS 全量验证**：`337` Rust Workspace 单测 + `163` NSH 无头测试（`63` 原生 + `100` TSX）全绿，双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / Release / `cargo xwin check --release` 全 0 警告、`nsh build -v` 0 错误 0 警告；
+- **macOS 全量验证**：`340` Rust Workspace 单测 + `163` NSH 无头测试（`63` 原生 + `100` TSX）全绿，双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / Release / `cargo xwin check --release` 全 0 警告、`nsh build -v` 0 错误 0 警告；
 - **推进建议**：合入 `M3-PR3` 后按第 4 节清单执行一次 macOS `nsh dev` 真机体验签收，随后结合 M4 规划择机在 `LO-WINDOWS` 集中执行一次双端真机回归。

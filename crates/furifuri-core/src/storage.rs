@@ -7,6 +7,8 @@
 //! them through trait objects without depending on `furifuri-storage`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,6 +151,8 @@ pub enum StorageError {
     Backend(String),
     #[error("secret backend unavailable: {0}")]
     SecretUnavailable(String),
+    #[error("storage operation cancelled")]
+    Cancelled,
 }
 
 /// Lifecycle status of a persisted conversation turn.
@@ -983,6 +987,25 @@ pub trait MemoryStore: Send + Sync {
         now_ms: u64,
     ) -> Result<MemoryRecord, StorageError>;
 
+    /// Cooperative cancellable variant of [`Self::upsert_memory`] using a pure-stdlib
+    /// [`AtomicBool`] flag (keeping `furifuri-core` free of Tokio). Implementations with
+    /// queued writers (such as SQLite) must check `cancelled` before beginning and committing
+    /// the write transaction so a cancelled `Abortable` tool never mutates persisted state.
+    fn upsert_memory_cancellable(
+        &self,
+        key: &str,
+        content: &str,
+        category: &str,
+        tainted: bool,
+        now_ms: u64,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<MemoryRecord, StorageError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
+        self.upsert_memory(key, content, category, tainted, now_ms)
+    }
+
     fn update_memory(
         &self,
         id: &str,
@@ -994,6 +1017,19 @@ pub trait MemoryStore: Send + Sync {
     ) -> Result<MemoryRecord, StorageError>;
 
     fn delete_memory(&self, id_or_key: &str) -> Result<bool, StorageError>;
+
+    /// Cooperative cancellable variant of [`Self::delete_memory`] using a pure-stdlib
+    /// [`AtomicBool`] flag so a cancelled `Abortable` tool never deletes persisted rows.
+    fn delete_memory_cancellable(
+        &self,
+        id_or_key: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<bool, StorageError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
+        self.delete_memory(id_or_key)
+    }
 
     fn clear_memories(&self) -> Result<u64, StorageError>;
 }

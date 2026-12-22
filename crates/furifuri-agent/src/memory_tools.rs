@@ -16,11 +16,12 @@
 //!   the 2-thread Tokio runtime is never blocked and cancellation resolves in milliseconds.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
     ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, CancelPolicy,
-    DEFAULT_MEMORY_CATEGORY, MemoryStore, SettingsStore, sanitize_single_line_text,
+    DEFAULT_MEMORY_CATEGORY, MemoryStore, SettingsStore, StorageError, sanitize_single_line_text,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -166,9 +167,14 @@ impl AgentTool for RememberFactTool {
                 .to_owned();
             let is_tainted = ctx.is_context_tainted;
             let cancel_for_worker = ctx.cancel_token.clone();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_flag_for_worker = Arc::clone(&cancel_flag);
 
             let work = tokio::task::spawn_blocking(move || -> Result<ToolOutput, AgentError> {
-                if cancel_for_worker.is_cancelled() {
+                if cancel_for_worker.is_cancelled()
+                    || cancel_flag_for_worker.load(Ordering::Acquire)
+                {
+                    cancel_flag_for_worker.store(true, Ordering::Release);
                     return Err(AgentError::Cancelled);
                 }
                 let settings = settings_store.load_settings()?;
@@ -178,16 +184,25 @@ impl AgentTool for RememberFactTool {
                         "saved": false,
                     })));
                 }
-                if cancel_for_worker.is_cancelled() {
+                if cancel_for_worker.is_cancelled()
+                    || cancel_flag_for_worker.load(Ordering::Acquire)
+                {
+                    cancel_flag_for_worker.store(true, Ordering::Release);
                     return Err(AgentError::Cancelled);
                 }
-                let record = memory_store.upsert_memory(
-                    &key,
-                    &content,
-                    &category,
-                    is_tainted,
-                    now_unix_ms(),
-                )?;
+                let record = memory_store
+                    .upsert_memory_cancellable(
+                        &key,
+                        &content,
+                        &category,
+                        is_tainted,
+                        now_unix_ms(),
+                        Arc::clone(&cancel_flag_for_worker),
+                    )
+                    .map_err(|err| match err {
+                        StorageError::Cancelled => AgentError::Cancelled,
+                        other => AgentError::Storage(other),
+                    })?;
                 Ok(ToolOutput::ok(json!({
                     "status": "saved",
                     "saved": true,
@@ -197,7 +212,10 @@ impl AgentTool for RememberFactTool {
 
             tokio::select! {
                 biased;
-                _ = ctx.cancel_token.cancelled() => Err(AgentError::Cancelled),
+                _ = ctx.cancel_token.cancelled() => {
+                    cancel_flag.store(true, Ordering::Release);
+                    Err(AgentError::Cancelled)
+                }
                 res = work => match res {
                     Ok(inner) => inner,
                     Err(join_err) => Err(AgentError::Internal(format!(
@@ -299,9 +317,14 @@ impl AgentTool for ForgetFactTool {
                 .trim()
                 .to_owned();
             let cancel_for_worker = ctx.cancel_token.clone();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_flag_for_worker = Arc::clone(&cancel_flag);
 
             let work = tokio::task::spawn_blocking(move || -> Result<ToolOutput, AgentError> {
-                if cancel_for_worker.is_cancelled() {
+                if cancel_for_worker.is_cancelled()
+                    || cancel_flag_for_worker.load(Ordering::Acquire)
+                {
+                    cancel_flag_for_worker.store(true, Ordering::Release);
                     return Err(AgentError::Cancelled);
                 }
                 let settings = settings_store.load_settings()?;
@@ -314,10 +337,18 @@ impl AgentTool for ForgetFactTool {
                 if target.is_empty() {
                     return Ok(ToolOutput::err("key_or_id must not be empty"));
                 }
-                if cancel_for_worker.is_cancelled() {
+                if cancel_for_worker.is_cancelled()
+                    || cancel_flag_for_worker.load(Ordering::Acquire)
+                {
+                    cancel_flag_for_worker.store(true, Ordering::Release);
                     return Err(AgentError::Cancelled);
                 }
-                let deleted = memory_store.delete_memory(&target)?;
+                let deleted = memory_store
+                    .delete_memory_cancellable(&target, Arc::clone(&cancel_flag_for_worker))
+                    .map_err(|err| match err {
+                        StorageError::Cancelled => AgentError::Cancelled,
+                        other => AgentError::Storage(other),
+                    })?;
                 Ok(ToolOutput::ok(json!({
                     "status": if deleted { "deleted" } else { "not_found" },
                     "deleted": deleted,
@@ -327,7 +358,10 @@ impl AgentTool for ForgetFactTool {
 
             tokio::select! {
                 biased;
-                _ = ctx.cancel_token.cancelled() => Err(AgentError::Cancelled),
+                _ = ctx.cancel_token.cancelled() => {
+                    cancel_flag.store(true, Ordering::Release);
+                    Err(AgentError::Cancelled)
+                }
                 res = work => match res {
                     Ok(inner) => inner,
                     Err(join_err) => Err(AgentError::Internal(format!(
@@ -344,11 +378,13 @@ mod tests {
     use super::*;
     use furifuri_core::{AppSettings, MemoryRecord, StorageError, normalize_memory_key};
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use tokio_util::sync::CancellationToken;
 
     struct DummyMemoryStore {
         rows: Mutex<Vec<MemoryRecord>>,
         delay: Duration,
+        completed_ops: AtomicUsize,
     }
 
     impl DummyMemoryStore {
@@ -356,6 +392,7 @@ mod tests {
             Self {
                 rows: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
+                completed_ops: AtomicUsize::new(0),
             }
         }
     }
@@ -382,8 +419,30 @@ mod tests {
             tainted: bool,
             now_ms: u64,
         ) -> Result<MemoryRecord, StorageError> {
+            self.upsert_memory_cancellable(
+                key,
+                content,
+                category,
+                tainted,
+                now_ms,
+                Arc::new(AtomicBool::new(false)),
+            )
+        }
+        fn upsert_memory_cancellable(
+            &self,
+            key: &str,
+            content: &str,
+            category: &str,
+            tainted: bool,
+            now_ms: u64,
+            cancelled: Arc<AtomicBool>,
+        ) -> Result<MemoryRecord, StorageError> {
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                self.completed_ops.fetch_add(1, Ordering::Release);
+                return Err(StorageError::Cancelled);
             }
             let mut rows = self.rows.lock().unwrap();
             let norm = normalize_memory_key(key);
@@ -393,6 +452,7 @@ mod tests {
                 existing.category = category.to_owned();
                 existing.tainted = tainted;
                 existing.updated_at_ms = now_ms;
+                self.completed_ops.fetch_add(1, Ordering::Release);
                 return Ok(existing.clone());
             }
             let rec = MemoryRecord {
@@ -405,6 +465,7 @@ mod tests {
                 updated_at_ms: now_ms,
             };
             rows.push(rec.clone());
+            self.completed_ops.fetch_add(1, Ordering::Release);
             Ok(rec)
         }
         fn update_memory(
@@ -428,13 +489,25 @@ mod tests {
             Ok(existing.clone())
         }
         fn delete_memory(&self, id_or_key: &str) -> Result<bool, StorageError> {
+            self.delete_memory_cancellable(id_or_key, Arc::new(AtomicBool::new(false)))
+        }
+        fn delete_memory_cancellable(
+            &self,
+            id_or_key: &str,
+            cancelled: Arc<AtomicBool>,
+        ) -> Result<bool, StorageError> {
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                self.completed_ops.fetch_add(1, Ordering::Release);
+                return Err(StorageError::Cancelled);
             }
             let mut rows = self.rows.lock().unwrap();
             let norm = normalize_memory_key(id_or_key);
             let before = rows.len();
             rows.retain(|r| r.id != id_or_key && normalize_memory_key(&r.key) != norm);
+            self.completed_ops.fetch_add(1, Ordering::Release);
             Ok(rows.len() != before)
         }
         fn clear_memories(&self) -> Result<u64, StorageError> {
@@ -486,8 +559,17 @@ mod tests {
     #[tokio::test]
     async fn memory_tools_honor_disabled_toggle_and_fast_abortable_cancel() {
         let mem = Arc::new(DummyMemoryStore {
-            rows: Mutex::new(Vec::new()),
-            delay: Duration::from_millis(300),
+            rows: Mutex::new(vec![MemoryRecord {
+                id: "m-existing".into(),
+                key: "existing".into(),
+                content: "original fact".into(),
+                category: "note".into(),
+                tainted: false,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            }]),
+            delay: Duration::from_millis(120),
+            completed_ops: AtomicUsize::new(0),
         });
         let settings = Arc::new(DummySettingsStore(Mutex::new(AppSettings::default())));
         let remember = RememberFactTool::new(mem.clone(), settings.clone());
@@ -511,43 +593,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.response["status"], json!("disabled_by_user"));
-        assert!(mem.list_memories().unwrap().is_empty());
+        assert_eq!(mem.list_memories().unwrap().len(), 1);
 
         let out_forget = forget
-            .execute(json!({"key_or_id": "k"}), ctx_disabled)
+            .execute(json!({"key_or_id": "existing"}), ctx_disabled)
             .await
             .unwrap();
         assert_eq!(out_forget.response["status"], json!("disabled_by_user"));
+        assert_eq!(mem.list_memories().unwrap().len(), 1);
 
-        // Re-enable and verify Abortable cancellation completes in < 120ms despite 300ms blocking op.
+        // Re-enable and verify Abortable cancellation completes in < 100ms despite 120ms
+        // blocking op, AND detached workers never insert, overwrite, or delete persisted state!
         {
             let mut s = settings.load_settings().unwrap();
             s.persona.memory_enabled = true;
             settings.save_settings(&s).unwrap();
         }
-        let cancel_token = CancellationToken::new();
-        let trigger = cancel_token.clone();
+
+        // 1. Cancelled remember_fact (insert) must NOT insert.
+        let cancel_insert = CancellationToken::new();
+        let trigger_insert = cancel_insert.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            trigger.cancel();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger_insert.cancel();
         });
-        let ctx_cancel = ToolContext {
-            conversation_id: "c1".into(),
-            turn_id: "t2".into(),
-            call_id: "call-2".into(),
-            cancel_token,
-            is_context_tainted: true,
-        };
-        let started = std::time::Instant::now();
+        let started_insert = std::time::Instant::now();
         let err = remember
-            .execute(json!({"key": "slow", "content": "value"}), ctx_cancel)
+            .execute(
+                json!({"key": "slow_insert", "content": "must not save"}),
+                ToolContext {
+                    conversation_id: "c1".into(),
+                    turn_id: "t2".into(),
+                    call_id: "call-2".into(),
+                    cancel_token: cancel_insert,
+                    is_context_tainted: true,
+                },
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Cancelled));
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "Abortable remember_fact cancel should resolve promptly, took {:?}",
-            started.elapsed()
-        );
+        assert!(started_insert.elapsed() < Duration::from_millis(100));
+
+        // 2. Cancelled remember_fact (overwrite existing) must NOT overwrite.
+        let cancel_overwrite = CancellationToken::new();
+        let trigger_overwrite = cancel_overwrite.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger_overwrite.cancel();
+        });
+        let err_ov = remember
+            .execute(
+                json!({"key": "existing", "content": "must not overwrite"}),
+                ToolContext {
+                    conversation_id: "c1".into(),
+                    turn_id: "t3".into(),
+                    call_id: "call-3".into(),
+                    cancel_token: cancel_overwrite,
+                    is_context_tainted: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_ov, AgentError::Cancelled));
+
+        // 3. Cancelled forget_fact must NOT delete existing memory.
+        let cancel_forget = CancellationToken::new();
+        let trigger_forget = cancel_forget.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger_forget.cancel();
+        });
+        let started_forget = std::time::Instant::now();
+        let err_del = forget
+            .execute(
+                json!({"key_or_id": "existing"}),
+                ToolContext {
+                    conversation_id: "c1".into(),
+                    turn_id: "t4".into(),
+                    call_id: "call-4".into(),
+                    cancel_token: cancel_forget,
+                    is_context_tainted: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_del, AgentError::Cancelled));
+        assert!(started_forget.elapsed() < Duration::from_millis(100));
+
+        // Explicitly wait for all 3 detached `spawn_blocking` workers to finish!
+        let wait_start = std::time::Instant::now();
+        while mem.completed_ops.load(Ordering::Acquire) < 3 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "detached workers did not finish within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Assert zero mutation after all detached workers exited!
+        let rows = mem.list_memories().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "existing");
+        assert_eq!(rows[0].content, "original fact");
+        assert!(!rows[0].tainted);
     }
 }
