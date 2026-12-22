@@ -341,6 +341,8 @@ impl BackwardCompatibleVoiceSettings {
 struct BackwardCompatibleDesktopSettings {
     open_app_approval: ApprovalPolicy,
     open_url_approval: ApprovalPolicy,
+    #[serde(default)]
+    screen_capture_enabled: bool,
 }
 
 impl Default for BackwardCompatibleDesktopSettings {
@@ -349,6 +351,7 @@ impl Default for BackwardCompatibleDesktopSettings {
         Self {
             open_app_approval: d.open_app_approval,
             open_url_approval: d.open_url_approval,
+            screen_capture_enabled: d.screen_capture_enabled,
         }
     }
 }
@@ -358,6 +361,7 @@ impl BackwardCompatibleDesktopSettings {
         DesktopSettings {
             open_app_approval: self.open_app_approval,
             open_url_approval: self.open_url_approval,
+            screen_capture_enabled: self.screen_capture_enabled,
         }
         .normalized()
     }

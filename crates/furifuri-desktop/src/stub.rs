@@ -1,10 +1,12 @@
-//! Clean compile-time stub for non-macOS targets (Windows / Linux).
+//! Clean compile-time stubs for non-macOS targets (Windows / Linux).
 
 use std::path::Path;
+use std::time::Duration;
 
 use crate::app_index::AppEntry;
-use crate::error::DesktopActionError;
+use crate::error::{DesktopActionError, DesktopError};
 use crate::executor::DesktopActionExecutor;
+use crate::screen_capture::{CapturedFrame, ScreenCaptureExecutor, ScreenCapturePermissionStatus};
 
 /// Non-macOS placeholder [`DesktopActionExecutor`] returning explicit `UnsupportedPlatform`
 /// errors without introducing warnings or platform-specific dependencies.
@@ -35,6 +37,28 @@ impl DesktopActionExecutor for StubDesktopExecutor {
         Err(DesktopActionError::UnsupportedPlatform(format!(
             "revealing `{}` is not yet implemented on `{}`",
             path.display(),
+            std::env::consts::OS
+        )))
+    }
+}
+
+/// Non-macOS placeholder [`ScreenCaptureExecutor`] reporting `Unsupported` permission status
+/// and returning structured `UnsupportedPlatform` errors with zero warnings.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StubScreenCaptureExecutor;
+
+impl ScreenCaptureExecutor for StubScreenCaptureExecutor {
+    fn permission_status(&self) -> ScreenCapturePermissionStatus {
+        ScreenCapturePermissionStatus::Unsupported
+    }
+
+    fn request_permission(&self) -> bool {
+        false
+    }
+
+    fn capture_single_frame(&self, _timeout: Duration) -> Result<CapturedFrame, DesktopError> {
+        Err(DesktopError::UnsupportedPlatform(format!(
+            "on-demand screen capture is not yet implemented on `{}`",
             std::env::consts::OS
         )))
     }

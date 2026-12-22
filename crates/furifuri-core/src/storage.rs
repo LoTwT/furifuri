@@ -1225,18 +1225,22 @@ impl Default for VoiceSettings {
     }
 }
 
-/// Non-secret desktop action approval policy settings persisted inside [`AppSettings`].
+/// Non-secret desktop action approval policy & privacy settings persisted inside [`AppSettings`].
 ///
 /// Controls whether deterministic desktop actions (`open_app` / `open_url`) require
 /// approval only when the LLM context is tainted (`Tainted`, default) or on every
-/// invocation (`Always`). `ApprovalPolicy::Never` is intentionally disallowed for
-/// these actions so tainted-context exfiltration / execution guardrails cannot be
-/// weakened via settings.
+/// invocation (`Always`), as well as the opt-in on-demand screen capture master toggle
+/// (`screen_capture_enabled`, strictly `false` by default). `ApprovalPolicy::Never` is
+/// intentionally disallowed for `open_app` / `open_url` so tainted-context exfiltration /
+/// execution guardrails cannot be weakened via settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
     pub open_app_approval: ApprovalPolicy,
     pub open_url_approval: ApprovalPolicy,
+    /// Opt-in privacy master toggle for on-demand single-frame screen capture (default: `false`).
+    #[serde(default)]
+    pub screen_capture_enabled: bool,
 }
 
 impl DesktopSettings {
@@ -1269,6 +1273,7 @@ impl Default for DesktopSettings {
         Self {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
+            screen_capture_enabled: false,
         }
     }
 }
@@ -1872,10 +1877,12 @@ mod tests {
         assert_eq!(legacy.desktop, DesktopSettings::default());
         assert_eq!(legacy.desktop.open_app_approval, ApprovalPolicy::Tainted);
         assert_eq!(legacy.desktop.open_url_approval, ApprovalPolicy::Tainted);
+        assert!(!legacy.desktop.screen_capture_enabled);
         assert_eq!(
             DesktopSettings {
                 open_app_approval: ApprovalPolicy::Never,
                 open_url_approval: ApprovalPolicy::Never,
+                screen_capture_enabled: false,
             }
             .normalized(),
             DesktopSettings::default()
@@ -1883,12 +1890,14 @@ mod tests {
         assert!(DesktopSettings {
             open_app_approval: ApprovalPolicy::Never,
             open_url_approval: ApprovalPolicy::Tainted,
+            screen_capture_enabled: false,
         }
         .validate()
         .is_err());
         assert!(DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Always,
+            screen_capture_enabled: true,
         }
         .validate()
         .is_ok());

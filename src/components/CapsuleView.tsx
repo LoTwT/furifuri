@@ -23,6 +23,12 @@ export interface CapsulePendingApprovalView {
   taskLabel?: string | null;
 }
 
+export interface CapsuleScreenCaptureNotice {
+  capturedAtMs: number;
+  summary?: string | null;
+  token?: number;
+}
+
 /** Default 500ms accidental-click protection window for Capsule approval buttons (Sunna P0-1). */
 export const CAPSULE_APPROVAL_CLICK_GUARD_MS = 500;
 
@@ -373,6 +379,7 @@ export interface CapsuleViewProps {
   speechCaption?: MaybeAccessor<JsSpeechCaptionSnapshot | null | undefined>;
   ttsFallbackActive?: MaybeAccessor<boolean | null | undefined>;
   followUpRemainingMs?: MaybeAccessor<number | null | undefined>;
+  screenCaptureNotice?: MaybeAccessor<CapsuleScreenCaptureNotice | null | undefined>;
   pendingApproval?: MaybeAccessor<CapsulePendingApprovalView | null | undefined>;
   approvalGuardMs?: MaybeAccessor<number | null | undefined>;
   onResolveApproval?: (decision: JsApprovalDecisionInput) => void | Promise<void>;
@@ -407,6 +414,10 @@ export function CapsuleView(props: CapsuleViewProps) {
   const currentFollowUpRemainingMs = () =>
     props.followUpRemainingMs !== undefined
       ? readMaybe(props.followUpRemainingMs)
+      : null;
+  const currentScreenCaptureNotice = () =>
+    props.screenCaptureNotice !== undefined
+      ? (readMaybe(props.screenCaptureNotice) ?? null)
       : null;
   const currentPendingApproval = () =>
     props.pendingApproval !== undefined
@@ -544,15 +555,47 @@ export function CapsuleView(props: CapsuleViewProps) {
     props.onInterrupt?.();
   };
 
+  const hasDualBannerAndApproval = computed(
+    () => currentScreenCaptureNotice() != null && currentPendingApproval() != null,
+  );
+
   return (
     <View
       testID={props.testID ?? "capsule-view"}
       class={
-        isExpanded() || currentPendingApproval() != null
-          ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
-          : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
+        hasDualBannerAndApproval()
+          ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1.5`
+          : isExpanded() || currentPendingApproval() != null || currentScreenCaptureNotice() != null
+            ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
+            : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
       }
     >
+      {() => {
+        const notice = currentScreenCaptureNotice();
+        if (!notice) return null;
+        return (
+          <View
+            testID="capsule-screen-capture-badge"
+            class={
+              hasDualBannerAndApproval()
+                ? "flex-row items-center justify-between gap-2 px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40"
+                : "flex-row items-center justify-between gap-2 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/40"
+            }
+          >
+            <View class="flex-row items-center gap-1.5 flex-1">
+              <View class="w-2 h-2 rounded-full bg-sky-500" />
+              <Text
+                testID="capsule-screen-capture-badge-text"
+                class="text-sky-600 text-[11px] font-medium"
+                style={{ numberOfLines: 1 }}
+              >
+                {notice.summary?.trim() || "已看屏 · Screen captured"}
+              </Text>
+            </View>
+          </View>
+        );
+      }}
+
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-2 flex-1">
           <View
@@ -692,7 +735,10 @@ export function CapsuleView(props: CapsuleViewProps) {
         <Text
           testID="capsule-subtitle-text"
           class="text-muted-foreground text-xs flex-1"
-          style={{ numberOfLines: isExpanded() ? 3 : 1 }}
+          style={{
+            numberOfLines:
+              isExpanded() && currentPendingApproval() == null ? 3 : 1,
+          }}
         >
           {captionDisplay().text}
         </Text>
@@ -707,7 +753,11 @@ export function CapsuleView(props: CapsuleViewProps) {
         return (
           <View
             testID="capsule-approval-card"
-            class="rounded-xl border border-orange-500/40 bg-orange-500/10 px-3 py-2 gap-1.5"
+            class={
+              hasDualBannerAndApproval()
+                ? "rounded-xl border border-orange-500/40 bg-orange-500/10 px-2.5 py-1.5 gap-1"
+                : "rounded-xl border border-orange-500/40 bg-orange-500/10 px-3 py-2 gap-1.5"
+            }
           >
             <View class="flex-row items-center justify-between gap-2">
               <Text
@@ -779,7 +829,7 @@ export function CapsuleView(props: CapsuleViewProps) {
       }}
 
       {() => {
-        if (!isFollowUpActive()) return null;
+        if (!isFollowUpActive() || currentPendingApproval() != null) return null;
         const countdown = formatFollowUpCountdown(currentFollowUpRemainingMs());
         return (
           <View

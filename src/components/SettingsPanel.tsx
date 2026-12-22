@@ -14,6 +14,7 @@ import type {
   JsConnectivityResult,
   JsDesktopSettingsView,
   JsPttKeySetting,
+  JsScreenCaptureStatusView,
   JsSecretStatusView,
   JsSettingsView,
   JsVoiceSettingsView,
@@ -81,6 +82,7 @@ export function defaultDesktopSettingsView(): JsDesktopSettingsView {
   return {
     openAppApproval: "tainted",
     openUrlApproval: "tainted",
+    screenCaptureEnabled: false,
   };
 }
 
@@ -99,7 +101,21 @@ export function normalizeDesktopSettings(
   return {
     openAppApproval: openApp,
     openUrlApproval: openUrl,
+    screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled ?? false),
   };
+}
+
+/** Formats screen recording permission status into a clear localized badge label. */
+export function formatScreenCapturePermissionLabel(status?: string | null): string {
+  switch ((status ?? "unsupported").trim().toLowerCase()) {
+    case "granted":
+      return "已授权";
+    case "denied":
+      return "未授权";
+    case "unsupported":
+    default:
+      return "不支持";
+  }
 }
 
 /** Validates desktop action approval policies matching Rust `DesktopSettings::validate`. */
@@ -378,6 +394,11 @@ export interface SettingsPanelProps {
   voiceStatus?: MaybeAccessor<JsVoiceStatus | null | undefined>;
   audioTransports?: MaybeAccessor<JsAudioTransportInfo[] | null | undefined>;
   pttDiagnostics?: MaybeAccessor<PttStatusSnapshot | null | undefined>;
+  screenCaptureStatus?: MaybeAccessor<JsScreenCaptureStatusView | null | undefined>;
+  onRequestScreenCapturePermission?: () =>
+    | JsScreenCaptureStatusView
+    | void
+    | Promise<JsScreenCaptureStatusView | void>;
   onRefreshDiagnostics?: () => void | Promise<void>;
   onSaveSettings?: (
     settings: JsSettingsView,
@@ -419,6 +440,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const saveBusy = signal(false);
   const saveNotice = signal<string | null>(null);
   const diagnosticsBusy = signal(false);
+  const screenPermBusy = signal(false);
+  const screenPermNotice = signal<string | null>(null);
   const voiceExpanded = signal(true);
 
   const followUpWindowText = linkedSignal<string>(() => {
@@ -438,6 +461,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
     (props.audioTransports !== undefined ? readMaybe(props.audioTransports) : null) ?? [];
   const currentPttDiagnostics = () =>
     props.pttDiagnostics !== undefined ? readMaybe(props.pttDiagnostics) : null;
+  const currentScreenCaptureStatus = () =>
+    props.screenCaptureStatus !== undefined ? readMaybe(props.screenCaptureStatus) : null;
   const isComboPtt = computed(() => draft().pttBinding.kind === "combo");
   const inputAudioTransports = computed(() =>
     currentAudioTransports().filter((item) => item.kind === "input"),
@@ -1581,6 +1606,130 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </View>
               ))}
             </View>
+          </View>
+
+          {/* On-Demand Screen Capture Privacy Guardrail */}
+          <View
+            testID="settings-desktop-screen-capture-section"
+            class="gap-2 pt-2 border-t border-border/60"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="gap-0.5 flex-1">
+                <Text class="text-foreground text-xs font-medium">
+                  允许按需看屏（默认关闭）
+                </Text>
+                <Text class="text-muted-foreground text-[11px]">
+                  开启后 Agent 可在对话中按需截取单帧屏幕（自动排除 Furifuri 自身窗口，并立即显示“已看屏”隐私提示）。
+                </Text>
+              </View>
+              <View
+                testID="settings-desktop-screen-capture-toggle"
+                class={
+                  currentDesktop().screenCaptureEnabled
+                    ? "px-3 py-1 rounded-full bg-primary"
+                    : "px-3 py-1 rounded-full bg-secondary border border-border"
+                }
+                onPress={() =>
+                  updateDesktopDraft((desktop) => ({
+                    ...desktop,
+                    screenCaptureEnabled: !Boolean(desktop.screenCaptureEnabled),
+                  }))
+                }
+              >
+                <Text
+                  class={
+                    currentDesktop().screenCaptureEnabled
+                      ? "text-primary-foreground text-xs font-medium"
+                      : "text-secondary-foreground text-xs font-medium"
+                  }
+                >
+                  {currentDesktop().screenCaptureEnabled ? "已开启" : "已关闭"}
+                </Text>
+              </View>
+            </View>
+
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center gap-2">
+                <Text class="text-muted-foreground text-[11px]">屏幕录制权限</Text>
+                {() => {
+                  const status = currentScreenCaptureStatus()?.permissionStatus ?? "unsupported";
+                  const label = formatScreenCapturePermissionLabel(status);
+                  const badgeClass =
+                    status === "granted"
+                      ? "px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40"
+                      : status === "denied"
+                        ? "px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                        : "px-2 py-0.5 rounded bg-secondary";
+                  const textClass =
+                    status === "granted"
+                      ? "text-emerald-600 text-[10px] font-medium"
+                      : status === "denied"
+                        ? "text-amber-600 text-[10px] font-medium"
+                        : "text-muted-foreground text-[10px] font-medium";
+                  return (
+                    <View testID="settings-desktop-screen-capture-status" class={badgeClass}>
+                      <Text class={textClass}>{label}</Text>
+                    </View>
+                  );
+                }}
+              </View>
+
+              {() =>
+                props.onRequestScreenCapturePermission ? (
+                  <View
+                    testID="settings-desktop-screen-capture-request"
+                    class={
+                      screenPermBusy()
+                        ? "px-2.5 py-1 rounded-md bg-secondary/60"
+                        : "px-2.5 py-1 rounded-md bg-secondary border border-border"
+                    }
+                    onPress={() => {
+                      if (screenPermBusy() || !props.onRequestScreenCapturePermission) return;
+                      screenPermBusy.set(true);
+                      screenPermNotice.set(null);
+                      void Promise.resolve(props.onRequestScreenCapturePermission())
+                        .then((updated) => {
+                          if (disposed) return;
+                          if (updated && updated.permissionStatus === "granted") {
+                            screenPermNotice.set("屏幕录制权限已授权。");
+                          } else if (updated && updated.permissionStatus === "denied") {
+                            screenPermNotice.set(
+                              "尚未获得授权，请在系统设置「隐私与安全性 → 录屏与系统录音」中勾选 Furifuri。",
+                            );
+                          } else {
+                            screenPermNotice.set("当前系统不支持原生屏幕录制权限请求。");
+                          }
+                        })
+                        .catch((err) => {
+                          if (!disposed) {
+                            screenPermNotice.set(`请求权限失败: ${String(err)}`);
+                          }
+                        })
+                        .finally(() => {
+                          if (!disposed) {
+                            screenPermBusy.set(false);
+                          }
+                        });
+                    }}
+                  >
+                    <Text class="text-secondary-foreground text-[11px] font-medium">
+                      {screenPermBusy() ? "请求中…" : "请求屏幕录制权限"}
+                    </Text>
+                  </View>
+                ) : null
+              }
+            </View>
+
+            {() =>
+              screenPermNotice() ? (
+                <Text
+                  testID="settings-desktop-screen-capture-notice"
+                  class="text-muted-foreground text-[11px]"
+                >
+                  {screenPermNotice()}
+                </Text>
+              ) : null
+            }
           </View>
         </View>
 

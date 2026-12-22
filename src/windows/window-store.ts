@@ -17,11 +17,13 @@ import {
   type JsAttachmentPartInput,
   type JsAudioTransportInfo,
   type JsBlockSnapshot,
+  type JsComposerScreenCaptureResult,
   type JsConnectivityResult,
   type JsConversationSummary,
   type JsForegroundContext,
   type JsInterruptTurnResult,
   type JsPttKeySetting,
+  type JsScreenCaptureStatusView,
   type JsSecretStatusView,
   type JsSendTurnAck,
   type JsSessionProjection,
@@ -36,6 +38,7 @@ import {
   type PttStatusSnapshot,
 } from "furifuri-native";
 import type { AttachmentChipItem } from "../components/AttachmentChips";
+import type { CapsuleScreenCaptureNotice } from "../components/CapsuleView";
 import {
   defaultDesktopSettingsView,
   defaultVoiceSettingsView,
@@ -625,6 +628,17 @@ export const capsulePressCount = signal(0);
 export const voiceStatus = signal<JsVoiceStatus>(defaultVoiceStatus());
 export const audioTransports = signal<JsAudioTransportInfo[]>([]);
 export const pttDiagnostics = signal<PttStatusSnapshot | null>(null);
+export const screenCaptureStatus = signal<JsScreenCaptureStatusView>({
+  permissionStatus: "unsupported",
+  enabled: false,
+  supported: false,
+  lastCapturedAtMs: null,
+  lastCaptureSummary: null,
+});
+/** Active visible privacy notice displayed at the top of Capsule after any screen capture. */
+export const screenCaptureNotice = signal<CapsuleScreenCaptureNotice | null>(null);
+/** Auto-decay duration (ms) for the Capsule "已看屏" / "Screen captured" privacy indicator (~3s). */
+export const screenCaptureNoticeDurationMs = signal(3000);
 /** Block ID currently being read aloud via manual card button (distinct from turn speech). */
 export const speakingBlockId = signal<string | null>(null);
 
@@ -660,6 +674,55 @@ export const lastPatchStats = signal<{
 let turnCounter = 0;
 let activeProbeTurn: { turnId: string; nextSeq: number } | null = null;
 let lastAutoShownApprovalId: string | null = null;
+let screenCaptureNoticeSeq = 0;
+let screenCaptureNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function setScreenCaptureNoticeDurationMs(ms: number): void {
+  screenCaptureNoticeDurationMs.set(Math.max(50, Math.round(ms)));
+}
+
+export function clearScreenCapturePrivacyNotice(): void {
+  if (screenCaptureNoticeTimer !== null) {
+    clearTimeout(screenCaptureNoticeTimer);
+    screenCaptureNoticeTimer = null;
+  }
+  screenCaptureNotice.set(null);
+}
+
+/**
+ * Surfaces a visible, restrained `"已看屏 · Screen captured"` privacy badge in the
+ * non-activating L1 Capsule for ~3s (auto-decaying with clean timer teardown).
+ */
+export function triggerScreenCapturePrivacyNotice(
+  summary = "已看屏 · Screen captured",
+  capturedAtMs = Date.now(),
+): void {
+  if (screenCaptureNoticeTimer !== null) {
+    clearTimeout(screenCaptureNoticeTimer);
+    screenCaptureNoticeTimer = null;
+  }
+  screenCaptureNoticeSeq += 1;
+  const token = screenCaptureNoticeSeq;
+  screenCaptureNotice.set({ capturedAtMs, summary, token });
+
+  // Never allow silent screen capture without visible user feedback.
+  if (capsuleAutoSuppressed()) {
+    capsuleAutoSuppressed.set(false);
+  }
+  if (!capsuleOpen()) {
+    openCapsule(summary, deriveAutoCapsuleStatus(untracked(sessionProjection)), {
+      auto: true,
+    });
+  }
+
+  const durationMs = screenCaptureNoticeDurationMs();
+  screenCaptureNoticeTimer = setTimeout(() => {
+    screenCaptureNoticeTimer = null;
+    if (untracked(screenCaptureNotice)?.token === token) {
+      screenCaptureNotice.set(null);
+    }
+  }, durationMs);
+}
 
 export interface BlurRestoreDecisionDeps {
   isMainFocused?: () => boolean;
@@ -727,11 +790,12 @@ async function resolveSyncOrAsync<T>(value: T | PromiseLike<T>): Promise<T> {
   return value;
 }
 
-/** Returns true when voice input, TTS playback, manual read-aloud, caption, approval, and agent run are all idle. */
+/** Returns true when voice input, TTS playback, manual read-aloud, caption, approval, privacy notice, and agent run are all idle. */
 export function isVoiceAndRunIdle(projection: JsSessionProjection): boolean {
   if (projection.activeTurnId) return false;
   if (projection.speechCaption != null) return false;
   if (speakingBlockId() !== null) return false;
+  if (screenCaptureNotice() !== null) return false;
   if (getPendingApprovalId(projection) !== null) return false;
   const axes = projection.axes;
   if (!axes) return true;
@@ -764,7 +828,9 @@ export function syncAutoCapsuleOnVoiceActivity(
   }
 
   const voiceActive =
-    shouldAutoShowCapsule(projection) || speakingBlockId() !== null;
+    shouldAutoShowCapsule(projection) ||
+    speakingBlockId() !== null ||
+    screenCaptureNotice() !== null;
   if (!voiceActive) {
     if (capsuleAutoSuppressed()) {
       capsuleAutoSuppressed.set(false);
@@ -802,7 +868,8 @@ export function openCapsule(
 export function closeCapsule(): void {
   const voiceActive =
     shouldAutoShowCapsule(untracked(sessionProjection)) ||
-    untracked(speakingBlockId) !== null;
+    untracked(speakingBlockId) !== null ||
+    untracked(screenCaptureNotice) !== null;
   if (voiceActive) {
     capsuleAutoSuppressed.set(true);
   }
@@ -1026,10 +1093,53 @@ export async function refreshVoiceStatus(): Promise<JsVoiceStatus | null> {
   return null;
 }
 
-/** Refreshes voice status, host audio endpoint transports, and PTT diagnostics in parallel. */
+/** Read-only screen capture permission & toggle status refresh (zero OS TCC popups). */
+export async function refreshScreenCaptureStatus(): Promise<JsScreenCaptureStatusView | null> {
+  try {
+    const status = await resolveSyncOrAsync(AgentBridge.getScreenCaptureStatus());
+    if (status) {
+      screenCaptureStatus.set(status);
+      return status;
+    }
+  } catch {
+    // Ignore when bridge is unavailable in isolated unit tests.
+  }
+  return null;
+}
+
+/** Explicitly requests OS Screen Recording permission (called only from Settings button). */
+export async function requestScreenCapturePermission(): Promise<JsScreenCaptureStatusView> {
+  const status = await resolveSyncOrAsync(
+    AgentBridge.requestScreenCapturePermission(),
+  );
+  screenCaptureStatus.set(status);
+  return status;
+}
+
+/**
+ * Captures a single frame for the Main / QuickAsk composer "Attach Screen" button,
+ * storing JPEG bytes in Rust `BlobStore` (zero Base64 over QuickJS) and surfacing
+ * the visible Capsule `"已看屏"` privacy badge on success.
+ */
+export async function captureScreenForComposer(): Promise<JsComposerScreenCaptureResult> {
+  const result = await resolveSyncOrAsync(AgentBridge.captureScreenForComposer());
+  if (result.ok && result.blobId) {
+    const dims =
+      result.width && result.height ? ` (${result.width}×${result.height})` : "";
+    triggerScreenCapturePrivacyNotice(
+      `已看屏 · Screen captured${dims}`,
+      result.capturedAtMs ?? Date.now(),
+    );
+    void refreshScreenCaptureStatus();
+  }
+  return result;
+}
+
+/** Refreshes voice status, host audio endpoint transports, PTT diagnostics, and screen capture status in parallel. */
 export async function refreshVoiceDiagnostics(): Promise<void> {
   await Promise.all([
     refreshVoiceStatus(),
+    refreshScreenCaptureStatus(),
     Promise.resolve()
       .then(() => resolveSyncOrAsync(VoiceBridge.listAudioTransports()))
       .then((transports) => {
@@ -1051,7 +1161,10 @@ export async function refreshVoiceDiagnostics(): Promise<void> {
  */
 export async function stopSpeechOnly(): Promise<JsVoiceActionResult> {
   speakingBlockId.set(null);
-  if (!shouldAutoShowCapsule(untracked(sessionProjection))) {
+  if (
+    !shouldAutoShowCapsule(untracked(sessionProjection)) &&
+    untracked(screenCaptureNotice) === null
+  ) {
     capsuleAutoSuppressed.set(false);
   }
   let result: JsVoiceActionResult = { accepted: false, reason: "voice_bridge_unavailable" };
@@ -1297,7 +1410,9 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
       hasTurnStarted ||
       newCaptureStarted ||
       newApprovalArrived ||
-      (!shouldAutoShowCapsule(next) && speakingBlockId() === null)
+      (!shouldAutoShowCapsule(next) &&
+        speakingBlockId() === null &&
+        screenCaptureNotice() === null)
     ) {
       capsuleAutoSuppressed.set(false);
     }
@@ -1310,6 +1425,40 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
     );
     if (speechCaptionChanged || prevSpeechActive !== nextSpeechActive) {
       void refreshVoiceStatus();
+    }
+
+    // Surface visible Capsule "已看屏 · Screen captured" privacy badge whenever the
+    // `capture_screen` tool completes with `status: "ok"`.
+    for (const op of batch.ops) {
+      if (
+        (op.op === "block_meta_updated" || op.op === "block_started") &&
+        op.meta?.metaType === "tool_call" &&
+        op.meta.toolName === "capture_screen" &&
+        op.meta.status === "succeeded" &&
+        op.meta.resultJson
+      ) {
+        try {
+          const parsed = JSON.parse(op.meta.resultJson) as {
+            status?: string;
+            width_px?: number;
+            height_px?: number;
+            captured_at_ms?: number;
+          };
+          if (parsed?.status === "ok") {
+            const dims =
+              parsed.width_px && parsed.height_px
+                ? ` (${parsed.width_px}×${parsed.height_px})`
+                : "";
+            triggerScreenCapturePrivacyNotice(
+              `已看屏 · Screen captured${dims}`,
+              parsed.captured_at_ms ?? Date.now(),
+            );
+            void refreshScreenCaptureStatus();
+          }
+        } catch {
+          // Ignore malformed JSON in test fixtures.
+        }
+      }
     }
 
     syncAutoCapsuleOnVoiceActivity(next);
@@ -1623,6 +1772,7 @@ export async function saveSettings(
   if (prevTtsBackend !== normalizedSaved.voice?.ttsBackend) {
     void refreshVoiceStatus();
   }
+  void refreshScreenCaptureStatus();
   return normalizedSaved;
 }
 
