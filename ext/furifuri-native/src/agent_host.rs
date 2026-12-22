@@ -3830,7 +3830,6 @@ mod tests {
         assert!(!is_real_desktop_host_flags(false, false, false, false));
         assert!(!is_real_desktop_host_flags(false, true, true, false));
         assert!(!is_real_desktop_host_flags(false, true, false, true));
-        assert!(!is_desktop_host());
 
         // Verify both non-cfg(test) headless/override branches instantiate InMemorySecretStore
         // (never returning SecretSource::EnvVar or touching OS Keychain).
@@ -3854,6 +3853,7 @@ mod tests {
         let resolved = capture_data_dir_on_engine_thread();
         assert!(!resolved.has_native_data_dir);
         assert!(!resolved.is_override);
+        assert!(!is_desktop_host());
     }
 
     #[test]

@@ -784,12 +784,12 @@ export function pttKeySettingToBindingInput(
       kind: "combo",
       modifier: null,
       modifiers: [...binding.modifiers],
-      key: binding.key ?? "Space",
+      key: binding.key?.trim() || "Space",
     };
   }
   return {
     kind: "single_modifier",
-    modifier: binding.modifier || "right_alt_option",
+    modifier: binding.modifier?.trim() || "right_alt_option",
     modifiers: null,
     key: null,
   };
@@ -1456,7 +1456,12 @@ export async function saveSettings(
   if (!prevBadge && normalizedSaved.showL0Badge) {
     capsuleBadgeDismissed.set(false);
   }
-  if (!arePttBindingsEqual(prevPttBinding, normalizedSaved.pttBinding)) {
+  const currentPttDiag = pttDiagnostics();
+  const shouldSyncPtt =
+    !arePttBindingsEqual(prevPttBinding, normalizedSaved.pttBinding) ||
+    Boolean(currentPttDiag?.conflictError || currentPttDiag?.lastError) ||
+    !currentPttDiag?.running;
+  if (shouldSyncPtt) {
     await syncPttRuntimeFromSettings(normalizedSaved.pttBinding, {
       autoStart: true,
     });

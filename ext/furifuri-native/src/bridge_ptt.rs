@@ -370,6 +370,10 @@ impl Ptt {
     /// (`nsh dev` / `nsh run` / packaged builds), ensures global listening is started (or
     /// hot-reloaded on binding changes) on the platform main thread.
     ///
+    /// When `auto_start` is `true` (default) and the persisted binding is invalid/corrupted,
+    /// falls back to the default `RightAltOption` binding so desktop startup still enters a
+    /// running state while surfacing the parse error via `last_error` in the returned snapshot.
+    ///
     /// In headless test hosts (`cargo test`, `nsh test`, or mock runtimes), updates the
     /// configured binding without installing OS keyboard hooks so tests never hang or trigger
     /// OS permission prompts. Idempotent when already running with the same binding.
@@ -377,19 +381,18 @@ impl Ptt {
         binding: PttBindingInput,
         auto_start: Option<bool>,
     ) -> Result<PttStatusSnapshot, JsError> {
-        let parsed = parse_binding(binding).map_err(ptt_err_to_js)?;
         let is_desktop = agent_host::is_desktop_host();
         let should_start = auto_start.unwrap_or(true);
         let runtime = shared_runtime();
         if is_desktop {
             let result = run_on_main_thread(move || {
-                apply_binding_for_host(&runtime, parsed, true, should_start)
+                apply_binding_input_for_host(&runtime, binding, true, should_start)
             })
             .await
             .map_err(|e| JsError::Error(format!("PTT main-thread dispatch failed: {e}")))?;
             result.map(|s| snapshot_to_js(&s)).map_err(ptt_err_to_js)
         } else {
-            apply_binding_for_host(&runtime, parsed, false, should_start)
+            apply_binding_input_for_host(&runtime, binding, false, should_start)
                 .map(|s| snapshot_to_js(&s))
                 .map_err(ptt_err_to_js)
         }
@@ -482,6 +485,26 @@ pub(crate) fn apply_binding_for_host(
     Ok(runtime.snapshot())
 }
 
+pub(crate) fn apply_binding_input_for_host(
+    runtime: &PttRuntime,
+    input: PttBindingInput,
+    is_desktop_host: bool,
+    auto_start: bool,
+) -> Result<PttSnapshot, PttError> {
+    match parse_binding(input) {
+        Ok(parsed) => apply_binding_for_host(runtime, parsed, is_desktop_host, auto_start),
+        Err(parse_err) if auto_start => {
+            let fallback = PttBinding::default_single_modifier();
+            let mut snap = apply_binding_for_host(runtime, fallback, is_desktop_host, true)?;
+            if snap.last_error.is_none() {
+                snap.last_error = Some(parse_err.to_string());
+            }
+            Ok(snap)
+        }
+        Err(parse_err) => Err(parse_err),
+    }
+}
+
 fn parse_binding(input: PttBindingInput) -> Result<PttBinding, PttError> {
     match input.kind.trim().to_ascii_lowercase().as_str() {
         "single_modifier" | "single" | "modifier" => {
@@ -498,8 +521,11 @@ fn parse_binding(input: PttBindingInput) -> Result<PttBinding, PttError> {
         "combo" | "hotkey" => {
             let mod_list = input.modifiers.unwrap_or_default();
             let modifiers = ComboModifiers::from_strings(&mod_list)?;
-            let key_str = input.key.unwrap_or_else(|| "Space".to_owned());
-            let key = KeyCode::parse(&key_str).ok_or_else(|| PttError::InvalidBinding {
+            let key_str = match input.key.as_deref().map(str::trim) {
+                Some(k) if !k.is_empty() => k,
+                _ => "Space",
+            };
+            let key = KeyCode::parse(key_str).ok_or_else(|| PttError::InvalidBinding {
                 detail: format!("unsupported combo key `{key_str}`"),
             })?;
             let binding = PttBinding::Combo { modifiers, key };
@@ -987,6 +1013,45 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("simulated hotkey conflict"))
         );
+
+        // 6. [R1] Blank combo key normalizes to Space in parse_binding.
+        for blank in [Some(String::new()), Some("   ".to_owned()), None] {
+            let normalized = parse_binding(PttBindingInput {
+                kind: "combo".to_owned(),
+                modifiers: Some(vec!["ctrl".to_owned(), "shift".to_owned()]),
+                key: blank,
+                ..Default::default()
+            })
+            .expect("blank combo key must normalize to Space");
+            assert_eq!(normalized, PttBinding::default_combo());
+        }
+
+        // 7. [R1] Corrupted persisted binding with auto_start=true falls back to RightAltOption,
+        // starts the desktop listener cleanly, and surfaces the parse error in snapshot.last_error.
+        let corrupted = PttBindingInput {
+            kind: "combo".to_owned(),
+            modifiers: Some(vec!["ctrl".to_owned()]),
+            key: Some("Enter".to_owned()),
+            ..Default::default()
+        };
+        let fallback_snap =
+            apply_binding_input_for_host(&runtime, corrupted.clone(), true, true).unwrap();
+        assert!(fallback_snap.running);
+        assert_eq!(
+            fallback_snap.binding,
+            PttBinding::SingleModifier(SingleModifier::RightAltOption)
+        );
+        assert!(
+            fallback_snap
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unsupported combo key `Enter`"))
+        );
+
+        // When auto_start=false, corrupted binding still returns an error without silent fallback.
+        let non_auto_err = apply_binding_input_for_host(&runtime, corrupted, true, false)
+            .expect_err("auto_start=false must reject invalid binding");
+        assert_eq!(non_auto_err.code(), "PTT_INVALID_BINDING");
     }
 
     #[cfg(debug_assertions)]

@@ -29,8 +29,10 @@ import {
   formatSecretSourceLabel,
   isEnvOverrideSource,
   normalizeVoiceSettings,
+  validatePttBinding,
   validateVoiceSettings,
 } from "./SettingsPanel";
+import { pttKeySettingToBindingInput } from "../windows/window-store";
 import {
   formatCancelPolicyLabel,
   resolveToolStatus,
@@ -465,6 +467,72 @@ test("FrozenBlockCache, ReasoningBlock, ToolCallCard, SettingsPanel, and Capsule
   expect(validateVoiceSettings({ ...baseVoice, firstSentenceMinChars: 0 })).not.toBeNull();
   expect(
     validateVoiceSettings({ ...baseVoice, firstSentenceMinChars: 20, speechBudgetChars: 10 }),
+  ).not.toBeNull();
+
+  // [R1] validatePttBinding and pttKeySettingToBindingInput blank normalization + invalid key rejection
+  expect(
+    validatePttBinding({
+      kind: "single_modifier",
+      modifier: "right_alt_option",
+      modifiers: [],
+      key: null,
+    }),
+  ).toBeNull();
+  expect(
+    validatePttBinding({
+      kind: "combo",
+      modifier: null,
+      modifiers: ["ctrl", "shift"],
+      key: "   ",
+    }),
+  ).toBeNull();
+  expect(
+    pttKeySettingToBindingInput({
+      kind: "combo",
+      modifier: null,
+      modifiers: ["ctrl", "shift"],
+      key: "   ",
+    }),
+  ).toMatchObject({ kind: "combo", modifiers: ["ctrl", "shift"], key: "Space" });
+  expect(
+    pttKeySettingToBindingInput({
+      kind: "combo",
+      modifier: null,
+      modifiers: ["ctrl"],
+      key: "",
+    }),
+  ).toMatchObject({ kind: "combo", modifiers: ["ctrl"], key: "Space" });
+  expect(
+    validatePttBinding({
+      kind: "combo",
+      modifier: null,
+      modifiers: ["ctrl", "shift"],
+      key: "F12",
+    }),
+  ).toBeNull();
+  expect(
+    validatePttBinding({
+      kind: "combo",
+      modifier: null,
+      modifiers: ["ctrl", "shift"],
+      key: "Enter",
+    }),
+  ).not.toBeNull();
+  expect(
+    validatePttBinding({
+      kind: "combo",
+      modifier: null,
+      modifiers: [],
+      key: "Space",
+    }),
+  ).not.toBeNull();
+  expect(
+    validatePttBinding({
+      kind: "single_modifier",
+      modifier: "caps_lock",
+      modifiers: [],
+      key: null,
+    }),
   ).not.toBeNull();
 });
 

@@ -1579,3 +1579,118 @@ test("[macos] Capsule renders minimal OS Fallback micro-badge only when configur
     AgentBridge.resetTestRuntime();
   }
 });
+
+for (const platform of ["macos", "windows"] as const) {
+  test(`[${platform}] [R1] SettingsPanel rejects invalid PTT combo key without saving, normalizes blank combo key to Space, and renders non-conflict ptt.lastError`, async () => {
+    const dataDir = makeTempDataDir(`ptt-r1-ui-${platform}`);
+    AgentBridge.configureTestMockRuntime(
+      JSON.stringify({ data_dir: dataDir, steps: [] }),
+    );
+    const nonConflictErr = "Corrupted persisted PTT binding fell back to Right Option";
+    try {
+      const app = await open("../../App.tsx", {
+        platform,
+        width: 1120,
+        height: 920,
+        modules: {
+          "nsh/desktop": {
+            "Tray.set": () => {},
+            "GlobalShortcut.register": () => true,
+            "GlobalShortcut.unregister": () => {},
+          },
+          "furifuri-native": {
+            "Ptt.getStatus": () => ({
+              ...makeMockPttDiagnostics(platform),
+              conflictError: null,
+              lastError: nonConflictErr,
+            }),
+          },
+        },
+      });
+
+      await app.reopen();
+      await app.press("id:main-toggle-settings");
+      await app.waitFor("id:settings-ptt-diagnostics");
+
+      // Non-conflict lastError renders clearly on both macOS and Windows.
+      await app.waitUntil(() => app.shows("id:settings-ptt-diag-error"));
+      expect(app.texts().some((t) => t.includes(nonConflictErr))).toBe(true);
+
+      // Invalid combo key ("Enter") is rejected by SettingsPanel before touching persisted settings.
+      await app.press("id:settings-ptt-mode-combo");
+      await app.waitFor("id:settings-ptt-combo-key-input");
+      await app.clear("id:settings-ptt-combo-key-input");
+      await app.type("id:settings-ptt-combo-key-input", "Enter");
+      await app.press("id:settings-save-button");
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("Invalid PTT binding:")),
+      );
+      expect(AgentBridge.getSettings().pttBinding.kind).toBe("single_modifier");
+
+      // Whitespace-only combo key ("   ") normalizes cleanly to "Space" and saves.
+      await app.clear("id:settings-ptt-combo-key-input");
+      await app.type("id:settings-ptt-combo-key-input", "   ");
+      await app.press("id:settings-save-button");
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("Settings saved.")),
+      );
+      expect(AgentBridge.getSettings().pttBinding).toMatchObject({
+        kind: "combo",
+        modifiers: ["ctrl", "shift"],
+        key: "Space",
+      });
+    } finally {
+      AgentBridge.resetTestRuntime();
+    }
+  });
+}
+
+test("[R2] saveSettings retries Ptt.configureAndStartDesktop with identical pttBinding when pttDiagnostics has conflictError or lastError and clears error on recovery", async () => {
+  const dataDir = makeTempDataDir("ptt-r2-retry-self-heal");
+  AgentBridge.configureTestMockRuntime(
+    JSON.stringify({ data_dir: dataDir, steps: [] }),
+  );
+  try {
+    await hydrateFromNative();
+    const sameBinding = appSettings().pttBinding;
+
+    // Case 1: Existing conflictError -> saving with identical pttBinding must retry and clear conflictError.
+    pttDiagnostics.set({
+      ...Ptt.getStatus(),
+      running: false,
+      conflictError: "Hotkey Ctrl+Shift+Space already registered by another app",
+      lastError: "Hotkey Ctrl+Shift+Space already registered by another app",
+    });
+    expect(pttDiagnostics()?.conflictError).not.toBeNull();
+
+    await saveSettings({
+      ...appSettings(),
+      pttBinding: {
+        ...sameBinding,
+        modifiers: [...sameBinding.modifiers],
+      },
+    });
+    expect(pttDiagnostics()?.conflictError).toBeNull();
+    expect(pttDiagnostics()?.lastError).toBeNull();
+
+    // Case 2: Existing non-conflict lastError -> saving with identical pttBinding must retry and clear lastError.
+    pttDiagnostics.set({
+      ...Ptt.getStatus(),
+      running: true,
+      conflictError: null,
+      lastError: "Input Monitoring permission was previously missing",
+    });
+    expect(pttDiagnostics()?.lastError).not.toBeNull();
+
+    await saveSettings({
+      ...appSettings(),
+      pttBinding: {
+        ...sameBinding,
+        modifiers: [...sameBinding.modifiers],
+      },
+    });
+    expect(pttDiagnostics()?.lastError).toBeNull();
+  } finally {
+    AgentBridge.resetTestRuntime();
+  }
+});
