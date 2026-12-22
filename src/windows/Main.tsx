@@ -36,9 +36,11 @@ import {
   captureScreenForComposer,
   classifyEscapeAction,
   clearApiKey,
+  clearMemories,
   conversations,
   createConversation,
   deleteConversation,
+  deleteMemory,
   devPanelOpen,
   handleWindowEscape,
   interruptActiveTurn,
@@ -46,11 +48,13 @@ import {
   isCapsuleVisible,
   lastForegroundRestore,
   lastPatchStats,
+  memories,
   openQuickAsk,
   pttDiagnostics,
   quickAskShortcut,
   quickAskShortcutStatus,
   quickAskShortcutWarning,
+  refreshMemories,
   refreshVoiceDiagnostics,
   renameConversation,
   requestScreenCapturePermission,
@@ -69,6 +73,8 @@ import {
   switchConversation,
   testConnectivity,
   toggleCapsule,
+  updateMemory,
+  upsertMemory,
   voiceStatus,
 } from "./window-store";
 
@@ -469,6 +475,7 @@ export function MainWindow(props: MainWindowProps) {
                   settingsOpen.set(nextOpen);
                   if (nextOpen) {
                     void refreshVoiceDiagnostics();
+                    void refreshMemories();
                   }
                 }}
               >
@@ -573,6 +580,12 @@ export function MainWindow(props: MainWindowProps) {
                 audioTransports={audioTransports}
                 pttDiagnostics={pttDiagnostics}
                 screenCaptureStatus={screenCaptureStatus}
+                memories={memories}
+                onRefreshMemories={refreshMemories}
+                onUpsertMemory={upsertMemory}
+                onUpdateMemory={updateMemory}
+                onDeleteMemory={deleteMemory}
+                onClearMemories={clearMemories}
                 onRequestScreenCapturePermission={requestScreenCapturePermission}
                 onRefreshDiagnostics={refreshVoiceDiagnostics}
                 onSaveSettings={saveSettings}

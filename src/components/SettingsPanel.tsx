@@ -13,10 +13,14 @@ import type {
   JsAudioTransportInfo,
   JsConnectivityResult,
   JsDesktopSettingsView,
+  JsMemoryRecord,
+  JsPersonaSettingsView,
   JsPttKeySetting,
   JsScreenCaptureStatusView,
   JsSecretStatusView,
   JsSettingsView,
+  JsUpdateMemoryInput,
+  JsUpsertMemoryInput,
   JsVoiceSettingsView,
   JsVoiceStatus,
   PttStatusSnapshot,
@@ -76,6 +80,64 @@ export const DESKTOP_APPROVAL_OPTIONS: ReadonlyArray<{
 ];
 
 const VALID_DESKTOP_APPROVAL_POLICIES = new Set(["tainted", "always"]);
+
+export const MEMORY_CATEGORY_OPTIONS: ReadonlyArray<{
+  value: "preference" | "profile" | "workflow" | "note";
+  label: string;
+}> = [
+  { value: "preference", label: "Preference" },
+  { value: "profile", label: "Profile" },
+  { value: "workflow", label: "Workflow" },
+  { value: "note", label: "Note" },
+];
+
+export const MAX_COMPANION_NAME_CHARS = 64;
+export const MAX_USER_NICKNAME_CHARS = 64;
+export const MAX_PERSONA_PROMPT_CHARS = 2000;
+
+/** Canonical default `JsPersonaSettingsView` matching Rust `PersonaSettings::default()`. */
+export function defaultPersonaSettingsView(): JsPersonaSettingsView {
+  return {
+    companionName: "Furifuri",
+    userNickname: "",
+    personaPrompt: "",
+    memoryEnabled: true,
+  };
+}
+
+/** Clones and normalizes an optional `JsPersonaSettingsView` with canonical defaults. */
+export function normalizePersonaSettings(
+  persona?: JsPersonaSettingsView | null,
+): JsPersonaSettingsView {
+  const base = defaultPersonaSettingsView();
+  if (!persona) return base;
+  const companionName = (persona.companionName ?? "").trim() || base.companionName;
+  return {
+    companionName,
+    userNickname: (persona.userNickname ?? "").trim(),
+    personaPrompt: (persona.personaPrompt ?? "").trim(),
+    memoryEnabled: Boolean(persona.memoryEnabled ?? base.memoryEnabled),
+  };
+}
+
+/** Validates persona settings length caps matching Rust `PersonaSettings::validate`. */
+export function validatePersonaSettings(
+  persona: JsPersonaSettingsView,
+): string | null {
+  const nameLen = Array.from((persona.companionName ?? "").trim()).length;
+  if (nameLen > MAX_COMPANION_NAME_CHARS) {
+    return `Companion name must be at most ${MAX_COMPANION_NAME_CHARS} characters.`;
+  }
+  const nickLen = Array.from((persona.userNickname ?? "").trim()).length;
+  if (nickLen > MAX_USER_NICKNAME_CHARS) {
+    return `User nickname must be at most ${MAX_USER_NICKNAME_CHARS} characters.`;
+  }
+  const promptLen = Array.from((persona.personaPrompt ?? "").trim()).length;
+  if (promptLen > MAX_PERSONA_PROMPT_CHARS) {
+    return `Persona prompt must be at most ${MAX_PERSONA_PROMPT_CHARS} characters.`;
+  }
+  return null;
+}
 
 /** Canonical default `JsDesktopSettingsView` matching Rust `DesktopSettings::default()`. */
 export function defaultDesktopSettingsView(): JsDesktopSettingsView {
@@ -375,6 +437,7 @@ function cloneSettings(settings: JsSettingsView): JsSettingsView {
     activeConversationId: settings.activeConversationId ?? null,
     voice: normalizeVoiceSettings(settings.voice),
     desktop: normalizeDesktopSettings(settings.desktop),
+    persona: normalizePersonaSettings(settings.persona),
   };
 }
 
@@ -395,6 +458,21 @@ export interface SettingsPanelProps {
   audioTransports?: MaybeAccessor<JsAudioTransportInfo[] | null | undefined>;
   pttDiagnostics?: MaybeAccessor<PttStatusSnapshot | null | undefined>;
   screenCaptureStatus?: MaybeAccessor<JsScreenCaptureStatusView | null | undefined>;
+  memories?: MaybeAccessor<JsMemoryRecord[] | null | undefined>;
+  onRefreshMemories?: () =>
+    | JsMemoryRecord[]
+    | void
+    | Promise<JsMemoryRecord[] | void>;
+  onUpsertMemory?: (
+    input: JsUpsertMemoryInput,
+  ) => JsMemoryRecord | void | Promise<JsMemoryRecord | void>;
+  onUpdateMemory?: (
+    input: JsUpdateMemoryInput,
+  ) => JsMemoryRecord | void | Promise<JsMemoryRecord | void>;
+  onDeleteMemory?: (
+    idOrKey: string,
+  ) => boolean | void | Promise<boolean | void>;
+  onClearMemories?: () => number | void | Promise<number | void>;
   onRequestScreenCapturePermission?: () =>
     | JsScreenCaptureStatusView
     | void
@@ -444,6 +522,16 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const screenPermNotice = signal<string | null>(null);
   const voiceExpanded = signal(true);
 
+  const memoryAddKey = signal("");
+  const memoryAddContent = signal("");
+  const memoryAddCategory = signal<"preference" | "profile" | "workflow" | "note">("note");
+  const memoryEditingId = signal<string | null>(null);
+  const memoryEditKey = signal("");
+  const memoryEditContent = signal("");
+  const memoryEditCategory = signal<string>("note");
+  const memoryBusy = signal(false);
+  const memoryNotice = signal<string | null>(null);
+
   const followUpWindowText = linkedSignal<string>(() => {
     const voice = normalizeVoiceSettings(readMaybe(props.settings).voice);
     return String(voice.followUpWindowMs);
@@ -455,6 +543,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
   const currentVoice = () => normalizeVoiceSettings(draft().voice);
   const currentDesktop = () => normalizeDesktopSettings(draft().desktop);
+  const currentPersona = () => normalizePersonaSettings(draft().persona);
+  const currentMemories = () =>
+    (props.memories !== undefined ? readMaybe(props.memories) : null) ?? [];
   const currentVoiceStatus = () =>
     props.voiceStatus !== undefined ? readMaybe(props.voiceStatus) : null;
   const currentAudioTransports = () =>
@@ -586,6 +677,142 @@ export function SettingsPanel(props: SettingsPanelProps) {
     });
   };
 
+  const updatePersonaDraft = (
+    updater: (persona: JsPersonaSettingsView) => JsPersonaSettingsView,
+  ) => {
+    updateDraft((next) => {
+      const prevPersona: JsPersonaSettingsView = next.persona ?? defaultPersonaSettingsView();
+      next.persona = updater({ ...prevPersona });
+      return next;
+    });
+  };
+
+  const handleAddMemory = async () => {
+    if (memoryBusy() || !props.onUpsertMemory) return;
+    const key = memoryAddKey().trim();
+    const content = memoryAddContent().trim();
+    if (!key || !content) {
+      memoryNotice.set("Please enter both memory key and content.");
+      return;
+    }
+    memoryBusy.set(true);
+    memoryNotice.set(null);
+    try {
+      await Promise.resolve(
+        props.onUpsertMemory({
+          key,
+          content,
+          category: memoryAddCategory(),
+          tainted: false,
+        }),
+      );
+      if (disposed) return;
+      memoryAddKey.set("");
+      memoryAddContent.set("");
+      memoryAddCategory.set("note");
+      memoryNotice.set("Memory saved.");
+    } catch (err) {
+      if (!disposed) {
+        memoryNotice.set(`Failed to save memory: ${String(err)}`);
+      }
+    } finally {
+      if (!disposed) {
+        memoryBusy.set(false);
+      }
+    }
+  };
+
+  const startEditMemory = (record: JsMemoryRecord) => {
+    memoryEditingId.set(record.id);
+    memoryEditKey.set(record.key);
+    memoryEditContent.set(record.content);
+    memoryEditCategory.set(record.category || "note");
+    memoryNotice.set(null);
+  };
+
+  const cancelEditMemory = () => {
+    memoryEditingId.set(null);
+    memoryEditKey.set("");
+    memoryEditContent.set("");
+    memoryEditCategory.set("note");
+  };
+
+  const handleSaveEditMemory = async (id: string) => {
+    if (memoryBusy() || !props.onUpdateMemory) return;
+    const key = memoryEditKey().trim();
+    const content = memoryEditContent().trim();
+    if (!key || !content) {
+      memoryNotice.set("Memory key and content must not be empty.");
+      return;
+    }
+    memoryBusy.set(true);
+    memoryNotice.set(null);
+    try {
+      await Promise.resolve(
+        props.onUpdateMemory({
+          id,
+          key,
+          content,
+          category: memoryEditCategory().trim() || "note",
+          tainted: false,
+        }),
+      );
+      if (disposed) return;
+      cancelEditMemory();
+      memoryNotice.set("Memory updated.");
+    } catch (err) {
+      if (!disposed) {
+        memoryNotice.set(`Failed to update memory: ${String(err)}`);
+      }
+    } finally {
+      if (!disposed) {
+        memoryBusy.set(false);
+      }
+    }
+  };
+
+  const handleDeleteMemory = async (id: string) => {
+    if (memoryBusy() || !props.onDeleteMemory) return;
+    memoryBusy.set(true);
+    memoryNotice.set(null);
+    try {
+      await Promise.resolve(props.onDeleteMemory(id));
+      if (disposed) return;
+      if (memoryEditingId() === id) {
+        cancelEditMemory();
+      }
+      memoryNotice.set("Memory deleted.");
+    } catch (err) {
+      if (!disposed) {
+        memoryNotice.set(`Failed to delete memory: ${String(err)}`);
+      }
+    } finally {
+      if (!disposed) {
+        memoryBusy.set(false);
+      }
+    }
+  };
+
+  const handleClearMemories = async () => {
+    if (memoryBusy() || !props.onClearMemories) return;
+    memoryBusy.set(true);
+    memoryNotice.set(null);
+    try {
+      await Promise.resolve(props.onClearMemories());
+      if (disposed) return;
+      cancelEditMemory();
+      memoryNotice.set("All memories cleared.");
+    } catch (err) {
+      if (!disposed) {
+        memoryNotice.set(`Failed to clear memories: ${String(err)}`);
+      }
+    } finally {
+      if (!disposed) {
+        memoryBusy.set(false);
+      }
+    }
+  };
+
   const handleRefreshDiagnostics = async () => {
     if (diagnosticsBusy() || !props.onRefreshDiagnostics) return;
     diagnosticsBusy.set(true);
@@ -678,6 +905,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
       return;
     }
     payload.desktop = desktop;
+
+    const rawPersona = payload.persona ?? defaultPersonaSettingsView();
+    const personaError = validatePersonaSettings(rawPersona);
+    if (personaError) {
+      saveNotice.set(`Invalid persona settings: ${personaError}`);
+      return;
+    }
+    payload.persona = normalizePersonaSettings(rawPersona);
 
     saveBusy.set(true);
     try {
@@ -1730,6 +1965,362 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </Text>
               ) : null
             }
+          </View>
+        </View>
+
+        {/* Persona & Memory Section */}
+        <View
+          testID="settings-persona-memory-section"
+          class="p-3 rounded-md border border-border bg-background gap-3"
+        >
+          <View class="gap-0.5">
+            <Text class="text-foreground text-xs font-semibold">
+              Persona & Memory
+            </Text>
+            <Text class="text-muted-foreground text-[11px]">
+              Lightweight companion persona and explicit long-term memory facts (changes apply immediately on save).
+            </Text>
+          </View>
+
+          <View class="flex-row gap-2">
+            <View class="flex-1 gap-1">
+              <Text class="text-muted-foreground text-[11px]">Companion Name</Text>
+              <Input
+                testID="settings-persona-companion-name"
+                value={draft().persona?.companionName ?? "Furifuri"}
+                placeholder="Furifuri"
+                onChange={({ value }) =>
+                  updatePersonaDraft((persona) => ({
+                    ...persona,
+                    companionName: value,
+                  }))
+                }
+                class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs"
+              />
+            </View>
+            <View class="flex-1 gap-1">
+              <Text class="text-muted-foreground text-[11px]">User Nickname</Text>
+              <Input
+                testID="settings-persona-user-nickname"
+                value={draft().persona?.userNickname ?? ""}
+                placeholder="Optional nickname"
+                onChange={({ value }) =>
+                  updatePersonaDraft((persona) => ({
+                    ...persona,
+                    userNickname: value,
+                  }))
+                }
+                class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs"
+              />
+            </View>
+          </View>
+
+          <View class="gap-1">
+            <Text class="text-muted-foreground text-[11px]">
+              Persona Style Prompt (empty = built-in warm & concise style)
+            </Text>
+            <Input
+              testID="settings-persona-prompt"
+              value={draft().persona?.personaPrompt ?? ""}
+              placeholder="Optional tone/style preference (up to 2000 chars)"
+              onChange={({ value }) =>
+                updatePersonaDraft((persona) => ({
+                  ...persona,
+                  personaPrompt: value,
+                }))
+              }
+              class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs"
+            />
+          </View>
+
+          <View class="flex-row items-center justify-between gap-2 pt-1 border-t border-border/60">
+            <View class="gap-0.5 flex-1">
+              <Text class="text-foreground text-xs font-medium">
+                启用长期记忆
+              </Text>
+              <Text class="text-muted-foreground text-[11px]">
+                关闭后不再向提示词注入长期记忆，且记住/忘记工具将直接返回未启用。
+              </Text>
+            </View>
+            <View
+              testID="settings-persona-memory-toggle"
+              class={
+                currentPersona().memoryEnabled
+                  ? "px-3 py-1 rounded-full bg-primary"
+                  : "px-3 py-1 rounded-full bg-secondary border border-border"
+              }
+              onPress={() =>
+                updatePersonaDraft((persona) => ({
+                  ...persona,
+                  memoryEnabled: !Boolean(persona.memoryEnabled),
+                }))
+              }
+            >
+              <Text
+                class={
+                  currentPersona().memoryEnabled
+                    ? "text-primary-foreground text-xs font-medium"
+                    : "text-secondary-foreground text-xs font-medium"
+                }
+              >
+                {currentPersona().memoryEnabled ? "已开启" : "已关闭"}
+              </Text>
+            </View>
+          </View>
+
+          {/* Explicit Memory Manager */}
+          <View
+            testID="settings-memory-manager"
+            class="gap-2 pt-2 border-t border-border/60"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-foreground text-xs font-medium">
+                {`Explicit Memories (${currentMemories().length})`}
+              </Text>
+              <View class="flex-row items-center gap-1.5">
+                {() =>
+                  props.onRefreshMemories ? (
+                    <View
+                      testID="settings-memory-refresh-button"
+                      class="px-2 py-0.5 rounded bg-secondary"
+                      onPress={() => {
+                        void Promise.resolve(props.onRefreshMemories?.());
+                      }}
+                    >
+                      <Text class="text-secondary-foreground text-[11px]">Refresh</Text>
+                    </View>
+                  ) : null
+                }
+                {() =>
+                  props.onClearMemories && currentMemories().length > 0 ? (
+                    <View
+                      testID="settings-memory-clear-button"
+                      class="px-2 py-0.5 rounded bg-destructive/15"
+                      onPress={() => {
+                        void handleClearMemories();
+                      }}
+                    >
+                      <Text class="text-destructive text-[11px] font-medium">Clear All</Text>
+                    </View>
+                  ) : null
+                }
+              </View>
+            </View>
+
+            {() =>
+              props.onUpsertMemory ? (
+                <View
+                  testID="settings-memory-add-form"
+                  class="p-2 rounded-md border border-border/70 bg-card/60 gap-2"
+                >
+                  <View class="flex-row gap-2">
+                    <Input
+                      testID="settings-memory-add-key"
+                      value={memoryAddKey()}
+                      placeholder="Key (e.g. preferred_editor)"
+                      onChange={({ value }) => memoryAddKey.set(value)}
+                      class="w-[160px] px-2 py-1 rounded border border-border bg-background text-foreground text-xs"
+                    />
+                    <Input
+                      testID="settings-memory-add-content"
+                      value={memoryAddContent()}
+                      placeholder="Fact to remember..."
+                      onChange={({ value }) => memoryAddContent.set(value)}
+                      class="flex-1 px-2 py-1 rounded border border-border bg-background text-foreground text-xs"
+                    />
+                  </View>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center gap-1">
+                      {MEMORY_CATEGORY_OPTIONS.map((opt) => (
+                        <View
+                          testID={`settings-memory-add-cat-${opt.value}`}
+                          class={
+                            memoryAddCategory() === opt.value
+                              ? "px-2 py-0.5 rounded bg-primary"
+                              : "px-2 py-0.5 rounded bg-secondary"
+                          }
+                          onPress={() => memoryAddCategory.set(opt.value)}
+                        >
+                          <Text
+                            class={
+                              memoryAddCategory() === opt.value
+                                ? "text-primary-foreground text-[10px] font-medium"
+                                : "text-secondary-foreground text-[10px]"
+                            }
+                          >
+                            {opt.label}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                    <View
+                      testID="settings-memory-add-button"
+                      class="px-2.5 py-1 rounded-md bg-primary"
+                      onPress={() => {
+                        void handleAddMemory();
+                      }}
+                    >
+                      <Text class="text-primary-foreground text-[11px] font-medium">
+                        {memoryBusy() ? "Saving…" : "Add"}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              ) : null
+            }
+
+            {() =>
+              memoryNotice() ? (
+                <Text
+                  testID="settings-memory-notice"
+                  class="text-muted-foreground text-[11px]"
+                >
+                  {memoryNotice()}
+                </Text>
+              ) : null
+            }
+
+            <View testID="settings-memory-list" class="gap-1.5">
+              {() => {
+                const list = currentMemories();
+                const editingId = memoryEditingId();
+                if (list.length === 0) {
+                  return (
+                    <Text
+                      testID="settings-memory-empty"
+                      class="text-muted-foreground text-[11px]"
+                    >
+                      No saved memories yet.
+                    </Text>
+                  );
+                }
+
+                return list.map((mem) => {
+                  const isEditing = editingId === mem.id;
+                  if (isEditing) {
+                    return (
+                      <View
+                        testID={`settings-memory-edit-row-${mem.id}`}
+                        class="p-2 rounded-md border border-primary bg-card gap-1.5"
+                      >
+                        <View class="flex-row gap-2">
+                          <Input
+                            testID={`settings-memory-edit-key-${mem.id}`}
+                            value={memoryEditKey()}
+                            onChange={({ value }) => memoryEditKey.set(value)}
+                            class="w-[160px] px-2 py-1 rounded border border-border bg-background text-foreground text-xs"
+                          />
+                          <Input
+                            testID={`settings-memory-edit-content-${mem.id}`}
+                            value={memoryEditContent()}
+                            onChange={({ value }) => memoryEditContent.set(value)}
+                            class="flex-1 px-2 py-1 rounded border border-border bg-background text-foreground text-xs"
+                          />
+                        </View>
+                        <View class="flex-row items-center justify-between gap-2">
+                          <View class="flex-row items-center gap-1">
+                            {MEMORY_CATEGORY_OPTIONS.map((opt) => (
+                              <View
+                                testID={`settings-memory-edit-cat-${mem.id}-${opt.value}`}
+                                class={
+                                  memoryEditCategory() === opt.value
+                                    ? "px-2 py-0.5 rounded bg-primary"
+                                    : "px-2 py-0.5 rounded bg-secondary"
+                                }
+                                onPress={() => memoryEditCategory.set(opt.value)}
+                              >
+                                <Text
+                                  class={
+                                    memoryEditCategory() === opt.value
+                                      ? "text-primary-foreground text-[10px] font-medium"
+                                      : "text-secondary-foreground text-[10px]"
+                                  }
+                                >
+                                  {opt.label}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                          <View class="flex-row items-center gap-1.5">
+                            <View
+                              testID={`settings-memory-edit-save-${mem.id}`}
+                              class="px-2 py-0.5 rounded bg-primary"
+                              onPress={() => {
+                                void handleSaveEditMemory(mem.id);
+                              }}
+                            >
+                              <Text class="text-primary-foreground text-[11px] font-medium">
+                                Save
+                              </Text>
+                            </View>
+                            <View
+                              testID={`settings-memory-edit-cancel-${mem.id}`}
+                              class="px-2 py-0.5 rounded bg-secondary"
+                              onPress={cancelEditMemory}
+                            >
+                              <Text class="text-secondary-foreground text-[11px]">Cancel</Text>
+                            </View>
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  }
+
+                  return (
+                    <View
+                      testID={`settings-memory-row-${mem.id}`}
+                      class="p-2 rounded-md border border-border/70 bg-card/50 gap-1"
+                    >
+                      <View class="flex-row items-center justify-between gap-2">
+                        <View class="flex-row flex-wrap items-center gap-1.5 flex-1">
+                          <Text class="text-foreground text-xs font-semibold">
+                            {mem.key}
+                          </Text>
+                          <View class="px-1.5 py-0.5 rounded bg-secondary">
+                            <Text class="text-secondary-foreground text-[10px] font-mono">
+                              {mem.category}
+                            </Text>
+                          </View>
+                          {mem.tainted ? (
+                            <View
+                              testID={`settings-memory-tainted-${mem.id}`}
+                              class="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                            >
+                              <Text class="text-amber-600 text-[10px] font-medium">
+                                外部来源
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <View class="flex-row items-center gap-1.5">
+                          {props.onUpdateMemory ? (
+                            <View
+                              testID={`settings-memory-edit-${mem.id}`}
+                              class="px-2 py-0.5 rounded bg-secondary"
+                              onPress={() => startEditMemory(mem)}
+                            >
+                              <Text class="text-secondary-foreground text-[10px]">Edit</Text>
+                            </View>
+                          ) : null}
+                          {props.onDeleteMemory ? (
+                            <View
+                              testID={`settings-memory-delete-${mem.id}`}
+                              class="px-2 py-0.5 rounded bg-destructive/15"
+                              onPress={() => {
+                                void handleDeleteMemory(mem.id);
+                              }}
+                            >
+                              <Text class="text-destructive text-[10px]">Delete</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      </View>
+                      <Text class="text-muted-foreground text-[11px]">{mem.content}</Text>
+                    </View>
+                  );
+                });
+              }}
+            </View>
           </View>
         </View>
 

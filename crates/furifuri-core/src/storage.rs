@@ -51,6 +51,88 @@ pub const DEFAULT_FIRST_SENTENCE_MIN_CHARS: usize = 12;
 pub const MIN_FIRST_SENTENCE_MIN_CHARS: usize = 1;
 /// Default per-turn soft spoken character budget before switching to Tail Handoff.
 pub const DEFAULT_SPEECH_BUDGET_CHARS: usize = 120;
+/// Default AI companion display name persisted inside [`PersonaSettings`].
+pub const DEFAULT_COMPANION_NAME: &str = "Furifuri";
+/// Maximum Unicode scalar values allowed in [`PersonaSettings::companion_name`].
+pub const MAX_COMPANION_NAME_CHARS: usize = 64;
+/// Maximum Unicode scalar values allowed in [`PersonaSettings::user_nickname`].
+pub const MAX_USER_NICKNAME_CHARS: usize = 64;
+/// Maximum Unicode scalar values allowed in [`PersonaSettings::persona_prompt`].
+pub const MAX_PERSONA_PROMPT_CHARS: usize = 2_000;
+/// Default category assigned to [`MemoryRecord`] entries when unspecified.
+pub const DEFAULT_MEMORY_CATEGORY: &str = "note";
+/// Maximum Unicode scalar values allowed in [`MemoryRecord::key`].
+pub const MAX_MEMORY_KEY_CHARS: usize = 128;
+/// Maximum Unicode scalar values allowed in [`MemoryRecord::content`].
+pub const MAX_MEMORY_CONTENT_CHARS: usize = 512;
+/// Maximum Unicode scalar values allowed in [`MemoryRecord::category`].
+pub const MAX_MEMORY_CATEGORY_CHARS: usize = 32;
+
+/// Cleans a single-line string by stripping Unicode BiDi directional controls and
+/// all control characters, collapsing whitespace runs to single ASCII spaces,
+/// trimming ends, and bounding length to `max_chars` Unicode scalar values.
+pub fn sanitize_single_line_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if crate::is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    out.trim().to_owned()
+}
+
+/// Cleans a potentially multi-line string by normalizing CRLF/CR to `\n`, replacing
+/// tabs with spaces, stripping Unicode BiDi controls and all control characters other
+/// than `\n`, trimming leading/trailing whitespace, and bounding length to `max_chars`
+/// Unicode scalar values.
+pub fn sanitize_multiline_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let normalized_newlines = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cleaned = String::with_capacity(normalized_newlines.len().min(max_chars * 4));
+    for ch in normalized_newlines.chars() {
+        if crate::is_bidi_control(ch) {
+            continue;
+        }
+        if ch == '\t' {
+            cleaned.push(' ');
+            continue;
+        }
+        if ch.is_control() && ch != '\n' {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+/// Returns the canonical case-insensitive lookup key (`mem_key_norm`) for a memory key.
+pub fn normalize_memory_key(key: &str) -> String {
+    sanitize_single_line_text(key, MAX_MEMORY_KEY_CHARS).to_lowercase()
+}
 
 /// Errors returned by [`ConversationStore`] and [`SecretStore`] implementations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -868,6 +950,54 @@ pub trait SettingsStore: Send + Sync {
     fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError>;
 }
 
+/// Explicit, user-inspectable long-term memory fact persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: String,
+    pub key: String,
+    pub content: String,
+    pub category: String,
+    /// Whether this memory originated from a tainted LLM context (e.g. screenshot or pasted
+    /// untrusted input). Manually creating or editing a memory in Settings resets this to `false`.
+    #[serde(default)]
+    pub tainted: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Synchronous, thread-safe long-term memory persistence abstraction defined in `furifuri-core`.
+///
+/// Implemented by `furifuri-storage` (SQLite + WAL writer thread) and consumed by
+/// `furifuri-agent` without coupling the agent crate to storage dependencies.
+pub trait MemoryStore: Send + Sync {
+    fn list_memories(&self) -> Result<Vec<MemoryRecord>, StorageError>;
+
+    fn get_memory(&self, id_or_key: &str) -> Result<Option<MemoryRecord>, StorageError>;
+
+    fn upsert_memory(
+        &self,
+        key: &str,
+        content: &str,
+        category: &str,
+        tainted: bool,
+        now_ms: u64,
+    ) -> Result<MemoryRecord, StorageError>;
+
+    fn update_memory(
+        &self,
+        id: &str,
+        key: &str,
+        content: &str,
+        category: &str,
+        tainted: bool,
+        now_ms: u64,
+    ) -> Result<MemoryRecord, StorageError>;
+
+    fn delete_memory(&self, id_or_key: &str) -> Result<bool, StorageError>;
+
+    fn clear_memories(&self) -> Result<u64, StorageError>;
+}
+
 /// Logical secret slot stored in the OS keychain / secret backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1278,6 +1408,86 @@ impl Default for DesktopSettings {
     }
 }
 
+/// Lightweight companion persona & explicit long-term memory preferences persisted inside
+/// [`AppSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonaSettings {
+    /// Companion display name (default `"Furifuri"`, normalized `<= 64` chars, control/BiDi stripped).
+    pub companion_name: String,
+    /// Optional user nickname (default `""`, normalized `<= 64` chars, control/BiDi stripped).
+    pub user_nickname: String,
+    /// Optional custom persona/style prompt (default `""` uses built-in warm concise style,
+    /// normalized `<= 2000` chars, control/BiDi stripped).
+    pub persona_prompt: String,
+    /// Master toggle controlling both `<user_memories>` prompt injection and memory tool writes.
+    pub memory_enabled: bool,
+}
+
+impl Default for PersonaSettings {
+    fn default() -> Self {
+        Self {
+            companion_name: DEFAULT_COMPANION_NAME.to_owned(),
+            user_nickname: String::new(),
+            persona_prompt: String::new(),
+            memory_enabled: true,
+        }
+    }
+}
+
+impl PersonaSettings {
+    /// Sanitizes control & BiDi characters, enforces length caps, and defaults blank
+    /// `companion_name` back to [`DEFAULT_COMPANION_NAME`].
+    pub fn normalized(mut self) -> Self {
+        let name = sanitize_single_line_text(&self.companion_name, MAX_COMPANION_NAME_CHARS);
+        self.companion_name = if name.is_empty() {
+            DEFAULT_COMPANION_NAME.to_owned()
+        } else {
+            name
+        };
+        self.user_nickname = sanitize_single_line_text(&self.user_nickname, MAX_USER_NICKNAME_CHARS);
+        self.persona_prompt = sanitize_multiline_text(&self.persona_prompt, MAX_PERSONA_PROMPT_CHARS);
+        self
+    }
+
+    /// Validates length bounds and rejects embedded BiDi/control characters.
+    pub fn validate(&self) -> Result<(), String> {
+        let check_no_forbidden = |field: &str, value: &str, allow_newline: bool| -> Result<(), String> {
+            for ch in value.chars() {
+                if crate::is_bidi_control(ch) {
+                    return Err(format!("{field} must not contain BiDi control characters"));
+                }
+                if ch.is_control() && (!allow_newline || ch != '\n') {
+                    return Err(format!("{field} must not contain control characters"));
+                }
+            }
+            Ok(())
+        };
+
+        check_no_forbidden("companionName", &self.companion_name, false)?;
+        check_no_forbidden("userNickname", &self.user_nickname, false)?;
+        check_no_forbidden("personaPrompt", &self.persona_prompt, true)?;
+
+        let name_len = self.companion_name.trim().chars().count();
+        if name_len == 0 || name_len > MAX_COMPANION_NAME_CHARS {
+            return Err(format!(
+                "companionName must be between 1 and {MAX_COMPANION_NAME_CHARS} characters"
+            ));
+        }
+        if self.user_nickname.trim().chars().count() > MAX_USER_NICKNAME_CHARS {
+            return Err(format!(
+                "userNickname must be at most {MAX_USER_NICKNAME_CHARS} characters"
+            ));
+        }
+        if self.persona_prompt.trim().chars().count() > MAX_PERSONA_PROMPT_CHARS {
+            return Err(format!(
+                "personaPrompt must be at most {MAX_PERSONA_PROMPT_CHARS} characters"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Non-secret user settings shared across `furifuri-storage`, `furifuri-agent`, and `furifuri-native`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1292,6 +1502,8 @@ pub struct AppSettings {
     pub voice: VoiceSettings,
     #[serde(default)]
     pub desktop: DesktopSettings,
+    #[serde(default)]
+    pub persona: PersonaSettings,
 }
 
 impl Default for AppSettings {
@@ -1305,6 +1517,7 @@ impl Default for AppSettings {
             active_conversation_id: None,
             voice: VoiceSettings::default(),
             desktop: DesktopSettings::default(),
+            persona: PersonaSettings::default(),
         }
     }
 }
@@ -1938,5 +2151,51 @@ mod tests {
             legacy_fr,
             ItemContent::FunctionResponse { ref attachments, tainted_context: false, .. } if attachments.is_empty()
         ));
+    }
+
+    #[test]
+    fn persona_settings_and_memory_record_normalization_and_backward_compat() {
+        // Legacy settings.json without `persona` must default cleanly.
+        let legacy_json = serde_json::json!({
+            "provider": ProviderConfig::default(),
+            "output_safety_mode": "auto",
+            "ptt_binding": PttKeySetting::default(),
+            "show_l0_badge": false,
+            "quick_ask_shortcut": DEFAULT_QUICK_ASK_SHORTCUT,
+            "active_conversation_id": null
+        });
+        let loaded: AppSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(loaded.persona, PersonaSettings::default());
+        assert_eq!(loaded.persona.companion_name, "Furifuri");
+        assert_eq!(loaded.persona.user_nickname, "");
+        assert_eq!(loaded.persona.persona_prompt, "");
+        assert!(loaded.persona.memory_enabled);
+        assert!(loaded.persona.validate().is_ok());
+
+        // Control chars, BiDi spoofing, and excessive lengths normalize cleanly.
+        let dirty = PersonaSettings {
+            companion_name: "  \u{202E}\u{0007}   ".into(),
+            user_nickname: format!("Lo\u{202E}\u{0000} {}", "a".repeat(80)),
+            persona_prompt: format!("Line1\r\nLine2\u{202E}\u{001B}\n{}", "b".repeat(2100)),
+            memory_enabled: false,
+        };
+        assert!(dirty.validate().is_err());
+        let clean = dirty.normalized();
+        assert!(clean.validate().is_ok());
+        assert_eq!(clean.companion_name, DEFAULT_COMPANION_NAME);
+        assert_eq!(clean.user_nickname.chars().count(), MAX_USER_NICKNAME_CHARS);
+        assert!(!crate::contains_bidi_control(&clean.user_nickname));
+        assert_eq!(clean.persona_prompt.chars().count(), MAX_PERSONA_PROMPT_CHARS);
+        assert!(clean.persona_prompt.starts_with("Line1\nLine2\n"));
+        assert!(!crate::contains_bidi_control(&clean.persona_prompt));
+        assert!(!clean.memory_enabled);
+
+        // MemoryRecord backward compatibility: missing `tainted` defaults to false.
+        let legacy_mem: MemoryRecord = serde_json::from_str(
+            r#"{"id":"m1","key":"editor","content":"Neovim","category":"preference","created_at_ms":1,"updated_at_ms":2}"#,
+        )
+        .unwrap();
+        assert!(!legacy_mem.tainted);
+        assert_eq!(normalize_memory_key("  Preferred\u{202E}  Editor "), "preferred editor");
     }
 }

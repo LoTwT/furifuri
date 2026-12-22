@@ -30,6 +30,9 @@ pub struct ToolContext {
     pub turn_id: String,
     pub call_id: String,
     pub cancel_token: CancellationToken,
+    /// Whether the active LLM context for this tool step is tainted (e.g. screenshot,
+    /// `UserPaste`, rolling-window historical image, or parallel tainting tool).
+    pub is_context_tainted: bool,
 }
 
 /// Structured output returned by a tool execution.

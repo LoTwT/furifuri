@@ -22,6 +22,7 @@ import {
   type JsConversationSummary,
   type JsForegroundContext,
   type JsInterruptTurnResult,
+  type JsMemoryRecord,
   type JsPttKeySetting,
   type JsScreenCaptureStatusView,
   type JsSecretStatusView,
@@ -31,6 +32,8 @@ import {
   type JsSpeechCaptionSnapshot,
   type JsStateAxesSnapshot,
   type JsUiPatchBatch,
+  type JsUpdateMemoryInput,
+  type JsUpsertMemoryInput,
   type JsVoiceActionResult,
   type JsVoiceSettingsView,
   type JsVoiceStatus,
@@ -41,16 +44,20 @@ import type { AttachmentChipItem } from "../components/AttachmentChips";
 import type { CapsuleScreenCaptureNotice } from "../components/CapsuleView";
 import {
   defaultDesktopSettingsView,
+  defaultPersonaSettingsView,
   defaultVoiceSettingsView,
   normalizeDesktopSettings,
+  normalizePersonaSettings,
   normalizeVoiceSettings,
 } from "../components/SettingsPanel";
 import type { OutputSafetyModeValue } from "../tray-state";
 
 export {
   defaultDesktopSettingsView,
+  defaultPersonaSettingsView,
   defaultVoiceSettingsView,
   normalizeDesktopSettings,
+  normalizePersonaSettings,
   normalizeVoiceSettings,
 };
 
@@ -185,6 +192,7 @@ export function defaultSettingsView(): JsSettingsView {
     activeConversationId: null,
     voice: defaultVoiceSettingsView(),
     desktop: defaultDesktopSettingsView(),
+    persona: defaultPersonaSettingsView(),
   };
 }
 
@@ -657,6 +665,7 @@ export const sessionProjection = signal<JsSessionProjection>(emptyProjection());
 export const conversations = signal<JsConversationSummary[]>([]);
 export const activeConversationId = signal<string | null>(null);
 export const appSettings = signal<JsSettingsView>(defaultSettingsView());
+export const memories = signal<JsMemoryRecord[]>([]);
 export const secretStatus = signal<JsSecretStatusView>({
   hasKey: false,
   source: "none",
@@ -988,6 +997,49 @@ export async function refreshConversations(): Promise<JsConversationSummary[]> {
   }
 }
 
+/** Refreshes the explicit long-term memory list from native SQLite storage. */
+export async function refreshMemories(): Promise<JsMemoryRecord[]> {
+  try {
+    const list = await resolveSyncOrAsync(AgentBridge.listMemories());
+    memories.set(list);
+    return list;
+  } catch {
+    return memories();
+  }
+}
+
+/** Inserts or updates a long-term memory via native bridge and refreshes reactive state. */
+export async function upsertMemory(
+  input: JsUpsertMemoryInput,
+): Promise<JsMemoryRecord> {
+  const saved = await resolveSyncOrAsync(AgentBridge.upsertMemory(input));
+  await refreshMemories();
+  return saved;
+}
+
+/** Updates an existing long-term memory by id (clearing tainted flag by default) and refreshes state. */
+export async function updateMemory(
+  input: JsUpdateMemoryInput,
+): Promise<JsMemoryRecord> {
+  const updated = await resolveSyncOrAsync(AgentBridge.updateMemory(input));
+  await refreshMemories();
+  return updated;
+}
+
+/** Deletes a long-term memory by id or key and refreshes state. */
+export async function deleteMemory(idOrKey: string): Promise<boolean> {
+  const deleted = await resolveSyncOrAsync(AgentBridge.deleteMemory(idOrKey));
+  await refreshMemories();
+  return deleted;
+}
+
+/** Clears all long-term memories and refreshes state. */
+export async function clearMemories(): Promise<number> {
+  const cleared = await resolveSyncOrAsync(AgentBridge.clearMemories());
+  await refreshMemories();
+  return cleared;
+}
+
 /** Converts persisted `JsPttKeySetting` into native `PttBindingInput`. */
 export function pttKeySettingToBindingInput(
   binding: JsPttKeySetting,
@@ -1299,6 +1351,7 @@ export async function hydrateFromNative(): Promise<void> {
         ...loadedSettings,
         voice: normalizeVoiceSettings(loadedSettings.voice),
         desktop: normalizeDesktopSettings(loadedSettings.desktop),
+        persona: normalizePersonaSettings(loadedSettings.persona),
       };
       appSettings.set(normalizedSettings);
       hydratedPttBinding = normalizedSettings.pttBinding;
@@ -1327,6 +1380,7 @@ export async function hydrateFromNative(): Promise<void> {
   }
 
   const list = await refreshConversations();
+  await refreshMemories();
   await refreshVoiceDiagnostics();
   if (syncedPtt?.lastError) {
     pttDiagnostics.update((prev) =>
@@ -1742,12 +1796,14 @@ export async function saveSettings(
     },
     voice: normalizeVoiceSettings(next.voice),
     desktop: normalizeDesktopSettings(next.desktop ?? prevSettings.desktop),
+    persona: normalizePersonaSettings(next.persona ?? prevSettings.persona),
   };
   const saved = await resolveSyncOrAsync(AgentBridge.saveSettings(payload));
   const normalizedSaved: JsSettingsView = {
     ...saved,
     voice: normalizeVoiceSettings(saved.voice),
     desktop: normalizeDesktopSettings(saved.desktop),
+    persona: normalizePersonaSettings(saved.persona),
   };
   appSettings.set(normalizedSaved);
   if (
@@ -1790,6 +1846,7 @@ export async function setOutputSafetyMode(
     },
     voice: normalizeVoiceSettings(current.voice),
     desktop: normalizeDesktopSettings(current.desktop),
+    persona: normalizePersonaSettings(current.persona),
     outputSafetyMode: mode,
   });
 }
@@ -1815,6 +1872,7 @@ export async function setQuickAskShortcut(
       },
       voice: normalizeVoiceSettings(current.voice),
       desktop: normalizeDesktopSettings(current.desktop),
+      persona: normalizePersonaSettings(current.persona),
       quickAskShortcut: trimmed,
     });
   } catch {

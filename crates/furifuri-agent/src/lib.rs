@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod gemini;
+pub mod memory_tools;
 pub mod mock;
 pub mod provider;
 pub mod runtime;
@@ -21,16 +22,20 @@ pub use gemini::{
     ensure_json_object_response, normalize_proxy_url, parse_retry_after_ms,
     resolve_proxy_decision, resolve_proxy_decision_with_env, select_inline_history_image_slots,
 };
+pub use memory_tools::{ForgetFactTool, RememberFactTool, register_memory_tools};
 pub use mock::{MockLlmProvider, MockStep, MockStreamChunk, RecordedLlmRequest};
 pub use provider::{
     AgentLlmProvider, ConnectivityReport, ConnectivityRequest, LlmTurnRequest, ProviderEventStream,
     ProviderFunctionCall, ProviderStreamEvent, ToolDeclaration,
 };
 pub use runtime::{
-    AgentRuntime, AgentRuntimeConfig, ApprovalResolution, InterruptSummary, PendingApprovalInfo,
+    AgentRuntime, AgentRuntimeConfig, ApprovalResolution, DEFAULT_PERSONA_STYLE_GUIDE,
+    InterruptSummary, MAX_PROMPT_MEMORIES, MAX_PROMPT_MEMORIES_CHARS, PendingApprovalInfo,
     TurnHandle, TurnOutcome, VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction,
-    build_effective_system_instruction_with_foreground, format_audible_interruption_note,
-    format_foreground_context, is_turn_input_tainted, should_inject_voice_soft_prompt,
+    build_effective_system_instruction_with_foreground,
+    build_effective_system_instruction_with_persona_and_memories, format_audible_interruption_note,
+    format_foreground_context, format_persona_instruction, format_user_memories_block,
+    is_turn_input_tainted, should_inject_voice_soft_prompt,
 };
 pub use sse::{SseDecodeError, SseEvent, SseFrameDecoder};
 pub use tools::{

@@ -11,11 +11,11 @@ use std::sync::Arc;
 use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
     AppSettings, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy,
-    ContentPart, ConversationSummary, DesktopSettings, ForegroundContext, InputAxis,
-    InputProvenance, InterruptReason, OutputSafetyMode, OverlayAxis, ProviderConfig,
-    PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis, StateAxesSnapshot,
-    TaskSource, TaskStatus, TaskSummary, ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent,
-    VoiceSettings, derive_companion_phase,
+    ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopSettings, ForegroundContext,
+    InputAxis, InputProvenance, InterruptReason, MemoryRecord, OutputSafetyMode, OverlayAxis,
+    PersonaSettings, ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel,
+    SpeechAxis, StateAxesSnapshot, TaskSource, TaskStatus, TaskSummary, ToolCallStatus,
+    TurnFailureKind, TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
 };
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
@@ -626,10 +626,88 @@ impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
     }
 }
 
+/// Lightweight persona & long-term memory preferences exposed inside [`JsSettingsView`].
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsPersonaSettingsView {
+    pub companion_name: String,
+    pub user_nickname: String,
+    pub persona_prompt: String,
+    pub memory_enabled: bool,
+}
+
+impl From<PersonaSettings> for JsPersonaSettingsView {
+    fn from(value: PersonaSettings) -> Self {
+        let normalized = value.normalized();
+        Self {
+            companion_name: normalized.companion_name,
+            user_nickname: normalized.user_nickname,
+            persona_prompt: normalized.persona_prompt,
+            memory_enabled: normalized.memory_enabled,
+        }
+    }
+}
+
+impl From<JsPersonaSettingsView> for PersonaSettings {
+    fn from(value: JsPersonaSettingsView) -> Self {
+        Self {
+            companion_name: value.companion_name,
+            user_nickname: value.user_nickname,
+            persona_prompt: value.persona_prompt,
+            memory_enabled: value.memory_enabled,
+        }
+        .normalized()
+    }
+}
+
+/// Persisted long-term memory record exposed to TSX (`AgentBridge.listMemories` / `upsertMemory` / `updateMemory`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsMemoryRecord {
+    pub id: String,
+    pub key: String,
+    pub content: String,
+    pub category: String,
+    pub tainted: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl From<MemoryRecord> for JsMemoryRecord {
+    fn from(value: MemoryRecord) -> Self {
+        Self {
+            id: value.id,
+            key: value.key,
+            content: value.content,
+            category: value.category,
+            tainted: value.tainted,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+        }
+    }
+}
+
+/// Input payload for `AgentBridge.upsertMemory(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsUpsertMemoryInput {
+    pub key: String,
+    pub content: String,
+    pub category: Option<String>,
+    pub tainted: Option<bool>,
+}
+
+/// Input payload for `AgentBridge.updateMemory(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsUpdateMemoryInput {
+    pub id: String,
+    pub key: String,
+    pub content: String,
+    pub category: Option<String>,
+    pub tainted: Option<bool>,
+}
+
 /// Non-secret user settings view exchanged with TSX (`AgentBridge.getSettings` / `saveSettings`).
 ///
-/// `voice` and `desktop` are `Option` so existing TSX callers omitting them remain 100%
-/// compatible and preserve persisted settings cleanly.
+/// `voice`, `desktop`, and `persona` are `Option` so existing TSX callers omitting them remain
+/// 100% compatible and preserve persisted settings cleanly.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct JsSettingsView {
     pub provider: JsProviderConfigView,
@@ -641,6 +719,7 @@ pub struct JsSettingsView {
     pub active_conversation_id: Option<String>,
     pub voice: Option<JsVoiceSettingsView>,
     pub desktop: Option<JsDesktopSettingsView>,
+    pub persona: Option<JsPersonaSettingsView>,
 }
 
 impl From<AppSettings> for JsSettingsView {
@@ -654,6 +733,7 @@ impl From<AppSettings> for JsSettingsView {
             active_conversation_id: value.active_conversation_id,
             voice: Some(value.voice.into()),
             desktop: Some(value.desktop.into()),
+            persona: Some(value.persona.into()),
         }
     }
 }
@@ -679,6 +759,10 @@ impl TryFrom<JsSettingsView> for AppSettings {
             Some(d) => DesktopSettings::try_from(d)?,
             None => DesktopSettings::default(),
         };
+        let persona = match value.persona {
+            Some(p) => PersonaSettings::from(p),
+            None => PersonaSettings::default(),
+        };
         Ok(Self {
             provider: value.provider.into(),
             output_safety_mode,
@@ -688,6 +772,7 @@ impl TryFrom<JsSettingsView> for AppSettings {
             active_conversation_id: value.active_conversation_id,
             voice,
             desktop,
+            persona,
         })
     }
 }
@@ -1207,18 +1292,20 @@ impl AgentBridge {
 
     /// Validates and persists updated non-secret settings.
     ///
-    /// When `settings.voice` or `settings.desktop` is `None` (legacy TSX callers omitting newer
-    /// nested sections), preserves the currently persisted values instead of overwriting with defaults.
+    /// When `settings.voice`, `settings.desktop`, or `settings.persona` is `None` (legacy TSX
+    /// callers omitting newer nested sections), preserves the currently persisted values instead
+    /// of overwriting with defaults.
     pub(crate) fn save_settings(settings: JsSettingsView) -> Result<JsSettingsView, JsError> {
         let voice_omitted = settings.voice.is_none();
         let desktop_omitted = settings.desktop.is_none();
+        let persona_omitted = settings.persona.is_none();
         let screen_capture_omitted = settings
             .desktop
             .as_ref()
             .is_some_and(|d| d.screen_capture_enabled.is_none());
         let mut parsed = AppSettings::try_from(settings)?;
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
-        if voice_omitted || desktop_omitted || screen_capture_omitted {
+        if voice_omitted || desktop_omitted || screen_capture_omitted || persona_omitted {
             let current = host.get_settings();
             if voice_omitted {
                 parsed.voice = current.voice;
@@ -1228,9 +1315,67 @@ impl AgentBridge {
             } else if screen_capture_omitted {
                 parsed.desktop.screen_capture_enabled = current.desktop.screen_capture_enabled;
             }
+            if persona_omitted {
+                parsed.persona = current.persona;
+            }
         }
         let saved = host.save_settings(parsed).map_err(JsError::Error)?;
         Ok(saved.into())
+    }
+
+    /// Lists all persisted long-term memories sorted by `updated_at_ms DESC` off the engine thread.
+    pub(crate) async fn list_memories() -> Result<Vec<JsMemoryRecord>, JsError> {
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let records = host.list_memories_async().await.map_err(JsError::Error)?;
+        Ok(records.into_iter().map(Into::into).collect())
+    }
+
+    /// Inserts or updates a long-term memory by case-insensitive key off the engine thread.
+    /// Manual UI inserts default `tainted` to `false`.
+    pub(crate) async fn upsert_memory(
+        input: JsUpsertMemoryInput,
+    ) -> Result<JsMemoryRecord, JsError> {
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let category = input
+            .category
+            .unwrap_or_else(|| DEFAULT_MEMORY_CATEGORY.to_owned());
+        let tainted = input.tainted.unwrap_or(false);
+        let record = host
+            .upsert_memory_async(input.key, input.content, category, tainted)
+            .await
+            .map_err(JsError::Error)?;
+        Ok(record.into())
+    }
+
+    /// Updates an existing long-term memory by `id` off the engine thread.
+    /// Manual UI edits default `tainted` to `false`, clearing tainted badges on user review.
+    pub(crate) async fn update_memory(
+        input: JsUpdateMemoryInput,
+    ) -> Result<JsMemoryRecord, JsError> {
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        let category = input
+            .category
+            .unwrap_or_else(|| DEFAULT_MEMORY_CATEGORY.to_owned());
+        let tainted = input.tainted.unwrap_or(false);
+        let record = host
+            .update_memory_async(input.id, input.key, input.content, category, tainted)
+            .await
+            .map_err(JsError::Error)?;
+        Ok(record.into())
+    }
+
+    /// Deletes a long-term memory by `id` or `key` off the engine thread.
+    pub(crate) async fn delete_memory(id_or_key: String) -> Result<bool, JsError> {
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        host.delete_memory_async(id_or_key)
+            .await
+            .map_err(JsError::Error)
+    }
+
+    /// Clears all persisted long-term memories off the engine thread and returns the deleted count.
+    pub(crate) async fn clear_memories() -> Result<u64, JsError> {
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        host.clear_memories_async().await.map_err(JsError::Error)
     }
 
     /// Read-only screen capture permission & master toggle status (never triggers OS TCC prompts).
@@ -3092,6 +3237,106 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("已看屏"))
         );
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m3_pr3_persona_settings_preserve_omitted_and_memory_bridge_crud() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("persona-memory-bridge");
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        // 1. Default persona settings roundtrip cleanly.
+        let initial = AgentBridge::get_settings();
+        assert_eq!(
+            initial.persona,
+            Some(JsPersonaSettingsView {
+                companion_name: "Furifuri".to_owned(),
+                user_nickname: String::new(),
+                persona_prompt: String::new(),
+                memory_enabled: true,
+            })
+        );
+
+        // 2. Save custom persona settings.
+        let mut custom = initial;
+        custom.persona = Some(JsPersonaSettingsView {
+            companion_name: "  Mochi\u{202E}  ".to_owned(),
+            user_nickname: "Lo".to_owned(),
+            persona_prompt: "Warm & concise.".to_owned(),
+            memory_enabled: false,
+        });
+        let saved = AgentBridge::save_settings(custom).unwrap();
+        assert_eq!(
+            saved.persona,
+            Some(JsPersonaSettingsView {
+                companion_name: "Mochi".to_owned(),
+                user_nickname: "Lo".to_owned(),
+                persona_prompt: "Warm & concise.".to_owned(),
+                memory_enabled: false,
+            })
+        );
+
+        // 3. Legacy caller omitting `persona: None` MUST preserve persisted persona!
+        let mut legacy = saved.clone();
+        legacy.persona = None;
+        let preserved = AgentBridge::save_settings(legacy).unwrap();
+        assert_eq!(preserved.persona, saved.persona);
+
+        // 4. Async memory CRUD bridge methods work end-to-end and clear tainted on manual edit.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(AgentBridge::list_memories().await.unwrap().is_empty());
+
+            let tainted_mem = AgentBridge::upsert_memory(JsUpsertMemoryInput {
+                key: "screen_note".to_owned(),
+                content: "Extracted from screenshot".to_owned(),
+                category: Some("note".to_owned()),
+                tainted: Some(true),
+            })
+            .await
+            .unwrap();
+            assert!(tainted_mem.tainted);
+
+            // Manual edit with `tainted: None` defaults to `false` (clears tainted badge).
+            let cleaned = AgentBridge::update_memory(JsUpdateMemoryInput {
+                id: tainted_mem.id.clone(),
+                key: "screen_note".to_owned(),
+                content: "Verified by user".to_owned(),
+                category: Some("workflow".to_owned()),
+                tainted: None,
+            })
+            .await
+            .unwrap();
+            assert!(!cleaned.tainted);
+            assert_eq!(cleaned.category, "workflow");
+
+            let all = AgentBridge::list_memories().await.unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].content, "Verified by user");
+
+            assert!(AgentBridge::delete_memory(cleaned.id).await.unwrap());
+            assert!(AgentBridge::list_memories().await.unwrap().is_empty());
+
+            AgentBridge::upsert_memory(JsUpsertMemoryInput {
+                key: "k1".to_owned(),
+                content: "v1".to_owned(),
+                category: None,
+                tainted: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(AgentBridge::clear_memories().await.unwrap(), 1);
+            assert!(AgentBridge::list_memories().await.unwrap().is_empty());
+        });
 
         assert!(AgentBridge::reset_test_runtime());
     }
