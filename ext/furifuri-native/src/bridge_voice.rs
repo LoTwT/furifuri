@@ -21,6 +21,7 @@ pub(crate) fn register(registry: &mut Registry) {
 /// Voice pipeline configuration exposed inside [`crate::bridge_agent::JsSettingsView`].
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct JsVoiceSettingsView {
+    pub api_base_url: Option<String>,
     pub stt_model: String,
     pub tts_model: String,
     pub tts_voice: String,
@@ -46,6 +47,7 @@ impl Default for JsVoiceSettingsView {
 impl From<VoiceSettings> for JsVoiceSettingsView {
     fn from(value: VoiceSettings) -> Self {
         Self {
+            api_base_url: value.api_base_url,
             stt_model: value.stt_model,
             tts_model: value.tts_model,
             tts_voice: value.tts_voice,
@@ -82,12 +84,18 @@ impl TryFrom<JsVoiceSettingsView> for VoiceSettings {
             ));
         }
 
+        let api_base_url = value.api_base_url.and_then(|url| {
+            let trimmed = url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+
         let input_device_id = value.input_device_id.and_then(|id| {
             let trimmed = id.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
 
         let parsed = Self {
+            api_base_url,
             stt_model: value.stt_model.trim().to_owned(),
             tts_model: value.tts_model.trim().to_owned(),
             tts_voice: value.tts_voice.trim().to_owned(),
@@ -967,7 +975,7 @@ mod tests {
             let t2_has_truncation_note = reqs_after_t2[1].items.iter().any(|item| {
                 matches!(
                     item.decode_content(),
-                    Ok(ItemContent::Text { ref markdown })
+                    Ok(ItemContent::Text { ref markdown, .. })
                     if markdown.contains("[语音播报听觉截断说明]")
                         && markdown.contains("第一段已经完整播报出来的内容")
                 )
@@ -1045,7 +1053,7 @@ mod tests {
             let t4_has_t3_note = last_req.items.iter().any(|item| {
                 matches!(
                     item.decode_content(),
-                    Ok(ItemContent::Text { ref markdown })
+                    Ok(ItemContent::Text { ref markdown, .. })
                     if markdown.contains("[语音播报听觉截断说明]")
                         && markdown.contains("第三轮第一句已经播完")
                 )

@@ -89,6 +89,8 @@ pub enum ControlAction {
     Unmute,
     StopSpeech,
     CancelTurn,
+    /// Immediately halts active foreground turns, all background tasks, and speech/TTS output.
+    EmergencyStop,
     OpenMain,
     ToggleCapsule,
     Custom { name: String },
@@ -170,6 +172,79 @@ impl CancelPolicy {
             _ => None,
         }
     }
+}
+
+/// Tool approval policy controlling when explicit user confirmation is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Execute without prompting for user confirmation.
+    #[default]
+    Never,
+    /// Execute automatically in clean context; require user confirmation when the
+    /// effective LLM context is tainted by untrusted media/files or tainting tools.
+    Tainted,
+    /// Always require explicit user confirmation regardless of context taint.
+    Always,
+}
+
+impl ApprovalPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Tainted => "tainted",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "never" => Some(Self::Never),
+            "tainted" => Some(Self::Tainted),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+/// Reversibility classification for M4 action-risk policy evolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionReversibility {
+    #[default]
+    ReadOnly,
+    Reversible,
+    Irreversible,
+}
+
+/// Data egress classification for M4 action-risk policy evolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionEgress {
+    #[default]
+    None,
+    Local,
+    External,
+}
+
+/// Blast-radius scope classification for M4 action-risk policy evolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionScope {
+    #[default]
+    Session,
+    App,
+    Workspace,
+    System,
+}
+
+/// Lightweight structured risk descriptor attached to tools for M4 policy evolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionRisk {
+    pub reversibility: ActionReversibility,
+    pub egress: ActionEgress,
+    pub scope: ActionScope,
 }
 
 /// Global three-position speech output safety valve (`docs/architecture.md` §3).
@@ -260,7 +335,7 @@ impl ContentPart {
 }
 
 /// Streaming pre-commit draft state (voice provisional captions or composer staging).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraftTurn {
     pub draft_id: String,
     pub conversation_id: String,
@@ -331,7 +406,7 @@ impl DraftTurn {
 }
 
 /// Normalized multimodal input entering the Rust headless core.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnInput {
     pub intent: TurnIntent,
     pub concurrency_policy: ConcurrencyPolicy,
@@ -445,5 +520,23 @@ mod tests {
         ] {
             assert_eq!(ConcurrencyPolicy::parse(conc.as_str()), Some(conc));
         }
+        for ap in [
+            ApprovalPolicy::Never,
+            ApprovalPolicy::Tainted,
+            ApprovalPolicy::Always,
+        ] {
+            assert_eq!(ApprovalPolicy::parse(ap.as_str()), Some(ap));
+        }
+
+        let risk_default: ActionRisk = serde_json::from_str("{}").unwrap();
+        assert_eq!(risk_default, ActionRisk::default());
+        assert_eq!(risk_default.reversibility, ActionReversibility::ReadOnly);
+        assert_eq!(risk_default.egress, ActionEgress::None);
+        assert_eq!(risk_default.scope, ActionScope::Session);
+
+        let stop_json = serde_json::to_string(&ControlAction::EmergencyStop).unwrap();
+        assert_eq!(stop_json, r#"{"kind":"emergency_stop"}"#);
+        let parsed_stop: ControlAction = serde_json::from_str(&stop_json).unwrap();
+        assert_eq!(parsed_stop, ControlAction::EmergencyStop);
     }
 }

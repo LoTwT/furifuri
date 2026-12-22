@@ -82,6 +82,7 @@ export function normalizeVoiceSettings(
   const base = defaultVoiceSettingsView();
   if (!voice) return base;
   return {
+    ...(voice.apiBaseUrl !== undefined ? { apiBaseUrl: voice.apiBaseUrl } : {}),
     sttModel: voice.sttModel ?? base.sttModel,
     ttsModel: voice.ttsModel ?? base.ttsModel,
     ttsVoice: voice.ttsVoice ?? base.ttsVoice,
