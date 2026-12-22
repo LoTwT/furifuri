@@ -33,6 +33,7 @@ import {
   activeConversationId,
   appSettings,
   audioTransports,
+  captureScreenForComposer,
   classifyEscapeAction,
   clearApiKey,
   conversations,
@@ -52,10 +53,12 @@ import {
   quickAskShortcutWarning,
   refreshVoiceDiagnostics,
   renameConversation,
+  requestScreenCapturePermission,
   resolveApproval,
   runCoalescedStreamProbe,
   saveApiKey,
   saveSettings,
+  screenCaptureStatus,
   secretStatus,
   sendUserTurn,
   sessionProjection,
@@ -114,6 +117,7 @@ export function MainWindow(props: MainWindowProps) {
     props.open();
     return false;
   });
+  const capturingScreen = signal(false);
   const statusNotice = signal<string | null>(null);
 
   const renamingConversationId = signal<string | null>(null);
@@ -136,6 +140,40 @@ export function MainWindow(props: MainWindowProps) {
       if (target) revokeAttachmentPreview(target);
       return list.filter((item) => item.id !== id);
     });
+  };
+
+  const handleAttachScreen = async () => {
+    if (capturingScreen()) return;
+    capturingScreen.set(true);
+    try {
+      const res = await captureScreenForComposer();
+      if (res.ok && res.blobId) {
+        const chip: AttachmentChipItem = {
+          id: `screen-${res.blobId.slice(0, 12)}-${Date.now().toString(36)}`,
+          kind: "image",
+          name: "screen-capture.jpg",
+          mime: res.mime ?? "image/jpeg",
+          byteLen: res.byteLen ?? 0,
+          blobId: res.blobId,
+          previewUrl: res.fileUrl ?? undefined,
+          width: res.width ?? null,
+          height: res.height ?? null,
+          source: "screen",
+        };
+        attachments.update((prev) => [...prev, chip]);
+        const dims =
+          res.width && res.height ? ` (${res.width}×${res.height})` : "";
+        statusNotice.set(`已附带当前屏幕截图${dims}（BlobStore 内容寻址，零 Base64）。`);
+      } else {
+        statusNotice.set(
+          res.message?.trim() || "无法截取当前屏幕，请检查屏幕录制权限设置。",
+        );
+      }
+    } catch (err) {
+      statusNotice.set(`截屏失败: ${String(err)}`);
+    } finally {
+      capturingScreen.set(false);
+    }
   };
 
   const handleSend = async () => {
@@ -534,6 +572,8 @@ export function MainWindow(props: MainWindowProps) {
                 voiceStatus={voiceStatus}
                 audioTransports={audioTransports}
                 pttDiagnostics={pttDiagnostics}
+                screenCaptureStatus={screenCaptureStatus}
+                onRequestScreenCapturePermission={requestScreenCapturePermission}
                 onRefreshDiagnostics={refreshVoiceDiagnostics}
                 onSaveSettings={saveSettings}
                 onSaveApiKey={saveApiKey}
@@ -624,6 +664,21 @@ export function MainWindow(props: MainWindowProps) {
                       }}
                       class="flex-1 px-3 py-2 rounded-md border border-border bg-background text-foreground text-sm"
                     />
+                    <View
+                      testID="main-attach-screen-button"
+                      class={
+                        capturingScreen()
+                          ? "px-2.5 py-2 rounded-md bg-secondary/60 border border-border"
+                          : "px-2.5 py-2 rounded-md bg-secondary border border-border"
+                      }
+                      onPress={() => {
+                        void handleAttachScreen();
+                      }}
+                    >
+                      <Text class="text-secondary-foreground text-xs font-medium">
+                        {capturingScreen() ? "截屏中…" : "附带当前屏幕"}
+                      </Text>
+                    </View>
                     {() =>
                       turnActive() ? (
                         <View

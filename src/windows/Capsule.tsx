@@ -39,6 +39,7 @@ import {
   openCapsule,
   resolveApproval,
   resolvePrimaryDisplay,
+  screenCaptureNotice,
   sessionProjection,
   shouldAutoShowCapsule,
   speakingBlockId,
@@ -204,10 +205,11 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
 
   let lastEffectApprovalId: string | null = null;
 
-  // Smart non-focus-stealing auto-show on voice/approval activity & configurable auto-hide on idle.
+  // Smart non-focus-stealing auto-show on voice/approval/screen-capture activity & configurable auto-hide on idle.
   effect(() => {
     const proj = sessionProjection();
     const blockSpeaking = speakingBlockId();
+    const captureNotice = screenCaptureNotice();
     const expanded = capsuleExpanded();
     const delayMs = effectiveAutoHideDelayMs();
     const showL0Badge = appSettings().showL0Badge;
@@ -219,16 +221,19 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
       pendingApprovalId !== null && pendingApprovalId !== lastEffectApprovalId;
     lastEffectApprovalId = pendingApprovalId;
 
-    if (shouldAutoShowCapsule(proj) || blockSpeaking !== null) {
+    if (shouldAutoShowCapsule(proj) || blockSpeaking !== null || captureNotice !== null) {
       clearAutoHideTimer();
-      if (!isOpen && (!suppressed || newApprovalArrived)) {
+      if (!isOpen && (!suppressed || newApprovalArrived || captureNotice !== null)) {
         queueMicrotask(() => {
           const latest = untracked(sessionProjection);
-          if (newApprovalArrived && untracked(capsuleAutoSuppressed)) {
+          const latestCapture = untracked(screenCaptureNotice);
+          if ((newApprovalArrived || latestCapture !== null) && untracked(capsuleAutoSuppressed)) {
             capsuleAutoSuppressed.set(false);
           }
           if (
-            (shouldAutoShowCapsule(latest) || untracked(speakingBlockId) !== null) &&
+            (shouldAutoShowCapsule(latest) ||
+              untracked(speakingBlockId) !== null ||
+              latestCapture !== null) &&
             !untracked(capsuleAutoSuppressed) &&
             !untracked(capsuleOpen)
           ) {
@@ -244,6 +249,7 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
         if (
           !shouldAutoShowCapsule(untracked(sessionProjection)) &&
           untracked(speakingBlockId) === null &&
+          untracked(screenCaptureNotice) === null &&
           untracked(capsuleAutoSuppressed)
         ) {
           capsuleAutoSuppressed.set(false);
@@ -405,6 +411,7 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
             }
             audioMeter={audioMeter}
             followUpRemainingMs={followUpRemainingMs}
+            screenCaptureNotice={screenCaptureNotice}
             pendingApproval={() => findPendingCapsuleApproval(sessionProjection())}
             approvalGuardMs={effectiveApprovalGuardMs}
             onResolveApproval={(decision) => {

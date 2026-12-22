@@ -1,0 +1,274 @@
+import { expect, open, test } from "nsh/test";
+import { AgentBridge, UiBridge } from "furifuri-native";
+import {
+  clearScreenCapturePrivacyNotice,
+  setScreenCaptureNoticeDurationMs,
+} from "./window-store";
+import { makeTempDataDir } from "./test-helpers";
+
+for (const platform of ["macos", "windows"] as const) {
+  // ---------------------------------------------------------------------------
+  // M3 Screen Capture E2E 1: Settings toggle defaults to false, persists on
+  // save & reload, shows read-only permission badge, and requests permission
+  // only when the user clicks the explicit Settings button.
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] M3 Screen Capture E2E 1: Settings toggle default off, persist on save, permission status badge & explicit request`, async () => {
+    const dataDir = makeTempDataDir(`m3-sc-settings-${platform}`);
+    const configured = AgentBridge.configureTestMockRuntime(
+      JSON.stringify({
+        data_dir: dataDir,
+        initial_api_key: "AIzaSyM3ScreenSettingsTest",
+        screen_capture_permission: "denied",
+        screen_capture_grant_on_request: true,
+        steps: [],
+      }),
+    );
+    expect(configured).toBe(true);
+
+    const app = await open("../../App.tsx", {
+      platform,
+      width: 1120,
+      height: 760,
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    try {
+      await app.reopen();
+      await app.press("id:main-toggle-settings");
+      await app.waitUntil(() => app.shows("id:settings-desktop-screen-capture-section"));
+
+      // Default must be OFF ("已关闭") and permission badge shows "未授权".
+      expect(AgentBridge.getSettings().desktop?.screenCaptureEnabled).toBe(false);
+      expect(app.shows("id:settings-desktop-screen-capture-toggle")).toBe(true);
+      expect(app.shows("已关闭")).toBe(true);
+      expect(app.shows("未授权")).toBe(true);
+
+      // Explicitly click "请求屏幕录制权限" -> mock grants permission -> badge becomes "已授权".
+      await app.press("id:settings-desktop-screen-capture-request");
+      await app.waitUntil(
+        () =>
+          AgentBridge.getScreenCaptureStatus().permissionStatus === "granted" &&
+          app.shows("已授权"),
+      );
+
+      // Toggle on "允许按需看屏" and save -> persists in settings.json and re-reads as true.
+      await app.press("id:settings-desktop-screen-capture-toggle");
+      await app.waitUntil(() => app.shows("已开启"));
+      await app.press("id:settings-save-button");
+      await app.waitUntil(
+        () => AgentBridge.getSettings().desktop?.screenCaptureEnabled === true,
+      );
+      expect(AgentBridge.getScreenCaptureStatus().enabled).toBe(true);
+    } finally {
+      clearScreenCapturePrivacyNotice();
+      AgentBridge.resetTestRuntime();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // M3 Screen Capture E2E 2: Main & QuickAsk "附带当前屏幕" mounts lightweight
+  // BlobStore ImageBlob chip (zero Base64) and sends multimodal turn; denied
+  // permission displays friendly inline notice without crashing or prompting.
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] M3 Screen Capture E2E 2: Main & QuickAsk Attach Screen mounts BlobStore ImageBlob (zero Base64) and handles denied permission`, async () => {
+    const dataDir = makeTempDataDir(`m3-sc-composer-${platform}`);
+    const configured = AgentBridge.configureTestMockRuntime(
+      JSON.stringify({
+        data_dir: dataDir,
+        initial_api_key: "AIzaSyM3ScreenComposerTest",
+        screen_capture_permission: "granted",
+        coalesce_window_ms: 20,
+        steps: [
+          { chunks: [{ type: "text", text: "主窗口收到了屏幕截图！" }] },
+          { chunks: [{ type: "text", text: "QuickAsk 收到了屏幕截图！" }] },
+        ],
+      }),
+    );
+    expect(configured).toBe(true);
+    setScreenCaptureNoticeDurationMs(180);
+
+    const app = await open("../../App.tsx", {
+      platform,
+      width: 1120,
+      height: 760,
+      host: { params: { capsuleAutoHideDelayMs: 60 } },
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    try {
+      await app.reopen();
+      await app.waitUntil(() => app.shows("id:main-attach-screen-button"));
+
+      // 1. Main: click "附带当前屏幕" -> chip appears with BlobStore short blobId (zero Base64).
+      await app.press("id:main-attach-screen-button");
+      await app.waitUntil(() => app.shows("id:main-attachment-chip-0"));
+      expect(app.shows("screen-capture.jpg")).toBe(true);
+      expect(
+        app.shows("已附带当前屏幕截图 (1568×980)（BlobStore 内容寻址，零 Base64）。"),
+      ).toBe(true);
+
+      // Type prompt and send -> turn persists ImageRef blob and completes cleanly.
+      await app.type("id:main-composer-input", "帮我看看主窗口附带的截图");
+      await app.press("id:main-send-button");
+      await app.waitUntil(() => {
+        const snap = UiBridge.getSnapshot();
+        const hasImage = snap.blocks.some(
+          (b) => b.meta?.metaType === "image" && Boolean(b.meta.blobId),
+        );
+        const hasReply = snap.blocks.some(
+          (b) => b.content.includes("主窗口收到了屏幕截图") && b.completed,
+        );
+        return hasImage && hasReply;
+      });
+
+      // 2. QuickAsk: open popup, click "附带当前屏幕" -> chip mounts -> send turn.
+      await app.press("id:main-open-quick-ask");
+      await app.waitUntil(() => app.shows("id:quick-ask-attach-screen-button"));
+      await app.press("id:quick-ask-attach-screen-button");
+      await app.waitUntil(() => app.shows("id:quick-ask-attachment-chip-0"));
+      await app.type("id:quick-ask-input", "快输窗口附带屏幕");
+      await app.press("id:quick-ask-submit-button");
+      await app.waitUntil(() =>
+        UiBridge.getSnapshot().blocks.some(
+          (b) => b.content.includes("QuickAsk 收到了屏幕截图") && b.completed,
+        ),
+      );
+    } finally {
+      setScreenCaptureNoticeDurationMs(3000);
+      clearScreenCapturePrivacyNotice();
+      AgentBridge.resetTestRuntime();
+    }
+
+    // 3. Denied permission shows clear inline notice without adding any attachment chip.
+    const deniedDir = makeTempDataDir(`m3-sc-denied-${platform}`);
+    expect(
+      AgentBridge.configureTestMockRuntime(
+        JSON.stringify({
+          data_dir: deniedDir,
+          initial_api_key: "AIzaSyM3ScreenDeniedTest",
+          screen_capture_permission: "denied",
+          steps: [],
+        }),
+      ),
+    ).toBe(true);
+
+    const deniedApp = await open("../../App.tsx", {
+      platform,
+      width: 1120,
+      height: 760,
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    try {
+      await deniedApp.reopen();
+      await deniedApp.waitUntil(() => deniedApp.shows("id:main-attach-screen-button"));
+      await deniedApp.press("id:main-attach-screen-button");
+      await deniedApp.waitUntil(() => deniedApp.shows("id:main-composer-status"));
+      expect(
+        deniedApp.shows(
+          "未授予屏幕录制权限，请先在「设置 → Desktop Actions Security」中点击“请求屏幕录制权限”并在系统设置中开启。",
+        ),
+      ).toBe(true);
+      expect(deniedApp.shows("id:main-attachment-chip-0")).toBe(false);
+    } finally {
+      clearScreenCapturePrivacyNotice();
+      AgentBridge.resetTestRuntime();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // M3 Screen Capture E2E 3: `capture_screen` tool execution in a turn surfaces
+  // Capsule's visible `"已看屏 · Screen captured"` privacy badge and auto-decays
+  // cleanly with zero `effect-write-signal` warnings and zero leaked timers.
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] M3 Screen Capture E2E 3: capture_screen tool triggers Capsule visible privacy badge and auto-decays cleanly`, async () => {
+    const dataDir = makeTempDataDir(`m3-sc-capsule-${platform}`);
+    const configured = AgentBridge.configureTestMockRuntime(
+      JSON.stringify({
+        data_dir: dataDir,
+        initial_api_key: "AIzaSyM3ScreenCapsuleTest",
+        screen_capture_permission: "granted",
+        screen_capture_enabled: true,
+        coalesce_window_ms: 20,
+        steps: [
+          {
+            chunks: [
+              {
+                type: "function_call",
+                call_id: "call-cap-capsule-1",
+                name: "capture_screen",
+                args: { reason: "inspect visible window" },
+              },
+            ],
+          },
+          {
+            chunks: [{ type: "text", text: "我已经看过当前屏幕，帮你定位到问题了。" }],
+          },
+        ],
+      }),
+    );
+    expect(configured).toBe(true);
+    setScreenCaptureNoticeDurationMs(220);
+
+    const app = await open("../../App.tsx", {
+      platform,
+      width: 1120,
+      height: 760,
+      host: { params: { capsuleAutoHideDelayMs: 60 } },
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    try {
+      const ack = AgentBridge.sendTurn({
+        text: "帮我看一眼我屏幕上的报错",
+        provenance: "user_typed",
+      });
+      expect(ack.accepted).toBe(true);
+
+      // Capsule MUST surface with visible "已看屏 · Screen captured" privacy badge.
+      await app.waitUntil(
+        () =>
+          app.windowIds().includes("capsule") &&
+          app.shows("id:capsule-screen-capture-badge"),
+      );
+      expect(app.shows("已看屏 · Screen captured (1568×980)")).toBe(true);
+
+      // Turn completes and privacy badge auto-decays cleanly -> Capsule auto-hides.
+      await app.waitUntil(() =>
+        UiBridge.getSnapshot().blocks.some(
+          (b) => b.content.includes("我已经看过当前屏幕") && b.completed,
+        ),
+      );
+      await app.waitUntil(() => !app.shows("id:capsule-screen-capture-badge"));
+      await app.waitUntil(() => !app.windowIds().includes("capsule"));
+    } finally {
+      setScreenCaptureNoticeDurationMs(3000);
+      clearScreenCapturePrivacyNotice();
+      AgentBridge.resetTestRuntime();
+    }
+  });
+}

@@ -22,6 +22,25 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWorkspace",
     "NSRunningApplication",
     "block2",
+    "libc",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -30,8 +49,26 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDictionary",
     "NSError",
     "NSObject",
+    "NSProcessInfo",
     "NSString",
     "NSURL",
+] }
+objc2-image-io = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGImageDestination",
+    "CGImageProperties",
+    "objc2-core-graphics",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "SCScreenshotManager",
+    "SCShareableContent",
+    "SCStream",
+    "SCError",
+    "block2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
 ] }
 
 [dev-dependencies]

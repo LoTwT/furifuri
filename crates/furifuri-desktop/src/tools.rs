@@ -1,19 +1,26 @@
-//! Three deterministic desktop action tools (`open_app`, `open_url`, `reveal_path`)
-//! registered into [`furifuri_agent::ToolRegistry`] without exposing any app-listing tool.
+//! Deterministic desktop action tools (`open_app`, `open_url`, `reveal_path`) and
+//! on-demand single-frame screen capture tool (`capture_screen`) registered into
+//! [`furifuri_agent::ToolRegistry`] without exposing any app-listing tool.
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use furifuri_agent::{AgentError, AgentTool, ToolContext, ToolOutput, ToolRegistry};
 use furifuri_core::{
-    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, CancelPolicy,
-    DesktopSettings,
+    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, BlobAttachment,
+    BlobStore, CancelPolicy, DesktopSettings,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::app_index::{AppResolution, resolve_app_query, sanitize_summary_text};
+use crate::error::DesktopError;
 use crate::executor::DesktopActionExecutor;
 use crate::path_guard::expand_and_validate_reveal_path;
+use crate::screen_capture::{
+    DEFAULT_SCREEN_CAPTURE_TIMEOUT, ScreenCaptureExecutor, ScreenCaptureNoticeCallback,
+    ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent,
+};
 use crate::url_guard::{
     MAX_APPROVAL_URL_CHARS, format_url_for_approval, validate_and_normalize_url,
 };
@@ -504,6 +511,226 @@ impl AgentTool for RevealPathTool {
     }
 }
 
+/// On-demand single-frame screen observation tool (`capture_screen`).
+///
+/// - `CancelPolicy::Abortable`, `ApprovalPolicy::Never` (guarded by the opt-in
+///   `DesktopSettings::screen_capture_enabled` privacy master toggle, macOS TCC preflight,
+///   and visible host Capsule privacy indicator), **`taints_context() == true`**;
+/// - Writes captured JPEG bytes directly into [`BlobStore`] and returns a content-addressed
+///   [`BlobAttachment`] (never `$ref` and never Base64 in JSON text);
+/// - Enforces a strict `3s` timeout (configurable for tests) + millisecond `Abortable` cancel.
+pub struct CaptureScreenTool {
+    executor: Arc<dyn ScreenCaptureExecutor>,
+    blobs: Arc<BlobStore>,
+    policy: SharedDesktopPolicy,
+    timeout: Duration,
+    on_captured: Option<ScreenCaptureNoticeCallback>,
+}
+
+impl CaptureScreenTool {
+    pub fn new(
+        executor: Arc<dyn ScreenCaptureExecutor>,
+        blobs: Arc<BlobStore>,
+        policy: SharedDesktopPolicy,
+    ) -> Self {
+        Self {
+            executor,
+            blobs,
+            policy,
+            timeout: DEFAULT_SCREEN_CAPTURE_TIMEOUT,
+            on_captured: None,
+        }
+    }
+
+    /// Overrides the single-frame capture timeout (defaults to `3s`).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Installs a host privacy notification callback invoked immediately on every successful capture.
+    pub fn with_privacy_callback(mut self, callback: ScreenCaptureNoticeCallback) -> Self {
+        self.on_captured = Some(callback);
+        self
+    }
+}
+
+impl AgentTool for CaptureScreenTool {
+    fn name(&self) -> &str {
+        "capture_screen"
+    }
+
+    fn description(&self) -> &str {
+        "Captures a single on-demand screenshot of the active desktop display (excluding Furifuri's own windows) to visually inspect what is currently on screen. Only works when the user has enabled screen capture in Settings and granted Screen Recording permission."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Brief explanation of why inspecting the current screen helps answer the user's request."
+                }
+            }
+        })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Never
+    }
+
+    fn action_risk(&self) -> ActionRisk {
+        ActionRisk {
+            reversibility: ActionReversibility::ReadOnly,
+            egress: ActionEgress::Local,
+            scope: ActionScope::System,
+        }
+    }
+
+    fn taints_context(&self) -> bool {
+        true
+    }
+
+    fn approval_summary(&self, _args: &Value) -> String {
+        "按需截取当前屏幕单帧图像（不包含 Furifuri 自身窗口）".to_owned()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            if !self.policy.snapshot().screen_capture_enabled {
+                return Ok(ToolOutput::ok(json!({
+                    "status": "disabled_by_user",
+                    "message": "Screen capture is disabled in Settings. Ask the user to enable 'Allow on-demand screen capture' in Settings -> Desktop Actions Security."
+                })));
+            }
+
+            match self.executor.permission_status() {
+                ScreenCapturePermissionStatus::Denied => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "permission_required",
+                        "message": "Screen Recording permission has not been granted. Ask the user to grant permission in Settings -> Desktop Actions Security."
+                    })));
+                }
+                ScreenCapturePermissionStatus::Unsupported => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "unsupported",
+                        "message": "On-demand screen capture is not supported on this OS or platform."
+                    })));
+                }
+                ScreenCapturePermissionStatus::Granted => {}
+            }
+
+            let executor = Arc::clone(&self.executor);
+            let blobs = Arc::clone(&self.blobs);
+            let timeout = self.timeout;
+            let capture_handle = tokio::task::spawn_blocking(move || {
+                let frame = executor.capture_single_frame(timeout)?;
+                let record = blobs.put(&frame.jpeg_bytes, frame.mime()).map_err(|err| {
+                    DesktopError::ExecutionFailed(format!(
+                        "failed to store captured screenshot in BlobStore: {err}"
+                    ))
+                })?;
+                Ok::<_, DesktopError>((frame, record))
+            });
+
+            let timed_result = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = tokio::time::timeout(timeout, capture_handle) => res,
+            };
+
+            let (frame, record) = match timed_result {
+                Ok(Ok(Ok(pair))) => pair,
+                Ok(Ok(Err(DesktopError::PermissionRequired(msg)))) => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "permission_required",
+                        "message": msg,
+                    })));
+                }
+                Ok(Ok(Err(
+                    DesktopError::UnsupportedOs(msg) | DesktopError::UnsupportedPlatform(msg),
+                ))) => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "unsupported",
+                        "message": msg,
+                    })));
+                }
+                Ok(Ok(Err(DesktopError::DisabledByUser(msg)))) => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "disabled_by_user",
+                        "message": msg,
+                    })));
+                }
+                Ok(Ok(Err(err))) => {
+                    return Ok(ToolOutput::err(err.to_string()));
+                }
+                Ok(Err(join_err)) => {
+                    return Ok(ToolOutput::err(format!(
+                        "screen capture worker task failed: {join_err}"
+                    )));
+                }
+                Err(_elapsed) => {
+                    return Ok(ToolOutput::err(format!(
+                        "screen capture timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+            };
+
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            if let Some(cb) = self.on_captured.as_ref() {
+                cb(ScreenCapturePrivacyEvent {
+                    display_id: frame.meta.display_id,
+                    width_px: frame.meta.image_width_px,
+                    height_px: frame.meta.image_height_px,
+                    byte_len: record.byte_len,
+                    captured_at_ms: frame.meta.captured_at_ms,
+                    source: "capture_screen_tool".to_owned(),
+                });
+            }
+
+            let attachment = BlobAttachment {
+                blob_id: record.blob_id,
+                mime: record.mime,
+                width: Some(frame.meta.image_width_px),
+                height: Some(frame.meta.image_height_px),
+                byte_len: record.byte_len,
+                screen_capture: Some(frame.meta.clone()),
+            };
+
+            Ok(ToolOutput::ok_with_attachments(
+                json!({
+                    "status": "ok",
+                    "display_id": frame.meta.display_id,
+                    "width_px": frame.meta.image_width_px,
+                    "height_px": frame.meta.image_height_px,
+                    "byte_len": record.byte_len,
+                    "scale_factor": frame.meta.scale_factor,
+                    "capture_rect": frame.meta.capture_rect,
+                    "captured_at_ms": frame.meta.captured_at_ms,
+                }),
+                vec![attachment],
+            ))
+        })
+    }
+}
+
 /// Registers only the 3 deterministic M3-PR2a desktop action tools (`open_app`, `open_url`,
 /// `reveal_path`) into `registry`. Intentionally never exposes any `list_installed_apps` tool.
 pub fn register_desktop_tools(
@@ -517,4 +744,33 @@ pub fn register_desktop_tools(
     )));
     registry.register(Arc::new(OpenUrlTool::new(Arc::clone(&executor), policy)));
     registry.register(Arc::new(RevealPathTool::new(executor)));
+}
+
+/// Registers the on-demand single-frame `capture_screen` tool into `registry`.
+pub fn register_screen_capture_tool(
+    registry: &mut ToolRegistry,
+    executor: Arc<dyn ScreenCaptureExecutor>,
+    blobs: Arc<BlobStore>,
+    policy: SharedDesktopPolicy,
+    on_captured: Option<ScreenCaptureNoticeCallback>,
+) {
+    let mut tool = CaptureScreenTool::new(executor, blobs, policy);
+    if let Some(cb) = on_captured {
+        tool = tool.with_privacy_callback(cb);
+    }
+    registry.register(Arc::new(tool));
+}
+
+/// Registers all 4 M3 desktop tools (`open_app`, `open_url`, `reveal_path`, `capture_screen`)
+/// into `registry`. Intentionally never exposes any `list_installed_apps` tool.
+pub fn register_all_desktop_tools(
+    registry: &mut ToolRegistry,
+    action_executor: Arc<dyn DesktopActionExecutor>,
+    capture_executor: Arc<dyn ScreenCaptureExecutor>,
+    blobs: Arc<BlobStore>,
+    policy: SharedDesktopPolicy,
+    on_captured: Option<ScreenCaptureNoticeCallback>,
+) {
+    register_desktop_tools(registry, action_executor, policy.clone());
+    register_screen_capture_tool(registry, capture_executor, blobs, policy, on_captured);
 }

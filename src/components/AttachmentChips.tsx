@@ -16,7 +16,7 @@ export interface AttachmentChipItem {
   previewUrl?: string;
   width?: number | null;
   height?: number | null;
-  source: "paste" | "drop";
+  source: "paste" | "drop" | "screen";
 }
 
 export interface AttachmentIngestionNotice {
@@ -51,7 +51,7 @@ function createSafeObjectUrl(file: File): string | undefined {
 }
 
 export function revokeAttachmentPreview(item: AttachmentChipItem): void {
-  if (!item.previewUrl) return;
+  if (!item.previewUrl || !item.previewUrl.startsWith("blob:")) return;
   try {
     if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
       URL.revokeObjectURL(item.previewUrl);

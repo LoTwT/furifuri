@@ -580,13 +580,15 @@ impl From<JsProviderConfigView> for ProviderConfig {
     }
 }
 
-/// Desktop action approval policy settings exposed inside [`JsSettingsView`].
+/// Desktop action approval policy & screen capture privacy settings exposed inside [`JsSettingsView`].
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsDesktopSettingsView {
     /// `"tainted" | "always"`
     pub open_app_approval: String,
     /// `"tainted" | "always"`
     pub open_url_approval: String,
+    /// Opt-in on-demand screen capture master toggle (defaults to `false`).
+    pub screen_capture_enabled: Option<bool>,
 }
 
 impl From<DesktopSettings> for JsDesktopSettingsView {
@@ -595,6 +597,7 @@ impl From<DesktopSettings> for JsDesktopSettingsView {
         Self {
             open_app_approval: normalized.open_app_approval.as_str().to_owned(),
             open_url_approval: normalized.open_url_approval.as_str().to_owned(),
+            screen_capture_enabled: Some(normalized.screen_capture_enabled),
         }
     }
 }
@@ -616,6 +619,7 @@ impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
         let settings = Self {
             open_app_approval: parse_desktop_policy("openAppApproval", &value.open_app_approval)?,
             open_url_approval: parse_desktop_policy("openUrlApproval", &value.open_url_approval)?,
+            screen_capture_enabled: value.screen_capture_enabled.unwrap_or(false),
         };
         settings.validate().map_err(JsError::Type)?;
         Ok(settings)
@@ -813,6 +817,66 @@ impl From<ConnectivityReport> for JsConnectivityResult {
             used_proxy: value.used_proxy,
             error_kind: value.error_kind.map(|k| k.as_str().to_owned()),
             message: value.message,
+        }
+    }
+}
+
+/// Read-only screen capture permission and privacy master-toggle status returned by
+/// `AgentBridge.getScreenCaptureStatus()` and `AgentBridge.requestScreenCapturePermission()`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsScreenCaptureStatusView {
+    /// `"granted" | "denied" | "unsupported"`
+    pub permission_status: String,
+    pub enabled: bool,
+    pub supported: bool,
+    pub last_captured_at_ms: Option<u64>,
+    pub last_capture_summary: Option<String>,
+}
+
+impl From<agent_host::ScreenCaptureStatusSnapshot> for JsScreenCaptureStatusView {
+    fn from(value: agent_host::ScreenCaptureStatusSnapshot) -> Self {
+        Self {
+            permission_status: value.permission.as_str().to_owned(),
+            enabled: value.enabled,
+            supported: value.supported,
+            last_captured_at_ms: value.last_captured_at_ms,
+            last_capture_summary: value.last_capture_summary,
+        }
+    }
+}
+
+/// Lightweight content-addressed screenshot result returned by
+/// `AgentBridge.captureScreenForComposer()`. Intentionally contains NO Base64 payload.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsComposerScreenCaptureResult {
+    pub ok: bool,
+    /// `"ok" | "permission_required" | "unsupported" | "error"`
+    pub status: String,
+    pub message: Option<String>,
+    pub blob_id: Option<String>,
+    pub mime: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub byte_len: Option<u64>,
+    pub file_url: Option<String>,
+    pub display_id: Option<u32>,
+    pub captured_at_ms: Option<u64>,
+}
+
+impl From<agent_host::ComposerScreenCaptureOutcome> for JsComposerScreenCaptureResult {
+    fn from(value: agent_host::ComposerScreenCaptureOutcome) -> Self {
+        Self {
+            ok: value.ok,
+            status: value.status,
+            message: value.message,
+            blob_id: value.blob_id,
+            mime: value.mime,
+            width: value.width,
+            height: value.height,
+            byte_len: value.byte_len,
+            file_url: value.file_url,
+            display_id: value.display_id,
+            captured_at_ms: value.captured_at_ms,
         }
     }
 }
@@ -1148,19 +1212,76 @@ impl AgentBridge {
     pub(crate) fn save_settings(settings: JsSettingsView) -> Result<JsSettingsView, JsError> {
         let voice_omitted = settings.voice.is_none();
         let desktop_omitted = settings.desktop.is_none();
+        let screen_capture_omitted = settings
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.screen_capture_enabled.is_none());
         let mut parsed = AppSettings::try_from(settings)?;
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
-        if voice_omitted || desktop_omitted {
+        if voice_omitted || desktop_omitted || screen_capture_omitted {
             let current = host.get_settings();
             if voice_omitted {
                 parsed.voice = current.voice;
             }
             if desktop_omitted {
                 parsed.desktop = current.desktop;
+            } else if screen_capture_omitted {
+                parsed.desktop.screen_capture_enabled = current.desktop.screen_capture_enabled;
             }
         }
         let saved = host.save_settings(parsed).map_err(JsError::Error)?;
         Ok(saved.into())
+    }
+
+    /// Read-only screen capture permission & master toggle status (never triggers OS TCC prompts).
+    pub(crate) fn get_screen_capture_status() -> JsScreenCaptureStatusView {
+        match agent_host::ensure_host() {
+            Ok(host) => host.get_screen_capture_status().into(),
+            Err(_) => JsScreenCaptureStatusView {
+                permission_status: "unsupported".to_owned(),
+                enabled: false,
+                supported: false,
+                last_captured_at_ms: None,
+                last_capture_summary: None,
+            },
+        }
+    }
+
+    /// Explicitly requests OS Screen Recording permission (called only from Settings button)
+    /// and returns the refreshed status view.
+    pub(crate) fn request_screen_capture_permission() -> JsScreenCaptureStatusView {
+        match agent_host::ensure_host() {
+            Ok(host) => host.request_screen_capture_permission().into(),
+            Err(_) => JsScreenCaptureStatusView {
+                permission_status: "unsupported".to_owned(),
+                enabled: false,
+                supported: false,
+                last_captured_at_ms: None,
+                last_capture_summary: None,
+            },
+        }
+    }
+
+    /// Captures a single desktop frame (excluding Furifuri's own windows) for the Main / QuickAsk
+    /// composer "Attach Screen" button, persists JPEG bytes to `BlobStore`, and returns a
+    /// lightweight content-addressed `BlobAttachment` DTO (strictly zero Base64 over QuickJS).
+    pub(crate) async fn capture_screen_for_composer() -> JsComposerScreenCaptureResult {
+        match agent_host::ensure_host() {
+            Ok(host) => host.capture_screen_for_composer_async().await.into(),
+            Err(err) => JsComposerScreenCaptureResult {
+                ok: false,
+                status: "error".to_owned(),
+                message: Some(err),
+                blob_id: None,
+                mime: None,
+                width: None,
+                height: None,
+                byte_len: None,
+                file_url: None,
+                display_id: None,
+                captured_at_ms: None,
+            },
+        }
     }
 
     /// Stores the provider API key (never returned in plaintext) and returns its masked status.
@@ -2865,14 +2986,16 @@ mod tests {
             Some(JsDesktopSettingsView {
                 open_app_approval: "tainted".to_owned(),
                 open_url_approval: "tainted".to_owned(),
+                screen_capture_enabled: Some(false),
             })
         );
 
-        // Save `always` for open_app and `tainted` for open_url.
+        // Save `always` for open_app, `tainted` for open_url, and `screen_capture_enabled: true`.
         let mut next = initial.clone();
         next.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "always".to_owned(),
             open_url_approval: "tainted".to_owned(),
+            screen_capture_enabled: Some(true),
         });
         let saved = AgentBridge::save_settings(next).unwrap();
         assert_eq!(
@@ -2880,6 +3003,7 @@ mod tests {
             Some(JsDesktopSettingsView {
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
+                screen_capture_enabled: Some(true),
             })
         );
 
@@ -2892,6 +3016,7 @@ mod tests {
             Some(JsDesktopSettingsView {
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
+                screen_capture_enabled: Some(true),
             })
         );
 
@@ -2900,8 +3025,73 @@ mod tests {
         invalid.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "never".to_owned(),
             open_url_approval: "tainted".to_owned(),
+            screen_capture_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid).is_err());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m3_pr2b_screen_capture_bridge_status_request_and_composer_blob_dto() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("screen-capture-bridge");
+
+        // Configure test runtime with initially denied permission.
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "screen_capture_permission": "denied",
+            "screen_capture_grant_on_request": true,
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        // 1. Read-only status reports denied + disabled by default (zero TCC prompt).
+        let status = AgentBridge::get_screen_capture_status();
+        assert_eq!(status.permission_status, "denied");
+        assert!(!status.enabled);
+        assert!(status.supported);
+        assert_eq!(status.last_captured_at_ms, None);
+
+        // 2. Composer capture while denied returns structured permission_required without blob.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let denied_res = rt.block_on(AgentBridge::capture_screen_for_composer());
+        assert!(!denied_res.ok);
+        assert_eq!(denied_res.status, "permission_required");
+        assert!(denied_res.blob_id.is_none());
+        assert!(denied_res.message.as_deref().is_some_and(|m| !m.is_empty()));
+
+        // 3. Explicit permission request grants mock permission.
+        let requested = AgentBridge::request_screen_capture_permission();
+        assert_eq!(requested.permission_status, "granted");
+        assert!(requested.supported);
+
+        // 4. Composer capture succeeds, stores JPEG in BlobStore, and returns lightweight DTO (no Base64).
+        let ok_res = rt.block_on(AgentBridge::capture_screen_for_composer());
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.status, "ok");
+        let blob_id = ok_res.blob_id.expect("composer capture must return blob_id");
+        assert_eq!(ok_res.mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(ok_res.width, Some(1568));
+        assert_eq!(ok_res.height, Some(980));
+        assert!(ok_res.byte_len.unwrap_or(0) > 0);
+        assert!(ok_res.file_url.as_deref().is_some_and(|u| u.starts_with("file://")));
+
+        let host = agent_host::ensure_host().unwrap();
+        let bytes = host.blobs().read_bytes(&blob_id).unwrap();
+        assert!(furifuri_desktop::is_valid_jpeg_magic(&bytes));
+
+        let refreshed = AgentBridge::get_screen_capture_status();
+        assert!(refreshed.last_captured_at_ms.is_some());
+        assert!(
+            refreshed
+                .last_capture_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("已看屏"))
+        );
 
         assert!(AgentBridge::reset_test_runtime());
     }

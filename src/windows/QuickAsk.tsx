@@ -20,6 +20,7 @@ import {
 } from "../components/AttachmentChips";
 import {
   QUICK_ASK_SHORTCUT_CANDIDATES,
+  captureScreenForComposer,
   capturedForeground,
   classifyEscapeAction,
   closeQuickAsk,
@@ -76,6 +77,7 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
   const inputText = signal("");
   const attachments = signal<AttachmentChipItem[]>([]);
   const dragActive = signal(false);
+  const capturingScreen = signal(false);
   const notice = signal<string | null>(null);
   // Reset transient IME composition state whenever QuickAsk open state changes (e.g. closed/hidden)
   // so reopening never leaves Enter submission permanently blocked by a missed compositionend.
@@ -147,6 +149,38 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
       if (target) revokeAttachmentPreview(target);
       return list.filter((item) => item.id !== id);
     });
+  };
+
+  const handleAttachScreen = async () => {
+    if (capturingScreen()) return;
+    capturingScreen.set(true);
+    try {
+      const res = await captureScreenForComposer();
+      if (res.ok && res.blobId) {
+        const chip: AttachmentChipItem = {
+          id: `screen-${res.blobId.slice(0, 12)}-${Date.now().toString(36)}`,
+          kind: "image",
+          name: "screen-capture.jpg",
+          mime: res.mime ?? "image/jpeg",
+          byteLen: res.byteLen ?? 0,
+          blobId: res.blobId,
+          previewUrl: res.fileUrl ?? undefined,
+          width: res.width ?? null,
+          height: res.height ?? null,
+          source: "screen",
+        };
+        attachments.update((prev) => [...prev, chip]);
+        notice.set(null);
+      } else {
+        notice.set(
+          res.message?.trim() || "无法截取当前屏幕，请检查屏幕录制权限设置。",
+        );
+      }
+    } catch (err) {
+      notice.set(`截屏失败: ${String(err)}`);
+    } finally {
+      capturingScreen.set(false);
+    }
   };
 
   const handleSubmit = async () => {
@@ -353,6 +387,21 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
                 : "Esc or blur restores previous window focus"}
           </Text>
           <View class="flex-row items-center gap-1.5">
+            <View
+              testID="quick-ask-attach-screen-button"
+              class={
+                capturingScreen()
+                  ? "px-2.5 py-1 rounded-md bg-secondary/60 border border-border"
+                  : "px-2.5 py-1 rounded-md bg-secondary border border-border"
+              }
+              onPress={() => {
+                void handleAttachScreen();
+              }}
+            >
+              <Text class="text-secondary-foreground text-xs font-medium">
+                {capturingScreen() ? "截屏中…" : "附带当前屏幕"}
+              </Text>
+            </View>
             {() =>
               turnActive() ? (
                 <View

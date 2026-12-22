@@ -1,16 +1,20 @@
 //! Deterministic native desktop action tools (`open_app`, `open_url`, `reveal_path`)
-//! for Furifuri M3-PR2a.
+//! and macOS 14+ on-demand single-frame screen capture (`capture_screen`) for Furifuri M3.
 //!
-//! Keeps `furifuri-agent` completely decoupled from OS frameworks while exposing a
-//! testable [`DesktopActionExecutor`] abstraction and strictly bounded macOS AppKit
-//! bindings (with zero deprecated selectors and zero warnings on non-macOS targets).
+//! Keeps `furifuri-agent` completely decoupled from OS frameworks while exposing
+//! testable [`DesktopActionExecutor`] and [`ScreenCaptureExecutor`] abstractions and
+//! strictly bounded macOS AppKit / ScreenCaptureKit / ImageIO bindings (with zero
+//! deprecated selectors and zero warnings on non-macOS targets).
 
 pub mod app_index;
 pub mod error;
 pub mod executor;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_screen_capture;
 pub mod path_guard;
+pub mod screen_capture;
 #[cfg(not(target_os = "macos"))]
 pub mod stub;
 pub mod tools;
@@ -19,20 +23,33 @@ pub mod url_guard;
 pub use app_index::{
     AppCandidate, AppEntry, AppResolution, MAX_AMBIGUOUS_CANDIDATES, resolve_app_query,
 };
-pub use error::DesktopActionError;
+pub use error::{DesktopActionError, DesktopError};
 pub use executor::{
     DesktopActionExecutor, MockDesktopExecutor, RecordedDesktopAction, default_desktop_executor,
 };
 #[cfg(target_os = "macos")]
 pub use macos::MacOsDesktopExecutor;
+#[cfg(target_os = "macos")]
+pub use macos_screen_capture::{
+    MacOsScreenCaptureExecutor, is_macos_14_or_newer, macos_os_version,
+};
 pub use path_guard::{
     expand_and_validate_reveal_path, expand_and_validate_reveal_path_with_home,
     expand_tilde_with_home,
 };
+pub use screen_capture::{
+    CAPTURED_FRAME_MIME, CapturedFrame, DEFAULT_JPEG_QUALITY, DEFAULT_SCREEN_CAPTURE_TIMEOUT,
+    DisplayCandidate, MAX_CAPTURE_LONG_EDGE_PX, MockScreenCaptureExecutor,
+    ScreenCaptureExecutor, ScreenCaptureNoticeCallback, ScreenCaptureObservationSource,
+    ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent, WindowCandidate,
+    compute_scaled_dimensions, default_screen_capture_executor, is_valid_jpeg_magic,
+    make_synthetic_jpeg_bytes, select_target_display_and_window,
+};
 #[cfg(not(target_os = "macos"))]
-pub use stub::StubDesktopExecutor;
+pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
 pub use tools::{
-    OpenAppTool, OpenUrlTool, RevealPathTool, SharedDesktopPolicy, register_desktop_tools,
+    CaptureScreenTool, OpenAppTool, OpenUrlTool, RevealPathTool, SharedDesktopPolicy,
+    register_all_desktop_tools, register_desktop_tools, register_screen_capture_tool,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -209,6 +226,7 @@ mod tests {
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Always,
             open_url_approval: ApprovalPolicy::Tainted,
+            screen_capture_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
 
@@ -216,6 +234,7 @@ mod tests {
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Never,
             open_url_approval: ApprovalPolicy::Never,
+            screen_capture_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
 
@@ -318,6 +337,7 @@ mod tests {
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Always,
+            screen_capture_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
     }
@@ -632,5 +652,257 @@ mod tests {
             resolve_app_query(&hyphen_apps, "1Password"),
             AppResolution::Matched(e) if e.bundle_id == "com.1password.1password"
         ));
+    }
+
+    #[test]
+    fn screen_capture_scaling_and_target_display_selection_preserve_negative_secondary_coords() {
+        // Landscape Retina 2880x1800 -> capped at 1568x980
+        assert_eq!(compute_scaled_dimensions(2880, 1800, 1568), (1568, 980));
+        // Portrait 1800x2880 -> capped at 980x1568
+        assert_eq!(compute_scaled_dimensions(1800, 2880, 1568), (980, 1568));
+        // Smaller display 1280x720 -> never upscaled
+        assert_eq!(compute_scaled_dimensions(1280, 720, 1568), (1280, 720));
+
+        let primary = DisplayCandidate {
+            display_id: 1,
+            bounds: furifuri_core::ScreenRect::new(0.0, 0.0, 1512.0, 982.0),
+            is_primary: true,
+        };
+        let left_secondary = DisplayCandidate {
+            display_id: 2,
+            bounds: furifuri_core::ScreenRect::new(-1440.0, -100.0, 1440.0, 900.0),
+            is_primary: false,
+        };
+        let displays = [primary, left_secondary];
+        let windows = [
+            // Own process window on primary must be ignored
+            WindowCandidate {
+                window_id: 100,
+                owner_pid: 500,
+                frame: furifuri_core::ScreenRect::new(100.0, 100.0, 400.0, 200.0),
+                is_on_screen: true,
+                is_normal_layer: true,
+            },
+            // Frontmost user window on negative-coordinate secondary display
+            WindowCandidate {
+                window_id: 202,
+                owner_pid: 777,
+                frame: furifuri_core::ScreenRect::new(-1200.0, 50.0, 900.0, 600.0),
+                is_on_screen: true,
+                is_normal_layer: true,
+            },
+        ];
+
+        // Frontmost non-self app selects secondary display and preserves target_window_id
+        let (sel_disp, sel_win) =
+            select_target_display_and_window(&displays, &windows, Some(777), 500, Some((200.0, 200.0)))
+                .unwrap();
+        assert_eq!(sel_disp.display_id, 2);
+        assert_eq!(sel_disp.bounds.x, -1440.0);
+        assert_eq!(sel_disp.bounds.y, -100.0);
+        assert_eq!(sel_win, Some(202));
+
+        // When self is frontmost, falls back to cursor location on secondary display
+        let (cursor_disp, cursor_win) = select_target_display_and_window(
+            &displays,
+            &windows,
+            Some(500),
+            500,
+            Some((-500.0, 100.0)),
+        )
+        .unwrap();
+        assert_eq!(cursor_disp.display_id, 2);
+        assert_eq!(cursor_win, None);
+
+        // Without matching frontmost or cursor, falls back to primary display
+        let (fallback_disp, fallback_win) =
+            select_target_display_and_window(&displays, &windows, None, 500, None).unwrap();
+        assert_eq!(fallback_disp.display_id, 1);
+        assert_eq!(fallback_win, None);
+    }
+
+    #[tokio::test]
+    async fn capture_screen_tool_enforces_privacy_toggle_permission_blob_store_and_callback() {
+        use std::sync::Mutex;
+
+        use furifuri_core::{BlobStore, ObservationSource};
+
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let blob_dir = std::env::temp_dir().join(format!(
+            "furifuri-desktop-screen-cap-{}-{nonce}",
+            std::process::id()
+        ));
+        let blobs = Arc::new(BlobStore::open(blob_dir.clone()).unwrap());
+        let executor = Arc::new(MockScreenCaptureExecutor::new(
+            ScreenCapturePermissionStatus::Granted,
+        ));
+        let policy = SharedDesktopPolicy::default();
+        let notices: Arc<Mutex<Vec<ScreenCapturePrivacyEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let notices_cb = Arc::clone(&notices);
+
+        let tool = CaptureScreenTool::new(
+            Arc::clone(&executor) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            policy.clone(),
+        )
+        .with_privacy_callback(Arc::new(move |ev| {
+            notices_cb.lock().unwrap().push(ev);
+        }));
+
+        assert_eq!(tool.name(), "capture_screen");
+        assert_eq!(tool.cancel_policy(), CancelPolicy::Abortable);
+        assert_eq!(tool.approval_policy(), ApprovalPolicy::Never);
+        assert!(tool.taints_context());
+
+        // 1. Default policy has screen_capture_enabled == false -> blocked without calling executor!
+        let disabled = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!disabled.is_error);
+        assert_eq!(disabled.response["status"], json!("disabled_by_user"));
+        assert!(disabled.attachments.is_empty());
+        assert_eq!(executor.capture_call_count(), 0);
+        assert!(notices.lock().unwrap().is_empty());
+
+        // 2. Enable toggle, but deny TCC permission -> returns structured permission_required without calling capture!
+        policy.update(DesktopSettings {
+            open_app_approval: ApprovalPolicy::Tainted,
+            open_url_approval: ApprovalPolicy::Tainted,
+            screen_capture_enabled: true,
+        });
+        executor.set_permission(ScreenCapturePermissionStatus::Denied);
+        let denied = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!denied.is_error);
+        assert_eq!(denied.response["status"], json!("permission_required"));
+        assert!(denied.attachments.is_empty());
+        assert_eq!(executor.capture_call_count(), 0);
+
+        // 3. Unsupported OS/platform -> structured unsupported without calling capture
+        executor.set_permission(ScreenCapturePermissionStatus::Unsupported);
+        let unsupported = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!unsupported.is_error);
+        assert_eq!(unsupported.response["status"], json!("unsupported"));
+        assert_eq!(executor.capture_call_count(), 0);
+
+        // 4. Granted -> captures frame, writes JPEG to BlobStore, emits BlobAttachment + ScreenCaptureMeta, zero $ref!
+        executor.set_permission(ScreenCapturePermissionStatus::Granted);
+        let ok = tool
+            .execute(json!({ "reason": "check error dialog" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(!ok.is_error);
+        assert_eq!(ok.response["status"], json!("ok"));
+        assert_eq!(ok.response["width_px"], json!(1568));
+        assert_eq!(ok.response["height_px"], json!(980));
+        assert!(!ok.response.to_string().contains("$ref"));
+        assert_eq!(executor.capture_call_count(), 1);
+        assert_eq!(ok.attachments.len(), 1);
+
+        let att = &ok.attachments[0];
+        assert_eq!(att.mime, "image/jpeg");
+        assert_eq!(att.width, Some(1568));
+        assert_eq!(att.height, Some(980));
+        assert!(att.screen_capture.is_some());
+        let stored_bytes = blobs.read_bytes(&att.blob_id).unwrap();
+        assert!(is_valid_jpeg_magic(&stored_bytes));
+
+        let recorded_notices = notices.lock().unwrap().clone();
+        assert_eq!(recorded_notices.len(), 1);
+        assert_eq!(recorded_notices[0].source, "capture_screen_tool");
+        assert_eq!(recorded_notices[0].width_px, 1568);
+
+        // 5. ObservationSource bridge roundtrips cleanly into BlobStore + ScreenCaptureMeta.
+        let obs_source = ScreenCaptureObservationSource::new(
+            Arc::clone(&executor) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+        );
+        assert_eq!(obs_source.source_id(), "desktop.screen_capture");
+        let obs = obs_source.capture_frame().unwrap();
+        assert_eq!(obs.attachment.mime, "image/jpeg");
+        assert!(obs.attachment.screen_capture.is_some());
+        assert!(blobs.get(&obs.attachment.blob_id).is_some());
+
+        // 6. register_all_desktop_tools registers all 4 desktop tools and never list_installed_apps.
+        let mut reg = ToolRegistry::new();
+        register_all_desktop_tools(
+            &mut reg,
+            Arc::new(MockDesktopExecutor::with_sample_apps()),
+            executor,
+            blobs,
+            policy,
+            None,
+        );
+        assert_eq!(
+            reg.list_names(),
+            vec!["open_app", "open_url", "reveal_path", "capture_screen"]
+        );
+        assert!(reg.get("list_installed_apps").is_none());
+
+        let _ = fs::remove_dir_all(&blob_dir);
+    }
+
+    #[tokio::test]
+    async fn capture_screen_tool_supports_fast_abortable_cancel_and_timeout() {
+        use furifuri_agent::AgentError;
+        use furifuri_core::BlobStore;
+        use std::time::{Duration, Instant};
+
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let blob_dir = std::env::temp_dir().join(format!(
+            "furifuri-desktop-screen-cancel-{}-{nonce}",
+            std::process::id()
+        ));
+        let blobs = Arc::new(BlobStore::open(blob_dir.clone()).unwrap());
+        let executor = Arc::new(MockScreenCaptureExecutor::new(
+            ScreenCapturePermissionStatus::Granted,
+        ));
+        executor.set_simulated_delay(Duration::from_millis(450));
+
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            open_app_approval: ApprovalPolicy::Tainted,
+            open_url_approval: ApprovalPolicy::Tainted,
+            screen_capture_enabled: true,
+        });
+
+        // (a) Abortable cancel at 30ms returns AgentError::Cancelled in < 150ms.
+        let tool = CaptureScreenTool::new(
+            Arc::clone(&executor) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            policy.clone(),
+        );
+        let cancel_token = CancellationToken::new();
+        let trigger = cancel_token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let ctx = ToolContext {
+            conversation_id: "conv-sc-cancel".into(),
+            turn_id: "turn-sc-cancel".into(),
+            call_id: "call-sc-cancel".into(),
+            cancel_token,
+        };
+        let started = Instant::now();
+        let err = tool.execute(json!({}), ctx).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, AgentError::Cancelled));
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "Abortable capture_screen cancel must resolve < 150ms, took {elapsed:?}"
+        );
+
+        // (b) Timeout bound returns structured error cleanly when capture hangs.
+        let short_timeout_tool = CaptureScreenTool::new(executor, blobs, policy)
+            .with_timeout(Duration::from_millis(60));
+        let timed_out = short_timeout_tool
+            .execute(json!({}), make_ctx())
+            .await
+            .unwrap();
+        assert!(timed_out.is_error);
+        assert!(
+            timed_out.response.to_string().contains("timed out"),
+            "expected timeout error, got {}",
+            timed_out.response
+        );
+
+        let _ = fs::remove_dir_all(&blob_dir);
     }
 }
