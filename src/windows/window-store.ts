@@ -48,7 +48,19 @@ export type CapsuleStatus = "idle" | "listening" | "thinking" | "speaking";
 export type QuickAskShortcutStatus = "pending" | "registered" | "conflict" | "unavailable";
 
 /** Fixed outer transparent window bounds for Capsule (avoids OS window resize jank). */
-export const CAPSULE_WINDOW_SIZE: Size = { width: 420, height: 168 };
+export const CAPSULE_WINDOW_SIZE: Size = { width: 420, height: 232 };
+
+/** Default accidental-click guard period (ms) for newly surfaced Capsule approval buttons (Sunna P0-1). */
+export const DEFAULT_CAPSULE_APPROVAL_GUARD_MS = 500;
+
+export interface PendingCapsuleApproval {
+  requestId: string;
+  toolName: string;
+  summary: string;
+  argsJson: string;
+  isBackground: boolean;
+  taskLabel?: string | null;
+}
 
 /** Default QuickAsk global shortcut candidates (never hijacks Alt+Space). */
 export const QUICK_ASK_SHORTCUT_CANDIDATES = [
@@ -401,7 +413,106 @@ export function isSpeechActiveInProjection(projection: JsSessionProjection): boo
 }
 
 /**
- * Returns true when voice capture, follow-up listening, TTS playback, or a live speech caption
+ * Extracts the highest-priority pending approval request from `projection`:
+ * 1. Foreground `RunAxis::AwaitingApproval` (`axes.awaitingApprovalId`)
+ * 2. Queued background task awaiting approval (`axes.backgroundTasks`)
+ * 3. Any pending approval block still uncompleted in `projection.blocks`
+ */
+export function findPendingCapsuleApproval(
+  projection: JsSessionProjection,
+): PendingCapsuleApproval | null {
+  const axes = projection.axes;
+  const blocks = projection.blocks ?? [];
+
+  const findApprovalBlockById = (requestId: string): JsBlockSnapshot | null => {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const b = blocks[i];
+      if (
+        b.meta?.metaType === "approval" &&
+        b.meta.requestId?.trim() === requestId
+      ) {
+        return b;
+      }
+    }
+    return null;
+  };
+
+  const fgRunState = (axes?.runState ?? "idle").toLowerCase();
+  const fgApprovalId = axes?.awaitingApprovalId?.trim() ?? "";
+  if (fgRunState === "awaiting_approval" && fgApprovalId.length > 0) {
+    const block = findApprovalBlockById(fgApprovalId);
+    const status = (block?.meta?.status ?? "pending").toLowerCase();
+    if (!block || status === "pending") {
+      return {
+        requestId: fgApprovalId,
+        toolName: block?.meta?.toolName?.trim() || "tool",
+        summary:
+          block?.meta?.summary?.trim() ||
+          block?.content?.trim() ||
+          "Action requires confirmation.",
+        argsJson: block?.meta?.argsJson ?? "{}",
+        isBackground: false,
+        taskLabel: null,
+      };
+    }
+  }
+
+  const bgTasks = axes?.backgroundTasks ?? [];
+  for (const task of bgTasks) {
+    const reqId = task.pendingApprovalId?.trim() ?? "";
+    const status = (task.status ?? "").toLowerCase();
+    if (reqId.length > 0 || status === "awaiting_approval") {
+      const resolvedReqId = reqId || task.taskId;
+      const block = reqId ? findApprovalBlockById(reqId) : null;
+      const blockStatus = (block?.meta?.status ?? "pending").toLowerCase();
+      if (!block || blockStatus === "pending") {
+        return {
+          requestId: resolvedReqId,
+          toolName: block?.meta?.toolName?.trim() || "background_tool",
+          summary:
+            block?.meta?.summary?.trim() ||
+            block?.content?.trim() ||
+            task.label ||
+            "Background task requires confirmation.",
+          argsJson: block?.meta?.argsJson ?? "{}",
+          isBackground: true,
+          taskLabel: task.label || null,
+        };
+      }
+    }
+  }
+
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const b = blocks[i];
+    if (b.meta?.metaType !== "approval") continue;
+    const reqId = b.meta.requestId?.trim() ?? "";
+    const status = (b.meta.status ?? "pending").toLowerCase();
+    if (!b.completed && status === "pending" && reqId.length > 0) {
+      return {
+        requestId: reqId,
+        toolName: b.meta.toolName?.trim() || "tool",
+        summary:
+          b.meta.summary?.trim() ||
+          b.content?.trim() ||
+          "Action requires confirmation.",
+        argsJson: b.meta.argsJson ?? "{}",
+        isBackground: false,
+        taskLabel: null,
+      };
+    }
+  }
+
+  return null;
+}
+
+/** Returns the active pending approval `requestId` (foreground or background), or `null`. */
+export function getPendingApprovalId(projection: JsSessionProjection): string | null {
+  return findPendingCapsuleApproval(projection)?.requestId ?? null;
+}
+
+/**
+ * Returns true when voice capture, follow-up listening, TTS playback, a live speech caption,
+ * or ANY pending approval (foreground `awaiting_approval` or queued background approval)
  * should automatically surface the non-activating L1 Capsule.
  */
 export function shouldAutoShowCapsule(projection: JsSessionProjection): boolean {
@@ -412,7 +523,16 @@ export function shouldAutoShowCapsule(projection: JsSessionProjection): boolean 
       ((axes.speechState || "silent").toLowerCase() === "speaking" ||
         (axes.speechState || "silent").toLowerCase() === "synthesizing"),
   );
-  return inputActive || speechActive || projection.speechCaption != null;
+  const runAwaitingApproval =
+    (axes?.runState ?? "idle").toLowerCase() === "awaiting_approval";
+  const hasPendingApproval = getPendingApprovalId(projection) !== null;
+  return (
+    inputActive ||
+    speechActive ||
+    projection.speechCaption != null ||
+    runAwaitingApproval ||
+    hasPendingApproval
+  );
 }
 
 /** Derives the coarse CapsuleStatus corresponding to active voice/run axes. */
@@ -487,6 +607,7 @@ export const capsuleAutoShown = signal(false);
 /** Suppresses automatic voice re-open after user manually dismisses Capsule during an active voice session. */
 export const capsuleAutoSuppressed = signal(false);
 export const capsuleAutoHideDelayMs = signal(2500);
+export const capsuleApprovalGuardMs = signal(DEFAULT_CAPSULE_APPROVAL_GUARD_MS);
 export const capsuleBadgeDismissed = signal(false);
 export const capsuleExpanded = signal(false);
 export const capsuleStatus = signal<CapsuleStatus>("idle");
@@ -530,6 +651,7 @@ export const lastPatchStats = signal<{
 
 let turnCounter = 0;
 let activeProbeTurn: { turnId: string; nextSeq: number } | null = null;
+let lastAutoShownApprovalId: string | null = null;
 
 export interface BlurRestoreDecisionDeps {
   isMainFocused?: () => boolean;
@@ -597,11 +719,12 @@ async function resolveSyncOrAsync<T>(value: T | PromiseLike<T>): Promise<T> {
   return value;
 }
 
-/** Returns true when voice input, TTS playback, manual read-aloud, caption, and agent run are all idle. */
+/** Returns true when voice input, TTS playback, manual read-aloud, caption, approval, and agent run are all idle. */
 export function isVoiceAndRunIdle(projection: JsSessionProjection): boolean {
   if (projection.activeTurnId) return false;
   if (projection.speechCaption != null) return false;
   if (speakingBlockId() !== null) return false;
+  if (getPendingApprovalId(projection) !== null) return false;
   const axes = projection.axes;
   if (!axes) return true;
   const input = (axes.inputState || "off").toLowerCase();
@@ -616,11 +739,22 @@ export function isVoiceAndRunIdle(projection: JsSessionProjection): boolean {
 
 /**
  * Syncs non-activating L1 Capsule visibility from incoming projection / manual read-aloud state.
- * Safe to invoke from patch listeners, snapshot sync, and voice actions (outside reactive effects).
+ * Whenever a NEW pending `awaitingApprovalId` appears, automatically resets any prior
+ * `capsuleAutoSuppressed` state so silent/QuickAsk approvals always surface the Capsule.
  */
 export function syncAutoCapsuleOnVoiceActivity(
   projection: JsSessionProjection = sessionProjection(),
 ): void {
+  const nextApprovalId = getPendingApprovalId(projection);
+  if (nextApprovalId === null) {
+    lastAutoShownApprovalId = null;
+  } else if (nextApprovalId !== lastAutoShownApprovalId) {
+    lastAutoShownApprovalId = nextApprovalId;
+    if (capsuleAutoSuppressed()) {
+      capsuleAutoSuppressed.set(false);
+    }
+  }
+
   const voiceActive =
     shouldAutoShowCapsule(projection) || speakingBlockId() !== null;
   if (!voiceActive) {
@@ -743,6 +877,10 @@ export async function toggleQuickAsk(): Promise<void> {
 
 export function setCapsuleAutoHideDelayMs(ms: number): void {
   capsuleAutoHideDelayMs.set(Math.max(0, Math.round(ms)));
+}
+
+export function setCapsuleApprovalGuardMs(ms: number): void {
+  capsuleApprovalGuardMs.set(Math.max(0, Math.round(ms)));
 }
 
 /**
@@ -1139,12 +1277,17 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
       }
     }
 
+    const prevApprovalId = getPendingApprovalId(prev);
+    const nextApprovalId = getPendingApprovalId(next);
+    const newApprovalArrived =
+      nextApprovalId !== null && nextApprovalId !== prevApprovalId;
     const newCaptureStarted =
       prevInputState === "off" &&
       (nextInputState === "ptt_listening" || nextInputState === "vad_listening");
     if (
       hasTurnStarted ||
       newCaptureStarted ||
+      newApprovalArrived ||
       (!shouldAutoShowCapsule(next) && speakingBlockId() === null)
     ) {
       capsuleAutoSuppressed.set(false);

@@ -4336,3 +4336,123 @@ async fn m3_pr0_r2_1_explicit_text_taint_replaces_attachment_prefix_heuristic() 
         assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+async fn m3_pr1_approval_timeout_starts_after_prompt_finished_with_fallback_ceiling() {
+    let store = InMemoryStore::new_with_conversation("conv-m3-apr-timeout");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Case 1: Approval does NOT expire before `notify_approval_prompt_finished`, then expires cleanly after.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-apr-to-1",
+        "read_environment_summary",
+        json!({ "scope": "host" }),
+        None,
+    )]));
+    mock.push_text_reply("第一次审批超时结束。");
+
+    // Case 2: If `notify_approval_prompt_finished` never arrives, fallback ceiling prevents permanent hang.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-apr-to-2",
+        "read_environment_summary",
+        json!({ "scope": "host" }),
+        None,
+    )]));
+    mock.push_text_reply("兜底超时保护生效。");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig {
+            approval_timeout: Some(Duration::from_millis(80)),
+            approval_fallback_timeout: Some(Duration::from_millis(260)),
+            ..AgentRuntimeConfig::default()
+        },
+    );
+
+    let mut rx = runtime.subscribe_events();
+    let h1 = runtime
+        .send_turn(
+            "conv-m3-apr-timeout",
+            TurnInput::text("检查环境 1", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap();
+
+    let req1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await {
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected ApprovalRequested for turn 1");
+
+    // Wait 140ms (> 80ms post-prompt timeout, < 260ms fallback): MUST still be pending!
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert!(
+        runtime.pending_approval_info(&req1).is_some(),
+        "approval must not expire before notify_approval_prompt_finished"
+    );
+
+    // Signal ApprovalPromptFinished -> arms 80ms countdown and expires cleanly!
+    assert!(runtime.notify_approval_prompt_finished(&req1));
+    let resolved_status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalResolved {
+                request_id,
+                status,
+                reason,
+                ..
+            }) = rx.recv().await
+                && request_id == req1
+            {
+                return (status, reason);
+            }
+        }
+    })
+    .await
+    .expect("expected ApprovalResolved(Expired) after prompt finished");
+    assert_eq!(resolved_status.0, ApprovalStatus::Expired);
+    assert_eq!(resolved_status.1.as_deref(), Some("approval_timeout"));
+    assert!(matches!(h1.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+
+    // Case 2: fallback ceiling expires even without notify_approval_prompt_finished.
+    let h2 = runtime
+        .send_turn(
+            "conv-m3-apr-timeout",
+            TurnInput::text("检查环境 2", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap();
+    let req2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await {
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected ApprovalRequested for turn 2");
+    let fallback_resolved = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalResolved {
+                request_id, status, ..
+            }) = rx.recv().await
+                && request_id == req2
+            {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("expected fallback ceiling expiry");
+    assert_eq!(fallback_resolved, ApprovalStatus::Expired);
+    assert!(matches!(h2.wait().await.unwrap(), TurnOutcome::Completed { .. }));
+}

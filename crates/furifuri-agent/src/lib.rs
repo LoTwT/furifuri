@@ -27,8 +27,8 @@ pub use provider::{
     ProviderFunctionCall, ProviderStreamEvent, ToolDeclaration,
 };
 pub use runtime::{
-    AgentRuntime, AgentRuntimeConfig, ApprovalResolution, InterruptSummary, TurnHandle, TurnOutcome,
-    VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction,
+    AgentRuntime, AgentRuntimeConfig, ApprovalResolution, InterruptSummary, PendingApprovalInfo,
+    TurnHandle, TurnOutcome, VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction,
     build_effective_system_instruction_with_foreground, format_audible_interruption_note,
     format_foreground_context, is_turn_input_tainted, should_inject_voice_soft_prompt,
 };

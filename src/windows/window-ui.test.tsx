@@ -14,13 +14,19 @@ import {
   DEFAULT_QUICK_ASK_SHORTCUT,
   QUICK_ASK_SHORTCUT_CANDIDATES,
   applyClientPatchBatch,
+  capsuleAutoSuppressed,
   classifyEscapeAction,
+  closeCapsule,
   computeCapsulePlacement,
   emptyProjection,
+  findPendingCapsuleApproval,
   handleIncomingPatchBatch,
+  openCapsule,
   sessionProjection,
+  shouldAutoShowCapsule,
   shouldRestoreForegroundOnBlur,
   speakingBlockId,
+  syncAutoCapsuleOnVoiceActivity,
 } from "./window-store";
 import { makeTempDataDir } from "./test-helpers";
 
@@ -1038,4 +1044,97 @@ test("AudioPanel automatically stops panel-initiated capture when MainWindow clo
   await app.window("main").pressClose();
   await app.waitUntil(() => stopCaptureCalls === 1);
   expect(stopCaptureCalls).toBe(1);
+});
+
+test("M3-PR1 Capsule auto-show covers foreground & background approvals, height 232, and bypasses prior manual suppression on new requestId", () => {
+  expect(CAPSULE_WINDOW_SIZE.height).toBe(232);
+
+  // Foreground awaiting_approval auto-shows Capsule even in silent mode (no voice axes active).
+  const fgApprovalProj = {
+    ...emptyProjection(),
+    axes: {
+      ...emptyProjection().axes!,
+      runState: "awaiting_approval",
+      awaitingApprovalId: "req-fg-1",
+      speechState: "muted",
+    },
+    blocks: [
+      {
+        blockId: "blk-apr-1",
+        turnId: "t1",
+        kind: "artifact_card",
+        content: "打开应用 Safari",
+        completed: false,
+        lastSeq: 2,
+        role: "system",
+        meta: {
+          metaType: "approval",
+          requestId: "req-fg-1",
+          toolName: "open_app",
+          summary: "打开应用 Safari",
+          argsJson: "{}",
+          status: "pending",
+        },
+      },
+    ],
+  };
+  expect(shouldAutoShowCapsule(fgApprovalProj)).toBe(true);
+  expect(findPendingCapsuleApproval(fgApprovalProj)).toMatchObject({
+    requestId: "req-fg-1",
+    toolName: "open_app",
+    summary: "打开应用 Safari",
+    isBackground: false,
+  });
+
+  // Background task AwaitingApproval also auto-shows Capsule and surfaces background metadata.
+  const bgApprovalProj = {
+    ...emptyProjection(),
+    axes: {
+      ...emptyProjection().axes!,
+      runState: "idle",
+      overlayState: "background_tasks",
+      backgroundTasks: [
+        {
+          taskId: "bg-1",
+          label: "后台打开应用",
+          progress: 20,
+          status: "awaiting_approval",
+          pendingApprovalId: "req-bg-1",
+          tainted: false,
+        },
+      ],
+    },
+  };
+  expect(shouldAutoShowCapsule(bgApprovalProj)).toBe(true);
+  expect(findPendingCapsuleApproval(bgApprovalProj)).toMatchObject({
+    requestId: "req-bg-1",
+    isBackground: true,
+    taskLabel: "后台打开应用",
+  });
+
+  // Manually suppressing Capsule while req-fg-1 is active must be bypassed when req-fg-2 arrives.
+  sessionProjection.set(fgApprovalProj);
+  openCapsule();
+  closeCapsule();
+  expect(capsuleAutoSuppressed()).toBe(true);
+
+  const fgApproval2Proj = {
+    ...fgApprovalProj,
+    axes: { ...fgApprovalProj.axes!, awaitingApprovalId: "req-fg-2" },
+    blocks: [
+      {
+        ...fgApprovalProj.blocks[0],
+        blockId: "blk-apr-2",
+        meta: { ...fgApprovalProj.blocks[0].meta!, requestId: "req-fg-2" },
+      },
+    ],
+  };
+  sessionProjection.set(fgApproval2Proj);
+  syncAutoCapsuleOnVoiceActivity(fgApproval2Proj);
+  expect(capsuleAutoSuppressed()).toBe(false);
+
+  // Clean up shared signal state.
+  sessionProjection.set(emptyProjection());
+  closeCapsule();
+  capsuleAutoSuppressed.set(false);
 });

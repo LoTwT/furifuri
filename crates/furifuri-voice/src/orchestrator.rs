@@ -231,9 +231,24 @@ pub enum PlaybackSource {
         turn_id: String,
         provenance: InputProvenance,
     },
+    ApprovalPrompt {
+        turn_id: String,
+        request_id: String,
+    },
     ManualBlock {
         block_id: String,
     },
+}
+
+/// Formats a deterministic spoken approval prompt strictly from the tool's authoritative
+/// `summary` string (never LLM-generated).
+pub fn format_approval_prompt_text(summary: &str) -> String {
+    let cleaned = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        "需要确认。请按住说话说确认，或点击按钮。".to_owned()
+    } else {
+        format!("需要确认：{cleaned}。请按住说话说确认，或点击按钮。")
+    }
 }
 
 /// Conservative audible truncation report emitted ONLY when an `AssistantTurn` speech run is
@@ -299,6 +314,10 @@ pub enum VoiceOrchestratorEvent {
         caption: Option<SpeechCaptionSnapshot>,
     },
     SpeechInterrupted(SpeechInterruptionReport),
+    ApprovalPromptFinished {
+        turn_id: String,
+        request_id: String,
+    },
     FollowUpChanged {
         active: bool,
         expires_at_ms: Option<u64>,
@@ -570,6 +589,13 @@ struct ActiveSpeechHandle {
     caption: Option<SpeechCaptionSnapshot>,
     /// Mirror of raw assistant Markdown generated so far for lock-free/sync barge-in fallback.
     generated: String,
+    speech_context: Option<TurnSpeechContext>,
+    #[allow(dead_code)]
+    generated_prefix_bytes: usize,
+    prefix_spoken_until: Option<usize>,
+    prefix_spoken_text: Option<String>,
+    prefix_spoken_extras: Vec<String>,
+    emit_approval_finished_on_end: bool,
     active_markdown_blocks: HashSet<String>,
     emitted_segments: Vec<TrackedSegment>,
     segment_index: HashMap<String, usize>,
@@ -612,6 +638,12 @@ impl ActiveSpeechHandle {
             active_segment_id: None,
             caption: None,
             generated: String::new(),
+            speech_context: None,
+            generated_prefix_bytes: 0,
+            prefix_spoken_until: None,
+            prefix_spoken_text: None,
+            prefix_spoken_extras: Vec::new(),
+            emit_approval_finished_on_end: false,
             active_markdown_blocks: HashSet::new(),
             emitted_segments: Vec::new(),
             segment_index: HashMap::new(),
@@ -713,7 +745,8 @@ impl ActiveSpeechHandle {
         let &idx = self.segment_index.get(segment_id)?;
         let rec = self.emitted_segments.get(idx)?;
         let turn_id = match &self.source {
-            PlaybackSource::AssistantTurn { turn_id, .. } => turn_id.clone(),
+            PlaybackSource::AssistantTurn { turn_id, .. }
+            | PlaybackSource::ApprovalPrompt { turn_id, .. } => turn_id.clone(),
             PlaybackSource::ManualBlock { block_id } => block_id.clone(),
         };
         Some(SpeechCaptionSnapshot {
@@ -741,10 +774,21 @@ impl ActiveSpeechHandle {
             .and_then(|c| c.segment_id.as_deref());
         let active_idx = active_seg_id.and_then(|id| self.segment_index.get(id).copied());
 
-        let mut max_verbatim_offset: Option<usize> = None;
+        let mut max_verbatim_offset: Option<usize> = self
+            .prefix_spoken_until
+            .map(|off| floor_char_boundary(&self.generated, off));
         let mut spoken_text_parts: Vec<String> = Vec::new();
-        let mut spoken_extras: Vec<String> = Vec::new();
-        let mut any_spoken = false;
+        if let Some(prefix_text) = self
+            .prefix_spoken_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            spoken_text_parts.push(prefix_text.to_owned());
+        }
+        let mut spoken_extras: Vec<String> = self.prefix_spoken_extras.clone();
+        let mut any_spoken = max_verbatim_offset.is_some()
+            || !spoken_text_parts.is_empty()
+            || !spoken_extras.is_empty();
 
         for (idx, rec) in self.emitted_segments.iter().enumerate() {
             let seg = &rec.segment;
@@ -839,11 +883,39 @@ impl ActiveSpeechHandle {
     }
 }
 
+#[derive(Clone)]
+struct ResumePrefixInit {
+    generated_prefix: String,
+    prefix_spoken_until: Option<usize>,
+    prefix_spoken_text: Option<String>,
+    prefix_spoken_extras: Vec<String>,
+}
+
 struct PendingRouterInit {
     generation: u64,
     ctx: TurnSpeechContext,
     mode_override: Option<SpeechMode>,
     voice_settings: VoiceSettings,
+    resume_prefix: Option<ResumePrefixInit>,
+}
+
+#[derive(Clone)]
+struct PausedTurnSpeechState {
+    turn_id: String,
+    #[allow(dead_code)]
+    conversation_id: Option<String>,
+    #[allow(dead_code)]
+    request_id: String,
+    provenance: InputProvenance,
+    mode_override: Option<SpeechMode>,
+    speech_mode: SpeechMode,
+    allow_follow_up: bool,
+    speech_context: TurnSpeechContext,
+    generated_prefix: String,
+    generated_prefix_bytes: usize,
+    prefix_spoken_until: Option<usize>,
+    prefix_spoken_text: Option<String>,
+    prefix_spoken_extras: Vec<String>,
 }
 
 struct OrchestratorState {
@@ -861,6 +933,7 @@ struct OrchestratorState {
 
     speech_generation: u64,
     active_speech: Option<ActiveSpeechHandle>,
+    paused_turn_speech: Option<PausedTurnSpeechState>,
     pending_router_init: Option<PendingRouterInit>,
 
     follow_up_generation: u64,
@@ -929,6 +1002,7 @@ impl VoiceOrchestrator {
             active_stt: None,
             speech_generation: 0,
             active_speech: None,
+            paused_turn_speech: None,
             pending_router_init: None,
             follow_up_generation: 0,
             follow_up,
@@ -965,6 +1039,20 @@ impl VoiceOrchestrator {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         build_status(&guard, media_activity)
+    }
+
+    /// Returns `true` if an `AssistantTurn` playback handle is currently mounted (excluding
+    /// isolated `ApprovalPrompt` and `ManualBlock` channels).
+    pub fn has_active_assistant_turn_speech(&self) -> bool {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.active_speech.as_ref().is_some_and(|s| {
+            matches!(s.source, PlaybackSource::AssistantTurn { .. })
+                && (s.tts_active || s.had_speakable_segments)
+        })
     }
 
     /// Returns the count of currently live background tasks tracked by this orchestrator.
@@ -1509,7 +1597,9 @@ impl VoiceOrchestrator {
                 return;
             }
 
-            // Stop any lingering speech or follow-up from a previous turn.
+            // Stop any lingering speech or follow-up from a previous turn, and clear any
+            // previously paused approval turn state since a brand-new turn is starting.
+            guard.paused_turn_speech = None;
             let _ = self.stop_speech_locked(&mut guard, false, &mut events);
             cancel_follow_up_locked(&mut guard, &mut events);
 
@@ -1538,7 +1628,7 @@ impl VoiceOrchestrator {
                 .epoch
                 .max(guard.last_known_epoch);
             let est_ms_per_char = SpeechRouterConfig::default().estimated_ms_per_char;
-            let handle = ActiveSpeechHandle::new(
+            let mut handle = ActiveSpeechHandle::new(
                 speech_gen,
                 PlaybackSource::AssistantTurn {
                     turn_id: ctx.turn_id.clone(),
@@ -1552,6 +1642,7 @@ impl VoiceOrchestrator {
                 initial_mode != SpeechMode::Silent,
                 est_ms_per_char,
             );
+            handle.speech_context = Some(ctx.clone());
             let turn_cancel = handle.turn_cancel.clone();
             guard.active_speech = Some(handle);
 
@@ -1560,6 +1651,7 @@ impl VoiceOrchestrator {
                 ctx: ctx.clone(),
                 mode_override,
                 voice_settings: voice_settings.clone(),
+                resume_prefix: None,
             };
 
             // Initialize router immediately if unlocked; otherwise retain `pending_router_init`
@@ -1586,18 +1678,25 @@ impl VoiceOrchestrator {
 
     /// Consumes a conversation-scoped [`ConversationAgentEvent`] and drives Progressive TTS.
     pub async fn on_conversation_event(&self, event: ConversationAgentEvent) {
-        self.on_agent_event(event.event).await;
+        self.on_agent_event_inner(event.event, Some(event.conversation_id))
+            .await;
     }
 
     /// Consumes a raw [`AgentEvent`] and drives Progressive TTS / safety interrupts.
     pub async fn on_agent_event(&self, event: AgentEvent) {
+        self.on_agent_event_inner(event, None).await;
+    }
+
+    async fn on_agent_event_inner(&self, event: AgentEvent, conversation_id: Option<String>) {
         let mut pre_events = Vec::new();
+        let mut spawn_approval_tts = None;
+        let mut spawn_resumed_status_hint = None;
         let media_activity = self.inner.deps.media_probe.probe();
         let now_ms = self.inner.deps.clock.now_ms();
 
-        // Handle safety-critical interrupts synchronously before router evaluation.
+        // Handle approval pause/resume and terminal interrupts synchronously before router evaluation.
         // IMPORTANT: NEVER `.take()` `pending_router_init` before acquiring `self.inner.router`!
-        let (speech_gen, turn_cancel, should_return) = {
+        let (speech_gen, turn_cancel, should_return, notify_router_on_return) = {
             let mut guard = self
                 .inner
                 .state
@@ -1607,87 +1706,348 @@ impl VoiceOrchestrator {
                 return;
             }
 
-            // Auto-begin if `TurnStarted` arrives without an explicit `begin_voice_turn`.
-            if let AgentEvent::TurnStarted { turn_id, .. } = &event {
-                let matches_active = guard.active_speech.as_ref().is_some_and(|s| {
+            // 1. ApprovalRequested: pause active AssistantTurn speech, preserve prefix/spoken
+            //    progress in `paused_turn_speech`, cancel Follow-up, and speak deterministic
+            //    summary on the isolated `PlaybackSource::ApprovalPrompt` channel.
+            if let AgentEvent::ApprovalRequested {
+                turn_id,
+                request_id,
+                summary,
+                ..
+            } = &event
+            {
+                let matches_active_turn = guard.active_speech.as_ref().is_some_and(|s| {
                     matches!(&s.source, PlaybackSource::AssistantTurn { turn_id: t, .. } if t == turn_id)
                 });
-                if !matches_active {
-                    let ctx = TurnSpeechContext::new(turn_id.clone(), InputProvenance::UserTyped);
-                    drop(guard);
-                    self.begin_turn_with_context(ctx, None);
-                    guard = self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                }
-            }
 
-            let Some(active) = guard.active_speech.as_mut() else {
-                return;
-            };
-            let active_turn_id = match &active.source {
-                PlaybackSource::AssistantTurn { turn_id, .. } => turn_id.clone(),
-                PlaybackSource::ManualBlock { .. } => return,
-            };
-            if !event.turn_id().is_empty() && event.turn_id() != active_turn_id {
-                return;
-            }
+                let should_speak_prompt = if matches_active_turn {
+                    let paused_snapshot =
+                        self.snapshot_active_turn_progress_locked(&mut guard);
+                    let active_ref = guard.active_speech.as_ref().unwrap();
+                    let prev_gen = active_ref.generation;
+                    let provenance = match &active_ref.source {
+                        PlaybackSource::AssistantTurn { provenance, .. } => *provenance,
+                        _ => InputProvenance::UserVoice,
+                    };
+                    let speech_context = active_ref
+                        .speech_context
+                        .clone()
+                        .unwrap_or_else(|| TurnSpeechContext::new(turn_id.clone(), provenance));
+                    let generated_prefix = active_ref.generated.clone();
+                    let generated_prefix_bytes = generated_prefix.len();
+                    let mode_override = active_ref.mode_override;
+                    let speech_mode = active_ref.speech_mode;
+                    let allow_follow_up = active_ref.allow_follow_up;
 
-            let speech_gen = active.generation;
-
-            // Mirror raw assistant markdown so sync barge-in snapshots always stay up to date.
-            match &event {
-                AgentEvent::ApprovalRequested { .. }
-                | AgentEvent::TurnInterrupted { .. }
-                | AgentEvent::TurnFailed { .. } => {
-                    active.allow_follow_up = false;
                     let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
                     cancel_follow_up_locked(&mut guard, &mut pre_events);
                     if guard
                         .pending_router_init
                         .as_ref()
-                        .is_some_and(|p| p.generation == speech_gen)
+                        .is_some_and(|p| p.generation == prev_gen)
                     {
                         guard.pending_router_init = None;
                     }
-                    push_status_if_changed(&mut guard, media_activity, &mut pre_events);
-                    (speech_gen, CancellationToken::new(), true)
-                }
-                _ => {
-                    match &event {
-                        AgentEvent::TurnStarted { .. } => {
-                            if active.router_origin_ms == 0 {
-                                active.router_origin_ms = now_ms;
-                            }
-                        }
-                        AgentEvent::BlockStarted {
-                            block_id,
-                            role,
-                            kind,
-                            initial_text,
-                            ..
-                        } if *role == BlockRole::Assistant && *kind == BlockKind::Markdown => {
-                            active.active_markdown_blocks.insert(block_id.clone());
-                            if !initial_text.is_empty() {
-                                active.generated.push_str(initial_text);
-                            }
-                        }
-                        AgentEvent::BlockDelta {
-                            block_id, delta, ..
-                        } if active.active_markdown_blocks.contains(block_id) => {
-                            if !delta.is_empty() {
-                                active.generated.push_str(delta);
-                            }
-                        }
-                        AgentEvent::BlockCompleted { block_id, .. } => {
-                            active.active_markdown_blocks.remove(block_id);
-                        }
-                        _ => {}
+
+                    guard.paused_turn_speech = Some(PausedTurnSpeechState {
+                        turn_id: turn_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        request_id: request_id.clone(),
+                        provenance,
+                        mode_override,
+                        speech_mode,
+                        allow_follow_up,
+                        speech_context,
+                        generated_prefix,
+                        generated_prefix_bytes,
+                        prefix_spoken_until: paused_snapshot.spoken_until,
+                        prefix_spoken_text: paused_snapshot.spoken_text,
+                        prefix_spoken_extras: paused_snapshot.spoken_extras,
+                    });
+
+                    guard.config.safety_mode != OutputSafetyMode::Silent
+                        && speech_mode != SpeechMode::Silent
+                } else if let Some(paused) = guard.paused_turn_speech.as_mut()
+                    && paused.turn_id == *turn_id
+                {
+                    paused.request_id = request_id.clone();
+                    let paused_silent = paused.speech_mode == SpeechMode::Silent;
+                    let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
+                    cancel_follow_up_locked(&mut guard, &mut pre_events);
+                    guard.config.safety_mode != OutputSafetyMode::Silent && !paused_silent
+                } else {
+                    cancel_follow_up_locked(&mut guard, &mut pre_events);
+                    guard.config.safety_mode == OutputSafetyMode::VoiceFirst
+                };
+
+                if should_speak_prompt {
+                    let prompt_text = format_approval_prompt_text(summary);
+                    if let Some(job) = self.start_approval_prompt_locked(
+                        &mut guard,
+                        turn_id.clone(),
+                        request_id.clone(),
+                        &prompt_text,
+                        true,
+                        media_activity,
+                        &mut pre_events,
+                    ) {
+                        spawn_approval_tts = Some(job);
+                    } else {
+                        pre_events.push(VoiceOrchestratorEvent::ApprovalPromptFinished {
+                            turn_id: turn_id.clone(),
+                            request_id: request_id.clone(),
+                        });
+                        push_status_if_changed(&mut guard, media_activity, &mut pre_events);
                     }
-                    let tc = active.turn_cancel.clone();
-                    (speech_gen, tc, false)
+                } else {
+                    pre_events.push(VoiceOrchestratorEvent::ApprovalPromptFinished {
+                        turn_id: turn_id.clone(),
+                        request_id: request_id.clone(),
+                    });
+                    push_status_if_changed(&mut guard, media_activity, &mut pre_events);
+                }
+                (guard.speech_generation, CancellationToken::new(), true, false)
+            } else if let AgentEvent::ApprovalResolved {
+                turn_id,
+                request_id,
+                ..
+            } = &event
+            {
+                // 2. ApprovalResolved: stop any playing ApprovalPrompt for this request/turn,
+                //    then resume the paused AssistantTurn speech handle with preserved
+                //    `generated_prefix_bytes` and prefix spoken records.
+                let is_matching_approval_prompt = guard.active_speech.as_ref().is_some_and(|s| {
+                    matches!(
+                        &s.source,
+                        PlaybackSource::ApprovalPrompt {
+                            turn_id: t,
+                            request_id: r,
+                        } if r == request_id || t == turn_id
+                    )
+                });
+                if is_matching_approval_prompt {
+                    let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
+                }
+
+                let matching_paused = guard
+                    .paused_turn_speech
+                    .as_ref()
+                    .is_some_and(|p| p.turn_id == *turn_id);
+                if matching_paused {
+                    let paused = guard.paused_turn_speech.take().unwrap();
+                    let effective_safety =
+                        resolve_effective_safety(paused.mode_override, guard.config.safety_mode);
+                    let initial_mode = if effective_safety == OutputSafetyMode::Silent
+                        || (effective_safety == OutputSafetyMode::Auto
+                            && paused.provenance != InputProvenance::UserVoice)
+                    {
+                        SpeechMode::Silent
+                    } else {
+                        paused.mode_override.unwrap_or(SpeechMode::Progressive)
+                    };
+
+                    guard.speech_generation += 1;
+                    let speech_gen = guard.speech_generation;
+                    let speech_cancel = self.inner.root_cancel.child_token();
+                    let voice_settings = guard.config.voice_settings.clone();
+                    guard.tts_backend = voice_settings.tts_backend;
+
+                    let epoch = self
+                        .inner
+                        .deps
+                        .playback
+                        .playback_cursor()
+                        .epoch
+                        .max(guard.last_known_epoch);
+                    let est_ms_per_char = SpeechRouterConfig::default().estimated_ms_per_char;
+                    let mut handle = ActiveSpeechHandle::new(
+                        speech_gen,
+                        PlaybackSource::AssistantTurn {
+                            turn_id: paused.turn_id.clone(),
+                            provenance: paused.provenance,
+                        },
+                        paused.mode_override,
+                        initial_mode,
+                        speech_cancel,
+                        epoch,
+                        now_ms,
+                        paused.allow_follow_up && initial_mode != SpeechMode::Silent,
+                        est_ms_per_char,
+                    );
+                    handle.speech_context = Some(paused.speech_context.clone());
+                    handle.generated = paused.generated_prefix.clone();
+                    handle.generated_prefix_bytes = paused.generated_prefix_bytes;
+                    handle.prefix_spoken_until = paused.prefix_spoken_until;
+                    handle.prefix_spoken_text = paused.prefix_spoken_text.clone();
+                    handle.prefix_spoken_extras = paused.prefix_spoken_extras.clone();
+
+                    let turn_cancel = handle.turn_cancel.clone();
+                    guard.active_speech = Some(handle);
+
+                    let pending = PendingRouterInit {
+                        generation: speech_gen,
+                        ctx: paused.speech_context,
+                        mode_override: paused.mode_override,
+                        voice_settings,
+                        resume_prefix: Some(ResumePrefixInit {
+                            generated_prefix: paused.generated_prefix,
+                            prefix_spoken_until: paused.prefix_spoken_until,
+                            prefix_spoken_text: paused.prefix_spoken_text,
+                            prefix_spoken_extras: paused.prefix_spoken_extras,
+                        }),
+                    };
+
+                    if let Ok(mut router) = self.inner.router.try_lock() {
+                        apply_router_init(&mut router, &pending, effective_safety, &self.inner.deps);
+                        guard.pending_router_init = None;
+                    } else {
+                        guard.pending_router_init = Some(pending);
+                    }
+
+                    if initial_mode != SpeechMode::Silent {
+                        spawn_resumed_status_hint = Some((speech_gen, turn_cancel));
+                    }
+                    push_status_if_changed(&mut guard, media_activity, &mut pre_events);
+                } else {
+                    push_status_if_changed(&mut guard, media_activity, &mut pre_events);
+                }
+                (guard.speech_generation, CancellationToken::new(), true, false)
+            } else {
+                // 3. Clean up `paused_turn_speech` and stop any active `ApprovalPrompt` (including
+                //    hints or non-paused turns) when the turn reaches a terminal event (F2).
+                if matches!(
+                    event,
+                    AgentEvent::TurnCompleted { .. }
+                        | AgentEvent::TurnInterrupted { .. }
+                        | AgentEvent::TurnFailed { .. }
+                ) {
+                    let ev_turn_id = event.turn_id();
+                    let cleared_paused = !ev_turn_id.is_empty()
+                        && guard
+                            .paused_turn_speech
+                            .as_ref()
+                            .is_some_and(|p| p.turn_id == ev_turn_id);
+                    if cleared_paused {
+                        guard.paused_turn_speech = None;
+                    }
+                    let stop_approval_prompt = !ev_turn_id.is_empty()
+                        && guard.active_speech.as_ref().is_some_and(|s| {
+                            matches!(
+                                &s.source,
+                                PlaybackSource::ApprovalPrompt { turn_id: t, .. } if t == ev_turn_id
+                            )
+                        });
+                    if stop_approval_prompt {
+                        let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
+                    }
+                    if cleared_paused || stop_approval_prompt {
+                        cancel_follow_up_locked(&mut guard, &mut pre_events);
+                        push_status_if_changed(&mut guard, media_activity, &mut pre_events);
+                    }
+                }
+
+                // Auto-begin if `TurnStarted` arrives without an explicit `begin_voice_turn`.
+                if let AgentEvent::TurnStarted { turn_id, .. } = &event {
+                    let matches_active = guard.active_speech.as_ref().is_some_and(|s| {
+                        matches!(&s.source, PlaybackSource::AssistantTurn { turn_id: t, .. } if t == turn_id)
+                    });
+                    if !matches_active {
+                        let ctx =
+                            TurnSpeechContext::new(turn_id.clone(), InputProvenance::UserTyped);
+                        drop(guard);
+                        self.begin_turn_with_context(ctx, None);
+                        guard = self
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                    }
+                }
+
+                let Some(active) = guard.active_speech.as_mut() else {
+                    if !pre_events.is_empty() {
+                        drop(guard);
+                        emit_events(&self.inner.event_tx, pre_events);
+                    }
+                    return;
+                };
+                let active_turn_id = match &active.source {
+                    PlaybackSource::AssistantTurn { turn_id, .. } => turn_id.clone(),
+                    PlaybackSource::ApprovalPrompt { .. } | PlaybackSource::ManualBlock { .. } => {
+                        if !pre_events.is_empty() {
+                            drop(guard);
+                            emit_events(&self.inner.event_tx, pre_events);
+                        }
+                        return;
+                    }
+                };
+                if !event.turn_id().is_empty() && event.turn_id() != active_turn_id {
+                    if !pre_events.is_empty() {
+                        drop(guard);
+                        emit_events(&self.inner.event_tx, pre_events);
+                    }
+                    return;
+                }
+
+                let speech_gen = active.generation;
+
+                // Mirror raw assistant markdown so sync barge-in snapshots always stay up to date.
+                match &event {
+                    AgentEvent::TurnInterrupted { .. } | AgentEvent::TurnFailed { .. } => {
+                        active.allow_follow_up = false;
+                        if guard
+                            .paused_turn_speech
+                            .as_ref()
+                            .is_some_and(|p| p.turn_id == active_turn_id)
+                        {
+                            guard.paused_turn_speech = None;
+                        }
+                        let _ = self.stop_speech_locked(&mut guard, false, &mut pre_events);
+                        cancel_follow_up_locked(&mut guard, &mut pre_events);
+                        if guard
+                            .pending_router_init
+                            .as_ref()
+                            .is_some_and(|p| p.generation == speech_gen)
+                        {
+                            guard.pending_router_init = None;
+                        }
+                        push_status_if_changed(&mut guard, media_activity, &mut pre_events);
+                        (speech_gen, CancellationToken::new(), true, true)
+                    }
+                    _ => {
+                        match &event {
+                            AgentEvent::TurnStarted { .. } => {
+                                if active.router_origin_ms == 0 {
+                                    active.router_origin_ms = now_ms;
+                                }
+                            }
+                            AgentEvent::BlockStarted {
+                                block_id,
+                                role,
+                                kind,
+                                initial_text,
+                                ..
+                            } if *role == BlockRole::Assistant && *kind == BlockKind::Markdown => {
+                                active.active_markdown_blocks.insert(block_id.clone());
+                                if !initial_text.is_empty() {
+                                    active.generated.push_str(initial_text);
+                                }
+                            }
+                            AgentEvent::BlockDelta {
+                                block_id, delta, ..
+                            } if active.active_markdown_blocks.contains(block_id) => {
+                                if !delta.is_empty() {
+                                    active.generated.push_str(delta);
+                                }
+                            }
+                            AgentEvent::BlockCompleted { block_id, .. } => {
+                                active.active_markdown_blocks.remove(block_id);
+                            }
+                            _ => {}
+                        }
+                        let tc = active.turn_cancel.clone();
+                        (speech_gen, tc, false, false)
+                    }
                 }
             }
         };
@@ -1695,21 +2055,29 @@ impl VoiceOrchestrator {
         if !pre_events.is_empty() {
             emit_events(&self.inner.event_tx, pre_events);
         }
+        if let Some((approval_gen, tts_config, speech_cancel, queue, epoch)) = spawn_approval_tts {
+            self.spawn_tts_worker(approval_gen, tts_config, speech_cancel, queue, epoch);
+        }
+        if let Some((resumed_gen, tc)) = spawn_resumed_status_hint {
+            self.spawn_status_hint_task(resumed_gen, tc);
+        }
         if should_return {
-            // Only notify router if no newer speech generation superseded this terminated turn.
-            let mut router = self.inner.router.lock().await;
-            let still_latest = {
-                let guard = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                !guard.shut_down && guard.speech_generation == speech_gen
-            };
-            if still_latest {
-                let _ = router
-                    .on_agent_event(&event, CancellationToken::new())
-                    .await;
+            if notify_router_on_return {
+                // Only notify router if no newer speech generation superseded this terminated turn.
+                let mut router = self.inner.router.lock().await;
+                let still_latest = {
+                    let guard = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    !guard.shut_down && guard.speech_generation == speech_gen
+                };
+                if still_latest {
+                    let _ = router
+                        .on_agent_event(&event, CancellationToken::new())
+                        .await;
+                }
             }
             return;
         }
@@ -1725,6 +2093,64 @@ impl VoiceOrchestrator {
         };
 
         self.apply_router_actions(speech_gen, actions, is_turn_completed);
+    }
+
+    /// Speaks a short non-fatal approval hint (e.g. when a spoken approval utterance was
+    /// classified as `AmbiguousOrNoise`) on the isolated `ApprovalPrompt` channel without
+    /// altering `paused_turn_speech`, emitting `SpeechInterrupted`, or resetting the approval
+    /// timeout.
+    pub fn speak_approval_hint(
+        &self,
+        turn_id: String,
+        request_id: String,
+        text: String,
+    ) -> VoiceActionResult {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return VoiceActionResult::rejected("empty_hint");
+        }
+        let mut events = Vec::new();
+        let media_activity = self.inner.deps.media_probe.probe();
+        let spawn_job = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.shut_down {
+                return VoiceActionResult::rejected("orchestrator_shut_down");
+            }
+            if guard.config.safety_mode == OutputSafetyMode::Silent {
+                return VoiceActionResult::rejected("safety_mode_silent");
+            }
+            self.start_approval_prompt_locked(
+                &mut guard,
+                turn_id,
+                request_id,
+                trimmed,
+                false,
+                media_activity,
+                &mut events,
+            )
+        };
+        emit_events(&self.inner.event_tx, events);
+        match spawn_job {
+            Some((speech_gen, tts_config, speech_cancel, queue, epoch)) => {
+                self.spawn_tts_worker(speech_gen, tts_config, speech_cancel, queue, epoch);
+                VoiceActionResult::accepted()
+            }
+            None => VoiceActionResult::rejected("no_speakable_text"),
+        }
+    }
+
+    /// Clears any paused approval-turn speech state (e.g. on emergency stop).
+    pub fn clear_paused_turn_speech(&self) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.paused_turn_speech = None;
     }
 
     /// Handles upstream `tokio::broadcast` lag (`RecvError::Lagged`) by immediately silencing
@@ -1931,6 +2357,7 @@ impl VoiceOrchestrator {
 
                 cancel_stt_locked(&mut guard);
                 cancel_follow_up_locked(&mut guard, &mut events);
+                guard.paused_turn_speech = None;
                 let _ = self.stop_speech_locked(&mut guard, false, &mut events);
                 if let Ok(epoch) = self.inner.deps.playback.clear_playback() {
                     guard.last_known_epoch = epoch;
@@ -2047,6 +2474,152 @@ impl VoiceOrchestrator {
         valid
     }
 
+    fn snapshot_active_turn_progress_locked(
+        &self,
+        guard: &mut OrchestratorState,
+    ) -> SpokenProgressSnapshot {
+        let Some(active) = guard.active_speech.as_mut() else {
+            return SpokenProgressSnapshot::default();
+        };
+        let cursor = self.inner.deps.playback.playback_cursor();
+        let effective_cursor: Option<PlaybackCursor> = if let Some(cur_id) =
+            cursor.segment_id.as_deref()
+        {
+            if active.segment_index.contains_key(cur_id) {
+                active.mark_segments_before_completed(cur_id);
+                Some(cursor.clone())
+            } else {
+                None
+            }
+        } else if cursor.epoch == active.playback_epoch {
+            if let Some(prev_id) = active.active_segment_id.clone() {
+                active.mark_segments_before_completed(&prev_id);
+                let prev_info = active
+                    .segment_index
+                    .get(&prev_id)
+                    .and_then(|&idx| active.emitted_segments.get(idx))
+                    .map(|r| (r.synthesis_complete, r.pushed_duration_ms));
+                match prev_info {
+                    Some((true, _)) => {
+                        active.mark_segment_completed(&prev_id);
+                        None
+                    }
+                    Some((false, pushed_ms)) if pushed_ms > 0 => Some(PlaybackCursor {
+                        segment_id: Some(prev_id),
+                        epoch: cursor.epoch,
+                        played_ms: pushed_ms,
+                        is_playing: false,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // F1: If `pending_router_init` has not yet been applied for this active generation
+        // (e.g. a second ApprovalRequested arrives right after ApprovalResolved before any
+        // BlockDelta acquires the router lock), fall back directly to `active`'s own snapshot
+        // so `prefix_spoken_until` / `prefix_spoken_text` are never lost to stale router state.
+        let router_stale_for_gen = guard
+            .pending_router_init
+            .as_ref()
+            .is_some_and(|p| p.generation == active.generation);
+
+        if !router_stale_for_gen
+            && let Ok(mut router) = self.inner.router.try_lock()
+        {
+            for rec in &active.emitted_segments {
+                if rec.synthesis_complete && rec.pushed_duration_ms > 0 {
+                    router.register_segment_duration_ms(
+                        &rec.segment.segment_id,
+                        rec.pushed_duration_ms,
+                    );
+                }
+            }
+            router.compute_spoken_snapshot(effective_cursor.as_ref(), &active.completed_segments)
+        } else {
+            active.compute_fallback_snapshot(effective_cursor.as_ref())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_approval_prompt_locked(
+        &self,
+        guard: &mut OrchestratorState,
+        turn_id: String,
+        request_id: String,
+        prompt_text: &str,
+        emit_finished_on_end: bool,
+        media_activity: MediaActivity,
+        events: &mut Vec<VoiceOrchestratorEvent>,
+    ) -> Option<(u64, TtsSessionConfig, CancellationToken, Arc<TtsSegmentQueue>, u64)> {
+        let sanitizer = SpeakableSanitizer::default();
+        let span = sanitizer.sanitize_str(prompt_text);
+        let spoken = span.spoken_text.trim().to_owned();
+        if spoken.is_empty() {
+            return None;
+        }
+
+        let _ = self.stop_speech_locked(guard, false, events);
+        cancel_follow_up_locked(guard, events);
+
+        guard.speech_generation += 1;
+        let speech_gen = guard.speech_generation;
+        let speech_cancel = self.inner.root_cancel.child_token();
+        guard.tts_backend = guard.config.voice_settings.tts_backend;
+
+        let now_ms = self.inner.deps.clock.now_ms();
+        let epoch = self
+            .inner
+            .deps
+            .playback
+            .playback_cursor()
+            .epoch
+            .max(guard.last_known_epoch);
+
+        let queue = Arc::new(TtsSegmentQueue::new());
+        let mut handle = ActiveSpeechHandle::new(
+            speech_gen,
+            PlaybackSource::ApprovalPrompt {
+                turn_id: turn_id.clone(),
+                request_id: request_id.clone(),
+            },
+            Some(SpeechMode::Verbatim),
+            SpeechMode::Verbatim,
+            speech_cancel.clone(),
+            epoch,
+            now_ms,
+            false,
+            SpeechRouterConfig::default().estimated_ms_per_char,
+        );
+        handle.turn_completed = true;
+        handle.tts_active = true;
+        handle.tts_worker_spawned = true;
+        handle.tts_queue = Some(Arc::clone(&queue));
+        handle.emit_approval_finished_on_end = emit_finished_on_end;
+
+        let seg = SpeechSegment {
+            segment_id: format!("approval-{request_id}-g{speech_gen}"),
+            turn_id,
+            spoken_text: spoken,
+            kind: SegmentKind::StatusHint,
+            source: None,
+            anchors: Vec::new(),
+        };
+        handle.record_emitted_segment(seg.clone(), SpeechMode::Verbatim, now_ms);
+        queue.push_segment(seg, SpeechMode::Verbatim);
+        queue.request_flush();
+
+        let tts_config = build_tts_config(&guard.config, guard.last_language_hint.clone());
+        guard.active_speech = Some(handle);
+        push_status_if_changed(guard, media_activity, events);
+
+        Some((speech_gen, tts_config, speech_cancel, queue, epoch))
+    }
+
     fn stop_speech_locked(
         &self,
         guard: &mut OrchestratorState,
@@ -2070,11 +2643,24 @@ impl VoiceOrchestrator {
             guard.last_known_epoch = new_epoch;
         }
 
+        if let PlaybackSource::ApprovalPrompt {
+            turn_id,
+            request_id,
+        } = &active.source
+            && active.emit_approval_finished_on_end
+            && !guard.shut_down
+        {
+            events.push(VoiceOrchestratorEvent::ApprovalPromptFinished {
+                turn_id: turn_id.clone(),
+                request_id: request_id.clone(),
+            });
+        }
+
         // Compute conservative interruption report ONLY for AssistantTurn when requested and
-        // speech was actually active or had emitted segments.
+        // speech was actually active or had emitted segments (never for ApprovalPrompt or ManualBlock).
         let assistant_turn_id = match &active.source {
             PlaybackSource::AssistantTurn { turn_id, .. } => Some(turn_id.clone()),
-            PlaybackSource::ManualBlock { .. } => None,
+            PlaybackSource::ApprovalPrompt { .. } | PlaybackSource::ManualBlock { .. } => None,
         };
         let report = if emit_interrupted
             && (active.tts_active || active.had_speakable_segments)
@@ -2118,7 +2704,14 @@ impl VoiceOrchestrator {
                 None
             };
 
-            let snapshot = if let Ok(mut router) = self.inner.router.try_lock() {
+            let router_stale_for_gen = guard
+                .pending_router_init
+                .as_ref()
+                .is_some_and(|p| p.generation == active.generation);
+
+            let snapshot = if !router_stale_for_gen
+                && let Ok(mut router) = self.inner.router.try_lock()
+            {
                 // Flush all finalized segment durations to router before computing snapshot.
                 for rec in &active.emitted_segments {
                     if rec.synthesis_complete && rec.pushed_duration_ms > 0 {
@@ -3100,8 +3693,21 @@ impl VoiceOrchestrator {
             }
             guard.tts_backend = guard.config.voice_settings.tts_backend;
 
+            if let PlaybackSource::ApprovalPrompt {
+                turn_id,
+                request_id,
+            } = &active.source
+                && active.emit_approval_finished_on_end
+            {
+                events.push(VoiceOrchestratorEvent::ApprovalPromptFinished {
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                });
+            }
+
             // Follow-up auto-entry hard eligibility check:
-            // - AssistantTurn ONLY (never ManualBlock)
+            // - AssistantTurn ONLY (never ApprovalPrompt or ManualBlock)
+            // - Never while an approval is pending (`paused_turn_speech.is_none()`)
             // - TurnCompleted cleanly, spoke at least one segment, never cancelled/failed/aborted
             // - No active STT session
             if completed_cleanly
@@ -3110,6 +3716,7 @@ impl VoiceOrchestrator {
                 && active.had_speakable_segments
                 && !active.cancel.is_cancelled()
                 && guard.active_stt.is_none()
+                && guard.paused_turn_speech.is_none()
                 && let PlaybackSource::AssistantTurn { provenance, .. } = active.source
             {
                 let env = FollowUpEnvironment {
@@ -3476,7 +4083,20 @@ fn apply_router_init(
         Arc::clone(&deps.clock),
         Some(Arc::clone(&deps.tail_summarizer)),
     );
-    let _ = router.begin_turn(pending.ctx.clone());
+    match &pending.resume_prefix {
+        Some(prefix) => {
+            let _ = router.resume_after_approval(
+                pending.ctx.clone(),
+                prefix.generated_prefix.clone(),
+                prefix.prefix_spoken_until,
+                prefix.prefix_spoken_text.clone(),
+                prefix.prefix_spoken_extras.clone(),
+            );
+        }
+        None => {
+            let _ = router.begin_turn(pending.ctx.clone());
+        }
+    }
 }
 
 fn effective_voice_provider(config: &VoiceOrchestratorConfig) -> ProviderConfig {

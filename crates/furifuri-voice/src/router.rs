@@ -207,6 +207,10 @@ pub struct ProgressiveSpeechRouter {
     emitted_segments: Vec<EmittedSegmentRecord>,
     segment_durations_override_ms: HashMap<String, u64>,
     extra_seg_seq: u64,
+    resume_seq: u64,
+    prefix_spoken_until: Option<usize>,
+    prefix_spoken_text: Option<String>,
+    prefix_spoken_extras: Vec<String>,
 }
 
 impl ProgressiveSpeechRouter {
@@ -251,6 +255,10 @@ impl ProgressiveSpeechRouter {
             emitted_segments: Vec::new(),
             segment_durations_override_ms: HashMap::new(),
             extra_seg_seq: 1,
+            resume_seq: 0,
+            prefix_spoken_until: None,
+            prefix_spoken_text: None,
+            prefix_spoken_extras: Vec::new(),
         }
     }
 
@@ -337,6 +345,9 @@ impl ProgressiveSpeechRouter {
         self.emitted_segments.clear();
         self.segment_durations_override_ms.clear();
         self.extra_seg_seq = 1;
+        self.prefix_spoken_until = None;
+        self.prefix_spoken_text = None;
+        self.prefix_spoken_extras.clear();
 
         let reason = match lane {
             SpeechLane::Silent => Some(match self.config.safety_mode {
@@ -353,6 +364,40 @@ impl ProgressiveSpeechRouter {
             mode,
             reason,
         }]
+    }
+
+    /// Resumes speech routing for an in-flight turn after an approval pause, preserving the
+    /// pre-approval raw Markdown prefix (`generated_prefix`) and previously heard progress so:
+    /// - subsequent `BlockStarted` / `BlockDelta` events append at byte offset
+    ///   `generated_prefix.len()` and never re-speak the prefix;
+    /// - all emitted segment anchors and post-approval barge-in `spoken_until` offsets remain
+    ///   strictly aligned with the full turn's `AgentRuntime::generated_text`.
+    pub fn resume_after_approval(
+        &mut self,
+        ctx: TurnSpeechContext,
+        generated_prefix: String,
+        prefix_spoken_until: Option<usize>,
+        prefix_spoken_text: Option<String>,
+        prefix_spoken_extras: Vec<String>,
+    ) -> Vec<RouterAction> {
+        let actions = self.begin_turn(ctx);
+        self.resume_seq = self.resume_seq.saturating_add(1);
+        self.chunker
+            .reset(format!("{}-r{}", self.turn_id, self.resume_seq));
+        self.extra_seg_seq = self
+            .extra_seg_seq
+            .saturating_add(self.resume_seq.saturating_mul(100));
+
+        let prefix_bytes = generated_prefix.len();
+        self.generated = generated_prefix;
+        self.processed_raw_offset = prefix_bytes;
+        self.last_ws_end_byte = prefix_bytes;
+        self.last_verbatim_raw_end = prefix_bytes;
+        self.prefix_spoken_until =
+            prefix_spoken_until.map(|off| floor_char_boundary(&self.generated, off));
+        self.prefix_spoken_text = prefix_spoken_text;
+        self.prefix_spoken_extras = prefix_spoken_extras;
+        actions
     }
 
     /// Immediately stops speech and switches to `Silent` when upstream `tokio::broadcast`
@@ -553,10 +598,21 @@ impl ProgressiveSpeechRouter {
                 .position(|r| r.segment.segment_id == id)
         });
 
-        let mut max_verbatim_offset: Option<usize> = None;
+        let mut max_verbatim_offset: Option<usize> = self
+            .prefix_spoken_until
+            .map(|off| floor_char_boundary(&self.generated, off));
         let mut spoken_text_parts: Vec<String> = Vec::new();
-        let mut spoken_extras: Vec<String> = Vec::new();
-        let mut any_spoken = false;
+        if let Some(prefix_text) = self
+            .prefix_spoken_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            spoken_text_parts.push(prefix_text.to_owned());
+        }
+        let mut spoken_extras: Vec<String> = self.prefix_spoken_extras.clone();
+        let mut any_spoken = max_verbatim_offset.is_some()
+            || !spoken_text_parts.is_empty()
+            || !spoken_extras.is_empty();
 
         for (idx, rec) in self.emitted_segments.iter().enumerate() {
             let seg = &rec.segment;
