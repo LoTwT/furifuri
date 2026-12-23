@@ -11,6 +11,7 @@ import {
 } from "nsh";
 import { Input } from "nsh/base";
 import type {
+  JsAccessibilityStatusView,
   JsAudioTransportInfo,
   JsConnectivityResult,
   JsDesktopSettingsView,
@@ -164,6 +165,7 @@ export function defaultDesktopSettingsView(): JsDesktopSettingsView {
     openUrlApproval: "tainted",
     quitAppApproval: "always",
     screenCaptureEnabled: false,
+    axReadEnabled: false,
   };
 }
 
@@ -189,6 +191,7 @@ export function normalizeDesktopSettings(
     openUrlApproval: openUrl,
     quitAppApproval: quitApp,
     screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled ?? false),
+    axReadEnabled: Boolean(desktop.axReadEnabled ?? false),
   };
 }
 
@@ -203,6 +206,56 @@ export function formatScreenCapturePermissionLabel(status?: string | null): stri
     default:
       return "不支持";
   }
+}
+
+export interface AccessibilityStatusBadge {
+  status: "ready" | "disabled_in_app_settings" | "os_permission_required" | "unsupported";
+  osPermission: "granted" | "denied" | "unsupported";
+  label: string;
+}
+
+/**
+ * Computes the unified three-state Accessibility badge from the optimistic app toggle
+ * (`axReadEnabled`) and read-only OS permission status (`granted` / `denied` / `unsupported`).
+ */
+export function formatAccessibilityStatusBadge(
+  axReadEnabled: boolean,
+  statusView?: JsAccessibilityStatusView | null,
+): AccessibilityStatusBadge {
+  const rawPerm = (statusView?.osPermission ?? "unsupported").trim().toLowerCase();
+  const osPermission: "granted" | "denied" | "unsupported" =
+    rawPerm === "granted"
+      ? "granted"
+      : rawPerm === "denied"
+        ? "denied"
+        : "unsupported";
+
+  if (!axReadEnabled) {
+    return {
+      status: "disabled_in_app_settings",
+      osPermission,
+      label: `已在应用内关闭（系统权限：${formatScreenCapturePermissionLabel(osPermission)}）`,
+    };
+  }
+  if (osPermission === "granted") {
+    return {
+      status: "ready",
+      osPermission,
+      label: "已就绪",
+    };
+  }
+  if (osPermission === "denied") {
+    return {
+      status: "os_permission_required",
+      osPermission,
+      label: "需系统辅助功能权限",
+    };
+  }
+  return {
+    status: "unsupported",
+    osPermission,
+    label: "当前平台暂不支持",
+  };
 }
 
 /** Validates desktop action approval policies matching Rust `DesktopSettings::validate`. */
@@ -487,6 +540,7 @@ export interface SettingsPanelProps {
   audioTransports?: MaybeAccessor<JsAudioTransportInfo[] | null | undefined>;
   pttDiagnostics?: MaybeAccessor<PttStatusSnapshot | null | undefined>;
   screenCaptureStatus?: MaybeAccessor<JsScreenCaptureStatusView | null | undefined>;
+  accessibilityStatus?: MaybeAccessor<JsAccessibilityStatusView | null | undefined>;
   memories?: MaybeAccessor<JsMemoryRecord[] | null | undefined>;
   onRefreshMemories?: () =>
     | JsMemoryRecord[]
@@ -506,6 +560,10 @@ export interface SettingsPanelProps {
     | JsScreenCaptureStatusView
     | void
     | Promise<JsScreenCaptureStatusView | void>;
+  onRequestAccessibilityPermission?: () =>
+    | JsAccessibilityStatusView
+    | void
+    | Promise<JsAccessibilityStatusView | void>;
   onRefreshDiagnostics?: () => void | Promise<void>;
   onSaveSettings?: (
     settings: JsSettingsView,
@@ -532,6 +590,7 @@ interface InstantSettingsSlice {
   openUrlApproval: string;
   quitAppApproval: string;
   screenCaptureEnabled: boolean;
+  axReadEnabled: boolean;
   memoryEnabled: boolean;
 }
 
@@ -545,6 +604,7 @@ function extractInstantSlice(settings: JsSettingsView): InstantSettingsSlice {
     openUrlApproval: desktop.openUrlApproval,
     quitAppApproval: desktop.quitAppApproval ?? "always",
     screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled),
+    axReadEnabled: Boolean(desktop.axReadEnabled),
     memoryEnabled: Boolean(persona.memoryEnabled),
   };
 }
@@ -572,6 +632,9 @@ function applyInstantSlice(
   }
   if (patch.screenCaptureEnabled !== undefined) {
     desktop.screenCaptureEnabled = patch.screenCaptureEnabled;
+  }
+  if (patch.axReadEnabled !== undefined) {
+    desktop.axReadEnabled = patch.axReadEnabled;
   }
   next.desktop = desktop;
 
@@ -705,6 +768,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const diagnosticsBusy = signal(false);
   const screenPermBusy = signal(false);
   const screenPermNotice = signal<string | null>(null);
+  const axPermBusy = signal(false);
+  const axPermNotice = signal<string | null>(null);
   const voiceExpanded = signal(true);
 
   const memoryAddKey = signal("");
@@ -880,6 +945,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
     props.pttDiagnostics !== undefined ? readMaybe(props.pttDiagnostics) : null;
   const currentScreenCaptureStatus = () =>
     props.screenCaptureStatus !== undefined ? readMaybe(props.screenCaptureStatus) : null;
+  const currentAccessibilityStatus = () =>
+    props.accessibilityStatus !== undefined ? readMaybe(props.accessibilityStatus) : null;
   const isComboPtt = computed(() => draft().pttBinding.kind === "combo");
   const inputAudioTransports = computed(() =>
     currentAudioTransports().filter((item) => item.kind === "input"),
@@ -2380,6 +2447,145 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   class="text-muted-foreground text-[11px]"
                 >
                   {screenPermNotice()}
+                </Text>
+              ) : null
+            }
+          </View>
+
+          {/* Read-Only Accessibility (read_ui) Privacy Guardrail */}
+          <View
+            testID="settings-desktop-ax-section"
+            class="gap-2 pt-2 border-t border-border/60"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="gap-0.5 flex-1">
+                <Text class="text-foreground text-xs font-medium">
+                  界面读取（辅助功能 / Accessibility）
+                </Text>
+                <Text class="text-muted-foreground text-[11px]">
+                  默认关闭。开启后 Agent 可只读解析当前前台窗口语义树（密码框强制脱敏为 [REDACTED]，不执行点击或输入）。
+                </Text>
+              </View>
+              <View
+                testID="settings-desktop-ax-toggle"
+                class={
+                  effectiveInstant().axReadEnabled
+                    ? "px-3 py-1 rounded-full bg-primary"
+                    : "px-3 py-1 rounded-full bg-secondary border border-border"
+                }
+                onPress={() =>
+                  persistInstantPatch({
+                    axReadEnabled: !effectiveInstant().axReadEnabled,
+                  })
+                }
+              >
+                <Text
+                  class={
+                    effectiveInstant().axReadEnabled
+                      ? "text-primary-foreground text-xs font-medium"
+                      : "text-secondary-foreground text-xs font-medium"
+                  }
+                >
+                  {effectiveInstant().axReadEnabled ? "已开启" : "已关闭"}
+                </Text>
+              </View>
+            </View>
+
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center gap-2 flex-1">
+                <Text class="text-muted-foreground text-[11px]">辅助功能状态</Text>
+                {() => {
+                  const badge = formatAccessibilityStatusBadge(
+                    effectiveInstant().axReadEnabled,
+                    currentAccessibilityStatus(),
+                  );
+                  const badgeClass =
+                    badge.status === "ready"
+                      ? "px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40"
+                      : badge.status === "os_permission_required"
+                        ? "px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40"
+                        : "px-2 py-0.5 rounded bg-secondary";
+                  const textClass =
+                    badge.status === "ready"
+                      ? "text-emerald-600 text-[10px] font-medium"
+                      : badge.status === "os_permission_required"
+                        ? "text-amber-600 text-[10px] font-medium"
+                        : "text-muted-foreground text-[10px] font-medium";
+                  return (
+                    <View testID="settings-desktop-ax-status" class={badgeClass}>
+                      <Text class={textClass}>{badge.label}</Text>
+                    </View>
+                  );
+                }}
+              </View>
+
+              {() => {
+                const badge = formatAccessibilityStatusBadge(
+                  effectiveInstant().axReadEnabled,
+                  currentAccessibilityStatus(),
+                );
+                if (
+                  badge.osPermission !== "denied" ||
+                  !props.onRequestAccessibilityPermission
+                ) {
+                  return null;
+                }
+                return (
+                  <View
+                    testID="settings-desktop-ax-request"
+                    class={
+                      axPermBusy()
+                        ? "px-2.5 py-1 rounded-md bg-secondary/60"
+                        : "px-2.5 py-1 rounded-md bg-secondary border border-border"
+                    }
+                    onPress={() => {
+                      if (axPermBusy() || !props.onRequestAccessibilityPermission) return;
+                      axPermBusy.set(true);
+                      axPermNotice.set(null);
+                      void Promise.resolve(props.onRequestAccessibilityPermission())
+                        .then((updated) => {
+                          if (disposed) return;
+                          if (updated && updated.osPermission === "granted") {
+                            axPermNotice.set("系统辅助功能权限已授权。");
+                          } else if (updated && updated.osPermission === "denied") {
+                            axPermNotice.set(
+                              "尚未获得授权，请在系统设置「隐私与安全性 → 辅助功能」中勾选宿主应用。",
+                            );
+                          } else {
+                            axPermNotice.set("当前平台暂不支持辅助功能权限请求。");
+                          }
+                        })
+                        .catch((err) => {
+                          if (!disposed) {
+                            axPermNotice.set(`请求辅助功能权限失败: ${String(err)}`);
+                          }
+                        })
+                        .finally(() => {
+                          if (!disposed) {
+                            axPermBusy.set(false);
+                          }
+                        });
+                    }}
+                  >
+                    <Text class="text-secondary-foreground text-[11px] font-medium">
+                      {axPermBusy() ? "请求中…" : "请求辅助功能权限"}
+                    </Text>
+                  </View>
+                );
+              }}
+            </View>
+
+            <Text class="text-muted-foreground text-[10px]">
+              提示：macOS 开发模式 nsh dev 需向宿主终端或 IDE 授予系统辅助功能权限。
+            </Text>
+
+            {() =>
+              axPermNotice() ? (
+                <Text
+                  testID="settings-desktop-ax-notice"
+                  class="text-muted-foreground text-[11px]"
+                >
+                  {axPermNotice()}
                 </Text>
               ) : null
             }

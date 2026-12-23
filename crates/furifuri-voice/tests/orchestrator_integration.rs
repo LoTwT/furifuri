@@ -1403,6 +1403,7 @@ async fn scenario_6_safety_interrupts_stream_lagged_and_tail_handoff() {
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
 
@@ -2888,6 +2889,7 @@ async fn m3_approval_requested_speaks_isolated_prompt_emits_finished_and_blocks_
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
 
@@ -2946,6 +2948,7 @@ async fn m3_approval_requested_speaks_isolated_prompt_emits_finished_and_blocks_
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
     let silent_finished = recv_until(&mut rx, &mut events, |e| {
@@ -3039,6 +3042,7 @@ async fn m3_approval_resolved_approved_and_denied_resumes_speech_without_repeati
             risk_reason: None,
             tainted_triggered: false,
             approval_binding_hash: None,
+            target_rect: None,
         }))
         .await;
         playback.wait_writes_at_least(writes_before_prompt + 1).await;
@@ -3067,6 +3071,7 @@ async fn m3_approval_resolved_approved_and_denied_resumes_speech_without_repeati
             risk_reason: None,
             tainted_triggered: false,
             approval_binding_hash: None,
+            target_rect: None,
         }))
         .await;
 
@@ -3202,6 +3207,7 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
     playback.wait_writes_at_least(writes_before_prompt + 1).await;
@@ -3225,6 +3231,7 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
 
@@ -3360,6 +3367,7 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
     orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
@@ -3375,6 +3383,7 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
 
@@ -3390,6 +3399,7 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
     orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
@@ -3405,6 +3415,7 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         risk_reason: None,
         tainted_triggered: false,
         approval_binding_hash: None,
+        target_rect: None,
     }))
     .await;
 

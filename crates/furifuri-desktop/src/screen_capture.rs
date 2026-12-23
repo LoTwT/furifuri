@@ -206,6 +206,12 @@ fn rect_intersection_area(a: ScreenRect, b: ScreenRect) -> f64 {
     }
 }
 
+/// Returns `true` when an `SCWindow` belongs to the current Furifuri process and MUST be
+/// excluded from `SCContentFilter` regardless of whether macOS currently reports it on-screen.
+pub const fn should_exclude_capture_window(owner_pid: i32, self_pid: i32) -> bool {
+    owner_pid == self_pid
+}
+
 /// Deterministically selects the target display and optional `target_window_id`:
 /// 1. If a non-self frontmost application has an on-screen normal-layer window, pick the
 ///    display containing that window's center (or largest overlap) and return its `window_id`.

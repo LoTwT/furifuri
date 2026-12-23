@@ -346,6 +346,7 @@ pub struct GoldenTraceHeader {
 /// One JSONL record inside a [`GoldenTrace`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record_type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum GoldenTraceRecord {
     Header(GoldenTraceHeader),
     Event {
@@ -1015,6 +1016,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
                 None,
                 None,
@@ -1201,6 +1203,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             },
             GoldenTraceRecord::Event {
@@ -1234,6 +1237,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             },
             GoldenTraceRecord::Event {
@@ -1249,6 +1253,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             },
             GoldenTraceRecord::Event {
@@ -1266,6 +1271,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             },
             GoldenTraceRecord::Event {
@@ -1281,6 +1287,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             },
             GoldenTraceRecord::Event {
@@ -1298,6 +1305,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             },
             GoldenTraceRecord::Event {

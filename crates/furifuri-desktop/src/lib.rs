@@ -71,7 +71,7 @@ pub use screen_capture::{
     ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent, WindowCandidate,
     WindowTitleCandidate, compute_scaled_dimensions, default_screen_capture_executor,
     is_valid_jpeg_magic, make_synthetic_jpeg_bytes, select_frontmost_window_title_for_pid,
-    select_target_display_and_window,
+    select_target_display_and_window, should_exclude_capture_window,
 };
 pub use sensitive_app::{
     DEFAULT_PRIVACY_PANEL_TITLE_KEYWORDS, DEFAULT_SENSITIVE_APP_EXACT_NAMES,
@@ -82,9 +82,13 @@ pub use sensitive_app::{
 pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
 pub use stub_ax::StubAxReaderExecutor;
 pub use tools::{
-    CaptureScreenTool, DEFAULT_READ_UI_TIMEOUT, MAX_READ_UI_TOOL_DEPTH, OpenAppTool, OpenUrlTool,
-    QuitAppTool, ReadUiTool, RevealPathTool, SharedDesktopPolicy, register_all_desktop_tools,
-    register_desktop_tools, register_read_ui_tool, register_screen_capture_tool,
+    CaptureScreenTool, DEFAULT_HIGHLIGHT_DURATION_MS, DEFAULT_READ_UI_TIMEOUT,
+    HighlightElementTool, MAX_HIGHLIGHT_DURATION_MS, MAX_HIGHLIGHT_LABEL_CHARS,
+    MAX_READ_UI_TOOL_DEPTH, MIN_HIGHLIGHT_DURATION_MS, OpenAppTool, OpenUrlTool,
+    OverlayHighlightShowCallback, QuitAppTool, ReadUiTool, RevealPathTool, SharedAxSnapshotCache,
+    SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
+    register_highlight_element_tool, register_read_ui_tool,
+    register_read_ui_tool_with_policy_and_cache, register_screen_capture_tool,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -264,6 +268,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
 
@@ -273,6 +278,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Never,
             quit_app_approval: ApprovalPolicy::Never,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
 
@@ -377,6 +383,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Always,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
     }
@@ -841,6 +848,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
+            ax_read_enabled: false,
         });
         executor.set_permission(ScreenCapturePermissionStatus::Denied);
         let denied = tool.execute(json!({}), make_ctx()).await.unwrap();
@@ -944,6 +952,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
+            ax_read_enabled: false,
         });
 
         // (a) Abortable cancel at 30ms returns AgentError::Cancelled in < 150ms.
@@ -2108,5 +2117,259 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ax_exec.last_budget().unwrap().max_depth, 1);
+    }
+
+    #[test]
+    fn m4_pr3_screen_capture_excludes_self_windows_regardless_of_on_screen_and_ignores_offscreen_external() {
+        // When `onScreenWindowsOnly` is `false`, `sc_windows` includes both on-screen and
+        // off-screen windows. Self-owned windows (e.g. freshly mounted / hidden Overlay)
+        // must ALWAYS be excluded, while off-screen external windows must NEVER be selected.
+        let self_pid = 500;
+        let external_pid = 888;
+        assert!(should_exclude_capture_window(self_pid, self_pid));
+        assert!(!should_exclude_capture_window(external_pid, self_pid));
+
+        let primary = DisplayCandidate {
+            display_id: 1,
+            bounds: furifuri_core::ScreenRect::new(0.0, 0.0, 1512.0, 982.0),
+            is_primary: true,
+        };
+        let secondary = DisplayCandidate {
+            display_id: 2,
+            bounds: furifuri_core::ScreenRect::new(-1440.0, 0.0, 1440.0, 900.0),
+            is_primary: false,
+        };
+        let displays = [primary, secondary];
+
+        // External frontmost app only has an OFF-SCREEN window on secondary + an ON-SCREEN window on primary.
+        let windows_mixed = [
+            // Off-screen self overlay window (must be filtered out before candidate selection, and ignored even if present).
+            WindowCandidate {
+                window_id: 10,
+                owner_pid: self_pid,
+                frame: furifuri_core::ScreenRect::new(-800.0, 100.0, 200.0, 60.0),
+                is_on_screen: false,
+                is_normal_layer: true,
+            },
+            // Off-screen external window on secondary display MUST NOT be picked.
+            WindowCandidate {
+                window_id: 20,
+                owner_pid: external_pid,
+                frame: furifuri_core::ScreenRect::new(-1200.0, 50.0, 900.0, 600.0),
+                is_on_screen: false,
+                is_normal_layer: true,
+            },
+            // On-screen external window on primary display SHOULD be picked.
+            WindowCandidate {
+                window_id: 21,
+                owner_pid: external_pid,
+                frame: furifuri_core::ScreenRect::new(200.0, 120.0, 800.0, 500.0),
+                is_on_screen: true,
+                is_normal_layer: true,
+            },
+        ];
+
+        let (disp, win_id) = select_target_display_and_window(
+            &displays,
+            &windows_mixed,
+            Some(external_pid),
+            self_pid,
+            Some((-400.0, 200.0)),
+        )
+        .unwrap();
+        assert_eq!(disp.display_id, 1);
+        assert_eq!(win_id, Some(21));
+
+        // If external app ONLY has off-screen windows, falls back to cursor display with target_window_id = None.
+        let windows_offscreen_only = [windows_mixed[0], windows_mixed[1]];
+        let (disp2, win_id2) = select_target_display_and_window(
+            &displays,
+            &windows_offscreen_only,
+            Some(external_pid),
+            self_pid,
+            Some((300.0, 300.0)),
+        )
+        .unwrap();
+        assert_eq!(disp2.display_id, 1);
+        assert_eq!(win_id2, None);
+    }
+
+    #[tokio::test]
+    async fn m4_pr3_read_ui_policy_gate_snapshot_cache_and_highlight_element_tool() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use furifuri_agent::ToolAssessmentContext;
+        use furifuri_core::{
+            ActionEgress, ActionPhase, ActionReversibility, ActionScope, OverlayHighlightKind,
+            OverlayHighlightState, OverlayRect, contains_bidi_control,
+        };
+
+        let ax_exec = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted));
+        let policy = SharedDesktopPolicy::default(); // ax_read_enabled == false by default
+        let cache = SharedAxSnapshotCache::new();
+        let read_ui = ReadUiTool::new(
+            Arc::clone(&ax_exec) as Arc<dyn AxReaderExecutor>,
+            Arc::new(SensitiveAppPolicy::default()),
+        )
+        .with_desktop_policy(policy.clone())
+        .with_snapshot_cache(cache.clone());
+
+        // 1. Default ax_read_enabled == false returns unified three-state JSON with zero AX IPC.
+        let disabled = read_ui.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!disabled.is_error);
+        assert_eq!(disabled.response["ok"], json!(false));
+        assert_eq!(disabled.response["status"], json!("disabled_in_app_settings"));
+        assert_eq!(disabled.response["os_permission"], json!("granted"));
+        assert_eq!(ax_exec.read_call_count(), 0);
+        assert!(cache.latest().is_none());
+
+        // 2. Enable ax_read_enabled -> read_ui succeeds and populates SharedAxSnapshotCache.
+        policy.update(DesktopSettings {
+            ax_read_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let ok_read = read_ui.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!ok_read.is_error);
+        assert_eq!(ok_read.response["ok"], json!(true));
+        assert_eq!(ok_read.response["status"], json!("ok"));
+        assert_eq!(ax_exec.read_call_count(), 1);
+        let cached = cache.latest().expect("read_ui must cache latest snapshot");
+        assert_eq!(cached.snapshot_id, "ax-mock-1");
+
+        // 3. HighlightElementTool contract & execution.
+        type RecordedHighlight = (OverlayHighlightKind, OverlayRect, Option<String>, Duration);
+        let shown: Arc<Mutex<Vec<RecordedHighlight>>> = Arc::new(Mutex::new(Vec::new()));
+        let shown_cb = Arc::clone(&shown);
+        let next_tok = Arc::new(AtomicU64::new(1));
+        let highlight = HighlightElementTool::new(
+            cache.clone(),
+            Arc::new(move |kind, rect, label, request_id, _conversation_id, ttl| {
+                shown_cb
+                    .lock()
+                    .unwrap()
+                    .push((kind, rect, label.clone(), ttl));
+                let tok = next_tok.fetch_add(1, Ordering::SeqCst);
+                Some(OverlayHighlightState {
+                    token: tok,
+                    kind,
+                    rect,
+                    label,
+                    request_id,
+                    expires_at_ms: Some(1_700_000_000_000 + ttl.as_millis() as u64),
+                })
+            }),
+        )
+        .with_desktop_policy(policy.clone());
+
+        assert_eq!(highlight.name(), "highlight_element");
+        assert_eq!(highlight.cancel_policy(), CancelPolicy::Abortable);
+        assert_eq!(highlight.approval_policy(), ApprovalPolicy::Never);
+        assert!(!highlight.taints_context());
+        assert_eq!(
+            highlight.action_risk(),
+            furifuri_core::ActionRisk {
+                reversibility: ActionReversibility::ReadOnly,
+                egress: ActionEgress::None,
+                scope: ActionScope::Session,
+            }
+        );
+        let assessment = highlight.assess_call(&json!({}), &ToolAssessmentContext::default());
+        assert_eq!(assessment.phase, ActionPhase::ReadOnly);
+
+        // (a) Resolve cached element `#1`, clamp duration_ms below 500ms -> 500ms, strip BiDi from label.
+        let by_elem = highlight
+            .execute(
+                json!({
+                    "element_id": "#1",
+                    "snapshot_id": "ax-mock-1",
+                    "label": "Search\u{202E}\nBar",
+                    "duration_ms": 100
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_elem.response["ok"], json!(true));
+        assert_eq!(by_elem.response["status"], json!("highlighted"));
+        assert_eq!(by_elem.response["duration_ms"], json!(500));
+        assert_eq!(by_elem.response["rect"]["x"], json!(260));
+        assert_eq!(by_elem.response["rect"]["y"], json!(96));
+        assert_eq!(by_elem.response["rect"]["width"], json!(680));
+        assert_eq!(by_elem.response["rect"]["height"], json!(28));
+        let lbl = by_elem.response["label"].as_str().unwrap();
+        assert!(!contains_bidi_control(lbl));
+        assert_eq!(lbl, "Search Bar");
+
+        // (b) Snapshot mismatch returns clear structured error without drawing.
+        let mismatch = highlight
+            .execute(
+                json!({ "element_id": "#1", "snapshot_id": "ax-stale-99" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch.response["ok"], json!(false));
+        assert_eq!(mismatch.response["status"], json!("snapshot_mismatch"));
+
+        // (c) Explicit rect works even when ax_read_enabled == false, supports negative secondary
+        //     display coords, and clamps duration_ms > 8000ms -> 8000ms.
+        policy.update(DesktopSettings {
+            ax_read_enabled: false,
+            ..DesktopSettings::default()
+        });
+        let elem_disabled = highlight
+            .execute(json!({ "element_id": "#1" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(elem_disabled.response["ok"], json!(false));
+        assert_eq!(elem_disabled.response["status"], json!("disabled_in_app_settings"));
+
+        let by_rect = highlight
+            .execute(
+                json!({
+                    "rect": { "x": -1200.4, "y": -50.2, "width": 160.0, "height": 36.0 },
+                    "label": "Secondary button",
+                    "duration_ms": 99999
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_rect.response["ok"], json!(true));
+        assert_eq!(by_rect.response["duration_ms"], json!(8000));
+        assert_eq!(by_rect.response["rect"]["x"], json!(-1200));
+        assert_eq!(by_rect.response["rect"]["y"], json!(-50));
+
+        // (d) Invalid rect (width <= 0 / out of bounds) returns structured error.
+        let bad_rect = highlight
+            .execute(
+                json!({ "rect": { "x": 10, "y": 10, "width": 0, "height": 20 } }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_rect.response["ok"], json!(false));
+        assert_eq!(bad_rect.response["status"], json!("invalid_rect"));
+        assert_eq!(shown.lock().unwrap().len(), 2);
+
+        // (e) Cancelled context MUST return AgentError::Cancelled without invoking on_show.
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let cancel_err = highlight
+            .execute(
+                json!({ "rect": { "x": 40, "y": 40, "width": 120, "height": 32 }, "label": "Should not show" }),
+                ToolContext {
+                    conversation_id: "conv-cancel-hl".into(),
+                    turn_id: "turn-cancel-hl".into(),
+                    call_id: "call-cancel-hl".into(),
+                    cancel_token: cancelled_token,
+                    is_context_tainted: false,
+                },
+            )
+            .await
+            .expect_err("cancelled HighlightElementTool must return AgentError::Cancelled");
+        assert!(matches!(cancel_err, furifuri_agent::AgentError::Cancelled));
+        assert_eq!(shown.lock().unwrap().len(), 2);
     }
 }

@@ -19,7 +19,8 @@ use furifuri_core::{
     InFlightTurnState, InputAxis, InputProvenance, InterruptReason, InterruptedTurnClosure,
     InterruptedTurnInfo, ItemContent, ItemRole, MAX_MEMORY_CATEGORY_CHARS,
     MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MemoryRecord, MemoryStore, ModelTier,
-    OutputSafetyMode, OverlayAxis, PendingApproval, PendingToolCall, PersonaSettings, RunAxis,
+    OutputSafetyMode, OverlayAxis, OverlayRect, PendingApproval, PendingToolCall, PersonaSettings,
+    RunAxis,
     SecretKey, SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSource,
     TaskStatus, TaskSummary, TurnFailureKind, TurnInput, TurnIntent, TurnRecord, TurnStatus,
     TurnStatusUpdate, UsageStats, close_interrupted_turn, compute_approval_binding_hash,
@@ -2569,6 +2570,7 @@ struct TrackedApproval {
     risk_reason: Option<String>,
     tainted_triggered: bool,
     approval_binding_hash: Option<String>,
+    target_rect: Option<OverlayRect>,
     resolved: bool,
 }
 
@@ -2862,6 +2864,7 @@ async fn run_tool_approval_gate(
         let risk_reason = current_eval.risk_reason.clone();
         let tainted_triggered = current_eval.tainted_triggered;
         let approved_binding_hash = current_eval.binding_hash.clone();
+        let target_rect = current_eval.assessment.target_rect;
         let ord = tracker.alloc_ord();
 
         let ap_req_item = ConversationItem::from_content(
@@ -2878,6 +2881,7 @@ async fn run_tool_approval_gate(
                 risk_reason: risk_reason.clone(),
                 tainted_triggered,
                 approval_binding_hash: Some(approved_binding_hash.clone()),
+                target_rect,
             },
             None,
             None,
@@ -2894,6 +2898,7 @@ async fn run_tool_approval_gate(
             risk_reason: risk_reason.clone(),
             tainted_triggered,
             approval_binding_hash: Some(approved_binding_hash.clone()),
+            target_rect,
             resolved: false,
         });
 
@@ -2952,6 +2957,7 @@ async fn run_tool_approval_gate(
             risk_reason: risk_reason.clone(),
             tainted_triggered,
             approval_binding_hash: Some(approved_binding_hash.clone()),
+            target_rect,
         });
 
         if tracker.is_background {
@@ -3077,6 +3083,7 @@ async fn run_tool_approval_gate(
                         risk_reason,
                         tainted_triggered,
                         approval_binding_hash: Some(approved_binding_hash),
+                        target_rect,
                     }
                 });
                 if tracker.is_background {
@@ -3136,6 +3143,7 @@ async fn run_tool_approval_gate(
                             risk_reason,
                             tainted_triggered,
                             approval_binding_hash: Some(approved_binding_hash.clone()),
+                            target_rect,
                         }
                     });
                     if tracker.is_background {
@@ -3220,6 +3228,7 @@ async fn run_tool_approval_gate(
                             risk_reason,
                             tainted_triggered,
                             approval_binding_hash: Some(approved_binding_hash),
+                            target_rect,
                         }
                     });
                     if tracker.is_background {
@@ -4736,6 +4745,7 @@ fn finalize_interrupted_best_effort(
                     risk_reason: tracked.risk_reason.clone(),
                     tainted_triggered: tracked.tainted_triggered,
                     approval_binding_hash: tracked.approval_binding_hash.clone(),
+                    target_rect: tracked.target_rect,
                 }
             });
         }

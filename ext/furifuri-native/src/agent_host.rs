@@ -42,17 +42,22 @@ use furifuri_core::{
     AgentEvent, AppSettings, AudioTransport, BlobStore, ConcurrencyPolicy, ContentPart,
     ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
     IngestResult, InputAxis, InputProvenance, InterruptReason, MemoryRecord, MemoryStore,
-    ModelTier, OutputSafetyMode, RunAxis, SecretKey, SecretStatus, SecretStore, SensitivityLevel,
-    SessionProjection, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot,
-    TurnFailureKind, TurnInput, TurnIntent, UiPatchCoalescer, project_agent_event,
-    project_items_to_blocks,
+    ModelTier, OutputSafetyMode, OverlayHighlightKind, OverlayHighlightState, OverlayRect, RunAxis,
+    SecretKey, SecretStatus, SecretStore, SensitivityLevel, SessionProjection, SettingsStore,
+    SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput,
+    TurnIntent, UiPatchCoalescer, project_agent_event, project_items_to_blocks,
 };
 use furifuri_desktop::{
-    DEFAULT_SCREEN_CAPTURE_TIMEOUT, DesktopActionExecutor, DesktopError, MockDesktopExecutor,
-    MockScreenCaptureExecutor, ScreenCaptureExecutor, ScreenCaptureNoticeCallback,
-    ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent, SharedDesktopPolicy,
+    AxPermissionStatus, AxReaderExecutor, DEFAULT_SCREEN_CAPTURE_TIMEOUT, DesktopActionExecutor,
+    DesktopError, MAX_HIGHLIGHT_LABEL_CHARS, MockAxReaderExecutor, MockDesktopExecutor,
+    MockScreenCaptureExecutor, OverlayHighlightShowCallback, ScreenCaptureExecutor,
+    ScreenCaptureNoticeCallback, ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent,
+    SensitiveAppPolicy, SharedAxSnapshotCache, SharedDesktopPolicy, default_ax_reader_executor,
     default_desktop_executor, default_screen_capture_executor, register_all_desktop_tools,
+    register_highlight_element_tool, register_read_ui_tool_with_policy_and_cache, sanitize_ax_text,
 };
+#[cfg(debug_assertions)]
+use furifuri_desktop::AxWindowSnapshot;
 use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime};
 use furifuri_storage::{
     InMemorySecretStore, JsonSettingsStore, OsKeyringSecretStore, SqliteConversationStore,
@@ -222,6 +227,7 @@ struct OverrideDataDir {
 }
 
 static ACTIVE_PATCH_SIGNAL: Mutex<Option<Arc<DirtySignal>>> = Mutex::new(None);
+static ACTIVE_OVERLAY_SIGNAL: Mutex<Option<Arc<DirtySignal>>> = Mutex::new(None);
 /// Cached `(data_dir, has_native_data_dir)` captured once on the NSH engine thread.
 static CACHED_DATA_DIR: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 #[cfg(any(debug_assertions, test))]
@@ -278,6 +284,52 @@ pub(crate) fn notify_patch_signal() {
     if let Some(sig) = signal {
         sig.notify();
     }
+}
+
+/// Installs the active engine-thread [`DirtySignal`] used by `OverlayHighlightManager`.
+pub(crate) fn install_overlay_signal(signal: Arc<DirtySignal>) {
+    let mut slot = ACTIVE_OVERLAY_SIGNAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *slot = Some(signal);
+}
+
+/// Clears the global overlay signal slot only if it still points to `signal`.
+pub(crate) fn clear_overlay_signal_if_matches(signal: &Arc<DirtySignal>) {
+    let mut slot = ACTIVE_OVERLAY_SIGNAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, signal)) {
+        *slot = None;
+    }
+}
+
+/// Clears and returns any active overlay signal so shutdown can close it immediately.
+pub(crate) fn take_active_overlay_signal() -> Option<Arc<DirtySignal>> {
+    ACTIVE_OVERLAY_SIGNAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+}
+
+/// Wakes the active engine-thread overlay highlight subscriber pump if attached.
+pub(crate) fn notify_overlay_signal() {
+    let signal = ACTIVE_OVERLAY_SIGNAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(sig) = signal {
+        sig.notify();
+    }
+}
+
+/// Returns the current active overlay highlight from `HOST_SLOT` without lazily spawning a host.
+pub(crate) fn current_global_overlay_highlight() -> Option<OverlayHighlightState> {
+    let host = HOST_SLOT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()?;
+    host.current_overlay_highlight()
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
@@ -484,6 +536,9 @@ pub(crate) fn shutdown_global_host() -> bool {
     if let Some(sig) = take_active_patch_signal() {
         sig.close();
     }
+    if let Some(sig) = take_active_overlay_signal() {
+        sig.close();
+    }
     let host = HOST_SLOT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -670,6 +725,627 @@ pub(crate) struct HostAudioTransportInfo {
     pub(crate) is_default: bool,
 }
 
+/// Snapshot of read-only Accessibility (`read_ui`) opt-in toggle and three-state OS permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccessibilityStatusSnapshot {
+    pub(crate) enabled: bool,
+    pub(crate) os_permission: AxPermissionStatus,
+    pub(crate) status: String,
+    pub(crate) message: Option<String>,
+}
+
+pub(crate) fn build_accessibility_status(
+    enabled: bool,
+    os_permission: AxPermissionStatus,
+) -> AccessibilityStatusSnapshot {
+    if !enabled {
+        let message = match os_permission {
+            AxPermissionStatus::Granted => {
+                "系统辅助功能权限已授权，但应用内「界面读取」开关处于关闭状态。"
+            }
+            AxPermissionStatus::Denied => {
+                "应用内「界面读取」开关已关闭，且系统辅助功能权限尚未授权。"
+            }
+            AxPermissionStatus::Unsupported => {
+                "应用内「界面读取」开关已关闭，且当前平台暂不支持原生界面读取。"
+            }
+        };
+        return AccessibilityStatusSnapshot {
+            enabled: false,
+            os_permission,
+            status: "disabled_in_app_settings".to_owned(),
+            message: Some(message.to_owned()),
+        };
+    }
+
+    match os_permission {
+        AxPermissionStatus::Granted => AccessibilityStatusSnapshot {
+            enabled: true,
+            os_permission,
+            status: "ready".to_owned(),
+            message: None,
+        },
+        AxPermissionStatus::Denied => AccessibilityStatusSnapshot {
+            enabled: true,
+            os_permission,
+            status: "os_permission_required".to_owned(),
+            message: Some(
+                "需要授予系统辅助功能权限（macOS 开发模式 nsh dev 需授权给宿主终端/IDE）。"
+                    .to_owned(),
+            ),
+        },
+        AxPermissionStatus::Unsupported => AccessibilityStatusSnapshot {
+            enabled: true,
+            os_permission,
+            status: "unsupported".to_owned(),
+            message: Some("当前平台暂不支持原生辅助功能界面读取。".to_owned()),
+        },
+    }
+}
+
+/// Callback subscribed to [`OverlayHighlightManager`] state transitions.
+pub(crate) type OverlaySubscriberCallback =
+    Arc<dyn Fn(Option<OverlayHighlightState>) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingApprovalOverlay {
+    request_id: String,
+    conversation_id: String,
+    turn_id: String,
+    is_background: bool,
+    token: u64,
+    rect: Option<OverlayRect>,
+    label: Option<String>,
+    expires_at_ms: Option<u64>,
+}
+
+impl PendingApprovalOverlay {
+    fn to_highlight_state(&self) -> Option<OverlayHighlightState> {
+        let rect = self.rect?;
+        Some(OverlayHighlightState {
+            token: self.token,
+            kind: OverlayHighlightKind::ApprovalPreview,
+            rect,
+            label: self.label.clone(),
+            request_id: Some(self.request_id.clone()),
+            expires_at_ms: self.expires_at_ms,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PointerOverlay {
+    conversation_id: Option<String>,
+    token: u64,
+    rect: OverlayRect,
+    label: Option<String>,
+    expires_at_ms: Option<u64>,
+}
+
+impl PointerOverlay {
+    fn to_highlight_state(&self) -> OverlayHighlightState {
+        OverlayHighlightState {
+            token: self.token,
+            kind: OverlayHighlightKind::Pointer,
+            rect: self.rect,
+            label: self.label.clone(),
+            request_id: None,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+struct OverlayManagerState {
+    active_conversation_id: Option<String>,
+    pending_approvals: Vec<PendingApprovalOverlay>,
+    pointer: Option<PointerOverlay>,
+    current: Option<OverlayHighlightState>,
+    /// Monotonically incremented strictly inside the `state` mutex so token ordering is
+    /// completely linearized with every state mutation and TTL check.
+    next_token: u64,
+}
+
+impl OverlayManagerState {
+    fn alloc_token(&mut self) -> u64 {
+        let tok = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        tok
+    }
+
+    /// Recomputes `self.current` strictly matching Capsule (`findPendingCapsuleApproval`) and
+    /// PTT (`bind_pending_approval_target`) priority:
+    /// 1. First foreground pending approval (`!is_background`) in `active_conversation_id`
+    /// 2. First FIFO background pending approval (`is_background`) in `active_conversation_id`
+    /// 3. Active unexpired `pointer` scoped to `active_conversation_id` (or unscoped `None`)
+    /// 4. `None`
+    ///
+    /// Returns `true` when the derived `current` highlight changed.
+    fn recompute_locked(&mut self) -> bool {
+        let active_conv = self
+            .active_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let visible_pointer = || {
+            self.pointer.as_ref().and_then(|ptr| {
+                let visible = match ptr.conversation_id.as_deref() {
+                    None => true,
+                    Some(cid) => active_conv == Some(cid),
+                };
+                visible.then(|| ptr.to_highlight_state())
+            })
+        };
+
+        let authoritative_approval = active_conv.and_then(|cid| {
+            self.pending_approvals
+                .iter()
+                .find(|p| !p.is_background && p.conversation_id == cid)
+                .or_else(|| {
+                    self.pending_approvals
+                        .iter()
+                        .find(|p| p.is_background && p.conversation_id == cid)
+                })
+        });
+
+        let derived = match authoritative_approval {
+            Some(approval) => match approval.to_highlight_state() {
+                Some(state) => Some(state),
+                // Foreground approval without a target_rect hides any lower-priority bg rect
+                // and stale pointer so the desktop never mis-points another target.
+                None if !approval.is_background => None,
+                // Background approval without a target_rect still suppresses later bg approvals,
+                // while allowing a foreground read-only Pointer if active.
+                None => visible_pointer(),
+            },
+            None => visible_pointer(),
+        };
+
+        if self.current != derived {
+            self.current = derived;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct OverlayHighlightManagerInner {
+    state: Mutex<OverlayManagerState>,
+    shutdown_token: CancellationToken,
+    next_sub_id: AtomicU64,
+    subscribers: Mutex<Vec<(u64, OverlaySubscriberCallback)>>,
+}
+
+/// Rust-driven click-through overlay highlight manager with linearized single-lock state,
+/// monotonic lock-allocated tokens, Capsule/PTT-isomorphic approval priority, conversation
+/// isolation, shutdown guard, and automatic background Tokio TTL expiration.
+#[derive(Clone)]
+pub(crate) struct OverlayHighlightManager {
+    inner: Arc<OverlayHighlightManagerInner>,
+}
+
+impl OverlayHighlightManager {
+    pub(crate) fn new(
+        shutdown_token: CancellationToken,
+        initial_active_conversation_id: Option<String>,
+    ) -> Self {
+        let active_conversation_id = initial_active_conversation_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            inner: Arc::new(OverlayHighlightManagerInner {
+                state: Mutex::new(OverlayManagerState {
+                    active_conversation_id,
+                    pending_approvals: Vec::new(),
+                    pointer: None,
+                    current: None,
+                    next_token: 1,
+                }),
+                shutdown_token,
+                next_sub_id: AtomicU64::new(1),
+                subscribers: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    pub(crate) fn current(&self) -> Option<OverlayHighlightState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current
+            .clone()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subscribe(&self, callback: OverlaySubscriberCallback) -> u64 {
+        let id = self.inner.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((id, callback));
+        id
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn unsubscribe(&self, id: u64) {
+        self.inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(existing, _)| *existing != id);
+    }
+
+    fn broadcast(&self, state: Option<OverlayHighlightState>) {
+        let callbacks: Vec<OverlaySubscriberCallback> = self
+            .inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in callbacks {
+            cb(state.clone());
+        }
+        notify_overlay_signal();
+    }
+
+    /// Registers or updates a pending approval preview in FIFO order inside the single state lock.
+    ///
+    /// Returns `None` without mutating state or spawning a TTL task if shutdown has started.
+    /// Approvals with `rect: None` are still tracked in priority order so they prevent a
+    /// lower-priority background approval from mis-pointing on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_approval_preview(
+        &self,
+        rt_handle: &tokio::runtime::Handle,
+        conversation_id: String,
+        turn_id: String,
+        request_id: String,
+        is_background: bool,
+        rect: Option<OverlayRect>,
+        label: Option<String>,
+        ttl: Option<Duration>,
+    ) -> Option<OverlayHighlightState> {
+        let cleaned_req_id = request_id.trim().to_owned();
+        if cleaned_req_id.is_empty() {
+            return None;
+        }
+        let cleaned_conv_id = conversation_id.trim().to_owned();
+        let cleaned_turn_id = turn_id.trim().to_owned();
+        let cleaned_label = label
+            .as_deref()
+            .map(|raw| sanitize_ax_text(raw, MAX_HIGHLIGHT_LABEL_CHARS))
+            .filter(|s| !s.is_empty());
+        let expires_at_ms = ttl.map(|d| now_unix_ms().saturating_add(d.as_millis() as u64));
+
+        let (token, entry_state, broadcast_val) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.inner.shutdown_token.is_cancelled() {
+                return None;
+            }
+            let token = guard.alloc_token();
+            let entry = PendingApprovalOverlay {
+                request_id: cleaned_req_id.clone(),
+                conversation_id: cleaned_conv_id,
+                turn_id: cleaned_turn_id,
+                is_background,
+                token,
+                rect,
+                label: cleaned_label,
+                expires_at_ms,
+            };
+            let entry_state = entry.to_highlight_state();
+            if let Some(existing) = guard
+                .pending_approvals
+                .iter_mut()
+                .find(|p| p.request_id == cleaned_req_id)
+            {
+                *existing = entry;
+            } else {
+                guard.pending_approvals.push(entry);
+            }
+            let changed = guard.recompute_locked();
+            (token, entry_state, changed.then(|| guard.current.clone()))
+        };
+
+        if let Some(ttl_dur) = ttl {
+            let manager = self.clone();
+            let cancel = self.inner.shutdown_token.clone();
+            let req_for_timer = cleaned_req_id;
+            rt_handle.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::sleep(ttl_dur) => {
+                        manager.expire_approval_if_token(&req_for_timer, token);
+                    }
+                }
+            });
+        }
+
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+
+        entry_state
+    }
+
+    /// Shows a read-only `Pointer` overlay highlight scoped to `conversation_id` (or unscoped `None`).
+    ///
+    /// Returns `None` without mutating state or spawning a TTL task if shutdown has started.
+    pub(crate) fn show_pointer(
+        &self,
+        rt_handle: &tokio::runtime::Handle,
+        conversation_id: Option<String>,
+        rect: OverlayRect,
+        label: Option<String>,
+        ttl: Option<Duration>,
+    ) -> Option<OverlayHighlightState> {
+        let cleaned_conv_id = conversation_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let cleaned_label = label
+            .as_deref()
+            .map(|raw| sanitize_ax_text(raw, MAX_HIGHLIGHT_LABEL_CHARS))
+            .filter(|s| !s.is_empty());
+        let expires_at_ms = ttl.map(|d| now_unix_ms().saturating_add(d.as_millis() as u64));
+
+        let (pointer_state, broadcast_val) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.inner.shutdown_token.is_cancelled() {
+                return None;
+            }
+            let token = guard.alloc_token();
+            let ptr = PointerOverlay {
+                conversation_id: cleaned_conv_id,
+                token,
+                rect,
+                label: cleaned_label,
+                expires_at_ms,
+            };
+            let pointer_state = ptr.to_highlight_state();
+            guard.pointer = Some(ptr);
+            let changed = guard.recompute_locked();
+            (pointer_state, changed.then(|| guard.current.clone()))
+        };
+
+        if let Some(ttl_dur) = ttl {
+            let manager = self.clone();
+            let cancel = self.inner.shutdown_token.clone();
+            let tok = pointer_state.token;
+            rt_handle.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::sleep(ttl_dur) => {
+                        manager.expire_pointer_if_token(tok);
+                    }
+                }
+            });
+        }
+
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+
+        Some(pointer_state)
+    }
+
+    fn expire_approval_if_token(&self, request_id: &str, token: u64) -> bool {
+        let (removed, broadcast_val) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before = guard.pending_approvals.len();
+            guard
+                .pending_approvals
+                .retain(|p| !(p.request_id == request_id && p.token == token));
+            let removed = guard.pending_approvals.len() != before;
+            let broadcast_val = if removed && guard.recompute_locked() {
+                Some(guard.current.clone())
+            } else {
+                None
+            };
+            (removed, broadcast_val)
+        };
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+        removed
+    }
+
+    fn expire_pointer_if_token(&self, token: u64) -> bool {
+        let (cleared, broadcast_val) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let matches = guard.pointer.as_ref().is_some_and(|p| p.token == token);
+            if matches {
+                guard.pointer = None;
+                let broadcast_val = guard.recompute_locked().then(|| guard.current.clone());
+                (true, broadcast_val)
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+        cleared
+    }
+
+    /// Removes a resolved approval preview by `request_id` and automatically falls back to
+    /// the next authoritative pending approval (or pointer) under the same lock.
+    pub(crate) fn resolve_approval(&self, request_id: &str) -> bool {
+        let target = request_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let (removed, broadcast_val) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before = guard.pending_approvals.len();
+            guard.pending_approvals.retain(|p| p.request_id != target);
+            let removed = guard.pending_approvals.len() != before;
+            if removed {
+                guard.alloc_token();
+            }
+            let broadcast_val = if removed && guard.recompute_locked() {
+                Some(guard.current.clone())
+            } else {
+                None
+            };
+            (removed, broadcast_val)
+        };
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+        removed
+    }
+
+    /// Clears approvals belonging to an interrupted `turn_id` (or the foreground approval of
+    /// `conversation_id` when `turn_id` is omitted) plus that conversation's `Pointer`, while
+    /// strictly preserving all other pending background task `ApprovalPreview` entries.
+    pub(crate) fn clear_turn_or_foreground(
+        &self,
+        conversation_id: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> bool {
+        let target_conv = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let (mutated, broadcast_val) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before_approvals = guard.pending_approvals.len();
+            if let Some(tid) = target_turn {
+                guard.pending_approvals.retain(|p| p.turn_id != tid);
+            } else if let Some(cid) = target_conv.or(guard.active_conversation_id.as_deref()) {
+                let cid_owned = cid.to_owned();
+                guard
+                    .pending_approvals
+                    .retain(|p| p.is_background || p.conversation_id != cid_owned);
+            }
+
+            let pointer_cleared = if let Some(ref ptr) = guard.pointer {
+                let active_conv = guard.active_conversation_id.as_deref();
+                let should_clear = match target_conv {
+                    Some(cid) => {
+                        ptr.conversation_id.as_deref() == Some(cid)
+                            || (ptr.conversation_id.is_none() && active_conv == Some(cid))
+                    }
+                    None => true,
+                };
+                if should_clear {
+                    guard.pointer = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let mutated = guard.pending_approvals.len() != before_approvals || pointer_cleared;
+            if mutated {
+                guard.alloc_token();
+            }
+            let broadcast_val = if mutated && guard.recompute_locked() {
+                Some(guard.current.clone())
+            } else {
+                None
+            };
+            (mutated, broadcast_val)
+        };
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+        mutated
+    }
+
+    /// Updates `active_conversation_id` on conversation switch/creation, clearing any stale
+    /// `Pointer` and immediately recomputing the authoritative highlight for the new conversation.
+    pub(crate) fn set_active_conversation(&self, conversation_id: Option<String>) {
+        let next_active = conversation_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let broadcast_val = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.active_conversation_id != next_active {
+                guard.pointer = None;
+                guard.active_conversation_id = next_active;
+                guard.alloc_token();
+            }
+            guard.recompute_locked().then(|| guard.current.clone())
+        };
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+    }
+
+    /// Purges all pending approvals and pointer belonging to a deleted conversation and
+    /// optionally updates `active_conversation_id` (when `next_active_override` is `Some`).
+    pub(crate) fn remove_conversation(
+        &self,
+        deleted_conversation_id: &str,
+        next_active_override: Option<Option<String>>,
+    ) {
+        let deleted = deleted_conversation_id.trim();
+        let broadcast_val = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before = guard.pending_approvals.len();
+            guard
+                .pending_approvals
+                .retain(|p| p.conversation_id != deleted);
+
+            let pointer_belongs_to_deleted = guard.pointer.as_ref().is_some_and(|ptr| {
+                ptr.conversation_id.as_deref() == Some(deleted)
+                    || (ptr.conversation_id.is_none()
+                        && guard.active_conversation_id.as_deref() == Some(deleted))
+            });
+            if pointer_belongs_to_deleted || next_active_override.is_some() {
+                guard.pointer = None;
+            }
+            if let Some(next_opt) = next_active_override {
+                guard.active_conversation_id = next_opt
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+            }
+            if guard.pending_approvals.len() != before
+                || pointer_belongs_to_deleted
+                || guard.current.is_some()
+            {
+                guard.alloc_token();
+            }
+            guard.recompute_locked().then(|| guard.current.clone())
+        };
+        if let Some(next_state) = broadcast_val {
+            self.broadcast(next_state);
+        }
+    }
+
+    /// Globally clears all pending approvals, active pointer, and current highlight, incrementing
+    /// `next_token` under the lock so all in-flight TTL timers are invalidated.
+    pub(crate) fn clear_all(&self) -> bool {
+        let (had_any, had_current) = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.alloc_token();
+            let had_any = !guard.pending_approvals.is_empty()
+                || guard.pointer.is_some()
+                || guard.current.is_some();
+            guard.pending_approvals.clear();
+            guard.pointer = None;
+            let had_current = guard.current.take().is_some();
+            (had_any, had_current)
+        };
+        if had_current {
+            self.broadcast(None);
+        }
+        had_any
+    }
+}
+
 /// Snapshot of on-demand screen capture permission, master privacy toggle, and last capture notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScreenCaptureStatusSnapshot {
@@ -800,6 +1476,11 @@ pub(crate) struct AgentHost {
     desktop_policy: SharedDesktopPolicy,
     screen_capture: Arc<dyn ScreenCaptureExecutor>,
     last_screen_capture: Arc<Mutex<Option<ScreenCapturePrivacyEvent>>>,
+    ax_reader: Arc<dyn AxReaderExecutor>,
+    #[cfg(debug_assertions)]
+    mock_ax_reader: Option<Arc<MockAxReaderExecutor>>,
+    ax_snapshot_cache: SharedAxSnapshotCache,
+    overlay: OverlayHighlightManager,
     runtime: AgentRuntime,
     audio: Arc<AudioEngine>,
     ptt: Arc<PttRuntime>,
@@ -888,6 +1569,20 @@ impl AgentHost {
         } else {
             default_screen_capture_executor()
         };
+        #[cfg(debug_assertions)]
+        let (ax_reader, mock_ax_reader): (Arc<dyn AxReaderExecutor>, Option<Arc<MockAxReaderExecutor>>) =
+            if use_headless_subsystems {
+                let mock = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted));
+                (Arc::clone(&mock) as Arc<dyn AxReaderExecutor>, Some(mock))
+            } else {
+                (default_ax_reader_executor(), None)
+            };
+        #[cfg(not(debug_assertions))]
+        let ax_reader: Arc<dyn AxReaderExecutor> = if use_headless_subsystems {
+            Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted))
+        } else {
+            default_ax_reader_executor()
+        };
         let last_screen_capture = Arc::new(Mutex::new(None));
         let notice_cb = make_screen_capture_notice_callback(Arc::clone(&last_screen_capture));
         let tools = Self::build_default_tool_registry(
@@ -908,6 +1603,9 @@ impl AgentHost {
             desktop_policy,
             screen_capture,
             last_screen_capture,
+            ax_reader,
+            #[cfg(debug_assertions)]
+            mock_ax_reader,
             AgentRuntimeConfig {
                 event_channel_capacity: 2048,
                 ..AgentRuntimeConfig::default()
@@ -928,6 +1626,8 @@ impl AgentHost {
         desktop_policy: SharedDesktopPolicy,
         screen_capture: Arc<dyn ScreenCaptureExecutor>,
         last_screen_capture: Arc<Mutex<Option<ScreenCapturePrivacyEvent>>>,
+        ax_reader: Arc<dyn AxReaderExecutor>,
+        #[cfg(debug_assertions)] mock_ax_reader: Option<Arc<MockAxReaderExecutor>>,
         runtime_config: AgentRuntimeConfig,
         blob_gc_grace: Duration,
         use_headless_audio: bool,
@@ -990,12 +1690,49 @@ impl AgentHost {
             .map_err(|err| format!("failed to build Tokio runtime: {err}"))?;
         let rt_handle = tokio_rt.handle().clone();
 
+        let shutdown_token = CancellationToken::new();
+        let ax_snapshot_cache = SharedAxSnapshotCache::new();
+        let overlay = OverlayHighlightManager::new(
+            shutdown_token.clone(),
+            (!active_conversation_id.is_empty()).then_some(active_conversation_id.clone()),
+        );
+
         let mut tools = tools;
         register_memory_tools(
             &mut tools,
             Arc::clone(&store) as Arc<dyn MemoryStore>,
             Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
         );
+        if tools.get("read_ui").is_none() {
+            register_read_ui_tool_with_policy_and_cache(
+                &mut tools,
+                Arc::clone(&ax_reader),
+                Arc::new(SensitiveAppPolicy::default()),
+                desktop_policy.clone(),
+                ax_snapshot_cache.clone(),
+            );
+        }
+        if tools.get("highlight_element").is_none() {
+            let overlay_for_tool = overlay.clone();
+            let rt_for_tool = rt_handle.clone();
+            let show_cb: OverlayHighlightShowCallback = Arc::new(
+                move |_kind, rect, label, _request_id, conversation_id, ttl| {
+                    overlay_for_tool.show_pointer(
+                        &rt_for_tool,
+                        conversation_id,
+                        rect,
+                        label,
+                        Some(ttl),
+                    )
+                },
+            );
+            register_highlight_element_tool(
+                &mut tools,
+                ax_snapshot_cache.clone(),
+                desktop_policy.clone(),
+                show_cb,
+            );
+        }
 
         let runtime = AgentRuntime::new(
             Arc::clone(&store) as Arc<dyn ConversationStore>,
@@ -1096,7 +1833,6 @@ impl AgentHost {
             seq_cursor: 0,
         }));
 
-        let shutdown_token = CancellationToken::new();
         let voice_generation_cancel = shutdown_token.child_token();
         let voice_mock_mode = Arc::new(AtomicBool::new(false));
         let voice_notices = Arc::new(Mutex::new(VecDeque::new()));
@@ -1174,8 +1910,11 @@ impl AgentHost {
         let conv_event_rx = runtime.subscribe_conversation_events();
         let pump_handle = tokio_rt.spawn(run_event_pump(
             conv_event_rx,
+            runtime.clone(),
             Arc::clone(&coalescer),
             Arc::clone(&routing),
+            overlay.clone(),
+            rt_handle.clone(),
             shutdown_token.clone(),
         ));
 
@@ -1203,6 +1942,8 @@ impl AgentHost {
             routing: Arc::clone(&routing),
             voice_mock_mode: Arc::clone(&voice_mock_mode),
             voice_notices: Arc::clone(&voice_notices),
+            overlay: overlay.clone(),
+            ax_snapshot_cache: ax_snapshot_cache.clone(),
             cancel: voice_generation_cancel.clone(),
         }));
 
@@ -1217,6 +1958,11 @@ impl AgentHost {
             desktop_policy,
             screen_capture,
             last_screen_capture,
+            ax_reader,
+            #[cfg(debug_assertions)]
+            mock_ax_reader,
+            ax_snapshot_cache,
+            overlay,
             runtime,
             audio,
             ptt,
@@ -1370,6 +2116,9 @@ impl AgentHost {
             .save_settings(&settings)
             .map_err(|err| format!("failed to save settings: {err}"))?;
         self.desktop_policy.update(settings.desktop.clone());
+        if !settings.desktop.ax_read_enabled {
+            self.ax_snapshot_cache.clear();
+        }
         let voice = self.voice();
         self.dynamic_tts.set_backend(settings.voice.tts_backend);
         voice.update_settings(settings.voice.clone());
@@ -1525,6 +2274,108 @@ impl AgentHost {
     pub(crate) fn request_screen_capture_permission(&self) -> ScreenCaptureStatusSnapshot {
         let _ = self.screen_capture.request_permission();
         self.get_screen_capture_status()
+    }
+
+    /// Read-only Accessibility (`read_ui`) toggle & OS permission status (zero OS prompts).
+    pub(crate) fn get_accessibility_status(&self) -> AccessibilityStatusSnapshot {
+        let enabled = self.desktop_policy.snapshot().ax_read_enabled;
+        let os_permission = self.ax_reader.permission_status();
+        build_accessibility_status(enabled, os_permission)
+    }
+
+    /// Explicitly requests OS Accessibility permission (invoked only from Settings button)
+    /// and returns the refreshed three-state status snapshot.
+    pub(crate) fn request_accessibility_permission(&self) -> AccessibilityStatusSnapshot {
+        let _ = self.ax_reader.request_permission();
+        self.get_accessibility_status()
+    }
+
+    /// Returns the currently active overlay highlight state (if any).
+    pub(crate) fn current_overlay_highlight(&self) -> Option<OverlayHighlightState> {
+        self.overlay.current()
+    }
+
+    /// Immediately clears any active overlay highlight and invalidates in-flight TTL timers.
+    pub(crate) fn clear_overlay_highlight(&self) -> bool {
+        self.overlay.clear_all()
+    }
+
+    /// Displays an overlay highlight managed by this host's Tokio TTL scheduler.
+    #[cfg(debug_assertions)]
+    pub(crate) fn show_overlay_highlight(
+        &self,
+        kind: OverlayHighlightKind,
+        rect: OverlayRect,
+        label: Option<String>,
+        request_id: Option<String>,
+        ttl: Option<Duration>,
+    ) -> Option<OverlayHighlightState> {
+        let active_conv = self
+            .routing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_conversation_id
+            .clone();
+        match kind {
+            OverlayHighlightKind::ApprovalPreview => {
+                let req_id = request_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.alloc_id("test-apr"));
+                self.overlay.register_approval_preview(
+                    &self.rt_handle,
+                    active_conv,
+                    "test-turn".to_owned(),
+                    req_id,
+                    false,
+                    Some(rect),
+                    label,
+                    ttl,
+                )
+            }
+            OverlayHighlightKind::Pointer => self.overlay.show_pointer(
+                &self.rt_handle,
+                (!active_conv.is_empty()).then_some(active_conv),
+                rect,
+                label,
+                ttl,
+            ),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_test_accessibility_state(
+        &self,
+        permission: AxPermissionStatus,
+        grant_on_request: Option<bool>,
+        snapshot: Option<AxWindowSnapshot>,
+    ) -> Result<AccessibilityStatusSnapshot, String> {
+        let Some(ref mock_ax) = self.mock_ax_reader else {
+            return Err("accessibility test hook requires a mock AX executor".to_owned());
+        };
+        mock_ax.set_permission(permission);
+        if let Some(grant) = grant_on_request {
+            mock_ax.set_grant_on_request(grant);
+        }
+        if let Some(snap) = snapshot {
+            mock_ax.set_snapshot(snap);
+        }
+        Ok(self.get_accessibility_status())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_manager(&self) -> &OverlayHighlightManager {
+        &self.overlay
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ax_snapshot_cache(&self) -> &SharedAxSnapshotCache {
+        &self.ax_snapshot_cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rt_handle(&self) -> &tokio::runtime::Handle {
+        &self.rt_handle
     }
 
     /// Captures a single frame off the UI/QuickJS thread for the composer "Attach Screen"
@@ -1894,6 +2745,8 @@ impl AgentHost {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
 
+        self.ax_snapshot_cache.clear();
+        self.overlay.set_active_conversation(Some(id.clone()));
         self.hydrate_active_conversation(&id, Vec::new());
         self.persist_active_conversation_id(Some(id));
         self.update_hotword_cache_title(Some(resolved_title));
@@ -1939,6 +2792,9 @@ impl AgentHost {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
 
+        self.ax_snapshot_cache.clear();
+        self.overlay
+            .set_active_conversation(Some(conversation_id.to_owned()));
         let blocks = project_items_to_blocks(&record.items);
         let projection = self.hydrate_active_conversation(conversation_id, blocks);
         self.persist_active_conversation_id(Some(conversation_id.to_owned()));
@@ -1978,19 +2834,27 @@ impl AgentHost {
             r.active_conversation_id == conversation_id
         };
 
+        self.ax_snapshot_cache.clear();
+
         if was_active {
             let remaining = self.store.list_conversations(false).unwrap_or_default();
             if let Some(next) = remaining.first() {
+                self.overlay
+                    .remove_conversation(conversation_id, Some(Some(next.id.clone())));
                 let items = self.store.list_items(&next.id).unwrap_or_default();
                 let blocks = project_items_to_blocks(&items);
                 self.hydrate_active_conversation(&next.id, blocks);
                 self.persist_active_conversation_id(Some(next.id.clone()));
                 self.update_hotword_cache_title(Some(next.title.clone()));
             } else {
+                self.overlay
+                    .remove_conversation(conversation_id, Some(None));
                 self.hydrate_active_conversation("", Vec::new());
                 self.persist_active_conversation_id(None);
                 self.update_hotword_cache_title(None);
             }
+        } else {
+            self.overlay.remove_conversation(conversation_id, None);
         }
 
         true
@@ -2203,6 +3067,11 @@ impl AgentHost {
 
         // Hard M2-PR4 F1 ordering: stop speech FIRST (deduplicated against the async voice actor
         // so `reason` is never raced/overwritten), then record it atomically into AgentRuntime.
+        // Only clear the interrupted foreground turn's approval preview and conversation pointer,
+        // preserving any pending background task approval previews.
+        let _ = self
+            .overlay
+            .clear_turn_or_foreground(Some(&conv_id), active_turn.as_deref());
         let speech_report = self.stop_speech_sync();
         let runtime = self.runtime.clone();
 
@@ -2282,6 +3151,7 @@ impl AgentHost {
     /// atomically hard-aborts all active/queued foreground turns and running background tasks
     /// within a bounded [`EMERGENCY_STOP_CAP`] (`<= 80ms`) engine-thread budget.
     pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
+        let _ = self.overlay.clear_all();
         let mut stopped_speech = self.voice().status().tts_active;
         self.voice().clear_paused_turn_speech();
         if let Some(report) = self.stop_speech_sync() {
@@ -2566,8 +3436,11 @@ impl AgentHost {
         let deadline = shutdown_start + SHUTDOWN_TOTAL_BUDGET;
         let remaining = || deadline.saturating_duration_since(Instant::now());
 
-        // 0. Immediate O(1) disconnects: detach PTT listener & capture sink, clear playback ring,
-        //    and cancel root + voice generation tokens.
+        // 0. Immediate O(1) disconnects: cancel shutdown_token FIRST so lock-guarded overlay
+        //    mutations can never write back after clear_all(), detach PTT listener & capture sink,
+        //    clear playback ring, and cancel voice generation token.
+        self.shutdown_token.cancel();
+        let _ = self.overlay.clear_all();
         if let Some(sub_id) = self
             .ptt_sub_id
             .lock()
@@ -2582,7 +3455,6 @@ impl AgentHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .cancel();
-        self.shutdown_token.cancel();
 
         // 1 & 2. Run VoiceOrchestrator::shutdown(50ms), AgentRuntime::shutdown(),
         //    PttRuntime::stop(), and AudioEngine::stop_capture() IN PARALLEL, then drain the
@@ -2821,14 +3693,67 @@ fn ingest_routed_event(
     (accepted_any, c.config().window_ms)
 }
 
+/// Safety ceiling TTL for approval preview highlights (`130s` > `AgentRuntime`'s `120s`
+/// `approval_fallback_timeout`, avoiding premature disappearance during voice approval prompts).
+const APPROVAL_PREVIEW_OVERLAY_TTL: Duration = Duration::from_secs(130);
+
 async fn run_event_pump(
     mut event_rx: broadcast::Receiver<ConversationAgentEvent>,
+    runtime: AgentRuntime,
     coalescer: Arc<Mutex<UiPatchCoalescer>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
+    overlay: OverlayHighlightManager,
+    rt_handle: tokio::runtime::Handle,
     shutdown: CancellationToken,
 ) {
     let mut last_notified: Option<tokio::time::Instant> = None;
     let mut pending_deadline: Option<tokio::time::Instant> = None;
+
+    let sync_overlay_from_event = |conv_ev: &ConversationAgentEvent| match &conv_ev.event {
+        AgentEvent::ApprovalRequested {
+            turn_id,
+            request_id,
+            tool_name,
+            summary,
+            target_rect,
+            ..
+        } => {
+            let is_background = runtime
+                .pending_approval_info(request_id)
+                .map(|info| info.is_background)
+                .unwrap_or_else(|| {
+                    runtime
+                        .active_background_task_ids()
+                        .iter()
+                        .any(|tid| tid == turn_id)
+                });
+            let label = if !summary.trim().is_empty() {
+                Some(summary.clone())
+            } else {
+                Some(tool_name.clone())
+            };
+            let _ = overlay.register_approval_preview(
+                &rt_handle,
+                conv_ev.conversation_id.clone(),
+                turn_id.clone(),
+                request_id.clone(),
+                is_background,
+                *target_rect,
+                label,
+                Some(APPROVAL_PREVIEW_OVERLAY_TTL),
+            );
+        }
+        AgentEvent::ApprovalResolved { request_id, .. } => {
+            let _ = overlay.resolve_approval(request_id);
+        }
+        AgentEvent::TurnInterrupted { turn_id, .. } => {
+            let _ = overlay.clear_turn_or_foreground(
+                Some(&conv_ev.conversation_id),
+                Some(turn_id),
+            );
+        }
+        _ => {}
+    };
 
     loop {
         enum Wake {
@@ -2874,6 +3799,7 @@ async fn run_event_pump(
             }
             Wake::Event(boxed) => match *boxed {
                 Ok(ev) => {
+                    sync_overlay_from_event(&ev);
                     let immediate = is_immediate_flush_event(&ev.event);
                     let (accepted_any, window_ms) =
                         ingest_routed_event(&ev, &coalescer, &routing);
@@ -3004,6 +3930,8 @@ struct VoiceActorCtx {
     routing: Arc<Mutex<ProjectionRoutingState>>,
     voice_mock_mode: Arc<AtomicBool>,
     voice_notices: Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
+    overlay: OverlayHighlightManager,
+    ax_snapshot_cache: SharedAxSnapshotCache,
     cancel: CancellationToken,
 }
 
@@ -3454,6 +4382,8 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 let mut persisted = ctx.settings.load_settings().unwrap_or_default();
                                 persisted.active_conversation_id = Some(new_id.clone());
                                 let _ = ctx.settings.save_settings(&persisted);
+                                ctx.ax_snapshot_cache.clear();
+                                ctx.overlay.set_active_conversation(Some(new_id.clone()));
                                 ctx.hotword_cache
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
@@ -3897,6 +4827,17 @@ pub(crate) struct TestMockRuntimeConfig {
     pub screen_capture_grant_on_request: Option<bool>,
     /// Optional initial `desktop.screen_capture_enabled` override persisted into test settings.
     pub screen_capture_enabled: Option<bool>,
+    /// Optional mock Accessibility (`read_ui`) permission status (`"granted" | "denied" | "unsupported"`).
+    pub ax_permission: Option<String>,
+    /// Whether `requestAccessibilityPermission` grants mock permission when initially denied (default `true`).
+    pub ax_grant_on_request: Option<bool>,
+    /// Optional initial `desktop.ax_read_enabled` override persisted into test settings.
+    pub ax_read_enabled: Option<bool>,
+    /// Optional custom mock [`AxWindowSnapshot`] returned by `read_ui`.
+    pub ax_snapshot: Option<AxWindowSnapshot>,
+    /// Optional target rect registering a debug-only `mock_approval_preview_action` tool whose
+    /// `ActionRiskAssessment` carries `target_rect` for headless E2E approval preview testing.
+    pub approval_preview_tool_rect: Option<OverlayRect>,
 }
 
 #[cfg(debug_assertions)]
@@ -3992,6 +4933,99 @@ fn parse_failure_kind(
         "cancelled" => Ok(TurnFailureKind::Cancelled),
         "internal" => Ok(TurnFailureKind::Internal),
         other => Err(format!("unknown TurnFailureKind `{other}`")),
+    }
+}
+
+#[cfg(debug_assertions)]
+struct DebugApprovalPreviewTool {
+    default_rect: OverlayRect,
+}
+
+#[cfg(debug_assertions)]
+impl furifuri_agent::AgentTool for DebugApprovalPreviewTool {
+    fn name(&self) -> &str {
+        "mock_approval_preview_action"
+    }
+
+    fn description(&self) -> &str {
+        "Debug-only mock tool emitting an approval request with an OverlayRect target preview."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" }
+            }
+        })
+    }
+
+    fn cancel_policy(&self) -> furifuri_core::CancelPolicy {
+        furifuri_core::CancelPolicy::NeedsUserConfirm
+    }
+
+    fn approval_policy(&self) -> furifuri_core::ApprovalPolicy {
+        furifuri_core::ApprovalPolicy::Always
+    }
+
+    fn action_risk(&self) -> furifuri_core::ActionRisk {
+        furifuri_core::ActionRisk {
+            reversibility: furifuri_core::ActionReversibility::Reversible,
+            egress: furifuri_core::ActionEgress::Local,
+            scope: furifuri_core::ActionScope::App,
+        }
+    }
+
+    fn approval_summary(&self, args: &serde_json::Value) -> String {
+        args.get("label")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "点击发送按钮".to_owned())
+    }
+
+    fn assess_call(
+        &self,
+        args: &serde_json::Value,
+        _ctx: &furifuri_agent::ToolAssessmentContext,
+    ) -> furifuri_core::ActionRiskAssessment {
+        let summary = self.approval_summary(args);
+        let rect = args
+            .get("rect")
+            .and_then(|v| serde_json::from_value::<OverlayRect>(v.clone()).ok())
+            .unwrap_or(self.default_rect);
+        furifuri_core::ActionRiskAssessment {
+            risk: self.action_risk(),
+            phase: furifuri_core::ActionPhase::Commit,
+            target_app: Some("Safari".to_owned()),
+            target_summary: Some(summary.clone()),
+            text_payload: None,
+            high_risk_sink: false,
+            approval_binding_hash: Some(furifuri_core::compute_approval_binding_hash(
+                self.name(),
+                Some("Safari"),
+                Some(&summary),
+                None,
+            )),
+            target_rect: Some(rect),
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        args: serde_json::Value,
+        _ctx: furifuri_agent::ToolContext,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<furifuri_agent::ToolOutput, AgentError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(furifuri_agent::ToolOutput::ok(serde_json::json!({
+                "ok": true,
+                "status": "executed",
+                "summary": self.approval_summary(&args),
+            })))
+        })
     }
 }
 
@@ -4092,6 +5126,18 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
     if let Some(grant) = config.screen_capture_grant_on_request {
         mock_capture.set_grant_on_request(grant);
     }
+    let initial_ax_perm = config
+        .ax_permission
+        .as_deref()
+        .and_then(AxPermissionStatus::parse)
+        .unwrap_or(AxPermissionStatus::Granted);
+    let mock_ax = Arc::new(MockAxReaderExecutor::new(initial_ax_perm));
+    if let Some(grant) = config.ax_grant_on_request {
+        mock_ax.set_grant_on_request(grant);
+    }
+    if let Some(snapshot) = config.ax_snapshot {
+        mock_ax.set_snapshot(snapshot);
+    }
     let last_screen_capture = Arc::new(Mutex::new(None));
     let notice_cb = make_screen_capture_notice_callback(Arc::clone(&last_screen_capture));
 
@@ -4109,6 +5155,11 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
         tools.register(Arc::new(RecordTurnCheckpointTool::with_delay(
             Duration::from_millis(delay_ms),
         )));
+    }
+    if let Some(preview_rect) = config.approval_preview_tool_rect {
+        tools.register(Arc::new(DebugApprovalPreviewTool {
+            default_rect: preview_rect,
+        }));
     }
 
     let secrets = Arc::new(InMemorySecretStore::new());
@@ -4146,15 +5197,21 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
         desktop_policy,
         Arc::clone(&mock_capture) as Arc<dyn ScreenCaptureExecutor>,
         last_screen_capture,
+        Some(mock_ax),
         runtime_config,
         config.coalesce_window_ms,
         BLOB_GC_STAGING_GRACE,
         true,
     )?;
 
-    if let Some(enabled) = config.screen_capture_enabled {
+    if config.screen_capture_enabled.is_some() || config.ax_read_enabled.is_some() {
         let mut settings = host.get_settings();
-        settings.desktop.screen_capture_enabled = enabled;
+        if let Some(enabled) = config.screen_capture_enabled {
+            settings.desktop.screen_capture_enabled = enabled;
+        }
+        if let Some(enabled) = config.ax_read_enabled {
+            settings.desktop.ax_read_enabled = enabled;
+        }
         host.save_settings(settings)?;
     }
 
@@ -4211,6 +5268,7 @@ pub(crate) fn install_test_host_with_approval_timeouts(
             ScreenCapturePermissionStatus::Granted,
         )),
         Arc::new(Mutex::new(None)),
+        None,
         runtime_config,
         Some(20),
         BLOB_GC_STAGING_GRACE,
@@ -4239,6 +5297,7 @@ pub(crate) fn install_test_host_with_screen_capture(
         desktop_policy,
         screen_capture,
         last_screen_capture,
+        None,
         AgentRuntimeConfig {
             event_channel_capacity: 2048,
             ..AgentRuntimeConfig::default()
@@ -4277,6 +5336,7 @@ fn install_test_host_with_cleanup(
             ScreenCapturePermissionStatus::Granted,
         )),
         Arc::new(Mutex::new(None)),
+        None,
         runtime_config,
         coalesce_window_ms,
         blob_gc_grace,
@@ -4295,6 +5355,7 @@ fn install_test_host_with_runtime_config(
     desktop_policy: SharedDesktopPolicy,
     screen_capture: Arc<dyn ScreenCaptureExecutor>,
     last_screen_capture: Arc<Mutex<Option<ScreenCapturePrivacyEvent>>>,
+    mock_ax_override: Option<Arc<MockAxReaderExecutor>>,
     runtime_config: AgentRuntimeConfig,
     coalesce_window_ms: Option<u64>,
     blob_gc_grace: Duration,
@@ -4334,6 +5395,11 @@ fn install_test_host_with_runtime_config(
         }
     }
 
+    let mock_ax = mock_ax_override
+        .unwrap_or_else(|| Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted)));
+    let ax_reader: Arc<dyn AxReaderExecutor> =
+        Arc::clone(&mock_ax) as Arc<dyn AxReaderExecutor>;
+
     let host = Arc::new(AgentHost::open_with_runtime_config(
         data_dir,
         blobs,
@@ -4344,6 +5410,9 @@ fn install_test_host_with_runtime_config(
         desktop_policy,
         screen_capture,
         last_screen_capture,
+        ax_reader,
+        #[cfg(debug_assertions)]
+        Some(mock_ax),
         runtime_config,
         blob_gc_grace,
         true,
@@ -4468,6 +5537,7 @@ pub(crate) fn configure_test_voice_runtime(
                     desktop_policy,
                     mock_capture,
                     last_screen_capture,
+                    None,
                     AgentRuntimeConfig {
                         event_channel_capacity: 2048,
                         ..AgentRuntimeConfig::default()
@@ -4687,6 +5757,8 @@ impl AgentHost {
             routing: Arc::clone(&self.routing),
             voice_mock_mode: Arc::clone(&self.voice_mock_mode),
             voice_notices: Arc::clone(&self.voice_notices),
+            overlay: self.overlay.clone(),
+            ax_snapshot_cache: self.ax_snapshot_cache.clone(),
             cancel: new_cancel,
         }));
         *self
@@ -5498,6 +6570,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Always,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         };
         host.save_settings(updated_settings).unwrap();
 
@@ -5669,6 +6742,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
+            ax_read_enabled: false,
         };
         host.save_settings(settings).unwrap();
 

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::desktop::BlobAttachment;
+use crate::desktop::{BlobAttachment, OverlayRect};
 use crate::events::{ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind};
 use crate::patch_coalescer::{BlockKind, BlockSnapshot};
 use crate::protocol::{ApprovalPolicy, CancelPolicy, OutputSafetyMode};
@@ -453,6 +453,8 @@ pub enum ItemContent {
         tainted_triggered: bool,
         #[serde(default)]
         approval_binding_hash: Option<String>,
+        #[serde(default)]
+        target_rect: Option<OverlayRect>,
     },
     ApprovalDecision {
         request_id: String,
@@ -744,6 +746,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                 risk_reason,
                 tainted_triggered,
                 approval_binding_hash,
+                target_rect,
             } => {
                 let idx = blocks.len();
                 approval_index.insert((item.turn_id.clone(), request_id.clone()), idx);
@@ -763,6 +766,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                         risk_reason,
                         tainted_triggered,
                         approval_binding_hash,
+                        target_rect,
                     }),
                     completed: false,
                     last_seq: seq,
@@ -806,6 +810,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                             risk_reason: None,
                             tainted_triggered: false,
                             approval_binding_hash: None,
+                            target_rect: None,
                         }),
                         completed: true,
                         last_seq: seq,
@@ -1474,6 +1479,9 @@ pub struct DesktopSettings {
     /// Opt-in privacy master toggle for on-demand single-frame screen capture (default: `false`).
     #[serde(default)]
     pub screen_capture_enabled: bool,
+    /// Opt-in privacy master toggle for read-only Accessibility (`read_ui`) tree reading (default: `false`).
+    #[serde(default)]
+    pub ax_read_enabled: bool,
 }
 
 impl DesktopSettings {
@@ -1514,6 +1522,7 @@ impl Default for DesktopSettings {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         }
     }
 }
@@ -1759,6 +1768,7 @@ mod tests {
                     risk_reason: None,
                     tainted_triggered: false,
                     approval_binding_hash: None,
+                    target_rect: None,
                 },
             ),
             (
@@ -1933,6 +1943,7 @@ mod tests {
                     risk_reason: Some("高危操作确认".into()),
                     tainted_triggered: false,
                     approval_binding_hash: Some("hash-1".into()),
+                    target_rect: OverlayRect::new(-120, 40, 200, 30),
                 },
                 None,
                 None,
@@ -2221,12 +2232,14 @@ mod tests {
         assert_eq!(legacy.desktop.open_url_approval, ApprovalPolicy::Tainted);
         assert_eq!(legacy.desktop.quit_app_approval, ApprovalPolicy::Always);
         assert!(!legacy.desktop.screen_capture_enabled);
+        assert!(!legacy.desktop.ax_read_enabled);
         assert_eq!(
             DesktopSettings {
                 open_app_approval: ApprovalPolicy::Never,
                 open_url_approval: ApprovalPolicy::Never,
                 quit_app_approval: ApprovalPolicy::Never,
                 screen_capture_enabled: false,
+                ax_read_enabled: false,
             }
             .normalized(),
             DesktopSettings::default()
@@ -2236,6 +2249,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         }
         .validate()
         .is_err());
@@ -2244,6 +2258,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Never,
             screen_capture_enabled: false,
+            ax_read_enabled: false,
         }
         .validate()
         .is_err());
@@ -2252,6 +2267,7 @@ mod tests {
             open_url_approval: ApprovalPolicy::Always,
             quit_app_approval: ApprovalPolicy::Tainted,
             screen_capture_enabled: true,
+            ax_read_enabled: true,
         }
         .validate()
         .is_ok());

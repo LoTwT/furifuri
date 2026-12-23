@@ -30,6 +30,7 @@ import { SettingsPanel } from "../components/SettingsPanel";
 import { AudioPanel } from "../dev/AudioPanel";
 import { PttPanel } from "../dev/PttPanel";
 import {
+  accessibilityStatus,
   activeConversationId,
   appSettings,
   audioTransports,
@@ -59,6 +60,7 @@ import {
   refreshMemories,
   refreshVoiceDiagnostics,
   renameConversation,
+  requestAccessibilityPermission,
   requestScreenCapturePermission,
   resolveApproval,
   runCoalescedStreamProbe,
@@ -605,6 +607,7 @@ export function MainWindow(props: MainWindowProps) {
                 audioTransports={audioTransports}
                 pttDiagnostics={pttDiagnostics}
                 screenCaptureStatus={screenCaptureStatus}
+                accessibilityStatus={accessibilityStatus}
                 memories={memories}
                 onRefreshMemories={refreshMemories}
                 onUpsertMemory={upsertMemory}
@@ -612,6 +615,7 @@ export function MainWindow(props: MainWindowProps) {
                 onDeleteMemory={deleteMemory}
                 onClearMemories={clearMemories}
                 onRequestScreenCapturePermission={requestScreenCapturePermission}
+                onRequestAccessibilityPermission={requestAccessibilityPermission}
                 onRefreshDiagnostics={refreshVoiceDiagnostics}
                 onSaveSettings={saveSettings}
                 onSaveApiKey={saveApiKey}

@@ -13,10 +13,13 @@ use furifuri_core::{
     AppSettings, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy,
     ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopSettings, ForegroundContext,
     InputAxis, InputProvenance, InterruptReason, MemoryRecord, ModelTier, OutputSafetyMode,
-    OverlayAxis, PersonaSettings, ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel,
-    SpeechAxis, StateAxesSnapshot, TaskSource, TaskStatus, TaskSummary, ToolCallStatus,
-    TurnFailureKind, TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
+    OverlayAxis, OverlayHighlightState, OverlayRect, PersonaSettings, ProviderConfig,
+    PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis, StateAxesSnapshot,
+    TaskSource, TaskStatus, TaskSummary, ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent,
+    VoiceSettings, derive_companion_phase,
 };
+#[cfg(any(debug_assertions, test))]
+use furifuri_core::OverlayHighlightKind;
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
 use crate::agent_host::{self, DirtySignal};
@@ -232,6 +235,87 @@ impl JsStateAxesSnapshot {
     }
 }
 
+/// Integer screen rectangle in macOS/NSH global logical Point coordinates exposed to TSX.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
+pub struct JsOverlayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<OverlayRect> for JsOverlayRect {
+    fn from(value: OverlayRect) -> Self {
+        Self {
+            x: value.x,
+            y: value.y,
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
+impl TryFrom<JsOverlayRect> for OverlayRect {
+    type Error = JsError;
+
+    fn try_from(value: JsOverlayRect) -> Result<Self, Self::Error> {
+        OverlayRect::new(value.x, value.y, value.width, value.height).ok_or_else(|| {
+            JsError::Type(format!(
+                "invalid OverlayRect: ({}, {}, {}x{})",
+                value.x, value.y, value.width, value.height
+            ))
+        })
+    }
+}
+
+/// Active click-through overlay highlight state exposed to TSX (`OverlayWindow`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsOverlayHighlight {
+    pub token: u64,
+    /// `"approval_preview" | "pointer"`
+    pub kind: String,
+    pub rect: JsOverlayRect,
+    pub label: Option<String>,
+    pub request_id: Option<String>,
+    pub expires_at_ms: Option<u64>,
+}
+
+impl From<OverlayHighlightState> for JsOverlayHighlight {
+    fn from(value: OverlayHighlightState) -> Self {
+        Self {
+            token: value.token,
+            kind: value.kind.as_str().to_owned(),
+            rect: value.rect.into(),
+            label: value.label,
+            request_id: value.request_id,
+            expires_at_ms: value.expires_at_ms,
+        }
+    }
+}
+
+/// Read-only Accessibility (`read_ui`) toggle & three-state OS permission view returned by
+/// `AgentBridge.getAccessibilityStatus()` and `AgentBridge.requestAccessibilityPermission()`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct JsAccessibilityStatusView {
+    pub enabled: bool,
+    /// `"granted" | "denied" | "unsupported"`
+    pub os_permission: String,
+    /// `"ready" | "disabled_in_app_settings" | "os_permission_required" | "unsupported"`
+    pub status: String,
+    pub message: Option<String>,
+}
+
+impl From<agent_host::AccessibilityStatusSnapshot> for JsAccessibilityStatusView {
+    fn from(value: agent_host::AccessibilityStatusSnapshot) -> Self {
+        Self {
+            enabled: value.enabled,
+            os_permission: value.os_permission.as_str().to_owned(),
+            status: value.status,
+            message: value.message,
+        }
+    }
+}
+
 /// Structured card metadata attached to a [`crate::bridge_ui::JsBlockSnapshot`].
 ///
 /// Covers `"tool_call"`, `"approval"`, `"image"`, `"reasoning"`, and `"error"` cards.
@@ -253,6 +337,7 @@ pub struct JsBlockMeta {
     pub risk_reason: Option<String>,
     pub tainted_triggered: Option<bool>,
     pub approval_binding_hash: Option<String>,
+    pub target_rect: Option<JsOverlayRect>,
     pub blob_id: Option<String>,
     pub mime: Option<String>,
     pub width: Option<u32>,
@@ -302,6 +387,7 @@ impl From<BlockMeta> for JsBlockMeta {
                 risk_reason,
                 tainted_triggered,
                 approval_binding_hash,
+                target_rect,
             } => Self {
                 meta_type: "approval".to_owned(),
                 request_id: Some(request_id),
@@ -313,6 +399,7 @@ impl From<BlockMeta> for JsBlockMeta {
                 risk_reason,
                 tainted_triggered: Some(tainted_triggered),
                 approval_binding_hash,
+                target_rect: target_rect.map(Into::into),
                 ..Self::default()
             },
             BlockMeta::Image {
@@ -404,6 +491,10 @@ impl JsBlockMeta {
                 risk_reason: self.risk_reason,
                 tainted_triggered: self.tainted_triggered.unwrap_or(false),
                 approval_binding_hash: self.approval_binding_hash,
+                target_rect: self
+                    .target_rect
+                    .map(OverlayRect::try_from)
+                    .transpose()?,
             }),
             "image" => Ok(BlockMeta::Image {
                 blob_id: self.blob_id.unwrap_or_default(),
@@ -592,7 +683,7 @@ impl From<JsProviderConfigView> for ProviderConfig {
     }
 }
 
-/// Desktop action approval policy & screen capture privacy settings exposed inside [`JsSettingsView`].
+/// Desktop action approval policy & screen capture / Accessibility privacy settings exposed inside [`JsSettingsView`].
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsDesktopSettingsView {
     /// `"tainted" | "always"`
@@ -603,6 +694,8 @@ pub struct JsDesktopSettingsView {
     pub quit_app_approval: Option<String>,
     /// Opt-in on-demand screen capture master toggle (defaults to `false`).
     pub screen_capture_enabled: Option<bool>,
+    /// Opt-in read-only Accessibility (`read_ui`) master toggle (defaults to `false`).
+    pub ax_read_enabled: Option<bool>,
 }
 
 impl From<DesktopSettings> for JsDesktopSettingsView {
@@ -613,6 +706,7 @@ impl From<DesktopSettings> for JsDesktopSettingsView {
             open_url_approval: normalized.open_url_approval.as_str().to_owned(),
             quit_app_approval: Some(normalized.quit_app_approval.as_str().to_owned()),
             screen_capture_enabled: Some(normalized.screen_capture_enabled),
+            ax_read_enabled: Some(normalized.ax_read_enabled),
         }
     }
 }
@@ -640,6 +734,7 @@ impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
             open_url_approval: parse_desktop_policy("openUrlApproval", &value.open_url_approval)?,
             quit_app_approval,
             screen_capture_enabled: value.screen_capture_enabled.unwrap_or(false),
+            ax_read_enabled: value.ax_read_enabled.unwrap_or(false),
         };
         settings.validate().map_err(JsError::Type)?;
         Ok(settings)
@@ -994,8 +1089,125 @@ struct PatchSubscribers {
     pump_task: Option<Spawned<()>>,
 }
 
+#[derive(Default)]
+struct OverlaySubscribers {
+    next_id: u64,
+    listeners: Vec<(u64, Callback<Option<JsOverlayHighlight>>)>,
+    signal: Option<Arc<DirtySignal>>,
+    pump_task: Option<Spawned<()>>,
+}
+
 thread_local! {
     static PATCH_SUBSCRIBERS: RefCell<PatchSubscribers> = RefCell::new(PatchSubscribers::default());
+    static OVERLAY_SUBSCRIBERS: RefCell<OverlaySubscribers> = RefCell::new(OverlaySubscribers::default());
+}
+
+fn prepare_overlay_signal_if_needed(state: &mut OverlaySubscribers) -> Option<Arc<DirtySignal>> {
+    if state.signal.as_ref().is_some_and(|s| !s.is_closed()) {
+        return None;
+    }
+    if let Some(stale_task) = state.pump_task.take() {
+        stale_task.cancel();
+    }
+    let signal = Arc::new(DirtySignal::new());
+    agent_host::install_overlay_signal(Arc::clone(&signal));
+    if agent_host::current_global_overlay_highlight().is_some() {
+        signal.notify();
+    }
+    state.signal = Some(Arc::clone(&signal));
+    Some(signal)
+}
+
+fn ensure_overlay_pump_started(cx: CallCx<'_>) {
+    let signal_to_pump = OVERLAY_SUBSCRIBERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        prepare_overlay_signal_if_needed(&mut state)
+    });
+
+    if let Some(signal) = signal_to_pump {
+        cx.start(async move {
+            let sig_for_loop = Arc::clone(&signal);
+            let task = spawn(async move {
+                while sig_for_loop.wait().await {
+                    let current = agent_host::current_global_overlay_highlight()
+                        .map(JsOverlayHighlight::from);
+                    OVERLAY_SUBSCRIBERS.with(|cell| {
+                        let callbacks: Vec<Callback<Option<JsOverlayHighlight>>> = cell
+                            .borrow()
+                            .listeners
+                            .iter()
+                            .map(|(_, cb)| cb.clone())
+                            .collect();
+                        for cb in callbacks {
+                            cb.post(current.clone());
+                        }
+                    });
+                }
+                OVERLAY_SUBSCRIBERS.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if state
+                        .signal
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &sig_for_loop))
+                    {
+                        state.signal = None;
+                        state.pump_task = None;
+                    }
+                });
+            });
+
+            OVERLAY_SUBSCRIBERS.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.listeners.is_empty()
+                    || !state.signal.as_ref().is_some_and(|s| Arc::ptr_eq(s, &signal))
+                {
+                    signal.close();
+                    task.cancel();
+                } else {
+                    state.pump_task = Some(task);
+                }
+            });
+        });
+    }
+}
+
+fn remove_overlay_subscriber(id: u64) {
+    let cleanup = OVERLAY_SUBSCRIBERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.listeners.retain(|(existing, _)| *existing != id);
+        if state.listeners.is_empty() {
+            let signal = state.signal.take();
+            let task = state.pump_task.take();
+            Some((signal, task))
+        } else {
+            None
+        }
+    });
+
+    if let Some((signal, task)) = cleanup {
+        if let Some(sig) = signal {
+            agent_host::clear_overlay_signal_if_matches(&sig);
+            sig.close();
+        }
+        if let Some(task) = task {
+            task.cancel();
+        }
+    }
+}
+
+fn teardown_overlay_subscribers() {
+    let (signal, task) = OVERLAY_SUBSCRIBERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.listeners.clear();
+        (state.signal.take(), state.pump_task.take())
+    });
+    if let Some(sig) = signal {
+        agent_host::clear_overlay_signal_if_matches(&sig);
+        sig.close();
+    }
+    if let Some(task) = task {
+        task.cancel();
+    }
 }
 
 fn prepare_patch_signal_if_needed(state: &mut PatchSubscribers) -> Option<Arc<DirtySignal>> {
@@ -1343,6 +1555,10 @@ impl AgentBridge {
             .desktop
             .as_ref()
             .is_some_and(|d| d.screen_capture_enabled.is_none());
+        let ax_read_omitted = settings
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.ax_read_enabled.is_none());
         let quit_app_omitted = settings
             .desktop
             .as_ref()
@@ -1352,6 +1568,7 @@ impl AgentBridge {
         if voice_omitted
             || desktop_omitted
             || screen_capture_omitted
+            || ax_read_omitted
             || quit_app_omitted
             || persona_omitted
         {
@@ -1364,6 +1581,9 @@ impl AgentBridge {
             } else {
                 if screen_capture_omitted {
                     parsed.desktop.screen_capture_enabled = current.desktop.screen_capture_enabled;
+                }
+                if ax_read_omitted {
+                    parsed.desktop.ax_read_enabled = current.desktop.ax_read_enabled;
                 }
                 if quit_app_omitted {
                     parsed.desktop.quit_app_approval = current.desktop.quit_app_approval;
@@ -1459,6 +1679,64 @@ impl AgentBridge {
                 last_capture_summary: None,
             },
         }
+    }
+
+    /// Read-only Accessibility (`read_ui`) toggle & three-state OS permission status (zero OS prompts).
+    pub(crate) fn get_accessibility_status() -> JsAccessibilityStatusView {
+        match agent_host::ensure_host() {
+            Ok(host) => host.get_accessibility_status().into(),
+            Err(_) => JsAccessibilityStatusView {
+                enabled: false,
+                os_permission: "unsupported".to_owned(),
+                status: "disabled_in_app_settings".to_owned(),
+                message: Some("Accessibility host is unavailable.".to_owned()),
+            },
+        }
+    }
+
+    /// Explicitly requests OS Accessibility permission (called only from Settings button)
+    /// and returns the refreshed three-state status view.
+    pub(crate) fn request_accessibility_permission() -> JsAccessibilityStatusView {
+        match agent_host::ensure_host() {
+            Ok(host) => host.request_accessibility_permission().into(),
+            Err(_) => JsAccessibilityStatusView {
+                enabled: false,
+                os_permission: "unsupported".to_owned(),
+                status: "disabled_in_app_settings".to_owned(),
+                message: Some("Accessibility host is unavailable.".to_owned()),
+            },
+        }
+    }
+
+    /// Returns the currently active click-through overlay highlight (or `null` when idle).
+    pub(crate) fn get_overlay_highlight() -> Option<JsOverlayHighlight> {
+        agent_host::current_global_overlay_highlight().map(Into::into)
+    }
+
+    /// Immediately clears any active overlay highlight and invalidates in-flight TTL timers.
+    pub(crate) fn clear_overlay_highlight() -> bool {
+        match agent_host::ensure_host() {
+            Ok(host) => host.clear_overlay_highlight(),
+            Err(_) => false,
+        }
+    }
+
+    /// Subscribes to event-driven overlay highlight updates on the NSH engine thread
+    /// (zero idle polling; returns a [`Stop`] cleanup handle).
+    pub(crate) fn subscribe_overlay_highlight(
+        #[args(highlight)] listener: Callback<Option<JsOverlayHighlight>>,
+        cx: CallCx<'_>,
+    ) -> Stop {
+        let id = OVERLAY_SUBSCRIBERS.with(|cell| {
+            let mut subs = cell.borrow_mut();
+            let id = subs.next_id;
+            subs.next_id = id.wrapping_add(1);
+            subs.listeners.push((id, listener));
+            id
+        });
+
+        ensure_overlay_pump_started(cx);
+        Stop::new(move || remove_overlay_subscriber(id))
     }
 
     /// Captures a single desktop frame (excluding Furifuri's own windows) for the Main / QuickAsk
@@ -1706,11 +1984,75 @@ impl AgentBridge {
     }
 
     /// Gracefully shuts down active agent tasks, SQLite writer, Tokio runtime, and engine-thread
-    /// patch subscribers within the `<= 150ms` exit budget. Idempotent and panic-free.
+    /// patch/overlay subscribers within the `<= 150ms` exit budget. Idempotent and panic-free.
     pub(crate) fn shutdown() -> bool {
         teardown_patch_subscribers();
+        teardown_overlay_subscribers();
         crate::bridge_ptt::teardown_engine_listeners();
         agent_host::shutdown_global_host()
+    }
+
+    /// Debug-only test hook allowing headless `nsh test` suites to deterministically set mock
+    /// Accessibility permission (`granted` / `denied` / `unsupported`) and optional `AxWindowSnapshot`
+    /// without ever touching real macOS AX IPC.
+    pub(crate) fn set_test_accessibility_state(
+        permission: String,
+        grant_on_request: Option<bool>,
+        snapshot_json: Option<String>,
+    ) -> Result<JsAccessibilityStatusView, JsError> {
+        #[cfg(debug_assertions)]
+        {
+            let parsed_perm = furifuri_desktop::AxPermissionStatus::parse(&permission).ok_or_else(
+                || JsError::Type(format!("unknown accessibility permission `{permission}`")),
+            )?;
+            let snapshot = match snapshot_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(
+                    serde_json::from_str::<furifuri_desktop::AxWindowSnapshot>(raw)
+                        .map_err(|err| JsError::Type(format!("invalid AxWindowSnapshot JSON: {err}")))?,
+                ),
+                None => None,
+            };
+            let host = agent_host::ensure_host().map_err(JsError::Error)?;
+            host.set_test_accessibility_state(parsed_perm, grant_on_request, snapshot)
+                .map(Into::into)
+                .map_err(JsError::Error)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = (permission, grant_on_request, snapshot_json);
+            Err(JsError::Error(
+                "test accessibility hook is disabled in release builds".to_owned(),
+            ))
+        }
+    }
+
+    /// Debug-only test hook allowing headless `nsh test` suites to trigger an overlay highlight
+    /// (with optional custom TTL) directly on `OverlayHighlightManager`.
+    pub(crate) fn trigger_test_overlay_highlight(
+        kind: String,
+        rect: JsOverlayRect,
+        label: Option<String>,
+        request_id: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> Result<JsOverlayHighlight, JsError> {
+        #[cfg(debug_assertions)]
+        {
+            let parsed_kind = OverlayHighlightKind::parse(&kind)
+                .ok_or_else(|| JsError::Type(format!("unknown overlay highlight kind `{kind}`")))?;
+            let core_rect = OverlayRect::try_from(rect)?;
+            let ttl = duration_ms.map(|ms| std::time::Duration::from_millis(ms.max(10)));
+            let host = agent_host::ensure_host().map_err(JsError::Error)?;
+            host.show_overlay_highlight(parsed_kind, core_rect, label, request_id, ttl)
+                .map(Into::into)
+                .ok_or_else(|| JsError::Error("overlay manager is shut down".to_owned()))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = (kind, rect, label, request_id, duration_ms);
+            Err(JsError::Error(
+                "test overlay hook is disabled in release builds".to_owned(),
+            ))
+        }
     }
 
     /// Debug-only hook allowing headless `nsh test` suites to install an isolated `data_dir`,
@@ -1742,6 +2084,7 @@ impl AgentBridge {
         #[cfg(debug_assertions)]
         {
             teardown_patch_subscribers();
+            teardown_overlay_subscribers();
             crate::bridge_ptt::teardown_engine_listeners();
             agent_host::reset_test_runtime_state()
         }
@@ -1957,6 +2300,7 @@ mod tests {
             risk_reason: Some("受外部内容影响 · 文本非用户原话".into()),
             tainted_triggered: true,
             approval_binding_hash: Some("a".repeat(64)),
+            target_rect: OverlayRect::new(-200, 120, 180, 36),
         };
         let js_apr: JsBlockMeta = approval_meta.clone().into();
         assert_eq!(js_apr.meta_type, "approval");
@@ -1966,6 +2310,15 @@ mod tests {
         );
         assert_eq!(js_apr.tainted_triggered, Some(true));
         assert_eq!(js_apr.approval_binding_hash.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(
+            js_apr.target_rect,
+            Some(JsOverlayRect {
+                x: -200,
+                y: 120,
+                width: 180,
+                height: 36,
+            })
+        );
         assert_eq!(js_apr.into_core().unwrap(), approval_meta);
     }
 
@@ -2488,6 +2841,7 @@ mod tests {
                 risk_reason: None,
                 tainted_triggered: false,
                 approval_binding_hash: None,
+                target_rect: None,
             },
             None,
             None,
@@ -3242,16 +3596,18 @@ mod tests {
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("always".to_owned()),
                 screen_capture_enabled: Some(false),
+                ax_read_enabled: Some(false),
             })
         );
 
-        // Save `always` for open_app, `tainted` for open_url & quit_app, and `screen_capture_enabled: true`.
+        // Save `always` for open_app, `tainted` for open_url & quit_app, `screen_capture_enabled: true`, `ax_read_enabled: true`.
         let mut next = initial.clone();
         next.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "always".to_owned(),
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: Some("tainted".to_owned()),
             screen_capture_enabled: Some(true),
+            ax_read_enabled: Some(true),
         });
         let saved = AgentBridge::save_settings(next).unwrap();
         assert_eq!(
@@ -3261,6 +3617,7 @@ mod tests {
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
+                ax_read_enabled: Some(true),
             })
         );
 
@@ -3275,16 +3632,18 @@ mod tests {
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
+                ax_read_enabled: Some(true),
             })
         );
 
-        // Legacy caller omitting `quit_app_approval: None` preserves persisted `tainted`.
+        // Legacy caller omitting `quit_app_approval: None`, `screen_capture_enabled: None`, `ax_read_enabled: None` preserves persisted values.
         let mut partial_desktop = preserved.clone();
         partial_desktop.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "always".to_owned(),
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: None,
             screen_capture_enabled: None,
+            ax_read_enabled: None,
         });
         let preserved_partial = AgentBridge::save_settings(partial_desktop).unwrap();
         assert_eq!(
@@ -3294,6 +3653,7 @@ mod tests {
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
+                ax_read_enabled: Some(true),
             })
         );
 
@@ -3304,6 +3664,7 @@ mod tests {
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: Some("always".to_owned()),
             screen_capture_enabled: Some(false),
+            ax_read_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid).is_err());
 
@@ -3313,6 +3674,7 @@ mod tests {
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: Some("never".to_owned()),
             screen_capture_enabled: Some(false),
+            ax_read_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid_quit).is_err());
 
@@ -3479,6 +3841,634 @@ mod tests {
             assert_eq!(AgentBridge::clear_memories().await.unwrap(), 1);
             assert!(AgentBridge::list_memories().await.unwrap().is_empty());
         });
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_overlay_manager_ttl_token_guard_approval_preview_and_ax_read_wiring() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-overlay-ax");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "ax_permission": "denied",
+            "ax_grant_on_request": true,
+            "ax_read_enabled": false,
+            "approval_preview_tool_rect": { "x": 320, "y": 140, "width": 180, "height": 42 },
+            "steps": [
+                {
+                    "chunks": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call-read-ui-1",
+                            "name": "read_ui",
+                            "args": {}
+                        }
+                    ]
+                },
+                {
+                    "chunks": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call-hl-1",
+                            "name": "highlight_element",
+                            "args": { "element_id": "#1", "label": "地址栏", "duration_ms": 2000 }
+                        }
+                    ]
+                },
+                {
+                    "chunks": [{ "type": "text", "text": "已高亮目标地址栏。" }]
+                },
+                {
+                    "chunks": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call-apr-prev-1",
+                            "name": "mock_approval_preview_action",
+                            "args": { "label": "发送消息按钮" }
+                        }
+                    ]
+                },
+                {
+                    "chunks": [{ "type": "text", "text": "操作已完成。" }]
+                }
+            ]
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        // 1. Accessibility three-state status: disabled + denied -> request -> disabled + granted -> enable -> ready.
+        let s0 = AgentBridge::get_accessibility_status();
+        assert!(!s0.enabled);
+        assert_eq!(s0.os_permission, "denied");
+        assert_eq!(s0.status, "disabled_in_app_settings");
+
+        let s1 = AgentBridge::request_accessibility_permission();
+        assert!(!s1.enabled);
+        assert_eq!(s1.os_permission, "granted");
+        assert_eq!(s1.status, "disabled_in_app_settings");
+
+        let mut settings = AgentBridge::get_settings();
+        settings.desktop.as_mut().unwrap().ax_read_enabled = Some(true);
+        AgentBridge::save_settings(settings).unwrap();
+        let s2 = AgentBridge::get_accessibility_status();
+        assert!(s2.enabled);
+        assert_eq!(s2.os_permission, "granted");
+        assert_eq!(s2.status, "ready");
+
+        // 2. Rapid consecutive overlay highlights: old short TTL must NEVER clear newer token!
+        let host = agent_host::ensure_host().unwrap();
+        let seen_events = Arc::new(std::sync::Mutex::new(Vec::<Option<OverlayHighlightState>>::new()));
+        let seen_cb = Arc::clone(&seen_events);
+        let sub_id = host.overlay_manager().subscribe(Arc::new(move |ev| {
+            seen_cb.lock().unwrap().push(ev);
+        }));
+
+        let first = AgentBridge::trigger_test_overlay_highlight(
+            "pointer".to_owned(),
+            JsOverlayRect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 30,
+            },
+            Some("Old".to_owned()),
+            None,
+            Some(50),
+        )
+        .unwrap();
+        let second = AgentBridge::trigger_test_overlay_highlight(
+            "pointer".to_owned(),
+            JsOverlayRect {
+                x: 200,
+                y: 300,
+                width: 120,
+                height: 40,
+            },
+            Some("New".to_owned()),
+            None,
+            Some(120),
+        )
+        .unwrap();
+        assert!(second.token > first.token);
+
+        std::thread::sleep(Duration::from_millis(75));
+        let mid = AgentBridge::get_overlay_highlight()
+            .expect("old 50ms timer MUST NOT clear newer token");
+        assert_eq!(mid.token, second.token);
+        assert_eq!(mid.label.as_deref(), Some("New"));
+
+        // After second TTL elapses, overlay clears automatically.
+        assert!(wait_until(Duration::from_millis(400), || {
+            AgentBridge::get_overlay_highlight().is_none()
+        }));
+        host.overlay_manager().unsubscribe(sub_id);
+        assert!(seen_events.lock().unwrap().len() >= 3);
+
+        // 3. Real turn: read_ui caches mock Safari snapshot -> highlight_element resolves `#1` -> sets overlay!
+        let ack1 = AgentBridge::send_turn(JsSendTurnInput {
+            text: "帮我高亮地址栏".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        assert!(ack1.accepted);
+        assert!(wait_until(Duration::from_secs(2), || {
+            UiBridge::get_snapshot()
+                .blocks
+                .iter()
+                .any(|b| b.content.contains("已高亮目标地址栏") && b.completed)
+        }));
+        let hl = AgentBridge::get_overlay_highlight()
+            .expect("highlight_element must populate active overlay highlight");
+        assert_eq!(hl.kind, "pointer");
+        assert_eq!(
+            hl.rect,
+            JsOverlayRect {
+                x: 260,
+                y: 96,
+                width: 680,
+                height: 28,
+            }
+        );
+        assert_eq!(hl.label.as_deref(), Some("地址栏"));
+
+        // Manual clearOverlayHighlight clears immediately.
+        assert!(AgentBridge::clear_overlay_highlight());
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        // 4. ApprovalRequested with target_rect automatically shows ApprovalPreview overlay,
+        //    and ApprovalResolved immediately clears it!
+        let ack2 = AgentBridge::send_turn(JsSendTurnInput {
+            text: "帮我点击发送按钮".to_owned(),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        assert!(ack2.accepted);
+
+        let mut req_id = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            let Some(ov) = AgentBridge::get_overlay_highlight() else {
+                return false;
+            };
+            if ov.kind == "approval_preview" && ov.request_id.is_some() {
+                req_id = ov.request_id.clone();
+                return true;
+            }
+            false
+        }));
+        let active_apr_ov = AgentBridge::get_overlay_highlight().unwrap();
+        assert_eq!(
+            active_apr_ov.rect,
+            JsOverlayRect {
+                x: 320,
+                y: 140,
+                width: 180,
+                height: 42,
+            }
+        );
+        assert_eq!(active_apr_ov.label.as_deref(), Some("发送消息按钮"));
+
+        // Verify JsBlockMeta also carries target_rect.
+        assert!(UiBridge::get_snapshot().blocks.iter().any(|b| {
+            b.meta.as_ref().is_some_and(|m| {
+                m.meta_type == "approval"
+                    && m.target_rect
+                        == Some(JsOverlayRect {
+                            x: 320,
+                            y: 140,
+                            width: 180,
+                            height: 42,
+                        })
+            })
+        }));
+
+        // Approving immediately clears ApprovalPreview overlay.
+        let resolved = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+            request_id: req_id.unwrap(),
+            approved: true,
+            reason: None,
+        })
+        .unwrap();
+        assert!(resolved.applied);
+        assert!(wait_until(Duration::from_secs(2), || {
+            AgentBridge::get_overlay_highlight().is_none()
+        }));
+
+        // 5. EmergencyStop clears any active overlay immediately.
+        AgentBridge::trigger_test_overlay_highlight(
+            "pointer".to_owned(),
+            JsOverlayRect {
+                x: 50,
+                y: 50,
+                width: 80,
+                height: 30,
+            },
+            Some("Before E-Stop".to_owned()),
+            None,
+            Some(5000),
+        )
+        .unwrap();
+        assert!(AgentBridge::get_overlay_highlight().is_some());
+        let _ = AgentBridge::emergency_stop();
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_overlay_priority_bg_fallback_and_non_stealing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mgr = agent_host::OverlayHighlightManager::new(shutdown, Some("conv-a".to_owned()));
+
+        let rect_fg = OverlayRect::new(10, 10, 100, 30).unwrap();
+        let rect_bg1 = OverlayRect::new(200, 20, 120, 32).unwrap();
+        let rect_bg2 = OverlayRect::new(400, 30, 140, 34).unwrap();
+        let rect_ptr = OverlayRect::new(600, 40, 90, 24).unwrap();
+
+        // Pointer shown first; foreground approval supersedes it immediately.
+        mgr.show_pointer(&handle, Some("conv-a".to_owned()), rect_ptr, Some("Ptr".to_owned()), None);
+        assert_eq!(mgr.current().unwrap().kind, OverlayHighlightKind::Pointer);
+
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-fg".to_owned(),
+            "req-fg".to_owned(),
+            false,
+            Some(rect_fg),
+            Some("FG Action".to_owned()),
+            None,
+        );
+        assert_eq!(mgr.current().unwrap().request_id.as_deref(), Some("req-fg"));
+        assert_eq!(mgr.current().unwrap().rect, rect_fg);
+
+        // Concurrent background approvals arrive while req-fg is pending: MUST NOT steal highlight!
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-bg1".to_owned(),
+            "req-bg1".to_owned(),
+            true,
+            Some(rect_bg1),
+            Some("BG 1".to_owned()),
+            None,
+        );
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-bg2".to_owned(),
+            "req-bg2".to_owned(),
+            true,
+            Some(rect_bg2),
+            Some("BG 2".to_owned()),
+            None,
+        );
+        assert_eq!(
+            mgr.current().unwrap().request_id.as_deref(),
+            Some("req-fg"),
+            "background approvals must not preempt foreground approval"
+        );
+
+        // Resolving foreground req-fg automatically falls back to FIFO first background req-bg1.
+        assert!(mgr.resolve_approval("req-fg"));
+        let cur = mgr.current().expect("must fall back to req-bg1");
+        assert_eq!(cur.request_id.as_deref(), Some("req-bg1"));
+        assert_eq!(cur.rect, rect_bg1);
+
+        // Resolving later req-bg2 MUST NOT extinguish req-bg1!
+        assert!(mgr.resolve_approval("req-bg2"));
+        let still_bg1 = mgr.current().expect("resolving req-bg2 must keep req-bg1 lit");
+        assert_eq!(still_bg1.request_id.as_deref(), Some("req-bg1"));
+
+        // A foreground approval with target_rect=None hides req-bg1 while pending (no mis-pointing),
+        // then restoring req-bg1 once resolved.
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-fg2".to_owned(),
+            "req-fg-norect".to_owned(),
+            false,
+            None,
+            Some("Quit App".to_owned()),
+            None,
+        );
+        assert!(
+            mgr.current().is_none(),
+            "foreground approval without rect must suppress lower-priority bg rect"
+        );
+        assert!(mgr.resolve_approval("req-fg-norect"));
+        assert_eq!(mgr.current().unwrap().request_id.as_deref(), Some("req-bg1"));
+
+        // Resolving final approval falls back cleanly to unexpired Pointer.
+        assert!(mgr.resolve_approval("req-bg1"));
+        let ptr = mgr.current().expect("should fall back to unexpired pointer");
+        assert_eq!(ptr.kind, OverlayHighlightKind::Pointer);
+        assert_eq!(ptr.rect, rect_ptr);
+    }
+
+    #[test]
+    fn m4_pr3_foreground_interrupt_preserves_bg_approval_while_emergency_stop_clears_all() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-fg-interrupt-vs-bg");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "approval_preview_tool_rect": { "x": 150, "y": 220, "width": 160, "height": 36 },
+            "steps": [
+                {
+                    "chunks": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call-bg-apr",
+                            "name": "mock_approval_preview_action",
+                            "args": { "label": "后台发送" }
+                        }
+                    ]
+                },
+                {
+                    "chunks": [
+                        { "type": "delay", "ms": 2000 },
+                        { "type": "text", "text": "slow foreground" }
+                    ]
+                }
+            ]
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        let conv = AgentBridge::create_conversation(Some("Interrupt Isolation".to_owned()));
+        let _ = AgentBridge::switch_conversation(conv.id.clone()).unwrap();
+
+        // 1. Start background task that blocks awaiting approval with target_rect.
+        let bg_ack = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            text: "后台执行操作".to_owned(),
+            concurrency_policy: Some("background".to_owned()),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        assert!(bg_ack.accepted);
+
+        let mut bg_req_id = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            let Some(ov) = AgentBridge::get_overlay_highlight() else {
+                return false;
+            };
+            if ov.kind == "approval_preview" && ov.label.as_deref() == Some("后台发送") {
+                bg_req_id = ov.request_id.clone();
+                return true;
+            }
+            false
+        }));
+        let bg_req_id = bg_req_id.expect("background approval request_id");
+
+        // 2. Also set a conversation Pointer (hidden beneath pending bg approval) and start a slow
+        //    foreground turn, then interrupt ONLY the foreground turn.
+        let _ = AgentBridge::trigger_test_overlay_highlight(
+            "pointer".to_owned(),
+            JsOverlayRect {
+                x: 20,
+                y: 20,
+                width: 40,
+                height: 20,
+            },
+            Some("FG Ptr".to_owned()),
+            None,
+            Some(5000),
+        )
+        .unwrap();
+        let fg_ack = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            text: "前台慢任务".to_owned(),
+            concurrency_policy: Some("interrupt".to_owned()),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        assert!(fg_ack.accepted);
+
+        // Interrupt foreground turn: MUST NOT extinguish the pending background ApprovalPreview!
+        let interrupt_res = AgentBridge::interrupt_turn(Some(JsInterruptTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            turn_id: Some(fg_ack.turn_id.clone()),
+            reason: Some("user_cancel".to_owned()),
+        }));
+        assert!(interrupt_res.interrupted);
+
+        // Give event pump time to process TurnInterrupted for the foreground turn.
+        std::thread::sleep(Duration::from_millis(80));
+        let still_bg = AgentBridge::get_overlay_highlight()
+            .expect("foreground interrupt MUST preserve pending background ApprovalPreview");
+        assert_eq!(still_bg.kind, "approval_preview");
+        assert_eq!(still_bg.request_id.as_deref(), Some(bg_req_id.as_str()));
+
+        // 3. EmergencyStop globally clears everything (including background ApprovalPreview).
+        let _ = AgentBridge::emergency_stop();
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_inactive_conversation_isolation_switch_recompute_and_delete_cleanup() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-conv-isolation");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        let conv_a = AgentBridge::create_conversation(Some("Conv A".to_owned()));
+        let conv_b = AgentBridge::create_conversation(Some("Conv B".to_owned()));
+        // Activate Conv A.
+        let _ = AgentBridge::switch_conversation(conv_a.id.clone()).unwrap();
+
+        let host = agent_host::ensure_host().unwrap();
+        let rect_a_ptr = OverlayRect::new(30, 30, 80, 24).unwrap();
+        let rect_b_apr = OverlayRect::new(420, 180, 200, 44).unwrap();
+
+        // Pointer active in Conv A.
+        host.overlay_manager().show_pointer(
+            host.rt_handle(),
+            Some(conv_a.id.clone()),
+            rect_a_ptr,
+            Some("Conv A Ptr".to_owned()),
+            None,
+        );
+        assert_eq!(
+            AgentBridge::get_overlay_highlight().unwrap().label.as_deref(),
+            Some("Conv A Ptr")
+        );
+
+        // Non-active Conv B receives an ApprovalRequested: MUST NOT hijack Conv A's desktop!
+        host.overlay_manager().register_approval_preview(
+            host.rt_handle(),
+            conv_b.id.clone(),
+            "turn-b".to_owned(),
+            "req-b".to_owned(),
+            false,
+            Some(rect_b_apr),
+            Some("Conv B Action".to_owned()),
+            None,
+        );
+        let cur_on_a = AgentBridge::get_overlay_highlight().unwrap();
+        assert_eq!(cur_on_a.kind, "pointer");
+        assert_eq!(cur_on_a.label.as_deref(), Some("Conv A Ptr"));
+
+        // Switching to Conv B clears Conv A's Pointer and immediately surfaces Conv B's ApprovalPreview!
+        let _ = AgentBridge::switch_conversation(conv_b.id.clone()).unwrap();
+        let cur_on_b = AgentBridge::get_overlay_highlight()
+            .expect("switching to Conv B must restore its pending ApprovalPreview");
+        assert_eq!(cur_on_b.kind, "approval_preview");
+        assert_eq!(cur_on_b.request_id.as_deref(), Some("req-b"));
+        assert_eq!(cur_on_b.label.as_deref(), Some("Conv B Action"));
+
+        // Switching back to Conv A hides Conv B's approval and does NOT resurrect cleared Pointer.
+        let _ = AgentBridge::switch_conversation(conv_a.id.clone()).unwrap();
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        // Switching back to Conv B restores req-b, then deleting Conv B purges its pending approvals.
+        let _ = AgentBridge::switch_conversation(conv_b.id.clone()).unwrap();
+        assert_eq!(
+            AgentBridge::get_overlay_highlight()
+                .unwrap()
+                .request_id
+                .as_deref(),
+            Some("req-b")
+        );
+        assert!(AgentBridge::delete_conversation(conv_b.id));
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_overlay_shutdown_guard_drops_concurrent_show() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mgr = agent_host::OverlayHighlightManager::new(
+            shutdown.clone(),
+            Some("conv-shut".to_owned()),
+        );
+        let rect = OverlayRect::new(100, 100, 120, 40).unwrap();
+
+        assert!(
+            mgr.show_pointer(&handle, Some("conv-shut".to_owned()), rect, Some("Before".to_owned()), None)
+                .is_some()
+        );
+        assert!(mgr.current().is_some());
+
+        // Simulate AgentHost::shutdown(): cancel token FIRST, then clear_all().
+        shutdown.cancel();
+        assert!(mgr.clear_all());
+        assert!(mgr.current().is_none());
+
+        // Any post-shutdown show_pointer / register_approval_preview MUST be dropped cleanly.
+        assert!(
+            mgr.show_pointer(
+                &handle,
+                Some("conv-shut".to_owned()),
+                rect,
+                Some("After Ptr".to_owned()),
+                Some(Duration::from_secs(5)),
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.register_approval_preview(
+                &handle,
+                "conv-shut".to_owned(),
+                "turn-1".to_owned(),
+                "req-after".to_owned(),
+                false,
+                Some(rect),
+                Some("After Apr".to_owned()),
+                Some(Duration::from_secs(5)),
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.current().is_none(),
+            "overlay current state must stay None after shutdown"
+        );
+    }
+
+    #[test]
+    fn m4_pr3_ax_snapshot_cache_clears_on_disable_and_conversation_transitions() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-ax-cache-clear");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "ax_permission": "granted",
+            "ax_read_enabled": true,
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        let host = agent_host::ensure_host().unwrap();
+        let sample_snap = furifuri_desktop::AxWindowSnapshot {
+            snapshot_id: "ax-cache-test-1".to_owned(),
+            pid: 4242,
+            app_name: "Safari".to_owned(),
+            bundle_id: Some("com.apple.Safari".to_owned()),
+            window_title: "Cache Check".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 5,
+            elements: Vec::new(),
+        };
+
+        // 1. Disabling ax_read_enabled via save_settings clears cached AX snapshot.
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        assert!(host.ax_snapshot_cache().latest().is_some());
+        let mut settings = AgentBridge::get_settings();
+        settings.desktop.as_mut().unwrap().ax_read_enabled = Some(false);
+        AgentBridge::save_settings(settings).unwrap();
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "disabling ax_read_enabled must clear SharedAxSnapshotCache"
+        );
+
+        // Re-enable ax_read_enabled and verify conversation create / switch / delete each clear cache.
+        let mut settings = AgentBridge::get_settings();
+        settings.desktop.as_mut().unwrap().ax_read_enabled = Some(true);
+        AgentBridge::save_settings(settings).unwrap();
+
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        assert!(host.ax_snapshot_cache().latest().is_some());
+        let c1 = AgentBridge::create_conversation(Some("Cache C1".to_owned()));
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "create_conversation must clear SharedAxSnapshotCache"
+        );
+
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        let c2 = AgentBridge::create_conversation(Some("Cache C2".to_owned()));
+        assert!(host.ax_snapshot_cache().latest().is_none());
+
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        let _ = AgentBridge::switch_conversation(c1.id.clone()).unwrap();
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "switch_conversation must clear SharedAxSnapshotCache"
+        );
+
+        host.ax_snapshot_cache().store(sample_snap);
+        assert!(AgentBridge::delete_conversation(c2.id));
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "delete_conversation must clear SharedAxSnapshotCache"
+        );
 
         assert!(AgentBridge::reset_test_runtime());
     }
