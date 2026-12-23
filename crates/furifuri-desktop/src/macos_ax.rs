@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::ptr::{NonNull, null};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,8 +26,8 @@ use furifuri_core::ScreenRect;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFIndex, CFNumber, CFString, CFType, CFTypeID, CGPoint,
-    CGSize, ConcreteType, kCFBooleanTrue,
+    CFArray, CFBoolean, CFDictionary, CFEqual, CFHash, CFIndex, CFNumber, CFString, CFType,
+    CFTypeID, CGPoint, CGSize, ConcreteType, kCFBooleanTrue,
 };
 
 use crate::ax::{
@@ -35,9 +36,9 @@ use crate::ax::{
     MAX_AX_ACTION_CHARS, MAX_AX_ACTIONS_PER_ELEMENT, MAX_AX_APP_NAME_CHARS,
     MAX_AX_BUNDLE_ID_CHARS, MAX_AX_LABEL_CHARS, MAX_AX_PLACEHOLDER_CHARS, MAX_AX_ROLE_CHARS,
     MAX_AX_VALUE_CHARS, MAX_AX_WINDOW_TITLE_CHARS, REDACTED_SECURE_VALUE,
-    is_chromium_or_electron_app, is_interactive_ax_role, is_secure_ax_role, next_ax_snapshot_id,
-    role_may_be_editable, role_supports_semantic_value, sanitize_ax_text,
-    sanitize_optional_ax_text, should_retain_ax_node,
+    count_interactive_elements, is_chromium_or_electron_app, is_secure_ax_role,
+    next_ax_snapshot_id, role_may_be_editable, role_supports_semantic_value, sanitize_ax_text,
+    sanitize_optional_ax_text, should_retain_ax_node, should_retry_manual_accessibility,
 };
 use crate::error::DesktopError;
 use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppPolicy};
@@ -65,6 +66,10 @@ pub const K_AX_VALUE_TYPE_CGSIZE: AXValueType = 2;
 
 /// Maximum retained snapshots kept in the in-process handle cache (bounded memory).
 const MAX_CACHED_SNAPSHOTS: usize = 4;
+
+/// Maximum `(pid, bundle_id)` entries retained in the on-demand `AXManualAccessibility`
+/// wake-up cache (bounded LRU preventing unbounded growth and PID-reuse collisions).
+const MAX_AWAKENED_PIDS: usize = 256;
 
 /// Maximum children enqueued from any single container node (prevents giant tables
 /// from exhausting traversal budget or memory).
@@ -202,6 +207,21 @@ pub struct OwnedAxElement(OwnedCfRef);
 unsafe impl Send for OwnedAxElement {}
 // SAFETY: `AXUIElementRef` has no unsynchronized interior mutability; HIServices serializes IPC.
 unsafe impl Sync for OwnedAxElement {}
+
+impl PartialEq for OwnedAxElement {
+    fn eq(&self, other: &Self) -> bool {
+        CFEqual(Some(self.0.as_cf_type()), Some(other.0.as_cf_type()))
+    }
+}
+
+impl Eq for OwnedAxElement {}
+
+impl Hash for OwnedAxElement {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let h = CFHash(Some(self.0.as_cf_type()));
+        h.hash(state);
+    }
+}
 
 impl OwnedAxElement {
     /// Creates the top-level `AXUIElementRef` for `pid`.
@@ -382,6 +402,8 @@ pub(crate) fn read_frontmost_window_title_if_trusted(pid: i32) -> Option<String>
     let app_elem = OwnedAxElement::application(pid)?;
     let _ = app_elem.set_messaging_timeout(0.1);
     let win_elem = resolve_frontmost_window_element(&app_elem)?;
+    // `<HIServices/AXUIElement.h>`: per-element messaging timeouts are NOT inherited by children.
+    let _ = win_elem.set_messaging_timeout(0.1);
     let attr_title = CFString::from_static_str("AXTitle");
     let raw_title = win_elem.copy_attribute(&attr_title).ok()?;
     let title = cf_to_string(raw_title.as_raw())?;
@@ -399,14 +421,15 @@ struct StoredAxSnapshot {
 /// Production macOS Accessibility semantic tree reader.
 ///
 /// Maintains:
-/// - `awakened_pids`: PIDs for which `AXManualAccessibility = true` has been enabled on demand;
+/// - `awakened_pids`: bounded LRU cache (`<= 256` entries) of `(pid, bundle_id)` pairs for
+///   which `AXManualAccessibility = true` has been enabled on demand;
 /// - `snapshots`: bounded in-process cache mapping `(snapshot_id, element_id)` to retained
 ///   [`OwnedAxElement`] handles for downstream M4-PR3 action execution;
 /// - `sensitive_policy`: shared [`SensitiveAppPolicy`] enforced before traversal and after
 ///   reading `window_title`.
 pub struct MacOsAxReaderExecutor {
     sensitive_policy: Arc<SensitiveAppPolicy>,
-    awakened_pids: Mutex<HashSet<i32>>,
+    awakened_pids: Mutex<VecDeque<(i32, Option<String>)>>,
     snapshots: Mutex<VecDeque<StoredAxSnapshot>>,
 }
 
@@ -424,7 +447,7 @@ impl MacOsAxReaderExecutor {
     pub fn with_sensitive_policy(sensitive_policy: Arc<SensitiveAppPolicy>) -> Self {
         Self {
             sensitive_policy,
-            awakened_pids: Mutex::new(HashSet::new()),
+            awakened_pids: Mutex::new(VecDeque::with_capacity(MAX_AWAKENED_PIDS.min(32))),
             snapshots: Mutex::new(VecDeque::with_capacity(MAX_CACHED_SNAPSHOTS)),
         }
     }
@@ -460,18 +483,30 @@ impl MacOsAxReaderExecutor {
         });
     }
 
-    fn mark_pid_awakened(&self, pid: i32) -> bool {
-        self.awakened_pids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(pid)
+    /// Records `(pid, bundle_id)` in the bounded LRU cache. Returns `true` if this identity
+    /// was newly inserted (i.e. first time awakened or PID was reused by a different bundle).
+    fn mark_pid_awakened(&self, pid: i32, bundle_id: Option<&str>) -> bool {
+        let key = (pid, bundle_id.map(ToOwned::to_owned));
+        let mut guard = self.awakened_pids.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard.iter().position(|entry| entry == &key) {
+            let existing = guard.remove(pos).expect("index verified by position()");
+            guard.push_back(existing);
+            return false;
+        }
+        // Evict any stale entry carrying the same PID under a different bundle ID.
+        guard.retain(|(p, _)| *p != pid);
+        while guard.len() >= MAX_AWAKENED_PIDS {
+            guard.pop_front();
+        }
+        guard.push_back(key);
+        true
     }
 
-    fn is_pid_awakened(&self, pid: i32) -> bool {
-        self.awakened_pids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&pid)
+    fn is_pid_awakened(&self, pid: i32, bundle_id: Option<&str>) -> bool {
+        let guard = self.awakened_pids.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .iter()
+            .any(|(p, bid)| *p == pid && bid.as_deref() == bundle_id)
     }
 }
 
@@ -535,7 +570,7 @@ impl AxReaderExecutor for MacOsAxReaderExecutor {
             window_title: None,
         };
         if let Some(blocked) = self.sensitive_policy.check(&pre_fg) {
-            return Err(DesktopError::SensitiveAppBlocked(blocked.reason));
+            return Err(DesktopError::SensitiveAppBlocked(blocked));
         }
 
         let app_elem = OwnedAxElement::application(pid).ok_or_else(|| {
@@ -551,10 +586,10 @@ impl AxReaderExecutor for MacOsAxReaderExecutor {
         let mut newly_awakened = false;
         let is_web_app =
             is_chromium_or_electron_app(raw_bundle_id.as_deref(), Some(raw_app_name.as_str()));
-        if is_web_app && !self.is_pid_awakened(pid) {
+        if is_web_app && !self.is_pid_awakened(pid, raw_bundle_id.as_deref()) {
             let manual_attr = CFString::from_static_str("AXManualAccessibility");
             let _ = app_elem.set_attribute_bool(&manual_attr, true);
-            newly_awakened = self.mark_pid_awakened(pid);
+            newly_awakened = self.mark_pid_awakened(pid, raw_bundle_id.as_deref());
         }
 
         let win_elem = resolve_frontmost_window_element(&app_elem).ok_or_else(|| {
@@ -575,24 +610,34 @@ impl AxReaderExecutor for MacOsAxReaderExecutor {
             window_title: Some(raw_window_title.clone()),
         };
         if let Some(blocked) = self.sensitive_policy.check(&full_fg) {
-            return Err(DesktopError::SensitiveAppBlocked(blocked.reason));
+            return Err(DesktopError::SensitiveAppBlocked(blocked));
         }
 
         let mut best_scan = traverse_window_tree(&win_elem, &budget, started, cancel_check)?;
 
-        // Guardrail #3 (fallback wake-up + bounded backoff retry if interactive tree is sparse):
-        let mut interactive_count = count_interactive(&best_scan.elements);
-        if interactive_count < AX_SPARSE_INTERACTIVE_THRESHOLD
-            && !best_scan.cancelled
+        // Guardrail #3 (fallback wake-up + bounded backoff retry if interactive tree is sparse
+        // after excluding traffic-light buttons, or if a newly awakened Chromium/Electron window
+        // has not exposed an AXWebArea / AXDocument yet):
+        let mut interactive_count = count_interactive_elements(&best_scan.elements);
+        if should_retry_manual_accessibility(
+            is_web_app,
+            newly_awakened,
+            interactive_count,
+            best_scan.saw_web_area,
+        ) && !best_scan.cancelled
             && started.elapsed() < budget.max_duration
         {
-            if !self.is_pid_awakened(pid) {
+            let mut should_backoff = newly_awakened;
+            if interactive_count < AX_SPARSE_INTERACTIVE_THRESHOLD {
+                // Idempotently (re-)send AXManualAccessibility when tree is still sparse
+                // (e.g. Electron window created after initial wake-up or previously unrecognized app).
                 let manual_attr = CFString::from_static_str("AXManualAccessibility");
                 let _ = app_elem.set_attribute_bool(&manual_attr, true);
-                newly_awakened = self.mark_pid_awakened(pid);
+                let inserted = self.mark_pid_awakened(pid, raw_bundle_id.as_deref());
+                should_backoff = should_backoff || inserted || is_web_app;
             }
 
-            if newly_awakened {
+            if should_backoff {
                 for &delay_ms in AX_MANUAL_WAKEUP_RETRY_DELAYS_MS {
                     let Some(remaining) = budget.max_duration.checked_sub(started.elapsed()) else {
                         break;
@@ -601,8 +646,8 @@ impl AxReaderExecutor for MacOsAxReaderExecutor {
                     if remaining < Duration::from_millis(30) {
                         break;
                     }
-                    let sleep_for =
-                        Duration::from_millis(delay_ms).min(remaining.saturating_sub(Duration::from_millis(25)));
+                    let sleep_for = Duration::from_millis(delay_ms)
+                        .min(remaining.saturating_sub(Duration::from_millis(25)));
                     if sleep_cancellable(sleep_for, cancel_check) {
                         return Err(DesktopError::TimedOut(
                             "AX tree read cancelled during manual accessibility backoff".to_owned(),
@@ -613,17 +658,25 @@ impl AxReaderExecutor for MacOsAxReaderExecutor {
                     }
                     let retry_win = resolve_frontmost_window_element(&app_elem)
                         .unwrap_or_else(|| win_elem.clone());
+                    let _ = retry_win.set_messaging_timeout(budget.messaging_timeout_secs);
                     let retry_scan =
                         traverse_window_tree(&retry_win, &budget, started, cancel_check)?;
-                    let retry_interactive = count_interactive(&retry_scan.elements);
-                    if retry_interactive > interactive_count
+                    let retry_interactive = count_interactive_elements(&retry_scan.elements);
+                    let better_web = retry_scan.saw_web_area && !best_scan.saw_web_area;
+                    if better_web
+                        || retry_interactive > interactive_count
                         || (retry_interactive == interactive_count
                             && retry_scan.elements.len() > best_scan.elements.len())
                     {
                         best_scan = retry_scan;
                         interactive_count = retry_interactive;
                     }
-                    if interactive_count >= AX_SPARSE_INTERACTIVE_THRESHOLD {
+                    if !should_retry_manual_accessibility(
+                        is_web_app,
+                        newly_awakened,
+                        interactive_count,
+                        best_scan.saw_web_area,
+                    ) {
                         break;
                     }
                 }
@@ -652,13 +705,7 @@ struct TraversalResult {
     handles: HashMap<String, OwnedAxElement>,
     truncated: bool,
     cancelled: bool,
-}
-
-fn count_interactive(elements: &[AxElementSnapshot]) -> usize {
-    elements
-        .iter()
-        .filter(|e| is_interactive_ax_role(&e.role) || e.is_editable || e.is_secure)
-        .count()
+    saw_web_area: bool,
 }
 
 /// Sleeps for `duration` in `10ms` slices; returns `true` if `cancel_check` triggered.
@@ -782,8 +829,11 @@ fn traverse_window_tree(
     let max_visited_raw = budget.max_nodes.saturating_mul(8).max(1500);
     let mut visited_raw: usize = 0;
     let mut truncated = false;
+    let mut saw_web_area = false;
     let mut elements: Vec<AxElementSnapshot> = Vec::new();
     let mut handles: HashMap<String, OwnedAxElement> = HashMap::new();
+    let mut visited: HashSet<OwnedAxElement> = HashSet::new();
+    visited.insert(win_elem.clone());
 
     let mut queue: VecDeque<(OwnedAxElement, usize)> = VecDeque::new();
     // Seed BFS from the window's direct children (depth 1).
@@ -793,7 +843,9 @@ fn traverse_window_tree(
             truncated = true;
         }
         for child in children {
-            queue.push_back((child, 1));
+            if visited.insert(child.clone()) {
+                queue.push_back((child, 1));
+            }
         }
     }
 
@@ -816,6 +868,10 @@ fn traverse_window_tree(
             break;
         }
         visited_raw += 1;
+
+        // `<HIServices/AXUIElement.h>`: messaging timeouts apply strictly to the individual
+        // AXUIElementRef (not inherited by children). Pure in-process field write, zero IPC.
+        let _ = elem.set_messaging_timeout(budget.messaging_timeout_secs);
 
         let values_cf = match elem.copy_multiple_attributes(&batch_attrs) {
             Ok(cf) => cf,
@@ -854,17 +910,33 @@ fn traverse_window_tree(
             .map(|s| sanitize_ax_text(&s, MAX_AX_ROLE_CHARS))
             .filter(|s| !s.is_empty());
 
-        // Enqueue children if still within depth budget.
-        if depth < budget.max_depth && !p_children.is_null() {
-            let (children, clipped) = extract_ax_children(p_children, MAX_CHILDREN_PER_NODE);
-            if clipped {
+        if matches!(role.as_str(), "AXWebArea" | "AXDocument") {
+            saw_web_area = true;
+        }
+
+        // Guardrail #4 & Follow-up-3: determine secure role BEFORE enqueuing children so we
+        // never traverse inside an AXSecureTextField's internal sub-elements or query AXValue.
+        let is_secure = is_secure_ax_role(&role, subrole.as_deref());
+
+        // Enqueue children (deduplicated via CFHash/CFEqual) if non-secure and within depth budget.
+        if !is_secure {
+            if depth < budget.max_depth && !p_children.is_null() {
+                let (children, clipped) =
+                    extract_ax_children(p_children, MAX_CHILDREN_PER_NODE);
+                if clipped {
+                    truncated = true;
+                }
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        queue.push_back((child, depth + 1));
+                    }
+                }
+            } else if depth >= budget.max_depth
+                && !p_children.is_null()
+                && cf_array_len(p_children) > 0
+            {
                 truncated = true;
             }
-            for child in children {
-                queue.push_back((child, depth + 1));
-            }
-        } else if depth >= budget.max_depth && !p_children.is_null() && cf_array_len(p_children) > 0 {
-            truncated = true;
         }
 
         if role.is_empty() {
@@ -890,8 +962,6 @@ fn traverse_window_tree(
             _ => None,
         };
 
-        // Guardrail #4: AXSecureTextField NEVER queries AXValue over IPC!
-        let is_secure = is_secure_ax_role(&role, subrole.as_deref());
         let is_editable = if role_may_be_editable(&role) {
             elem.is_attribute_settable(&a_value).unwrap_or(enabled)
         } else {
@@ -973,6 +1043,7 @@ fn traverse_window_tree(
         handles,
         truncated,
         cancelled: false,
+        saw_web_area,
     })
 }
 
@@ -1150,4 +1221,37 @@ fn extract_cf_string_array(raw: RawCFTypeRef, max_take: usize, max_chars: usize)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn followup_1_awakened_pid_cache_is_bounded_lru_and_handles_pid_reuse() {
+        let exec = MacOsAxReaderExecutor::new();
+
+        // First mark inserts; repeat with same (pid, bundle_id) refreshes LRU and returns false.
+        assert!(exec.mark_pid_awakened(100, Some("com.google.Chrome")));
+        assert!(exec.is_pid_awakened(100, Some("com.google.Chrome")));
+        assert!(!exec.mark_pid_awakened(100, Some("com.google.Chrome")));
+
+        // PID reuse by a different bundle_id is detected as NOT awakened and replaces the stale entry.
+        assert!(!exec.is_pid_awakened(100, Some("com.microsoft.VSCode")));
+        assert!(exec.mark_pid_awakened(100, Some("com.microsoft.VSCode")));
+        assert!(!exec.is_pid_awakened(100, Some("com.google.Chrome")));
+        assert!(exec.is_pid_awakened(100, Some("com.microsoft.VSCode")));
+
+        // Bounded LRU eviction caps size at MAX_AWAKENED_PIDS (256).
+        for pid in 1000..(1000 + MAX_AWAKENED_PIDS as i32 + 20) {
+            assert!(exec.mark_pid_awakened(pid, Some("com.example.app")));
+        }
+        let len = exec.awakened_pids.lock().unwrap().len();
+        assert_eq!(len, MAX_AWAKENED_PIDS);
+        assert!(!exec.is_pid_awakened(100, Some("com.microsoft.VSCode")));
+        assert!(exec.is_pid_awakened(
+            1000 + MAX_AWAKENED_PIDS as i32 + 19,
+            Some("com.example.app")
+        ));
+    }
 }

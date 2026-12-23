@@ -131,8 +131,11 @@ fn main() {
         Err(DesktopError::PermissionRequired(msg)) => {
             println!("OS_PERMISSION_REQUIRED: {msg}");
         }
-        Err(DesktopError::SensitiveAppBlocked(msg)) => {
-            println!("SENSITIVE_APP_BLOCKED: {msg}");
+        Err(DesktopError::SensitiveAppBlocked(matched)) => {
+            println!(
+                "SENSITIVE_APP_BLOCKED: {} (rule={})",
+                matched.reason, matched.rule
+            );
         }
         Err(DesktopError::UnsupportedOs(msg) | DesktopError::UnsupportedPlatform(msg)) => {
             println!("UNSUPPORTED_OS: {msg}");

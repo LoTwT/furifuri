@@ -15,6 +15,7 @@
 //!    JPEG encoding inside the `SCScreenshotManager` completion handler stack frame (wrapped in
 //!    `autoreleasepool`, NEVER sending a raw `*mut CGImage` across threads).
 
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -23,10 +24,13 @@ use furifuri_core::{ScreenCaptureMeta, ScreenRect};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSWorkspace;
-use objc2_core_foundation::{CFDictionary, CFMutableData, CFNumber, CFString};
+use objc2_core_foundation::{
+    CFDictionary, CFIndex, CFMutableData, CFNumber, CFString, CFType,
+};
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayPixelsWide, CGEvent, CGImage, CGMainDisplayID,
-    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, CGWindowListCopyWindowInfo,
+    CGWindowListOption, kCGNullWindowID, kCGWindowLayer, kCGWindowName, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSError, NSProcessInfo};
 use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
@@ -35,6 +39,7 @@ use objc2_screen_capture_kit::{
     SCWindow,
 };
 
+use crate::ax::{MAX_AX_WINDOW_TITLE_CHARS, sanitize_ax_text};
 use crate::error::DesktopError;
 use crate::screen_capture::{
     CapturedFrame, DEFAULT_JPEG_QUALITY, DisplayCandidate, MAX_CAPTURE_LONG_EDGE_PX,
@@ -42,6 +47,73 @@ use crate::screen_capture::{
     compute_scaled_dimensions, is_valid_jpeg_magic, now_unix_ms, select_target_display_and_window,
 };
 use crate::sensitive_app::ForegroundAppInfo;
+
+/// Reads the frontmost normal-layer (`kCGWindowLayer == 0`) window title owned by `pid`
+/// via zero-prompt `CGWindowListCopyWindowInfo`.
+///
+/// Works whenever Screen Recording permission is granted even if Accessibility permission
+/// has NOT been granted, so System Settings privacy/security panels are reliably detected
+/// before capturing a frame.
+fn read_cg_window_title_for_pid(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+    let count = list.len();
+    let owner_key: *const c_void = unsafe { (kCGWindowOwnerPID as *const CFString).cast() };
+    let layer_key: *const c_void = unsafe { (kCGWindowLayer as *const CFString).cast() };
+    let name_key: *const c_void = unsafe { (kCGWindowName as *const CFString).cast() };
+
+    for idx in 0..count {
+        // SAFETY: `idx < count` and `list` is retained for the loop duration.
+        let item_raw = unsafe { list.value_at_index(idx as CFIndex) };
+        if item_raw.is_null() {
+            continue;
+        }
+        // SAFETY: `item_raw` is a live borrowed CFTypeRef inside `list`.
+        let item_cf: &CFType = unsafe { &*item_raw.cast::<CFType>() };
+        let Some(dict) = item_cf.downcast_ref::<CFDictionary>() else {
+            continue;
+        };
+
+        let owner_raw = unsafe { dict.value(owner_key) };
+        if owner_raw.is_null() {
+            continue;
+        }
+        let owner_pid = unsafe { &*owner_raw.cast::<CFType>() }
+            .downcast_ref::<CFNumber>()
+            .and_then(|n| n.as_i32());
+        if owner_pid != Some(pid) {
+            continue;
+        }
+
+        let layer_raw = unsafe { dict.value(layer_key) };
+        if layer_raw.is_null() {
+            continue;
+        }
+        let layer = unsafe { &*layer_raw.cast::<CFType>() }
+            .downcast_ref::<CFNumber>()
+            .and_then(|n| n.as_i32());
+        if layer != Some(0) {
+            continue;
+        }
+
+        let name_raw = unsafe { dict.value(name_key) };
+        if name_raw.is_null() {
+            continue;
+        }
+        if let Some(title_str) = unsafe { &*name_raw.cast::<CFType>() }
+            .downcast_ref::<CFString>()
+            .map(|s| sanitize_ax_text(&s.to_string(), MAX_AX_WINDOW_TITLE_CHARS))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(title_str);
+        }
+    }
+    None
+}
 
 /// Returns the host macOS `(major, minor, patch)` version via `NSProcessInfo`.
 pub fn macos_os_version() -> (isize, isize, isize) {
@@ -99,7 +171,8 @@ impl ScreenCaptureExecutor for MacOsScreenCaptureExecutor {
                 .bundleIdentifier()
                 .map(|s| s.to_string().trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let window_title = crate::macos_ax::read_frontmost_window_title_if_trusted(pid);
+            let window_title = read_cg_window_title_for_pid(pid)
+                .or_else(|| crate::macos_ax::read_frontmost_window_title_if_trusted(pid));
             Some(ForegroundAppInfo {
                 pid: Some(pid),
                 app_name,

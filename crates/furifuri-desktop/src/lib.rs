@@ -34,9 +34,11 @@ pub use ax::{
     DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_DURATION, DEFAULT_AX_MAX_NODES,
     DEFAULT_AX_MESSAGING_TIMEOUT_SECS, MAX_AX_APP_NAME_CHARS, MAX_AX_LABEL_CHARS,
     MAX_AX_PLACEHOLDER_CHARS, MAX_AX_VALUE_CHARS, MAX_AX_WINDOW_TITLE_CHARS, MockAxReaderExecutor,
-    REDACTED_SECURE_VALUE, default_ax_reader_executor, is_chromium_or_electron_app,
-    is_interactive_ax_role, is_secure_ax_role, sanitize_ax_element, sanitize_ax_snapshot,
-    sanitize_ax_text, should_retain_ax_node,
+    REDACTED_SECURE_VALUE, count_interactive_elements, default_ax_reader_executor,
+    is_chromium_or_electron_app, is_interactive_ax_role, is_secure_ax_role,
+    is_window_traffic_light_subrole, next_ax_snapshot_id, sanitize_ax_element,
+    sanitize_ax_snapshot, sanitize_ax_text, should_retain_ax_node,
+    should_retry_manual_accessibility,
 };
 pub use error::{DesktopActionError, DesktopError};
 pub use executor::{
@@ -67,8 +69,9 @@ pub use screen_capture::{
     DisplayCandidate, MAX_CAPTURE_LONG_EDGE_PX, MockScreenCaptureExecutor,
     ScreenCaptureExecutor, ScreenCaptureNoticeCallback, ScreenCaptureObservationSource,
     ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent, WindowCandidate,
-    compute_scaled_dimensions, default_screen_capture_executor, is_valid_jpeg_magic,
-    make_synthetic_jpeg_bytes, select_target_display_and_window,
+    WindowTitleCandidate, compute_scaled_dimensions, default_screen_capture_executor,
+    is_valid_jpeg_magic, make_synthetic_jpeg_bytes, select_frontmost_window_title_for_pid,
+    select_target_display_and_window,
 };
 pub use sensitive_app::{
     DEFAULT_PRIVACY_PANEL_TITLE_KEYWORDS, DEFAULT_SENSITIVE_APP_EXACT_NAMES,
@@ -79,9 +82,9 @@ pub use sensitive_app::{
 pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
 pub use stub_ax::StubAxReaderExecutor;
 pub use tools::{
-    CaptureScreenTool, DEFAULT_READ_UI_TIMEOUT, OpenAppTool, OpenUrlTool, QuitAppTool, ReadUiTool,
-    RevealPathTool, SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
-    register_read_ui_tool, register_screen_capture_tool,
+    CaptureScreenTool, DEFAULT_READ_UI_TIMEOUT, MAX_READ_UI_TOOL_DEPTH, OpenAppTool, OpenUrlTool,
+    QuitAppTool, ReadUiTool, RevealPathTool, SharedDesktopPolicy, register_all_desktop_tools,
+    register_desktop_tools, register_read_ui_tool, register_screen_capture_tool,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -1806,5 +1809,304 @@ mod tests {
         assert!(!out.is_error);
         assert_eq!(out.response["status"], json!("unsupported"));
         assert_eq!(out.response["os_permission"], json!("unsupported"));
+    }
+
+    #[test]
+    fn required_1_capture_screen_frontmost_info_runs_in_spawn_blocking_without_starving_runtime() {
+        use std::time::{Duration, Instant};
+
+        use furifuri_agent::AgentError;
+        use furifuri_core::BlobStore;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build 2-thread Tokio runtime");
+
+        rt.block_on(async {
+            let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+            let blob_dir = std::env::temp_dir().join(format!(
+                "furifuri-desktop-req1-{}-{nonce}",
+                std::process::id()
+            ));
+            let blobs = Arc::new(BlobStore::open(blob_dir.clone()).unwrap());
+            let exec = Arc::new(MockScreenCaptureExecutor::new(
+                ScreenCapturePermissionStatus::Granted,
+            ));
+            exec.set_frontmost_delay(Duration::from_millis(450));
+            exec.set_frontmost_app(Some(ForegroundAppInfo::new(
+                Some(9001),
+                Some("1Password"),
+                Some("com.1password.1password"),
+                Some("Vault"),
+            )));
+
+            let policy = SharedDesktopPolicy::new(DesktopSettings {
+                screen_capture_enabled: true,
+                ..DesktopSettings::default()
+            });
+            let tool = Arc::new(CaptureScreenTool::new(
+                Arc::clone(&exec) as Arc<dyn ScreenCaptureExecutor>,
+                Arc::clone(&blobs),
+                policy,
+            ));
+
+            // 1. Two parallel slow frontmost_app_info() calls must NOT starve async heartbeat on 2-thread runtime.
+            let t1 = Arc::clone(&tool);
+            let t2 = Arc::clone(&tool);
+            let h1 = tokio::spawn(async move { t1.execute(json!({}), make_ctx()).await });
+            let h2 = tokio::spawn(async move { t2.execute(json!({}), make_ctx()).await });
+
+            let hb_started = Instant::now();
+            let hb = tokio::spawn(async {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            hb.await.unwrap();
+            assert!(
+                hb_started.elapsed() < Duration::from_millis(100),
+                "slow frontmost_app_info must run in spawn_blocking without starving Tokio worker threads"
+            );
+
+            let r1 = h1.await.unwrap().unwrap();
+            let r2 = h2.await.unwrap().unwrap();
+            assert_eq!(r1.response["status"], json!("sensitive_app_blocked"));
+            assert_eq!(r1.response["rule"], json!("sensitive_bundle_id"));
+            assert_eq!(r1.response["window_title"], json!("Vault"));
+            assert_eq!(r2.response["status"], json!("sensitive_app_blocked"));
+            assert_eq!(exec.capture_call_count(), 0);
+
+            // 2. Cancelling while frontmost_app_info() is blocked returns AgentError::Cancelled < 150ms.
+            let cancel_token = CancellationToken::new();
+            let trigger = cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                trigger.cancel();
+            });
+            let started = Instant::now();
+            let err = tool
+                .execute(
+                    json!({}),
+                    ToolContext {
+                        conversation_id: "conv-req1".into(),
+                        turn_id: "turn-req1".into(),
+                        call_id: "call-req1".into(),
+                        cancel_token,
+                        is_context_tainted: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AgentError::Cancelled));
+            assert!(started.elapsed() < Duration::from_millis(150));
+
+            let _ = fs::remove_dir_all(&blob_dir);
+        });
+    }
+
+    #[tokio::test]
+    async fn required_2_and_followup_4_cg_window_title_blocks_system_settings_privacy_panel_with_unified_json() {
+        use furifuri_core::BlobStore;
+
+        // 1. Pure z-order title selection skips non-matching PIDs, non-zero layers, and empty titles.
+        let windows = vec![
+            WindowTitleCandidate {
+                owner_pid: 555,
+                layer: 25, // status/overlay layer
+                title: Some("Status Overlay".to_owned()),
+            },
+            WindowTitleCandidate {
+                owner_pid: 999,
+                layer: 0,
+                title: Some("Other App".to_owned()),
+            },
+            WindowTitleCandidate {
+                owner_pid: 555,
+                layer: 0,
+                title: Some("   ".to_owned()),
+            },
+            WindowTitleCandidate {
+                owner_pid: 555,
+                layer: 0,
+                title: Some("隐私与安全性\u{202E}".to_owned()),
+            },
+            WindowTitleCandidate {
+                owner_pid: 555,
+                layer: 0,
+                title: Some("Appearance".to_owned()),
+            },
+        ];
+        let picked = select_frontmost_window_title_for_pid(&windows, 555)
+            .expect("should pick first non-empty layer-0 title for pid 555");
+        assert_eq!(picked, "隐私与安全性");
+        assert_eq!(select_frontmost_window_title_for_pid(&windows, 777), None);
+
+        // 2. Without Accessibility permission, CGWindow-sourced title still blocks System Settings
+        //    privacy panels on BOTH ScreenCaptureObservationSource and CaptureScreenTool, and
+        //    emits unified structured JSON matching ReadUiTool.
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let blob_dir = std::env::temp_dir().join(format!(
+            "furifuri-desktop-req2-{}-{nonce}",
+            std::process::id()
+        ));
+        let blobs = Arc::new(BlobStore::open(blob_dir.clone()).unwrap());
+        let cap_exec = Arc::new(MockScreenCaptureExecutor::new(
+            ScreenCapturePermissionStatus::Granted,
+        ));
+        cap_exec.set_frontmost_app(Some(ForegroundAppInfo::new(
+            Some(555),
+            Some("系统设置"),
+            Some("com.apple.systempreferences"),
+            Some(picked.clone()),
+        )));
+        let desktop_policy = SharedDesktopPolicy::new(DesktopSettings {
+            screen_capture_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        let obs = ScreenCaptureObservationSource::new(
+            Arc::clone(&cap_exec) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+        )
+        .with_desktop_policy(desktop_policy.clone())
+        .with_sensitive_app_policy(Arc::clone(&sensitive));
+        match obs.capture_observation().unwrap_err() {
+            DesktopError::SensitiveAppBlocked(matched) => {
+                assert_eq!(matched.rule, "system_settings_privacy_panel");
+                assert_eq!(matched.app_name.as_deref(), Some("系统设置"));
+                assert_eq!(
+                    matched.bundle_id.as_deref(),
+                    Some("com.apple.systempreferences")
+                );
+                assert_eq!(matched.window_title.as_deref(), Some("隐私与安全性"));
+            }
+            other => panic!("expected SensitiveAppBlocked, got {other:?}"),
+        }
+
+        let cap_tool = CaptureScreenTool::new(
+            Arc::clone(&cap_exec) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            desktop_policy,
+        )
+        .with_sensitive_app_policy(Arc::clone(&sensitive));
+        let cap_blocked = cap_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(cap_blocked.response["status"], json!("sensitive_app_blocked"));
+        assert_eq!(
+            cap_blocked.response["rule"],
+            json!("system_settings_privacy_panel")
+        );
+        assert_eq!(cap_blocked.response["app_name"], json!("系统设置"));
+        assert_eq!(
+            cap_blocked.response["bundle_id"],
+            json!("com.apple.systempreferences")
+        );
+        assert_eq!(cap_blocked.response["window_title"], json!("隐私与安全性"));
+        assert_eq!(cap_exec.capture_call_count(), 0);
+
+        // Same structured JSON shape from ReadUiTool when blocked by executor AND defense-in-depth.
+        let ax_exec = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted));
+        ax_exec.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-syspriv-zh".to_owned(),
+            pid: 555,
+            app_name: "系统设置".to_owned(),
+            bundle_id: Some("com.apple.systempreferences".to_owned()),
+            window_title: "触控 ID 与密码".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 3,
+            elements: Vec::new(),
+        });
+        let read_ui = ReadUiTool::new(
+            Arc::clone(&ax_exec) as Arc<dyn AxReaderExecutor>,
+            Arc::clone(&sensitive),
+        );
+        let ax_blocked = read_ui.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(ax_blocked.response["status"], json!("sensitive_app_blocked"));
+        assert_eq!(
+            ax_blocked.response["rule"],
+            json!("system_settings_privacy_panel")
+        );
+        assert_eq!(ax_blocked.response["app_name"], json!("系统设置"));
+        assert_eq!(
+            ax_blocked.response["bundle_id"],
+            json!("com.apple.systempreferences")
+        );
+        assert_eq!(
+            ax_blocked.response["window_title"],
+            json!("触控 ID 与密码")
+        );
+
+        let _ = fs::remove_dir_all(&blob_dir);
+    }
+
+    #[tokio::test]
+    async fn required_3_and_followup_2_traffic_light_exclusion_web_area_retry_and_max_depth_clamp() {
+        // 1. Window containing ONLY the 3-4 macOS traffic-light buttons MUST report
+        //    count_interactive_elements == 0 so Electron AXManualAccessibility wake-up & retry trigger!
+        let make_btn = |id: &str, subrole: Option<&str>, label: Option<&str>| AxElementSnapshot {
+            element_id: id.to_owned(),
+            role: "AXButton".to_owned(),
+            subrole: subrole.map(ToOwned::to_owned),
+            label: label.map(ToOwned::to_owned),
+            value: None,
+            placeholder: None,
+            frame: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            is_editable: false,
+            actions: vec!["AXPress".to_owned()],
+        };
+        let traffic_lights_only = vec![
+            make_btn("#1", Some("AXCloseButton"), None),
+            make_btn("#2", Some("AXMinimizeButton"), None),
+            make_btn("#3", Some("AXZoomButton"), None),
+            make_btn("#4", Some("AXFullScreenButton"), None),
+        ];
+        assert_eq!(count_interactive_elements(&traffic_lights_only), 0);
+        assert!(should_retry_manual_accessibility(true, true, 0, false));
+        assert!(should_retry_manual_accessibility(false, false, 0, false));
+
+        // 2. Newly awakened Chromium/Electron window with toolbar buttons (>= 3) but NO AXWebArea
+        //    yet MUST still enter bounded backoff retry until AXWebArea appears.
+        let mut with_content = traffic_lights_only;
+        with_content.push(make_btn("#5", None, Some("Back")));
+        with_content.push(make_btn("#6", None, Some("Forward")));
+        with_content.push(make_btn("#7", None, Some("Reload")));
+        assert_eq!(count_interactive_elements(&with_content), 3);
+        assert!(should_retry_manual_accessibility(true, true, 3, false));
+        assert!(!should_retry_manual_accessibility(true, true, 3, true));
+        assert!(!should_retry_manual_accessibility(false, false, 3, false));
+
+        // 3. Follow-up-2: ReadUiTool `max_depth` respects caller override up to 1..=16 (above default 10).
+        let ax_exec = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted));
+        let tool = ReadUiTool::new(
+            Arc::clone(&ax_exec) as Arc<dyn AxReaderExecutor>,
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+
+        let _ = tool
+            .execute(json!({ "max_depth": 14 }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(ax_exec.last_budget().unwrap().max_depth, 14);
+
+        let _ = tool
+            .execute(json!({ "max_depth": 99 }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            ax_exec.last_budget().unwrap().max_depth,
+            MAX_READ_UI_TOOL_DEPTH
+        );
+
+        let _ = tool
+            .execute(json!({ "max_depth": 0 }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(ax_exec.last_budget().unwrap().max_depth, 1);
     }
 }

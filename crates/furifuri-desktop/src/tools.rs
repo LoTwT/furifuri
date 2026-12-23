@@ -28,13 +28,27 @@ use crate::screen_capture::{
     DEFAULT_SCREEN_CAPTURE_TIMEOUT, ScreenCaptureExecutor, ScreenCaptureNoticeCallback,
     ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent,
 };
-use crate::sensitive_app::SensitiveAppPolicy;
+use crate::sensitive_app::{SensitiveAppMatch, SensitiveAppPolicy};
 use crate::url_guard::{
     MAX_APPROVAL_URL_CHARS, format_url_for_approval, validate_and_normalize_url,
 };
 
 /// Default total async timeout wrapping blocking AX semantic tree reads (`600ms`).
 pub const DEFAULT_READ_UI_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Maximum `max_depth` parameter accepted by [`ReadUiTool`] (matches JSON schema `1..=16`).
+pub const MAX_READ_UI_TOOL_DEPTH: usize = 16;
+
+fn sensitive_app_blocked_output(matched: &SensitiveAppMatch) -> ToolOutput {
+    ToolOutput::ok(json!({
+        "status": "sensitive_app_blocked",
+        "rule": matched.rule,
+        "app_name": matched.app_name,
+        "bundle_id": matched.bundle_id,
+        "window_title": matched.window_title,
+        "message": matched.reason,
+    }))
+}
 
 struct CancelOnDrop {
     dropped: Arc<AtomicBool>,
@@ -707,18 +721,6 @@ impl AgentTool for CaptureScreenTool {
                 })));
             }
 
-            if let Some(fg) = self.executor.frontmost_app_info()
-                && let Some(blocked) = self.sensitive_policy.check(&fg)
-            {
-                return Ok(ToolOutput::ok(json!({
-                    "status": "sensitive_app_blocked",
-                    "rule": blocked.rule,
-                    "app_name": blocked.app_name,
-                    "bundle_id": blocked.bundle_id,
-                    "message": blocked.reason,
-                })));
-            }
-
             match self.executor.permission_status() {
                 ScreenCapturePermissionStatus::Denied => {
                     return Ok(ToolOutput::ok(json!({
@@ -739,6 +741,7 @@ impl AgentTool for CaptureScreenTool {
 
             let executor = Arc::clone(&self.executor);
             let blobs = Arc::clone(&self.blobs);
+            let sensitive_policy = Arc::clone(&self.sensitive_policy);
             let timeout = self.timeout;
             let started = Instant::now();
             let worker_cancel = ctx.cancel_token.child_token();
@@ -749,6 +752,22 @@ impl AgentTool for CaptureScreenTool {
                         "screen capture cancelled before execution".to_owned(),
                     ));
                 }
+
+                // Required-1: Run frontmost window/app inspection inside `spawn_blocking`
+                // so any WindowServer/AX IPC is governed by `cancel_token` & `timeout` and
+                // never blocks Tokio's async worker threads.
+                if let Some(fg) = executor.frontmost_app_info()
+                    && let Some(blocked) = sensitive_policy.check(&fg)
+                {
+                    return Err(DesktopError::SensitiveAppBlocked(blocked));
+                }
+
+                if cancel_for_worker.is_cancelled() {
+                    return Err(DesktopError::TimedOut(
+                        "screen capture cancelled after sensitive-app check".to_owned(),
+                    ));
+                }
+
                 let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
                     return Err(DesktopError::TimedOut(format!(
                         "screen capture timed out after {}ms",
@@ -820,11 +839,8 @@ impl AgentTool for CaptureScreenTool {
                         "message": msg,
                     })));
                 }
-                Ok(Ok(Err(DesktopError::SensitiveAppBlocked(msg)))) => {
-                    return Ok(ToolOutput::ok(json!({
-                        "status": "sensitive_app_blocked",
-                        "message": msg,
-                    })));
+                Ok(Ok(Err(DesktopError::SensitiveAppBlocked(matched)))) => {
+                    return Ok(sensitive_app_blocked_output(&matched));
                 }
                 Ok(Ok(Err(DesktopError::DisabledByUser(msg)))) => {
                     let os_perm = self.executor.permission_status();
@@ -1316,7 +1332,7 @@ impl AgentTool for ReadUiTool {
                 effective_budget.max_nodes = capped;
             }
             if let Some(req_depth) = args.get("max_depth").and_then(Value::as_u64) {
-                let capped = (req_depth as usize).clamp(1, effective_budget.max_depth.min(16));
+                let capped = (req_depth as usize).clamp(1, MAX_READ_UI_TOOL_DEPTH);
                 effective_budget.max_depth = capped;
             }
 
@@ -1372,11 +1388,8 @@ impl AgentTool for ReadUiTool {
                         "message": msg,
                     })));
                 }
-                Ok(Ok(Err(DesktopError::SensitiveAppBlocked(msg)))) => {
-                    return Ok(ToolOutput::ok(json!({
-                        "status": "sensitive_app_blocked",
-                        "message": msg,
-                    })));
+                Ok(Ok(Err(DesktopError::SensitiveAppBlocked(matched)))) => {
+                    return Ok(sensitive_app_blocked_output(&matched));
                 }
                 Ok(Ok(Err(err))) => {
                     return Ok(ToolOutput::err(err.to_string()));
@@ -1406,13 +1419,7 @@ impl AgentTool for ReadUiTool {
                 Some(&raw_snapshot.app_name),
                 Some(&raw_snapshot.window_title),
             ) {
-                return Ok(ToolOutput::ok(json!({
-                    "status": "sensitive_app_blocked",
-                    "rule": blocked.rule,
-                    "app_name": blocked.app_name,
-                    "bundle_id": blocked.bundle_id,
-                    "message": blocked.reason,
-                })));
+                return Ok(sensitive_app_blocked_output(&blocked));
             }
 
             // Defense-in-depth #2: guarantee AXSecureTextField redaction, BiDi stripping,

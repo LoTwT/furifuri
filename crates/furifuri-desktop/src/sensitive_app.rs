@@ -133,6 +133,14 @@ pub struct SensitiveAppMatch {
     pub app_name: Option<String>,
     #[serde(default)]
     pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub window_title: Option<String>,
+}
+
+impl std::fmt::Display for SensitiveAppMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 /// Shared privacy policy blocking password managers, credential vaults, and OS privacy
@@ -247,6 +255,9 @@ impl SensitiveAppPolicy {
         let clean_bundle = bundle_id
             .map(sanitize_label)
             .filter(|s| !s.is_empty());
+        let clean_title = window_title
+            .map(sanitize_label)
+            .filter(|s| !s.is_empty());
 
         // 1. Exact sensitive bundle ID match (password managers & OS credential vaults).
         if !norm_bundle.is_empty()
@@ -263,6 +274,7 @@ impl SensitiveAppPolicy {
                 ),
                 app_name: clean_name,
                 bundle_id: clean_bundle,
+                window_title: clean_title,
             });
         }
 
@@ -282,6 +294,7 @@ impl SensitiveAppPolicy {
                 ),
                 app_name: clean_name,
                 bundle_id: clean_bundle,
+                window_title: clean_title,
             });
         }
 
@@ -306,6 +319,7 @@ impl SensitiveAppPolicy {
                 reason: "blocked inspection of System Settings privacy/security panel".to_owned(),
                 app_name: clean_name,
                 bundle_id: clean_bundle,
+                window_title: clean_title,
             });
         }
 

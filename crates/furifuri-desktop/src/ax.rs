@@ -237,6 +237,43 @@ pub fn is_secure_ax_role(role: &str, subrole: Option<&str>) -> bool {
         || subrole.is_some_and(|s| s.trim() == "AXSecureTextField")
 }
 
+/// Returns `true` when `subrole` identifies a standard macOS window traffic-light /
+/// chrome frame button (`AXCloseButton`, `AXMinimizeButton`, `AXZoomButton`,
+/// `AXFullScreenButton`), which should not count as application content interactive nodes.
+pub fn is_window_traffic_light_subrole(subrole: Option<&str>) -> bool {
+    matches!(
+        subrole.map(str::trim),
+        Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
+    )
+}
+
+/// Counts interactive, editable, or secure semantic elements in a snapshot while excluding
+/// standard macOS window frame traffic-light buttons so sparse Electron/Chromium shells
+/// properly trigger `AXManualAccessibility` wake-up and backoff resampling.
+pub fn count_interactive_elements(elements: &[AxElementSnapshot]) -> usize {
+    elements
+        .iter()
+        .filter(|e| {
+            !is_window_traffic_light_subrole(e.subrole.as_deref())
+                && (is_interactive_ax_role(&e.role) || e.is_editable || e.is_secure)
+        })
+        .count()
+}
+
+/// Decides whether an AX scan should enter bounded `AXManualAccessibility` backoff retry:
+/// - Always when non-chrome interactive count is below [`AX_SPARSE_INTERACTIVE_THRESHOLD`];
+/// - Also for newly awakened Chromium/Electron windows that have not yet exposed an
+///   `AXWebArea` / `AXDocument` node even if native toolbar buttons are already present.
+pub fn should_retry_manual_accessibility(
+    is_web_app: bool,
+    newly_awakened: bool,
+    interactive_count: usize,
+    saw_web_area: bool,
+) -> bool {
+    interactive_count < AX_SPARSE_INTERACTIVE_THRESHOLD
+        || (is_web_app && newly_awakened && !saw_web_area)
+}
+
 /// Returns `true` for interactive Accessibility roles that should be retained in the
 /// pruned semantic tree.
 pub fn is_interactive_ax_role(role: &str) -> bool {
@@ -492,6 +529,7 @@ struct MockAxState {
     simulated_delay: Duration,
     failure: Option<DesktopError>,
     sensitive_policy: SensitiveAppPolicy,
+    last_budget: Option<AxReadBudget>,
 }
 
 /// Thread-safe, deterministic in-memory [`AxReaderExecutor`] for unit and integration tests.
@@ -560,6 +598,7 @@ impl MockAxReaderExecutor {
                 simulated_delay: Duration::ZERO,
                 failure: None,
                 sensitive_policy: SensitiveAppPolicy::default(),
+                last_budget: None,
             }),
             read_calls: AtomicUsize::new(0),
             completed_read_calls: AtomicUsize::new(0),
@@ -620,6 +659,13 @@ impl MockAxReaderExecutor {
     pub fn request_permission_call_count(&self) -> usize {
         self.request_calls.load(Ordering::SeqCst)
     }
+
+    pub fn last_budget(&self) -> Option<AxReadBudget> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_budget
+    }
 }
 
 impl AxReaderExecutor for MockAxReaderExecutor {
@@ -663,7 +709,8 @@ impl AxReaderExecutor for MockAxReaderExecutor {
 
         let budget = budget.normalized();
         let (permission, delay, failure, snapshot, sensitive_policy) = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.last_budget = Some(budget);
             (
                 guard.permission,
                 guard.simulated_delay,
@@ -721,7 +768,7 @@ impl AxReaderExecutor for MockAxReaderExecutor {
             window_title: Some(snapshot.window_title.clone()),
         };
         if let Some(blocked) = sensitive_policy.check(&fg) {
-            return Err(DesktopError::SensitiveAppBlocked(blocked.reason));
+            return Err(DesktopError::SensitiveAppBlocked(blocked));
         }
 
         let mut cleaned = sanitize_ax_snapshot(snapshot, budget.max_nodes);

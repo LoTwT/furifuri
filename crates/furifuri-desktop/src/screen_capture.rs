@@ -13,6 +13,7 @@ use furifuri_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::ax::{MAX_AX_WINDOW_TITLE_CHARS, sanitize_ax_text};
 use crate::error::DesktopError;
 use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppPolicy};
 use crate::tools::SharedDesktopPolicy;
@@ -146,6 +147,37 @@ pub struct DisplayCandidate {
     pub display_id: u32,
     pub bounds: ScreenRect,
     pub is_primary: bool,
+}
+
+/// Pure z-ordered window metadata candidate for [`select_frontmost_window_title_for_pid`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTitleCandidate {
+    pub owner_pid: i32,
+    pub layer: i32,
+    pub title: Option<String>,
+}
+
+/// Picks the first non-empty normal-layer (`layer == 0`) window title owned by `target_pid`
+/// in front-to-back WindowServer z-order, sanitizing BiDi/control chars and capping length.
+pub fn select_frontmost_window_title_for_pid(
+    windows: &[WindowTitleCandidate],
+    target_pid: i32,
+) -> Option<String> {
+    if target_pid <= 0 {
+        return None;
+    }
+    for win in windows {
+        if win.owner_pid != target_pid || win.layer != 0 {
+            continue;
+        }
+        if let Some(raw) = win.title.as_deref() {
+            let cleaned = sanitize_ax_text(raw, MAX_AX_WINDOW_TITLE_CHARS);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
 }
 
 /// Pure window geometry candidate used by [`select_target_display_and_window`].
@@ -286,6 +318,7 @@ struct MockScreenCaptureState {
     grant_on_request: bool,
     frame: CapturedFrame,
     frontmost_app: Option<ForegroundAppInfo>,
+    frontmost_delay: Duration,
     simulated_delay: Duration,
     failure: Option<DesktopError>,
 }
@@ -326,6 +359,7 @@ impl MockScreenCaptureExecutor {
                 grant_on_request: true,
                 frame: CapturedFrame { jpeg_bytes, meta },
                 frontmost_app: None,
+                frontmost_delay: Duration::ZERO,
                 simulated_delay: Duration::ZERO,
                 failure: None,
             }),
@@ -358,6 +392,13 @@ impl MockScreenCaptureExecutor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .frontmost_app = app;
+    }
+
+    pub fn set_frontmost_delay(&self, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .frontmost_delay = delay;
     }
 
     pub fn set_simulated_delay(&self, delay: Duration) {
@@ -413,11 +454,14 @@ impl ScreenCaptureExecutor for MockScreenCaptureExecutor {
     }
 
     fn frontmost_app_info(&self) -> Option<ForegroundAppInfo> {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .frontmost_app
-            .clone()
+        let (delay, app) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.frontmost_delay, guard.frontmost_app.clone())
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        app
     }
 
     fn capture_single_frame(&self, timeout: Duration) -> Result<CapturedFrame, DesktopError> {
@@ -542,7 +586,7 @@ impl ScreenCaptureObservationSource {
         if let Some(ref fg) = foreground_info
             && let Some(blocked) = self.sensitive_policy.check(fg)
         {
-            return Err(DesktopError::SensitiveAppBlocked(blocked.reason));
+            return Err(DesktopError::SensitiveAppBlocked(blocked));
         }
 
         match self.executor.permission_status() {
