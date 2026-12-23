@@ -411,6 +411,29 @@ pub(crate) fn read_frontmost_window_title_if_trusted(pid: i32) -> Option<String>
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// Reads the live `(AXPosition, AXSize)` screen frame in global logical Points for `elem`
+/// using a single batch Mach IPC call. Returns `None` if the element handle is stale/invalid
+/// or has non-positive dimensions.
+pub(crate) fn read_element_frame(elem: &OwnedAxElement) -> Option<ScreenRect> {
+    let _ = elem.set_messaging_timeout(0.2);
+    let a_pos = CFString::from_static_str("AXPosition");
+    let a_size = CFString::from_static_str("AXSize");
+    let attrs = CFArray::<CFString>::from_objects(&[&*a_pos, &*a_size]);
+    let values_cf = elem.copy_multiple_attributes(&attrs).ok()?;
+    let arr = values_cf.as_cf_type().downcast_ref::<CFArray>()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    // SAFETY: `arr.len() >= 2` verified above.
+    let pos = extract_ax_cgpoint(unsafe { arr.value_at_index(0) })?;
+    let size = extract_ax_cgsize(unsafe { arr.value_at_index(1) })?;
+    if size.width > 0.0 && size.height > 0.0 {
+        Some(ScreenRect::new(pos.x, pos.y, size.width, size.height))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug)]
 struct StoredAxSnapshot {
     snapshot_id: String,

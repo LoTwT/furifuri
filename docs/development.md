@@ -182,7 +182,7 @@ cargo run -p furifuri-desktop --example ax_tree_probe -- --request-permission
 
 ### M4 收口实测单测基线（macOS `aarch64`）
 
-- **Rust Workspace（`cargo test --workspace --locked`）**：**`383 / 383 passed`**（`furifuri-core` `56` / `furifuri-net` `8` / `furifuri-storage` `26` / `furifuri-agent` `72` [`27` lib + `45` integration] / `furifuri-voice` `73` [`27` lib + `19` orchestrator + `9` providers + `18` router_golden] / `furifuri-ptt` `19` / `furifuri-audio` `30` / `furifuri-desktop` `28` / `furifuri-native` `71`）。
+- **Rust Workspace（`cargo test --workspace --locked`）**：**`388 / 388 passed`**（`furifuri-core` `56` / `furifuri-net` `8` / `furifuri-storage` `26` / `furifuri-agent` `72` [`27` lib + `45` integration] / `furifuri-voice` `73` [`27` lib + `19` orchestrator + `9` providers + `18` router_golden] / `furifuri-ptt` `19` / `furifuri-audio` `30` / `furifuri-desktop` `33` / `furifuri-native` `71`）。
 - **NSH 无头测试（`nsh test`）**：**`190 / 190 passed`**（`71` 原生 + `119` TSX，含全套双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
 - **依赖与跨平台门禁**：`Cargo.lock` 零新增 crate 漂移、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
 

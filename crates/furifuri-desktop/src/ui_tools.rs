@@ -24,7 +24,7 @@ use crate::tools::{
     DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, SharedAxSnapshotCache, SharedDesktopPolicy,
 };
 use crate::ui_action::{
-    MAX_UI_TYPE_TEXT_CHARS, UiActionAbort, UiActionExecutor, UiActionTarget,
+    MAX_UI_TYPE_TEXT_CHARS, SubmitTarget, UiActionAbort, UiActionExecutor, UiActionTarget,
     is_commit_or_destructive_element,
 };
 
@@ -137,9 +137,24 @@ fn map_ui_action_abort(abort: UiActionAbort) -> Result<ToolOutput, AgentError> {
             "status": "secure_field_blocked",
             "message": msg,
         }))),
+        UiActionAbort::SelfProcessBlocked(msg) => Ok(ToolOutput::ok(json!({
+            "ok": false,
+            "status": "self_process_blocked",
+            "message": msg,
+        }))),
         UiActionAbort::TargetProcessExited(msg) => Ok(ToolOutput::ok(json!({
             "ok": false,
             "status": "target_process_exited",
+            "message": msg,
+        }))),
+        UiActionAbort::ActivationFailed(msg) => Ok(ToolOutput::ok(json!({
+            "ok": false,
+            "status": "activation_failed",
+            "message": msg,
+        }))),
+        UiActionAbort::TargetDrifted(msg) => Ok(ToolOutput::ok(json!({
+            "ok": false,
+            "status": "target_drifted",
             "message": msg,
         }))),
         UiActionAbort::PermissionRequired(msg) => Ok(ToolOutput::ok(json!({
@@ -510,7 +525,15 @@ impl AgentTool for FocusAndTypeTool {
                 }
             };
 
-            // Gate 3 (pre-exec): Hard block sensitive apps & AXSecureTextField (unbypassable).
+            // Gate 3 (pre-exec): Hard block self PID, sensitive apps & AXSecureTextField.
+            if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                return Ok(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "self_process_blocked",
+                    "element_id": elem.element_id,
+                    "message": "Refusing focus_and_type targeting Furifuri's own process.",
+                })));
+            }
             if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
                 return Ok(ToolOutput::ok(json!({
                     "ok": false,
@@ -854,7 +877,15 @@ impl AgentTool for PressElementTool {
                 }
             };
 
-            // Gate 3 (pre-exec): Hard block sensitive apps & AXSecureTextField.
+            // Gate 3 (pre-exec): Hard block self PID, sensitive apps & AXSecureTextField.
+            if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                return Ok(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "self_process_blocked",
+                    "element_id": elem.element_id,
+                    "message": "Refusing press_element targeting Furifuri's own process.",
+                })));
+            }
             if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
                 return Ok(ToolOutput::ok(json!({
                     "ok": false,
@@ -972,7 +1003,7 @@ impl SubmitElementTool {
     fn resolve_for_assessment(
         &self,
         args: &Value,
-        ctx: &ToolAssessmentContext,
+        _ctx: &ToolAssessmentContext,
     ) -> (Option<String>, Option<OverlayRect>, bool, String) {
         let element_id = args
             .get("element_id")
@@ -998,34 +1029,57 @@ impl SubmitElementTool {
             let high_risk =
                 is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name));
             let summary = format!(
-                "在 {} 的「{}」（{} / {}）发送回车提交",
+                "在 {}「{}」的「{}」（pid {} / {} / {}）发送回车提交",
                 sanitize_ax_text(&snapshot.app_name, 48),
+                sanitize_ax_text(&snapshot.window_title, 48),
                 elem_label,
+                snapshot.pid,
                 elem.element_id,
                 snapshot.snapshot_id
             );
             return (Some(target_app), target_rect, high_risk, summary);
         }
 
-        let fg_app = ctx.foreground.as_ref().map(|f| {
-            let name = sanitize_ax_text(&f.app_name, 64);
-            match f.bundle_id.as_deref() {
-                Some(bid) if !bid.trim().is_empty() => {
-                    format!("{name} ({})", sanitize_ax_text(bid, 96))
-                }
-                _ => name,
-            }
-        });
-        let high_risk = ctx.foreground.as_ref().is_some_and(|f| {
-            is_high_risk_sink_app(f.bundle_id.as_deref(), Some(&f.app_name))
-        });
-        let summary = match (&fg_app, element_id) {
-            (Some(app), Some(id)) => format!("在 {app} 的目标元素 {id} 发送回车提交"),
-            (Some(app), None) => format!("在当前前台应用 {app} 发送回车提交"),
-            (None, Some(id)) => format!("在目标元素 {id} 发送回车提交"),
-            (None, None) => "在当前前台焦点控件发送回车提交".to_owned(),
+        // HIGH-3: Even when `element_id` is omitted, bind strictly to the fresh AX snapshot
+        // `(snapshot_id, pid, app_name, bundle_id, window_title)` and live frontmost PID so
+        // window switching or snapshot expiry between approval and execution triggers SHA-256
+        // `approval_binding_hash` drift detection.
+        if element_id.is_none()
+            && let Ok(snapshot) = self
+                .snapshot_cache
+                .lookup_fresh_snapshot(snapshot_id, self.snapshot_max_age_ms)
+        {
+            let target_app = format_target_app(&snapshot);
+            let target_rect = snapshot
+                .window_frame
+                .as_ref()
+                .and_then(OverlayRect::from_screen_rect);
+            let live_front_pid = self.executor.frontmost_app_pid();
+            let pid_drifted = live_front_pid.is_some_and(|p| p != snapshot.pid);
+            let is_self_pid = snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32;
+            let high_risk = is_self_pid
+                || pid_drifted
+                || is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name));
+            let drift_note = match live_front_pid {
+                Some(p) if p != snapshot.pid => format!(" [前台已切换至 pid {p}]"),
+                _ => String::new(),
+            };
+            let summary = format!(
+                "在 {}「{}」（pid {} / {}）当前焦点控件发送回车提交{drift_note}",
+                sanitize_ax_text(&snapshot.app_name, 48),
+                sanitize_ax_text(&snapshot.window_title, 48),
+                snapshot.pid,
+                snapshot.snapshot_id
+            );
+            return (Some(target_app), target_rect, high_risk, summary);
+        }
+
+        // Fail-safe: missing/stale snapshot marks high_risk_sink=true and cannot blind-submit.
+        let summary = match element_id {
+            Some(id) => format!("无有效前沿窗口快照，无法定位目标元素 {id}（需先调用 read_ui）"),
+            None => "无有效前台窗口快照（需先调用 read_ui，不会盲发回车）".to_owned(),
         };
-        (fg_app, None, high_risk, summary)
+        (None, None, true, summary)
     }
 }
 
@@ -1152,6 +1206,14 @@ impl AgentTool for SubmitElementTool {
                         })));
                     }
                 };
+                if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                    return Ok(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": "self_process_blocked",
+                        "element_id": elem.element_id,
+                        "message": "Refusing submit_element targeting Furifuri's own process.",
+                    })));
+                }
                 if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
                     return Ok(ToolOutput::ok(json!({
                         "ok": false,
@@ -1169,9 +1231,50 @@ impl AgentTool for SubmitElementTool {
                 if let Some(blocked) = self.sensitive_policy.check(&snap_fg) {
                     return Ok(sensitive_app_blocked_json(&blocked));
                 }
-                Some(build_ui_action_target(&self.snapshot_cache, snapshot, elem))
+                SubmitTarget::Element(Box::new(build_ui_action_target(
+                    &self.snapshot_cache,
+                    snapshot,
+                    elem,
+                )))
             } else {
-                None
+                // HIGH-3: Targetless submit_element MUST bind to a fresh AX snapshot (<= 60s),
+                // refuse Furifuri's own PID, and enforce SensitiveAppPolicy before sending Return.
+                let snapshot = match self
+                    .snapshot_cache
+                    .lookup_fresh_snapshot(snapshot_id.as_deref(), self.snapshot_max_age_ms)
+                {
+                    Ok(snap) => snap,
+                    Err((status, message)) => {
+                        return Ok(ToolOutput::ok(json!({
+                            "ok": false,
+                            "status": status,
+                            "message": message,
+                        })));
+                    }
+                };
+                if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                    return Ok(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": "self_process_blocked",
+                        "message": "Refusing submit_element targeting Furifuri's own process.",
+                    })));
+                }
+                let snap_fg = ForegroundAppInfo {
+                    pid: Some(snapshot.pid),
+                    app_name: Some(snapshot.app_name.clone()),
+                    bundle_id: snapshot.bundle_id.clone(),
+                    window_title: Some(snapshot.window_title.clone()),
+                };
+                if let Some(blocked) = self.sensitive_policy.check(&snap_fg) {
+                    return Ok(sensitive_app_blocked_json(&blocked));
+                }
+                SubmitTarget::Window {
+                    snapshot_id: snapshot.snapshot_id,
+                    pid: snapshot.pid,
+                    app_name: snapshot.app_name,
+                    bundle_id: snapshot.bundle_id,
+                    window_title: snapshot.window_title,
+                }
             };
 
             let executor = Arc::clone(&self.executor);
@@ -1188,7 +1291,7 @@ impl AgentTool for SubmitElementTool {
                     cancel_for_worker.is_cancelled()
                         || dropped_for_worker.load(Ordering::Acquire)
                 };
-                executor.submit_element(target.as_ref(), &sensitive_policy, Some(&cancel_check))
+                executor.submit_element(&target, &sensitive_policy, Some(&cancel_check))
             });
 
             let res = tokio::select! {

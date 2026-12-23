@@ -189,6 +189,44 @@ impl SharedAxSnapshotCache {
         Ok((snapshot.snapshot_id, elem))
     }
 
+    /// Returns the latest cached [`AxWindowSnapshot`] while enforcing `max_age_ms` staleness
+    /// and optional `expected_snapshot_id` guard (used by targetless `submit_element`).
+    pub fn lookup_fresh_snapshot(
+        &self,
+        expected_snapshot_id: Option<&str>,
+        max_age_ms: u64,
+    ) -> Result<AxWindowSnapshot, (&'static str, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard.as_ref() else {
+            return Err((
+                "snapshot_not_found",
+                "No cached read_ui snapshot is available. Call read_ui first.".to_owned(),
+            ));
+        };
+        let age_ms = now_unix_ms().saturating_sub(entry.captured_at_ms);
+        if age_ms > max_age_ms {
+            return Err((
+                "stale_snapshot",
+                format!(
+                    "Cached read_ui snapshot `{}` is stale ({age_ms}ms > {max_age_ms}ms). Call read_ui again before acting.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        }
+        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
+            && entry.snapshot.snapshot_id != expected
+        {
+            return Err((
+                "snapshot_mismatch",
+                format!(
+                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        }
+        Ok(entry.snapshot.clone())
+    }
+
     /// Resolves `element_id` against the latest cached snapshot while enforcing a maximum
     /// snapshot age (`max_age_ms`, default `60_000ms`), returning `stale_snapshot` if expired.
     pub fn lookup_fresh_element(

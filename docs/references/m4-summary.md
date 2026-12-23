@@ -1,6 +1,6 @@
 # M4 总览与收口报告（`m4-summary`）
 
-> **状态**：M4 全部 5 个切片（`M4-PR0` `#34`、`M4-PR2` `#35`、`M4-PR1` `#36`、`M4-PR3` `#37` 已合入 `main@d249b73`，以及本收口 PR `M4-PR4` 待审合并）已完整交付。**macOS 全量自动化校验（`383` Rust Workspace 单测 + `190` `nsh test`）、`Cargo.lock` 零改动、双目标零 `aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / macOS Release / Windows MSVC Release 交叉检查（`cargo xwin check --release`）全部 0 警告通过**；`LO-WINDOWS` 真机全量回归按 [development.md](../development.md#5-m1-跨平台-windows-验证策略) 确立的 **macOS 优先、待 macOS M4 真机验收后集中补跑 `LO-WINDOWS`** 策略执行。  
+> **状态**：M4 全部 5 个切片（`M4-PR0` `#34`、`M4-PR2` `#35`、`M4-PR1` `#36`、`M4-PR3` `#37` 已合入 `main@d249b73`，以及本收口 PR `M4-PR4` 待审合并）已完整交付。**macOS 全量自动化校验（`388` Rust Workspace 单测 + `190` `nsh test`）、`Cargo.lock` 零改动、双目标零 `aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / macOS Release / Windows MSVC Release 交叉检查（`cargo xwin check --release`）全部 0 警告通过**；`LO-WINDOWS` 真机全量回归按 [development.md](../development.md#5-m1-跨平台-windows-验证策略) 确立的 **macOS 优先、待 macOS M4 真机验收后集中补跑 `LO-WINDOWS`** 策略执行。  
 > **关联架构**：[architecture.md](../architecture.md) §4、§8–§10  
 > **开发与验证策略**：[development.md](../development.md)  
 > **前序里程碑**：[m3-summary.md](m3-summary.md) · [m2-summary.md](m2-summary.md) · [m1-summary.md](m1-summary.md) · [m0-summary.md](m0-summary.md)
@@ -40,10 +40,10 @@ M4 围绕“动态逐次调用风险引擎 + macOS `AXUIElement` 只读语义树
 | 2 | macOS 零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --locked` | **PASS（0 匹配）** |
 | 3 | Windows 零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --target x86_64-pc-windows-msvc --locked` | **PASS（0 匹配）** |
 | 4 | 单一 `objc2` 版本核验 | `cargo tree -i objc2 --locked` | **PASS（单一 `objc2 v0.6.5`）** |
-| 5 | Rust Workspace 全量单测 | `CARGO_INCREMENTAL=0 cargo test --workspace --locked` | **383 / 383 passed**（`furifuri-core` `56` / `furifuri-net` `8` / `furifuri-storage` `26` / `furifuri-agent` `72` [`27` lib + `45` integration] / `furifuri-voice` `73` [`27` lib + `19` orchestrator + `9` providers + `18` router_golden] / `furifuri-ptt` `19` / `furifuri-audio` `30` / `furifuri-desktop` `28` / `furifuri-native` `71`） |
+| 5 | Rust Workspace 全量单测 | `CARGO_INCREMENTAL=0 cargo test --workspace --locked` | **388 / 388 passed**（`furifuri-core` `56` / `furifuri-net` `8` / `furifuri-storage` `26` / `furifuri-agent` `72` [`27` lib + `45` integration] / `furifuri-voice` `73` [`27` lib + `19` orchestrator + `9` providers + `18` router_golden] / `furifuri-ptt` `19` / `furifuri-audio` `30` / `furifuri-desktop` `33` / `furifuri-native` `71`） |
 | 6 | Clippy 严格检查 | `CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings` | **PASS（0 warnings）** |
 | 7 | 双平台 Release 编译检查 | `CARGO_INCREMENTAL=0 cargo check --workspace --all-targets --release --locked` 与 `CARGO_INCREMENTAL=0 cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` | **PASS（macOS & Windows MSVC Release 均 0 warnings）** |
-| 8 | NSH 类型检查、无头测试与打包 | `nsh check && nsh test && nsh build -v` | **PASS（190 / 190 passed = 71 原生 + 119 TSX；0 错误、0 警告、0 `effect-write-signal`、`/tmp` & `$TMPDIR` 0 临时残留）** |
+| 8 | NSH 类型检查、无头测试与打包 | `nsh check && nsh test && nsh build -v` | **PASS（190 / 190 passed = 71 原生 + 119 TSX；0 错误、0 警告、0 `effect-write-signal`、新增 M4 测试 0 `furifuri-test-*` 残留）** |
 
 ### 2.2 Windows 交叉检查与 `LO-WINDOWS` 真机回归策略说明
 
@@ -112,5 +112,5 @@ M4 围绕“动态逐次调用风险引擎 + macOS `AXUIElement` 只读语义树
 
 M4 规划的全部 5 个切片（`M4-PR0`–`M4-PR4`）已完成代码实现、双平台无头 E2E 覆盖、双平台 Release 编译零警告门禁与全套项目文档同步：
 
-- **macOS 全量验证**：`383 / 383` Rust Workspace 单测 + `190 / 190` NSH 无头测试（`71` 原生 + `119` TSX）全绿；`Cargo.lock` `0` 行改动；双目标 `0 aws-lc-sys`；单一 `objc2 v0.6.5`；Clippy / macOS Release / Windows MSVC `cargo xwin check --release` 全部 0 警告；`nsh build -v` 0 错误 0 警告；
+- **macOS 全量验证**：`388 / 388` Rust Workspace 单测 + `190 / 190` NSH 无头测试（`71` 原生 + `119` TSX）全绿；`Cargo.lock` `0` 行改动；双目标 `0 aws-lc-sys`；单一 `objc2 v0.6.5`；Clippy / macOS Release / Windows MSVC `cargo xwin check --release` 全部 0 警告；`nsh build -v` 0 错误 0 警告；
 - **下一步**：合入 `M4-PR4` 后按第 4 节清单完成 macOS M4 真机 Gate C 验收，随后在 `LO-WINDOWS` 集中补跑双端真机回归并启动 M5。

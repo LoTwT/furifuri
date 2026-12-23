@@ -97,13 +97,17 @@ pub use tools::{
     register_read_ui_tool_with_policy_and_cache, register_screen_capture_tool,
 };
 pub use ui_action::{
-    DEFAULT_HUMAN_ACTIVITY_YIELD_MS, DEFAULT_MODIFIER_POLL_INTERVAL, DEFAULT_MODIFIER_RELEASE_WAIT,
-    FocusAndTypeOutcome, MAX_UI_TYPE_TEXT_CHARS, MAX_UTF16_CHUNK_UNITS, MockUiActionExecutor,
-    MockUiInputSafetyProbe, PressDeliveryMethod, PressElementOutcome, RecordedUiAction,
-    StubUiActionExecutor, SubmitElementOutcome, TypeDeliveryMethod, UiActionAbort,
+    ClickFallbackTarget, DEFAULT_HUMAN_ACTIVITY_YIELD_MS, DEFAULT_MODIFIER_POLL_INTERVAL,
+    DEFAULT_MODIFIER_RELEASE_WAIT, DEFAULT_POST_APPROVAL_POLL_INTERVAL,
+    DEFAULT_POST_APPROVAL_SETTLE_WAIT, DEFAULT_POST_APPROVAL_WINDOW_MS, FocusAndTypeOutcome,
+    MAX_CLICK_FALLBACK_DRIFT_PT, MAX_UI_TYPE_TEXT_CHARS, MAX_UTF16_CHUNK_UNITS,
+    MockUiActionExecutor, MockUiInputSafetyProbe, POST_APPROVAL_IDLE_REGRESSION_EPS_SECS,
+    PressDeliveryMethod, PressElementOutcome, RecordedUiAction, SharedApprovalTimestamp,
+    StubUiActionExecutor, SubmitElementOutcome, SubmitTarget, TypeDeliveryMethod, UiActionAbort,
     UiActionExecutor, UiActionTarget, UiInputSafetyProbe, check_human_activity_yield,
-    default_ui_action_executor, is_commit_or_destructive_element, split_utf16_chunks,
-    wait_for_physical_modifiers_release,
+    check_human_activity_yield_with_post_approval, default_ui_action_executor,
+    default_ui_action_executor_with_approval, evaluate_click_fallback_coordinate,
+    is_commit_or_destructive_element, split_utf16_chunks, wait_for_physical_modifiers_release,
 };
 pub use ui_tools::{
     DEFAULT_UI_ACTION_TIMEOUT, FocusAndTypeTool, PressElementTool, SubmitElementTool,
@@ -2915,5 +2919,241 @@ mod tests {
         )
         .await;
         assert!(dropped.is_err(), "future should time out and drop mid-quit");
+    }
+
+    #[tokio::test]
+    async fn m4_pr4_high1_post_approval_settle_end_to_end() {
+        let probe = Arc::new(MockUiInputSafetyProbe::new_idle());
+        let approval_ts = SharedApprovalTimestamp::new();
+        let exec = Arc::new(
+            MockUiActionExecutor::new(
+                AxPermissionStatus::Granted,
+                Arc::clone(&probe) as Arc<dyn UiInputSafetyProbe>,
+            )
+            .with_approval_timestamp(approval_ts.clone()),
+        );
+        exec.set_post_approval_settle_budget(
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(1),
+        );
+        let cache = SharedAxSnapshotCache::new();
+        cache.store(sample_ui_control_snapshot(
+            "ax-high1",
+            "Safari",
+            "com.apple.Safari",
+            "Docs",
+        ));
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache,
+            policy,
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+
+        // 1. Fresh GUI approval click resets idle to 5ms then climbs monotonically -> succeeds!
+        approval_ts.record_now();
+        probe.set_mouse_buttons_held_for_polls(1);
+        probe.set_idle_sequence([Some(0.005), Some(0.140), Some(0.280), Some(0.415)]);
+        let ok = type_tool
+            .execute(json!({ "element_id": "#1", "text": "approved" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(ok.response["ok"], json!(true));
+        assert_eq!(exec.recorded_actions().len(), 1);
+
+        // 2. Fresh GUI approval click followed by a NEW physical input (5ms -> 120ms -> 10ms) -> yields!
+        approval_ts.record_now();
+        probe.set_idle_sequence([Some(0.005), Some(0.120), Some(0.010), Some(0.500)]);
+        let yielded_regress = type_tool
+            .execute(json!({ "element_id": "#1", "text": "should-yield" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(yielded_regress.response["ok"], json!(false));
+        assert_eq!(
+            yielded_regress.response["status"],
+            json!("yielded_to_user_activity")
+        );
+        assert_eq!(exec.recorded_actions().len(), 1);
+
+        // 3. Without recent approval, idle=100ms yields instantaneously with zero wait.
+        approval_ts.clear();
+        probe.set_seconds_since_last_input(Some(0.100));
+        let yielded_instant = type_tool
+            .execute(json!({ "element_id": "#1", "text": "no-approval" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(yielded_instant.response["ok"], json!(false));
+        assert_eq!(
+            yielded_instant.response["status"],
+            json!("yielded_to_user_activity")
+        );
+        assert_eq!(exec.recorded_actions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m4_pr4_high3_targetless_submit_requires_fresh_snapshot_blocks_self_pid_and_detects_drift()
+    {
+        use furifuri_agent::ToolAssessmentContext;
+        use furifuri_core::OverlayRect;
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy,
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let actx = ToolAssessmentContext::default();
+
+        // 1. No cached snapshot -> assess_call marks high_risk_sink=true; execute returns snapshot_not_found.
+        let assess_empty = submit_tool.assess_call(&json!({}), &actx);
+        assert!(assess_empty.high_risk_sink);
+        assert_eq!(assess_empty.target_app, None);
+        let res_empty = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(res_empty.response["ok"], json!(false));
+        assert_eq!(res_empty.response["status"], json!("snapshot_not_found"));
+        assert!(exec.recorded_actions().is_empty());
+
+        // 2. Stale snapshot (> 60s) -> returns stale_snapshot, zero Return sent.
+        cache.store_with_captured_at(
+            sample_ui_control_snapshot("ax-stale-sub", "Safari", "com.apple.Safari", "Docs"),
+            1,
+        );
+        let res_stale = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(res_stale.response["ok"], json!(false));
+        assert_eq!(res_stale.response["status"], json!("stale_snapshot"));
+        assert!(exec.recorded_actions().is_empty());
+
+        // 3. Self PID snapshot -> blocked with self_process_blocked, zero Return sent.
+        let mut self_snap =
+            sample_ui_control_snapshot("ax-self", "Furifuri", "dev.eruoo.furifuri", "Main");
+        self_snap.pid = std::process::id() as i32;
+        cache.store(self_snap);
+        let assess_self = submit_tool.assess_call(&json!({}), &actx);
+        assert!(assess_self.high_risk_sink);
+        let res_self = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(res_self.response["ok"], json!(false));
+        assert_eq!(res_self.response["status"], json!("self_process_blocked"));
+        assert!(exec.recorded_actions().is_empty());
+
+        // 4. Fresh Safari snapshot -> binds app, window_title, window_frame rect, and detects
+        //    frontmost PID switch or snapshot drift via SHA-256 approval_binding_hash!
+        cache.store(sample_ui_control_snapshot(
+            "ax-sub-fresh",
+            "Safari",
+            "com.apple.Safari",
+            "Docs",
+        ));
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Safari"),
+            Some("com.apple.Safari"),
+            Some("Docs"),
+        ));
+        let assess_before = submit_tool.assess_call(&json!({}), &actx);
+        assert!(!assess_before.high_risk_sink);
+        assert_eq!(
+            assess_before.target_rect,
+            Some(OverlayRect::new(100, 60, 1200, 800).unwrap())
+        );
+        assert!(
+            assess_before
+                .target_summary
+                .as_deref()
+                .unwrap()
+                .contains("Safari")
+        );
+
+        // Frontmost window switches to Terminal (pid 9999) mid-approval -> hash drifts + high_risk_sink!
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(9999),
+            Some("Terminal"),
+            Some("com.apple.Terminal"),
+            Some("zsh"),
+        ));
+        let assess_drifted = submit_tool.assess_call(&json!({}), &actx);
+        assert!(assess_drifted.high_risk_sink);
+        assert_ne!(
+            assess_before.approval_binding_hash,
+            assess_drifted.approval_binding_hash
+        );
+
+        // Restore Safari frontmost -> targetless submit_element succeeds with bound window target.
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Safari"),
+            Some("com.apple.Safari"),
+            Some("Docs"),
+        ));
+        let res_ok = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(res_ok.response["ok"], json!(true));
+        assert_eq!(res_ok.response["submitted"], json!(true));
+        assert_eq!(res_ok.response["app_name"], json!("Safari"));
+        assert_eq!(
+            exec.recorded_actions(),
+            vec![RecordedUiAction::SubmitElement { element_id: None }]
+        );
+    }
+
+    #[tokio::test]
+    async fn m4_pr4_medium4_activation_failure_and_post_focus_secure_field_block() {
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        cache.store(sample_ui_control_snapshot(
+            "ax-med4",
+            "Safari",
+            "com.apple.Safari",
+            "Login",
+        ));
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache,
+            policy,
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+
+        // 1. Target app fails to become frontmost -> activation_failed, zero blind click/typing!
+        exec.set_activation_succeeds(false);
+        let act_fail = press_tool
+            .execute(json!({ "element_id": "#2" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(act_fail.response["ok"], json!(false));
+        assert_eq!(act_fail.response["status"], json!("activation_failed"));
+        assert!(exec.recorded_actions().is_empty());
+        exec.set_activation_succeeds(true);
+
+        // 2. Focus lands on an AXSecureTextField after focus/click fallback -> MUST hard-block
+        //    before ANY text or Return keystroke is injected!
+        exec.set_post_focus_becomes_secure(true);
+        let post_sec = type_tool
+            .execute(
+                json!({ "element_id": "#1", "text": "secret-leak", "submit": true }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_sec.response["ok"], json!(false));
+        assert_eq!(post_sec.response["status"], json!("secure_field_blocked"));
+        assert!(exec.recorded_actions().is_empty());
     }
 }
