@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::sensitive_app::SensitiveAppMatch;
+
 /// Errors produced by desktop action validation, indexing, screen capture, or native OS execution.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DesktopActionError {
@@ -9,9 +11,11 @@ pub enum DesktopActionError {
     InvalidArgument(String),
     #[error("blocked by security policy: {0}")]
     SecurityBlocked(String),
+    #[error("sensitive application blocked: {0}")]
+    SensitiveAppBlocked(SensitiveAppMatch),
     #[error("disabled by user privacy setting: {0}")]
     DisabledByUser(String),
-    #[error("screen recording permission required: {0}")]
+    #[error("permission required: {0}")]
     PermissionRequired(String),
     #[error("unsupported OS version: {0}")]
     UnsupportedOs(String),

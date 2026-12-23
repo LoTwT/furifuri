@@ -13,7 +13,10 @@ use furifuri_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::ax::{MAX_AX_WINDOW_TITLE_CHARS, sanitize_ax_text};
 use crate::error::DesktopError;
+use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppPolicy};
+use crate::tools::SharedDesktopPolicy;
 
 /// Maximum pixel dimension along the longest edge after GPU hardware scaling (Anthropic /
 /// Gemini vision sweet spot; never upscales smaller displays).
@@ -94,6 +97,12 @@ pub trait ScreenCaptureExecutor: Send + Sync {
     /// explicit user click in Settings or CLI probe `--request-permission`).
     fn request_permission(&self) -> bool;
 
+    /// Non-prompting metadata about the currently focused foreground application, used to
+    /// enforce [`SensitiveAppPolicy`] before capturing a screen frame.
+    fn frontmost_app_info(&self) -> Option<ForegroundAppInfo> {
+        None
+    }
+
     /// Captures a single frame from the active display (excluding all windows owned by the
     /// current process), GPU-scaled to `<= 1568px` long edge and encoded as JPEG within `timeout`.
     fn capture_single_frame(&self, timeout: Duration) -> Result<CapturedFrame, DesktopError>;
@@ -138,6 +147,37 @@ pub struct DisplayCandidate {
     pub display_id: u32,
     pub bounds: ScreenRect,
     pub is_primary: bool,
+}
+
+/// Pure z-ordered window metadata candidate for [`select_frontmost_window_title_for_pid`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTitleCandidate {
+    pub owner_pid: i32,
+    pub layer: i32,
+    pub title: Option<String>,
+}
+
+/// Picks the first non-empty normal-layer (`layer == 0`) window title owned by `target_pid`
+/// in front-to-back WindowServer z-order, sanitizing BiDi/control chars and capping length.
+pub fn select_frontmost_window_title_for_pid(
+    windows: &[WindowTitleCandidate],
+    target_pid: i32,
+) -> Option<String> {
+    if target_pid <= 0 {
+        return None;
+    }
+    for win in windows {
+        if win.owner_pid != target_pid || win.layer != 0 {
+            continue;
+        }
+        if let Some(raw) = win.title.as_deref() {
+            let cleaned = sanitize_ax_text(raw, MAX_AX_WINDOW_TITLE_CHARS);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
 }
 
 /// Pure window geometry candidate used by [`select_target_display_and_window`].
@@ -277,6 +317,8 @@ struct MockScreenCaptureState {
     permission: ScreenCapturePermissionStatus,
     grant_on_request: bool,
     frame: CapturedFrame,
+    frontmost_app: Option<ForegroundAppInfo>,
+    frontmost_delay: Duration,
     simulated_delay: Duration,
     failure: Option<DesktopError>,
 }
@@ -316,6 +358,8 @@ impl MockScreenCaptureExecutor {
                 permission,
                 grant_on_request: true,
                 frame: CapturedFrame { jpeg_bytes, meta },
+                frontmost_app: None,
+                frontmost_delay: Duration::ZERO,
                 simulated_delay: Duration::ZERO,
                 failure: None,
             }),
@@ -341,6 +385,20 @@ impl MockScreenCaptureExecutor {
 
     pub fn set_frame(&self, frame: CapturedFrame) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).frame = frame;
+    }
+
+    pub fn set_frontmost_app(&self, app: Option<ForegroundAppInfo>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .frontmost_app = app;
+    }
+
+    pub fn set_frontmost_delay(&self, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .frontmost_delay = delay;
     }
 
     pub fn set_simulated_delay(&self, delay: Duration) {
@@ -393,6 +451,17 @@ impl ScreenCaptureExecutor for MockScreenCaptureExecutor {
                 }
             }
         }
+    }
+
+    fn frontmost_app_info(&self) -> Option<ForegroundAppInfo> {
+        let (delay, app) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.frontmost_delay, guard.frontmost_app.clone())
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        app
     }
 
     fn capture_single_frame(&self, timeout: Duration) -> Result<CapturedFrame, DesktopError> {
@@ -451,11 +520,16 @@ impl ScreenCaptureExecutor for MockScreenCaptureExecutor {
 }
 
 /// Bridges a [`ScreenCaptureExecutor`] + [`BlobStore`] into [`furifuri_core::ObservationSource`]
-/// for unified M3 single-frame observation and M4 task-mode sampling.
+/// for unified M3/M4 single-frame observation with enforced [`SharedDesktopPolicy`] toggle,
+/// shared [`SensitiveAppPolicy`] blocking, and [`ScreenCaptureNoticeCallback`] privacy telemetry.
 pub struct ScreenCaptureObservationSource {
     source_id: String,
+    notice_source: String,
     executor: Arc<dyn ScreenCaptureExecutor>,
     blobs: Arc<BlobStore>,
+    desktop_policy: SharedDesktopPolicy,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
+    on_captured: Option<ScreenCaptureNoticeCallback>,
     timeout: Duration,
 }
 
@@ -463,32 +537,93 @@ impl ScreenCaptureObservationSource {
     pub fn new(executor: Arc<dyn ScreenCaptureExecutor>, blobs: Arc<BlobStore>) -> Self {
         Self {
             source_id: "desktop.screen_capture".to_owned(),
+            notice_source: "observation_source".to_owned(),
             executor,
             blobs,
+            desktop_policy: SharedDesktopPolicy::default(),
+            sensitive_policy: Arc::new(SensitiveAppPolicy::default()),
+            on_captured: None,
             timeout: DEFAULT_SCREEN_CAPTURE_TIMEOUT,
         }
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+    pub fn with_desktop_policy(mut self, policy: SharedDesktopPolicy) -> Self {
+        self.desktop_policy = policy;
         self
     }
-}
 
-impl ObservationSource for ScreenCaptureObservationSource {
-    fn source_id(&self) -> &str {
-        &self.source_id
+    pub fn with_sensitive_app_policy(mut self, policy: Arc<SensitiveAppPolicy>) -> Self {
+        self.sensitive_policy = policy;
+        self
     }
 
-    fn capture_frame(&self) -> Result<ScreenObservation, String> {
-        let frame = self
-            .executor
-            .capture_single_frame(self.timeout)
-            .map_err(|err| err.to_string())?;
+    pub fn with_privacy_callback(mut self, callback: ScreenCaptureNoticeCallback) -> Self {
+        self.on_captured = Some(callback);
+        self
+    }
+
+    pub fn with_notice_source(mut self, source: impl Into<String>) -> Self {
+        self.notice_source = source.into();
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Captures a single screen observation enforcing the app privacy toggle, shared
+    /// [`SensitiveAppPolicy`], OS permission preflight, BlobStore persistence, and host
+    /// privacy notice callback.
+    pub fn capture_observation(&self) -> Result<ScreenObservation, DesktopError> {
+        if !self.desktop_policy.snapshot().screen_capture_enabled {
+            return Err(DesktopError::DisabledByUser(
+                "screen capture is disabled in Furifuri desktop settings".to_owned(),
+            ));
+        }
+
+        let foreground_info = self.executor.frontmost_app_info();
+        if let Some(ref fg) = foreground_info
+            && let Some(blocked) = self.sensitive_policy.check(fg)
+        {
+            return Err(DesktopError::SensitiveAppBlocked(blocked));
+        }
+
+        match self.executor.permission_status() {
+            ScreenCapturePermissionStatus::Denied => {
+                return Err(DesktopError::PermissionRequired(
+                    "Screen Recording permission is not granted.".to_owned(),
+                ));
+            }
+            ScreenCapturePermissionStatus::Unsupported => {
+                return Err(DesktopError::UnsupportedPlatform(
+                    "Screen capture is unsupported on this platform.".to_owned(),
+                ));
+            }
+            ScreenCapturePermissionStatus::Granted => {}
+        }
+
+        let frame = self.executor.capture_single_frame(self.timeout)?;
         let record = self
             .blobs
             .put(&frame.jpeg_bytes, frame.mime())
-            .map_err(|err| format!("failed to persist captured frame to BlobStore: {err}"))?;
+            .map_err(|err| {
+                DesktopError::ExecutionFailed(format!(
+                    "failed to persist captured frame to BlobStore: {err}"
+                ))
+            })?;
+
+        if let Some(cb) = self.on_captured.as_ref() {
+            cb(ScreenCapturePrivacyEvent {
+                display_id: frame.meta.display_id,
+                width_px: frame.meta.image_width_px,
+                height_px: frame.meta.image_height_px,
+                byte_len: record.byte_len,
+                captured_at_ms: frame.meta.captured_at_ms,
+                source: self.notice_source.clone(),
+            });
+        }
+
         let attachment = BlobAttachment {
             blob_id: record.blob_id,
             mime: record.mime,
@@ -499,7 +634,17 @@ impl ObservationSource for ScreenCaptureObservationSource {
         };
         Ok(ScreenObservation {
             attachment,
-            foreground: None,
+            foreground: foreground_info.and_then(|fg| fg.to_foreground_context()),
         })
+    }
+}
+
+impl ObservationSource for ScreenCaptureObservationSource {
+    fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    fn capture_frame(&self) -> Result<ScreenObservation, String> {
+        self.capture_observation().map_err(|err| err.to_string())
     }
 }

@@ -15,6 +15,9 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::app_index::{AppEntry, AppResolution, resolve_app_query, sanitize_summary_text};
+use crate::ax::{
+    AxPermissionStatus, AxReadBudget, AxReaderExecutor, sanitize_ax_snapshot,
+};
 use crate::error::DesktopError;
 use crate::executor::{
     DesktopActionExecutor, QuitAppOutcome, RunningAppEntry, is_protected_query,
@@ -25,9 +28,27 @@ use crate::screen_capture::{
     DEFAULT_SCREEN_CAPTURE_TIMEOUT, ScreenCaptureExecutor, ScreenCaptureNoticeCallback,
     ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent,
 };
+use crate::sensitive_app::{SensitiveAppMatch, SensitiveAppPolicy};
 use crate::url_guard::{
     MAX_APPROVAL_URL_CHARS, format_url_for_approval, validate_and_normalize_url,
 };
+
+/// Default total async timeout wrapping blocking AX semantic tree reads (`600ms`).
+pub const DEFAULT_READ_UI_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Maximum `max_depth` parameter accepted by [`ReadUiTool`] (matches JSON schema `1..=16`).
+pub const MAX_READ_UI_TOOL_DEPTH: usize = 16;
+
+fn sensitive_app_blocked_output(matched: &SensitiveAppMatch) -> ToolOutput {
+    ToolOutput::ok(json!({
+        "status": "sensitive_app_blocked",
+        "rule": matched.rule,
+        "app_name": matched.app_name,
+        "bundle_id": matched.bundle_id,
+        "window_title": matched.window_title,
+        "message": matched.reason,
+    }))
+}
 
 struct CancelOnDrop {
     dropped: Arc<AtomicBool>,
@@ -585,6 +606,7 @@ pub struct CaptureScreenTool {
     executor: Arc<dyn ScreenCaptureExecutor>,
     blobs: Arc<BlobStore>,
     policy: SharedDesktopPolicy,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
     timeout: Duration,
     on_captured: Option<ScreenCaptureNoticeCallback>,
 }
@@ -599,9 +621,16 @@ impl CaptureScreenTool {
             executor,
             blobs,
             policy,
+            sensitive_policy: Arc::new(SensitiveAppPolicy::default()),
             timeout: DEFAULT_SCREEN_CAPTURE_TIMEOUT,
             on_captured: None,
         }
+    }
+
+    /// Overrides the shared [`SensitiveAppPolicy`] enforced before capturing a frame.
+    pub fn with_sensitive_app_policy(mut self, policy: Arc<SensitiveAppPolicy>) -> Self {
+        self.sensitive_policy = policy;
+        self
     }
 
     /// Overrides the single-frame capture timeout (defaults to `3s`).
@@ -712,6 +741,7 @@ impl AgentTool for CaptureScreenTool {
 
             let executor = Arc::clone(&self.executor);
             let blobs = Arc::clone(&self.blobs);
+            let sensitive_policy = Arc::clone(&self.sensitive_policy);
             let timeout = self.timeout;
             let started = Instant::now();
             let worker_cancel = ctx.cancel_token.child_token();
@@ -722,6 +752,22 @@ impl AgentTool for CaptureScreenTool {
                         "screen capture cancelled before execution".to_owned(),
                     ));
                 }
+
+                // Required-1: Run frontmost window/app inspection inside `spawn_blocking`
+                // so any WindowServer/AX IPC is governed by `cancel_token` & `timeout` and
+                // never blocks Tokio's async worker threads.
+                if let Some(fg) = executor.frontmost_app_info()
+                    && let Some(blocked) = sensitive_policy.check(&fg)
+                {
+                    return Err(DesktopError::SensitiveAppBlocked(blocked));
+                }
+
+                if cancel_for_worker.is_cancelled() {
+                    return Err(DesktopError::TimedOut(
+                        "screen capture cancelled after sensitive-app check".to_owned(),
+                    ));
+                }
+
                 let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
                     return Err(DesktopError::TimedOut(format!(
                         "screen capture timed out after {}ms",
@@ -792,6 +838,9 @@ impl AgentTool for CaptureScreenTool {
                         "os_permission": "unsupported",
                         "message": msg,
                     })));
+                }
+                Ok(Ok(Err(DesktopError::SensitiveAppBlocked(matched)))) => {
+                    return Ok(sensitive_app_blocked_output(&matched));
                 }
                 Ok(Ok(Err(DesktopError::DisabledByUser(msg)))) => {
                     let os_perm = self.executor.permission_status();
@@ -1152,6 +1201,256 @@ impl AgentTool for QuitAppTool {
             }
         })
     }
+}
+
+/// Read-only Accessibility semantic UI tree inspection tool (`read_ui`).
+///
+/// - `CancelPolicy::Abortable`, `ApprovalPolicy::Never`, **`taints_context() == true`**
+///   (external desktop UI text is untrusted input that taints downstream tool approvals);
+/// - Offloads blocking macOS AX Mach IPC to `tokio::task::spawn_blocking` with `CancelOnDrop`
+///   and `tokio::select! { biased; ... }` under a strict `600ms` total timeout (configurable);
+/// - Enforces zero-prompt `AXIsProcessTrusted()` preflight, shared [`SensitiveAppPolicy`]
+///   blocking, `AXSecureTextField` `[REDACTED]` redaction, and BiDi/length sanitization.
+pub struct ReadUiTool {
+    executor: Arc<dyn AxReaderExecutor>,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
+    budget: AxReadBudget,
+    timeout: Duration,
+}
+
+impl ReadUiTool {
+    pub fn new(
+        executor: Arc<dyn AxReaderExecutor>,
+        sensitive_policy: Arc<SensitiveAppPolicy>,
+    ) -> Self {
+        Self {
+            executor,
+            sensitive_policy,
+            budget: AxReadBudget::default(),
+            timeout: DEFAULT_READ_UI_TIMEOUT,
+        }
+    }
+
+    /// Overrides the default [`AxReadBudget`].
+    pub fn with_budget(mut self, budget: AxReadBudget) -> Self {
+        self.budget = budget.normalized();
+        self
+    }
+
+    /// Overrides the total async timeout (defaults to `600ms`).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+}
+
+impl AgentTool for ReadUiTool {
+    fn name(&self) -> &str {
+        "read_ui"
+    }
+
+    fn description(&self) -> &str {
+        "Reads a pruned, read-only semantic Accessibility (AX) element tree of the currently focused desktop window (roles, labels, frames in logical Points, and safe values with password fields always redacted). Does not perform any clicks or edits."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "max_nodes": {
+                    "type": "integer",
+                    "description": "Optional upper bound on returned semantic UI elements (default 250, clamped to 1..=250)."
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "description": "Optional maximum AX tree traversal depth (default 10, clamped to 1..=16)."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Brief explanation of why inspecting the frontmost window UI structure helps answer the user's request."
+                }
+            }
+        })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Never
+    }
+
+    fn action_risk(&self) -> ActionRisk {
+        ActionRisk {
+            reversibility: ActionReversibility::ReadOnly,
+            egress: ActionEgress::Local,
+            scope: ActionScope::System,
+        }
+    }
+
+    fn taints_context(&self) -> bool {
+        true
+    }
+
+    fn approval_summary(&self, _args: &Value) -> String {
+        "只读读取当前前台窗口的无障碍语义树（密码输入框强制脱敏，不执行任何点击或输入）".to_owned()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            // Guardrail #1: Zero-prompt read-only permission preflight before spawning IPC.
+            match self.executor.permission_status() {
+                AxPermissionStatus::Denied => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "os_permission_required",
+                        "os_permission": "denied",
+                        "message": "macOS Accessibility permission has not been granted. Ask the user to grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility."
+                    })));
+                }
+                AxPermissionStatus::Unsupported => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "unsupported",
+                        "os_permission": "unsupported",
+                        "message": "Accessibility semantic tree reading is not supported on this platform."
+                    })));
+                }
+                AxPermissionStatus::Granted => {}
+            }
+
+            let mut effective_budget = self.budget.normalized();
+            if let Some(req_nodes) = args.get("max_nodes").and_then(Value::as_u64) {
+                let capped = (req_nodes as usize).clamp(1, effective_budget.max_nodes);
+                effective_budget.max_nodes = capped;
+            }
+            if let Some(req_depth) = args.get("max_depth").and_then(Value::as_u64) {
+                let capped = (req_depth as usize).clamp(1, MAX_READ_UI_TOOL_DEPTH);
+                effective_budget.max_depth = capped;
+            }
+
+            let executor = Arc::clone(&self.executor);
+            let timeout = self.timeout;
+            let dropped_flag = Arc::new(AtomicBool::new(false));
+            let mut drop_guard = CancelOnDrop::new(Arc::clone(&dropped_flag));
+            let worker_cancel = ctx.cancel_token.child_token();
+            let cancel_for_worker = worker_cancel.clone();
+            let dropped_for_worker = Arc::clone(&dropped_flag);
+
+            let read_handle = tokio::task::spawn_blocking(move || {
+                let cancel_check = move || {
+                    cancel_for_worker.is_cancelled()
+                        || dropped_for_worker.load(Ordering::Acquire)
+                };
+                if cancel_check() {
+                    return Err(DesktopError::TimedOut(
+                        "read_ui cancelled before execution".to_owned(),
+                    ));
+                }
+                executor.read_frontmost_window_tree(&effective_budget, Some(&cancel_check))
+            });
+
+            let timed_result = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => {
+                    worker_cancel.cancel();
+                    dropped_flag.store(true, Ordering::Release);
+                    return Err(AgentError::Cancelled);
+                }
+                res = tokio::time::timeout(timeout, read_handle) => {
+                    drop_guard.disarm();
+                    res
+                }
+            };
+
+            let raw_snapshot = match timed_result {
+                Ok(Ok(Ok(snapshot))) => snapshot,
+                Ok(Ok(Err(DesktopError::PermissionRequired(msg)))) => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "os_permission_required",
+                        "os_permission": "denied",
+                        "message": msg,
+                    })));
+                }
+                Ok(Ok(Err(
+                    DesktopError::UnsupportedOs(msg) | DesktopError::UnsupportedPlatform(msg),
+                ))) => {
+                    return Ok(ToolOutput::ok(json!({
+                        "status": "unsupported",
+                        "os_permission": "unsupported",
+                        "message": msg,
+                    })));
+                }
+                Ok(Ok(Err(DesktopError::SensitiveAppBlocked(matched)))) => {
+                    return Ok(sensitive_app_blocked_output(&matched));
+                }
+                Ok(Ok(Err(err))) => {
+                    return Ok(ToolOutput::err(err.to_string()));
+                }
+                Ok(Err(join_err)) => {
+                    return Ok(ToolOutput::err(format!(
+                        "read_ui worker task failed: {join_err}"
+                    )));
+                }
+                Err(_elapsed) => {
+                    worker_cancel.cancel();
+                    dropped_flag.store(true, Ordering::Release);
+                    return Ok(ToolOutput::err(format!(
+                        "read_ui timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+            };
+
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            // Defense-in-depth #1: verify shared SensitiveAppPolicy on returned metadata.
+            if let Some(blocked) = self.sensitive_policy.check_fields(
+                raw_snapshot.bundle_id.as_deref(),
+                Some(&raw_snapshot.app_name),
+                Some(&raw_snapshot.window_title),
+            ) {
+                return Ok(sensitive_app_blocked_output(&blocked));
+            }
+
+            // Defense-in-depth #2: guarantee AXSecureTextField redaction, BiDi stripping,
+            // per-field char caps, and max_nodes truncation even for custom/mock executors.
+            let snapshot = sanitize_ax_snapshot(raw_snapshot, effective_budget.max_nodes);
+            let element_count = snapshot.elements.len();
+
+            Ok(ToolOutput::ok(json!({
+                "status": "ok",
+                "snapshot_id": snapshot.snapshot_id,
+                "pid": snapshot.pid,
+                "app_name": snapshot.app_name,
+                "bundle_id": snapshot.bundle_id,
+                "window_title": snapshot.window_title,
+                "window_frame": snapshot.window_frame,
+                "truncated": snapshot.truncated,
+                "elapsed_ms": snapshot.elapsed_ms,
+                "element_count": element_count,
+                "elements": snapshot.elements,
+            })))
+        })
+    }
+}
+
+/// Registers the read-only Accessibility semantic UI tree tool (`read_ui`) into `registry`.
+pub fn register_read_ui_tool(
+    registry: &mut ToolRegistry,
+    executor: Arc<dyn AxReaderExecutor>,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
+) {
+    registry.register(Arc::new(ReadUiTool::new(executor, sensitive_policy)));
 }
 
 /// Registers the 4 deterministic desktop action tools (`open_app`, `open_url`, `quit_app`,

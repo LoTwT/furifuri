@@ -27,6 +27,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "alloc",
+    "CFArray",
+    "CFBase",
     "CFCGTypes",
     "CFData",
     "CFDictionary",
