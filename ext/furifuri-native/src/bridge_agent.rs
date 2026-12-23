@@ -696,6 +696,8 @@ pub struct JsDesktopSettingsView {
     pub screen_capture_enabled: Option<bool>,
     /// Opt-in read-only Accessibility (`read_ui`) master toggle (defaults to `false`).
     pub ax_read_enabled: Option<bool>,
+    /// Opt-in controlled UI automation (`focus_and_type` / `press_element` / `submit_element`) master toggle (defaults to `false`).
+    pub ui_control_enabled: Option<bool>,
 }
 
 impl From<DesktopSettings> for JsDesktopSettingsView {
@@ -707,6 +709,7 @@ impl From<DesktopSettings> for JsDesktopSettingsView {
             quit_app_approval: Some(normalized.quit_app_approval.as_str().to_owned()),
             screen_capture_enabled: Some(normalized.screen_capture_enabled),
             ax_read_enabled: Some(normalized.ax_read_enabled),
+            ui_control_enabled: Some(normalized.ui_control_enabled),
         }
     }
 }
@@ -735,6 +738,7 @@ impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
             quit_app_approval,
             screen_capture_enabled: value.screen_capture_enabled.unwrap_or(false),
             ax_read_enabled: value.ax_read_enabled.unwrap_or(false),
+            ui_control_enabled: value.ui_control_enabled.unwrap_or(false),
         };
         settings.validate().map_err(JsError::Type)?;
         Ok(settings)
@@ -1559,6 +1563,10 @@ impl AgentBridge {
             .desktop
             .as_ref()
             .is_some_and(|d| d.ax_read_enabled.is_none());
+        let ui_control_omitted = settings
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.ui_control_enabled.is_none());
         let quit_app_omitted = settings
             .desktop
             .as_ref()
@@ -1569,6 +1577,7 @@ impl AgentBridge {
             || desktop_omitted
             || screen_capture_omitted
             || ax_read_omitted
+            || ui_control_omitted
             || quit_app_omitted
             || persona_omitted
         {
@@ -1584,6 +1593,9 @@ impl AgentBridge {
                 }
                 if ax_read_omitted {
                     parsed.desktop.ax_read_enabled = current.desktop.ax_read_enabled;
+                }
+                if ui_control_omitted {
+                    parsed.desktop.ui_control_enabled = current.desktop.ui_control_enabled;
                 }
                 if quit_app_omitted {
                     parsed.desktop.quit_app_approval = current.desktop.quit_app_approval;
@@ -3597,10 +3609,11 @@ mod tests {
                 quit_app_approval: Some("always".to_owned()),
                 screen_capture_enabled: Some(false),
                 ax_read_enabled: Some(false),
+                ui_control_enabled: Some(false),
             })
         );
 
-        // Save `always` for open_app, `tainted` for open_url & quit_app, `screen_capture_enabled: true`, `ax_read_enabled: true`.
+        // Save `always` for open_app, `tainted` for open_url & quit_app, `screen_capture_enabled: true`, `ax_read_enabled: true`, `ui_control_enabled: true`.
         let mut next = initial.clone();
         next.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "always".to_owned(),
@@ -3608,6 +3621,7 @@ mod tests {
             quit_app_approval: Some("tainted".to_owned()),
             screen_capture_enabled: Some(true),
             ax_read_enabled: Some(true),
+            ui_control_enabled: Some(true),
         });
         let saved = AgentBridge::save_settings(next).unwrap();
         assert_eq!(
@@ -3618,6 +3632,7 @@ mod tests {
                 quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
                 ax_read_enabled: Some(true),
+                ui_control_enabled: Some(true),
             })
         );
 
@@ -3633,10 +3648,11 @@ mod tests {
                 quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
                 ax_read_enabled: Some(true),
+                ui_control_enabled: Some(true),
             })
         );
 
-        // Legacy caller omitting `quit_app_approval: None`, `screen_capture_enabled: None`, `ax_read_enabled: None` preserves persisted values.
+        // Legacy caller omitting `quit_app_approval: None`, `screen_capture_enabled: None`, `ax_read_enabled: None`, `ui_control_enabled: None` preserves persisted values.
         let mut partial_desktop = preserved.clone();
         partial_desktop.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "always".to_owned(),
@@ -3644,6 +3660,7 @@ mod tests {
             quit_app_approval: None,
             screen_capture_enabled: None,
             ax_read_enabled: None,
+            ui_control_enabled: None,
         });
         let preserved_partial = AgentBridge::save_settings(partial_desktop).unwrap();
         assert_eq!(
@@ -3654,6 +3671,7 @@ mod tests {
                 quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
                 ax_read_enabled: Some(true),
+                ui_control_enabled: Some(true),
             })
         );
 
@@ -3665,6 +3683,7 @@ mod tests {
             quit_app_approval: Some("always".to_owned()),
             screen_capture_enabled: Some(false),
             ax_read_enabled: Some(false),
+            ui_control_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid).is_err());
 
@@ -3675,6 +3694,7 @@ mod tests {
             quit_app_approval: Some("never".to_owned()),
             screen_capture_enabled: Some(false),
             ax_read_enabled: Some(false),
+            ui_control_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid_quit).is_err());
 

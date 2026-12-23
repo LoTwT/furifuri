@@ -16,6 +16,8 @@ pub mod macos;
 pub mod macos_ax;
 #[cfg(target_os = "macos")]
 pub mod macos_screen_capture;
+#[cfg(target_os = "macos")]
+pub mod macos_ui_action;
 pub mod path_guard;
 pub mod screen_capture;
 pub mod sensitive_app;
@@ -23,6 +25,8 @@ pub mod sensitive_app;
 pub mod stub;
 pub mod stub_ax;
 pub mod tools;
+pub mod ui_action;
+pub mod ui_tools;
 pub mod url_guard;
 
 pub use app_index::{
@@ -60,6 +64,8 @@ pub use macos_ax::{
 pub use macos_screen_capture::{
     MacOsScreenCaptureExecutor, is_macos_14_or_newer, macos_os_version,
 };
+#[cfg(target_os = "macos")]
+pub use macos_ui_action::{MacOsUiActionExecutor, MacOsUiInputSafetyProbe};
 pub use path_guard::{
     expand_and_validate_reveal_path, expand_and_validate_reveal_path_with_home,
     expand_tilde_with_home,
@@ -82,13 +88,26 @@ pub use sensitive_app::{
 pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
 pub use stub_ax::StubAxReaderExecutor;
 pub use tools::{
-    CaptureScreenTool, DEFAULT_HIGHLIGHT_DURATION_MS, DEFAULT_READ_UI_TIMEOUT,
-    HighlightElementTool, MAX_HIGHLIGHT_DURATION_MS, MAX_HIGHLIGHT_LABEL_CHARS,
-    MAX_READ_UI_TOOL_DEPTH, MIN_HIGHLIGHT_DURATION_MS, OpenAppTool, OpenUrlTool,
-    OverlayHighlightShowCallback, QuitAppTool, ReadUiTool, RevealPathTool, SharedAxSnapshotCache,
-    SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
+    CaptureScreenTool, DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, DEFAULT_HIGHLIGHT_DURATION_MS,
+    DEFAULT_READ_UI_TIMEOUT, HighlightElementTool, MAX_HIGHLIGHT_DURATION_MS,
+    MAX_HIGHLIGHT_LABEL_CHARS, MAX_READ_UI_TOOL_DEPTH, MIN_HIGHLIGHT_DURATION_MS, OpenAppTool,
+    OpenUrlTool, OverlayHighlightShowCallback, QuitAppTool, ReadUiTool, RevealPathTool,
+    SharedAxSnapshotCache, SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
     register_highlight_element_tool, register_read_ui_tool,
     register_read_ui_tool_with_policy_and_cache, register_screen_capture_tool,
+};
+pub use ui_action::{
+    DEFAULT_HUMAN_ACTIVITY_YIELD_MS, DEFAULT_MODIFIER_POLL_INTERVAL, DEFAULT_MODIFIER_RELEASE_WAIT,
+    FocusAndTypeOutcome, MAX_UI_TYPE_TEXT_CHARS, MAX_UTF16_CHUNK_UNITS, MockUiActionExecutor,
+    MockUiInputSafetyProbe, PressDeliveryMethod, PressElementOutcome, RecordedUiAction,
+    StubUiActionExecutor, SubmitElementOutcome, TypeDeliveryMethod, UiActionAbort,
+    UiActionExecutor, UiActionTarget, UiInputSafetyProbe, check_human_activity_yield,
+    default_ui_action_executor, is_commit_or_destructive_element, split_utf16_chunks,
+    wait_for_physical_modifiers_release,
+};
+pub use ui_tools::{
+    DEFAULT_UI_ACTION_TIMEOUT, FocusAndTypeTool, PressElementTool, SubmitElementTool,
+    register_ui_control_tools,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -269,6 +288,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
 
@@ -279,6 +299,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Never,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
 
@@ -384,6 +405,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
     }
@@ -849,6 +871,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         });
         executor.set_permission(ScreenCapturePermissionStatus::Denied);
         let denied = tool.execute(json!({}), make_ctx()).await.unwrap();
@@ -953,6 +976,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         });
 
         // (a) Abortable cancel at 30ms returns AgentError::Cancelled in < 150ms.
@@ -2371,5 +2395,525 @@ mod tests {
             .expect_err("cancelled HighlightElementTool must return AgentError::Cancelled");
         assert!(matches!(cancel_err, furifuri_agent::AgentError::Cancelled));
         assert_eq!(shown.lock().unwrap().len(), 2);
+    }
+
+    fn sample_ui_control_snapshot(
+        snapshot_id: &str,
+        app_name: &str,
+        bundle_id: &str,
+        window_title: &str,
+    ) -> AxWindowSnapshot {
+        AxWindowSnapshot {
+            snapshot_id: snapshot_id.to_owned(),
+            pid: 4242,
+            app_name: app_name.to_owned(),
+            bundle_id: Some(bundle_id.to_owned()),
+            window_title: window_title.to_owned(),
+            window_frame: Some(furifuri_core::ScreenRect::new(100.0, 60.0, 1200.0, 800.0)),
+            truncated: false,
+            elapsed_ms: 8,
+            elements: vec![
+                AxElementSnapshot {
+                    element_id: "#1".to_owned(),
+                    role: "AXTextField".to_owned(),
+                    subrole: None,
+                    label: Some("Search Box".to_owned()),
+                    value: Some(String::new()),
+                    placeholder: Some("Type query".to_owned()),
+                    frame: Some(furifuri_core::ScreenRect::new(260.0, 96.0, 480.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: true,
+                    actions: vec!["AXConfirm".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#2".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("Reload".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(760.0, 96.0, 36.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#3".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("发送".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(820.0, 96.0, 64.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#4".to_owned(),
+                    role: "AXSecureTextField".to_owned(),
+                    subrole: None,
+                    label: Some("Password".to_owned()),
+                    value: Some(REDACTED_SECURE_VALUE.to_owned()),
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(260.0, 150.0, 300.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: true,
+                    is_editable: true,
+                    actions: vec![],
+                },
+                AxElementSnapshot {
+                    element_id: "#5".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: None,
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(900.0, 96.0, 32.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn m4_pr4_ui_control_hard_gates_disabled_permission_sensitive_secure_modifiers_yield_and_stale()
+    {
+        let probe = Arc::new(MockUiInputSafetyProbe::new_idle());
+        let exec = Arc::new(MockUiActionExecutor::new(
+            AxPermissionStatus::Granted,
+            Arc::clone(&probe) as Arc<dyn UiInputSafetyProbe>,
+        ));
+        exec.set_modifier_wait_budget(
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(5),
+        );
+        let cache = SharedAxSnapshotCache::new();
+        cache.store(sample_ui_control_snapshot(
+            "ax-ui-1",
+            "Safari",
+            "com.apple.Safari",
+            "Docs",
+        ));
+        let policy = SharedDesktopPolicy::default();
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+
+        assert_eq!(type_tool.cancel_policy(), CancelPolicy::MustComplete);
+        assert_eq!(press_tool.cancel_policy(), CancelPolicy::MustComplete);
+        assert_eq!(submit_tool.cancel_policy(), CancelPolicy::MustComplete);
+        assert!(type_tool.counts_as_ui_action());
+        assert!(press_tool.counts_as_ui_action());
+        assert!(submit_tool.counts_as_ui_action());
+
+        // Gate 1: ui_control_enabled == false -> disabled_in_app_settings, zero side effects.
+        let disabled = type_tool
+            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(disabled.response["ok"], json!(false));
+        assert_eq!(disabled.response["status"], json!("disabled_in_app_settings"));
+        assert_eq!(disabled.response["os_permission"], json!("granted"));
+        assert!(exec.recorded_actions().is_empty());
+
+        // Enable ui_control_enabled.
+        policy.update(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+
+        // Gate 2: OS permission denied / unsupported -> structured response, zero actions.
+        exec.set_permission(AxPermissionStatus::Denied);
+        let denied = press_tool
+            .execute(json!({ "element_id": "#2" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(denied.response["ok"], json!(false));
+        assert_eq!(denied.response["status"], json!("os_permission_required"));
+
+        exec.set_permission(AxPermissionStatus::Unsupported);
+        let unsup = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(unsup.response["ok"], json!(false));
+        assert_eq!(unsup.response["status"], json!("unsupported"));
+        assert!(exec.recorded_actions().is_empty());
+
+        exec.set_permission(AxPermissionStatus::Granted);
+
+        // Input validation: NUL byte & >4000 chars rejected.
+        let nul_err = type_tool
+            .execute(json!({ "element_id": "#1", "text": "a\0b" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(nul_err.is_error);
+        let long_err = type_tool
+            .execute(
+                json!({ "element_id": "#1", "text": "x".repeat(MAX_UI_TYPE_TEXT_CHARS + 1) }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(long_err.is_error);
+
+        // Gate 3a: AXSecureTextField (#4) is unbypassably blocked on all 3 tools.
+        let sec_type = type_tool
+            .execute(json!({ "element_id": "#4", "text": "hunter2" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(sec_type.response["ok"], json!(false));
+        assert_eq!(sec_type.response["status"], json!("secure_field_blocked"));
+
+        let sec_press = press_tool
+            .execute(json!({ "element_id": "#4" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(sec_press.response["status"], json!("secure_field_blocked"));
+
+        exec.set_live_focused_is_secure(true);
+        let sec_submit = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(sec_submit.response["status"], json!("secure_field_blocked"));
+        exec.set_live_focused_is_secure(false);
+
+        // Gate 3b: SensitiveAppPolicy (1Password live foreground) hard blocks even on non-sensitive snapshot.
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(9999),
+            Some("1Password"),
+            Some("com.1password.1password"),
+            Some("Vault"),
+        ));
+        let sens_out = type_tool
+            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(sens_out.response["ok"], json!(false));
+        assert_eq!(sens_out.response["status"], json!("sensitive_app_blocked"));
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Safari"),
+            Some("com.apple.Safari"),
+            Some("Docs"),
+        ));
+
+        // Gate 4: Physical modifiers held past timeout -> physical_modifiers_held, zero injection.
+        probe.set_modifiers_held_forever(true);
+        let held_out = type_tool
+            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(held_out.response["ok"], json!(false));
+        assert_eq!(held_out.response["status"], json!("physical_modifiers_held"));
+        assert!(exec.recorded_actions().is_empty());
+        probe.set_modifiers_held_forever(false);
+
+        // Gate 5: Human activity < 400ms -> yielded_to_user_activity, zero injection.
+        probe.set_seconds_since_last_input(Some(0.18));
+        let yield_out = press_tool
+            .execute(json!({ "element_id": "#2" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(yield_out.response["ok"], json!(false));
+        assert_eq!(yield_out.response["status"], json!("yielded_to_user_activity"));
+        assert_eq!(yield_out.response["threshold_ms"], json!(400));
+        assert!(exec.recorded_actions().is_empty());
+
+        // Stale snapshot (> 60s old) -> stale_snapshot.
+        cache.store_with_captured_at(
+            sample_ui_control_snapshot("ax-old", "Safari", "com.apple.Safari", "Docs"),
+            1,
+        );
+        probe.set_seconds_since_last_input(Some(1.0));
+        let stale_out = type_tool
+            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(stale_out.response["ok"], json!(false));
+        assert_eq!(stale_out.response["status"], json!("stale_snapshot"));
+        assert!(exec.recorded_actions().is_empty());
+
+        // Fresh snapshot + modifiers released after 2 polls + idle >= 400ms -> succeeds cleanly!
+        cache.store(sample_ui_control_snapshot(
+            "ax-fresh",
+            "Safari",
+            "com.apple.Safari",
+            "Docs",
+        ));
+        probe.set_modifiers_held_for_polls(2);
+        probe.set_seconds_since_last_input(Some(0.55));
+        let ok_type = type_tool
+            .execute(
+                json!({ "element_id": "#1", "text": "你好🚀", "submit": false }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_type.response["ok"], json!(true));
+        assert_eq!(ok_type.response["method"], json!("unicode_cgevent"));
+        assert_eq!(ok_type.response["verified_readback"], json!(true));
+        assert_eq!(ok_type.response["submitted"], json!(false));
+        assert_eq!(ok_type.response["element_id"], json!("#1"));
+        assert_eq!(ok_type.response["app_name"], json!("Safari"));
+        assert_eq!(
+            exec.recorded_actions(),
+            vec![RecordedUiAction::FocusAndType {
+                element_id: "#1".to_owned(),
+                text: "你好🚀".to_owned(),
+                submit: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn m4_pr4_dynamic_risk_matrix_stage_commit_tainted_high_risk_sink_and_binding_hash() {
+        use furifuri_agent::{ToolAssessmentContext, evaluate_tool_approval_requirement};
+        use furifuri_core::{ActionPhase, OverlayRect};
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        cache.store(sample_ui_control_snapshot(
+            "ax-risk-1",
+            "Safari",
+            "com.apple.Safari",
+            "Docs",
+        ));
+        let policy = SharedDesktopPolicy::default();
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy,
+            sensitive,
+        );
+
+        let actx = ToolAssessmentContext::default();
+
+        // 1. focus_and_type(submit=false) in clean non-high-risk app -> Stage, auto-admitted, carries target_rect.
+        let type_args = json!({ "element_id": "#1", "text": "hello world", "submit": false });
+        let type_assess = type_tool.assess_call(&type_args, &actx);
+        assert_eq!(type_assess.phase, ActionPhase::Stage);
+        assert_eq!(type_assess.target_rect, Some(OverlayRect::new(260, 96, 480, 28).unwrap()));
+        let eval_clean = evaluate_tool_approval_requirement(
+            type_tool.name(),
+            type_tool.approval_policy(),
+            type_assess.clone(),
+            false,
+            "帮我输入 hello world",
+        );
+        assert!(!eval_clean.requires_approval);
+
+        // 2. Tainted turn: verbatim user utterance substring auto-admitted (1st time); non-utterance prompts!
+        let eval_tainted_verbatim = evaluate_tool_approval_requirement(
+            type_tool.name(),
+            type_tool.approval_policy(),
+            type_assess.clone(),
+            true,
+            "帮我输入 hello world",
+        );
+        assert!(!eval_tainted_verbatim.requires_approval);
+
+        let eval_tainted_injected = evaluate_tool_approval_requirement(
+            type_tool.name(),
+            type_tool.approval_policy(),
+            type_assess.clone(),
+            true,
+            "看看这个页面",
+        );
+        assert!(eval_tainted_injected.requires_approval);
+        assert!(eval_tainted_injected.tainted_triggered);
+
+        // 3. focus_and_type(submit=true) -> ALWAYS requires approval + target_rect even when clean!
+        let submit_type_args = json!({ "element_id": "#1", "text": "hello world", "submit": true });
+        let submit_type_assess = type_tool.assess_call(&submit_type_args, &actx);
+        assert_eq!(submit_type_assess.phase, ActionPhase::Commit);
+        assert!(submit_type_assess.target_rect.is_some());
+        let eval_submit_type = evaluate_tool_approval_requirement(
+            type_tool.name(),
+            type_tool.approval_policy(),
+            submit_type_assess.clone(),
+            false,
+            "输入 hello world 并提交",
+        );
+        assert!(eval_submit_type.requires_approval);
+
+        // 4. Binding hash changes when text or snapshot drifts.
+        assert_ne!(
+            type_assess.approval_binding_hash,
+            submit_type_assess.approval_binding_hash
+        );
+
+        // 5. press_element on benign "Reload" (#2): clean -> auto; tainted -> ALWAYS prompts!
+        let reload_args = json!({ "element_id": "#2" });
+        let reload_assess = press_tool.assess_call(&reload_args, &actx);
+        assert_eq!(reload_assess.phase, ActionPhase::Commit);
+        assert_eq!(reload_assess.target_rect, Some(OverlayRect::new(760, 96, 36, 28).unwrap()));
+        assert!(
+            !evaluate_tool_approval_requirement(
+                press_tool.name(),
+                press_tool.approval_policy(),
+                reload_assess.clone(),
+                false,
+                "刷新页面",
+            )
+            .requires_approval
+        );
+        let reload_tainted = evaluate_tool_approval_requirement(
+            press_tool.name(),
+            press_tool.approval_policy(),
+            reload_assess,
+            true,
+            "刷新页面",
+        );
+        assert!(reload_tainted.requires_approval);
+        assert!(reload_tainted.tainted_triggered);
+
+        // 6. press_element on commit keyword ("发送" #3) or unlabeled (#5) or is_commit=true -> ALWAYS prompts even clean!
+        for risky_args in [
+            json!({ "element_id": "#3" }),
+            json!({ "element_id": "#5" }),
+            json!({ "element_id": "#2", "is_commit": true }),
+        ] {
+            let assess = press_tool.assess_call(&risky_args, &actx);
+            assert!(
+                evaluate_tool_approval_requirement(
+                    press_tool.name(),
+                    press_tool.approval_policy(),
+                    assess,
+                    false,
+                    "点一下",
+                )
+                .requires_approval,
+                "expected forced approval for {risky_args}"
+            );
+        }
+
+        // 7. submit_element -> ALWAYS prompts with target_rect when element_id provided.
+        let sub_assess = submit_tool.assess_call(&json!({ "element_id": "#1" }), &actx);
+        assert!(sub_assess.target_rect.is_some());
+        assert!(
+            evaluate_tool_approval_requirement(
+                submit_tool.name(),
+                submit_tool.approval_policy(),
+                sub_assess,
+                false,
+                "提交",
+            )
+            .requires_approval
+        );
+
+        // 8. High-risk sink (Terminal) forces approval even for clean focus_and_type(submit=false)!
+        cache.store(sample_ui_control_snapshot(
+            "ax-term",
+            "Terminal",
+            "com.apple.Terminal",
+            "zsh",
+        ));
+        let term_assess = type_tool.assess_call(&type_args, &actx);
+        assert!(term_assess.high_risk_sink);
+        assert!(
+            evaluate_tool_approval_requirement(
+                type_tool.name(),
+                type_tool.approval_policy(),
+                term_assess,
+                false,
+                "输入 hello world",
+            )
+            .requires_approval
+        );
+    }
+
+    #[tokio::test]
+    async fn m4_pr0_f2_quit_app_tail_cancel_and_drop_regression() {
+        use furifuri_agent::AgentError;
+        use std::time::{Duration, Instant};
+
+        // Case 1: Delayed quit cancelled mid-flight resolves fast with AgentError::Cancelled.
+        let exec = Arc::new(MockDesktopExecutor::with_sample_apps());
+        exec.set_simulated_delay(Duration::from_millis(300));
+        let tool = Arc::new(QuitAppTool::new(
+            Arc::clone(&exec) as Arc<dyn DesktopActionExecutor>,
+            SharedDesktopPolicy::default(),
+        ));
+
+        let cancel_token = CancellationToken::new();
+        let trigger = cancel_token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = tool
+            .execute(
+                json!({ "app_query": "Mole" }),
+                ToolContext {
+                    conversation_id: "conv-f2".into(),
+                    turn_id: "turn-f2".into(),
+                    call_id: "call-f2".into(),
+                    cancel_token,
+                    is_context_tainted: false,
+                },
+            )
+            .await
+            .expect_err("cancelled delayed quit_app must return AgentError::Cancelled");
+        assert!(matches!(err, AgentError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_millis(180),
+            "delayed quit_app cancel took {:?}",
+            started.elapsed()
+        );
+
+        // Case 2: Dropping the future mid-wait disarms cleanly via CancelOnDrop without hanging.
+        let exec2 = Arc::new(MockDesktopExecutor::with_sample_apps());
+        exec2.set_simulated_delay(Duration::from_millis(300));
+        let tool2 = QuitAppTool::new(
+            Arc::clone(&exec2) as Arc<dyn DesktopActionExecutor>,
+            SharedDesktopPolicy::default(),
+        );
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(25),
+            tool2.execute(json!({ "app_query": "Mole" }), make_ctx()),
+        )
+        .await;
+        assert!(dropped.is_err(), "future should time out and drop mid-quit");
     }
 }

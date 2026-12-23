@@ -1482,6 +1482,9 @@ pub struct DesktopSettings {
     /// Opt-in privacy master toggle for read-only Accessibility (`read_ui`) tree reading (default: `false`).
     #[serde(default)]
     pub ax_read_enabled: bool,
+    /// Opt-in privacy master toggle for controlled UI automation (`focus_and_type` / `press_element` / `submit_element`, default: `false`).
+    #[serde(default)]
+    pub ui_control_enabled: bool,
 }
 
 impl DesktopSettings {
@@ -1523,6 +1526,7 @@ impl Default for DesktopSettings {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         }
     }
 }
@@ -2233,6 +2237,7 @@ mod tests {
         assert_eq!(legacy.desktop.quit_app_approval, ApprovalPolicy::Always);
         assert!(!legacy.desktop.screen_capture_enabled);
         assert!(!legacy.desktop.ax_read_enabled);
+        assert!(!legacy.desktop.ui_control_enabled);
         assert_eq!(
             DesktopSettings {
                 open_app_approval: ApprovalPolicy::Never,
@@ -2240,6 +2245,7 @@ mod tests {
                 quit_app_approval: ApprovalPolicy::Never,
                 screen_capture_enabled: false,
                 ax_read_enabled: false,
+                ui_control_enabled: false,
             }
             .normalized(),
             DesktopSettings::default()
@@ -2250,6 +2256,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         }
         .validate()
         .is_err());
@@ -2259,6 +2266,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Never,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         }
         .validate()
         .is_err());
@@ -2268,6 +2276,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Tainted,
             screen_capture_enabled: true,
             ax_read_enabled: true,
+            ui_control_enabled: true,
         }
         .validate()
         .is_ok());

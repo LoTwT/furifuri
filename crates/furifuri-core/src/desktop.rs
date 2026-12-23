@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::foreground::ForegroundContext;
 
+/// Magic `kCGEventSourceUserData` tag (ASCII `"FURISYNT"`) stamped on every
+/// synthesized macOS `CGEvent` emitted by `furifuri-desktop` so `furifuri-ptt`
+/// drops synthetic modifier events immediately and never self-triggers PTT.
+pub const FURIFURI_SYNTH_EVENT_MAGIC: i64 = 0x4655_5249_5359_4E54;
+
 /// Screen or window rectangle in macOS CoreGraphics / NSH `Display.bounds` global
 /// logical Point coordinates:
 /// - Primary display top-left origin is `(0.0, 0.0)`;
@@ -334,5 +339,10 @@ mod tests {
             Some(OverlayHighlightKind::Pointer)
         );
         assert_eq!(OverlayHighlightKind::parse("unknown"), None);
+    }
+
+    #[test]
+    fn synth_event_magic_matches_ascii_furisynt() {
+        assert_eq!(FURIFURI_SYNTH_EVENT_MAGIC.to_be_bytes(), *b"FURISYNT");
     }
 }

@@ -27,8 +27,8 @@ pub use blob_store::{
     decode_file_uri_for_target, infer_mime_from_path,
 };
 pub use desktop::{
-    BlobAttachment, MAX_OVERLAY_COORD_ABS, MAX_OVERLAY_DIMENSION, ObservationSource,
-    OverlayHighlightKind, OverlayHighlightState, OverlayRect, ScreenCaptureMeta,
+    BlobAttachment, FURIFURI_SYNTH_EVENT_MAGIC, MAX_OVERLAY_COORD_ABS, MAX_OVERLAY_DIMENSION,
+    ObservationSource, OverlayHighlightKind, OverlayHighlightState, OverlayRect, ScreenCaptureMeta,
     ScreenObservation, ScreenRect,
 };
 pub use events::{

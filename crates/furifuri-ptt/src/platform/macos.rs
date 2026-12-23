@@ -22,7 +22,11 @@ use crate::platform::{BackendHandle, PlatformDiagnostics, RawBackendEvent, RawEv
 use crate::probe::KeyStateProbe;
 use crate::state_machine::CancelReason;
 
-const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+/// Read physical hardware HID state only (`kCGEventSourceStateHIDSystemState = 1`)
+/// so synthetic `CGEvent`s posted via private event sources never disturb PTT watchdog probes.
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+/// CoreGraphics `kCGEventSourceUserData = 42` field stamped on Furifuri synthetic `CGEvent`s.
+const K_CG_EVENT_SOURCE_USER_DATA_FIELD: u32 = 42;
 const K_VK_ESCAPE: u16 = 0x35;
 
 // Carbon HIToolbox constants (`Carbon/HIToolbox/CarbonEvents.h`)
@@ -66,6 +70,7 @@ struct EventHotKeyID {
 unsafe extern "C" {
     fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     fn CGPreflightListenEventAccess() -> bool;
 }
 
@@ -144,20 +149,19 @@ impl KeyStateProbe for MacOsKeyStateProbe {
             PttBinding::SingleModifier(modifier) => {
                 let vk = modifier.macos_key_code();
                 let key_down =
-                    unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE, vk) };
+                    unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, vk) };
                 if key_down {
                     return Some(true);
                 }
                 // Cross-check device-specific modifier bit for edge cases where virtual keycode lags.
-                let flags = unsafe {
-                    CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE)
-                };
+                let flags =
+                    unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
                 Some((flags & modifier.macos_device_flag_mask()) != 0)
             }
             PttBinding::Combo { key, .. } => {
                 let key_down = unsafe {
                     CGEventSourceKeyState(
-                        K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                        K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
                         key.macos_key_code(),
                     )
                 };
@@ -348,6 +352,17 @@ fn handle_flags_changed_event(
     was_pressed: &AtomicBool,
     on_event: &RawEventCallback,
 ) {
+    // Defense layer 2: immediately drop any synthetic `.flagsChanged` event carrying
+    // Furifuri's `FURIFURI_SYNTH_EVENT_MAGIC` user-data tag so UI automation never self-triggers PTT.
+    let cg_event: *const c_void = unsafe { objc2::msg_send![event, CGEvent] };
+    if !cg_event.is_null() {
+        let user_data =
+            unsafe { CGEventGetIntegerValueField(cg_event, K_CG_EVENT_SOURCE_USER_DATA_FIELD) };
+        if crate::should_ignore_synthetic_flags_event(user_data) {
+            return;
+        }
+    }
+
     let key_code = event.keyCode();
     if key_code != modifier.macos_key_code() {
         return;
@@ -779,5 +794,14 @@ mod tests {
             SingleModifier::RightAltOption,
             0
         ));
+    }
+
+    #[test]
+    fn macos_synthetic_flags_filter_ignores_only_magic_tag() {
+        assert!(crate::should_ignore_synthetic_flags_event(
+            crate::FURIFURI_SYNTH_EVENT_MAGIC
+        ));
+        assert!(!crate::should_ignore_synthetic_flags_event(0));
+        assert!(!crate::should_ignore_synthetic_flags_event(0x4655_5249));
     }
 }

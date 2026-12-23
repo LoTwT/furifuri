@@ -356,6 +356,9 @@ pub fn format_foreground_context(fg: &ForegroundContext) -> Option<String> {
 
 /// Default maximum model->tool->model iterations per turn before failing safely.
 pub const DEFAULT_MAX_TOOL_STEPS: usize = 20;
+/// Default maximum mutating UI control actions (`focus_and_type` / `press_element` / `submit_element`)
+/// permitted per turn before tripping the `ui_action_limit_reached` circuit breaker.
+pub const DEFAULT_MAX_UI_ACTIONS_PER_TURN: usize = 8;
 /// Consecutive identical no-progress tool call threshold before tripping the loop circuit breaker.
 pub const DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT: usize = 3;
 /// Maximum automatic re-confirmations allowed if approval binding hash drifts after approval.
@@ -662,6 +665,8 @@ fn truncate_to_max_chars(text: &str, max_chars: usize) -> String {
 pub struct AgentRuntimeConfig {
     /// Maximum model->tool->model iterations per turn before failing safely.
     pub max_tool_steps: usize,
+    /// Maximum mutating UI control actions (`counts_as_ui_action() == true`) permitted per turn.
+    pub max_ui_actions_per_turn: usize,
     /// Broadcast ring buffer capacity for emitted [`AgentEvent`]s.
     pub event_channel_capacity: usize,
     /// Optional default system instruction injected into every LLM request.
@@ -686,6 +691,7 @@ impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
             max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
+            max_ui_actions_per_turn: DEFAULT_MAX_UI_ACTIONS_PER_TURN,
             event_channel_capacity: 512,
             system_instruction: None,
             must_complete_grace: Duration::from_secs(30),
@@ -2595,6 +2601,9 @@ struct TurnExecutionTracker {
     /// parallel or cross-step serial) is forcibly escalated to user approval to prevent
     /// multi-fragment payload stitching.
     tainted_auto_staged_text_count: usize,
+    /// Number of mutating UI control actions (`counts_as_ui_action() == true`) already executed
+    /// in this turn (bounded by `AgentRuntimeConfig::max_ui_actions_per_turn`, default 8).
+    executed_ui_actions: usize,
     /// Per-call progress snapshot from the immediately preceding tool step for the
     /// consecutive 3-step identical-call no-progress circuit breaker.
     prev_step_calls: HashMap<(String, String), CallProgressEntry>,
@@ -2622,6 +2631,7 @@ impl TurnExecutionTracker {
             active_foreground,
             user_utterance: initial_user_utterance,
             tainted_auto_staged_text_count: 0,
+            executed_ui_actions: 0,
             prev_step_calls: HashMap::new(),
             next_item_ord: 0,
             generated_text: String::new(),
@@ -3798,8 +3808,43 @@ async fn run_turn_body(
         }
 
         // Phase 1: Taint-producing tools evaluated first when context starts clean.
+        let max_ui_actions = inner.config.max_ui_actions_per_turn;
+        let mut step_admitted_ui_actions: usize = 0;
+        let make_ui_limit_output = |tool_name: &str, executed: usize| ToolOutput {
+            response: json!({
+                "ok": false,
+                "status": "ui_action_limit_reached",
+                "circuit_breaker_triggered": true,
+                "tool_name": tool_name,
+                "limit": max_ui_actions,
+                "executed": executed,
+                "error": format!(
+                    "单轮 UI 操控动作已达上限（{max_ui_actions} 次），已熔断拦截 `{tool_name}`。请停止继续操控并向用户汇报当前进度。"
+                ),
+            }),
+            is_error: true,
+            attachments: Vec::new(),
+        };
+
         for (idx, tool) in phase1_taint_producers {
             let fc = &step_calls[idx].0;
+            if tool.counts_as_ui_action()
+                && tracker
+                    .executed_ui_actions
+                    .saturating_add(step_admitted_ui_actions)
+                    >= max_ui_actions
+            {
+                slot_results[idx] = Some(SlotToolResult::Immediate {
+                    output: make_ui_limit_output(
+                        &fc.name,
+                        tracker
+                            .executed_ui_actions
+                            .saturating_add(step_admitted_ui_actions),
+                    ),
+                    tainted_context: false,
+                });
+                continue;
+            }
             let assessment_ctx = make_assessment_ctx(effective_tainted);
             let mut eval = evaluate_tool_approval_requirement(
                 tool.name(),
@@ -3812,6 +3857,9 @@ async fn run_turn_body(
             if !eval.requires_approval {
                 if tool.taints_context() {
                     effective_tainted = true;
+                }
+                if tool.counts_as_ui_action() {
+                    step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
                 ready_to_run.push((idx, tool, None));
@@ -3834,6 +3882,9 @@ async fn run_turn_body(
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
+                        if tool.counts_as_ui_action() {
+                            step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
+                        }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
                         ready_to_run.push((idx, tool, Some(approved_hash)));
                     }
@@ -3851,6 +3902,23 @@ async fn run_turn_body(
         // Phase 2: All remaining tools evaluated in exact `step_calls` order against final `effective_tainted`.
         for (idx, tool) in phase2_ordered {
             let fc = &step_calls[idx].0;
+            if tool.counts_as_ui_action()
+                && tracker
+                    .executed_ui_actions
+                    .saturating_add(step_admitted_ui_actions)
+                    >= max_ui_actions
+            {
+                slot_results[idx] = Some(SlotToolResult::Immediate {
+                    output: make_ui_limit_output(
+                        &fc.name,
+                        tracker
+                            .executed_ui_actions
+                            .saturating_add(step_admitted_ui_actions),
+                    ),
+                    tainted_context: false,
+                });
+                continue;
+            }
             let assessment_ctx = make_assessment_ctx(effective_tainted);
             let mut eval = evaluate_tool_approval_requirement(
                 tool.name(),
@@ -3879,6 +3947,9 @@ async fn run_turn_body(
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
+                        if tool.counts_as_ui_action() {
+                            step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
+                        }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
                         ready_to_run.push((idx, tool, Some(approved_hash)));
                     }
@@ -3893,6 +3964,9 @@ async fn run_turn_body(
             } else {
                 if tool.taints_context() {
                     effective_tainted = true;
+                }
+                if tool.counts_as_ui_action() {
+                    step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
                 ready_to_run.push((idx, tool, None));
@@ -4110,6 +4184,14 @@ async fn run_turn_body(
             for (idx, outcome) in join_all(futs).await {
                 slot_results[idx] = Some(outcome);
             }
+
+            let ui_actions_executed = ready_to_run
+                .iter()
+                .filter(|(_, tool, _)| tool.counts_as_ui_action())
+                .count();
+            tracker.executed_ui_actions = tracker
+                .executed_ui_actions
+                .saturating_add(ui_actions_executed);
 
             if ran_tainting_tool {
                 tracker.tainted_by_input_or_tool = true;

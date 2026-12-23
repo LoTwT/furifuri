@@ -698,6 +698,15 @@ impl AxReaderExecutor for MacOsAxReaderExecutor {
             elements: best_scan.elements,
         })
     }
+
+    fn take_snapshot_handles(
+        &self,
+        snapshot_id: &str,
+    ) -> Option<HashMap<String, OwnedAxElement>> {
+        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = guard.iter().rposition(|s| s.snapshot_id == snapshot_id)?;
+        guard.remove(pos).map(|s| s.handles)
+    }
 }
 
 struct TraversalResult {

@@ -183,6 +183,16 @@ pub trait AxReaderExecutor: Send + Sync {
         budget: &AxReadBudget,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<AxWindowSnapshot, DesktopError>;
+
+    /// Transfers retained macOS `OwnedAxElement` handles captured during `read_frontmost_window_tree`
+    /// into [`crate::SharedAxSnapshotCache`] so clearing the cache immediately releases all CF handles.
+    #[cfg(target_os = "macos")]
+    fn take_snapshot_handles(
+        &self,
+        _snapshot_id: &str,
+    ) -> Option<std::collections::HashMap<String, crate::macos_ax::OwnedAxElement>> {
+        None
+    }
 }
 
 /// Returns the default platform [`AxReaderExecutor`] (`MacOsAxReaderExecutor` on macOS,
