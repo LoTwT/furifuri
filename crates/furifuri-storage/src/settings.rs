@@ -352,6 +352,8 @@ struct BackwardCompatibleDesktopSettings {
     screen_capture_enabled: bool,
     #[serde(default)]
     ax_read_enabled: bool,
+    #[serde(default)]
+    ui_control_enabled: bool,
 }
 
 impl Default for BackwardCompatibleDesktopSettings {
@@ -363,6 +365,7 @@ impl Default for BackwardCompatibleDesktopSettings {
             quit_app_approval: d.quit_app_approval,
             screen_capture_enabled: d.screen_capture_enabled,
             ax_read_enabled: d.ax_read_enabled,
+            ui_control_enabled: d.ui_control_enabled,
         }
     }
 }
@@ -375,6 +378,7 @@ impl BackwardCompatibleDesktopSettings {
             quit_app_approval: self.quit_app_approval,
             screen_capture_enabled: self.screen_capture_enabled,
             ax_read_enabled: self.ax_read_enabled,
+            ui_control_enabled: self.ui_control_enabled,
         }
         .normalized()
     }

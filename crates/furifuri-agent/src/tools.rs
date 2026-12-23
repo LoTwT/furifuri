@@ -248,6 +248,13 @@ pub trait AgentTool: Send + Sync {
         false
     }
 
+    /// Returns `true` when this tool performs a mutating desktop UI control action
+    /// (`focus_and_type`, `press_element`, `submit_element`) counted toward the per-turn
+    /// UI action circuit breaker (`DEFAULT_MAX_UI_ACTIONS_PER_TURN`).
+    fn counts_as_ui_action(&self) -> bool {
+        false
+    }
+
     /// Human-readable approval card summary used when approval is required.
     fn approval_summary(&self, _args: &Value) -> String {
         format!("Allow tool `{}` to run", self.name())

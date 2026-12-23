@@ -21,6 +21,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSWorkspace",
     "NSRunningApplication",
+    "NSPasteboard",
     "block2",
     "libc",
 ] }
@@ -48,6 +49,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSArray",
     "NSBundle",
+    "NSData",
     "NSDictionary",
     "NSError",
     "NSObject",

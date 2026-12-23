@@ -166,6 +166,7 @@ export function defaultDesktopSettingsView(): JsDesktopSettingsView {
     quitAppApproval: "always",
     screenCaptureEnabled: false,
     axReadEnabled: false,
+    uiControlEnabled: false,
   };
 }
 
@@ -192,6 +193,7 @@ export function normalizeDesktopSettings(
     quitAppApproval: quitApp,
     screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled ?? false),
     axReadEnabled: Boolean(desktop.axReadEnabled ?? false),
+    uiControlEnabled: Boolean(desktop.uiControlEnabled ?? false),
   };
 }
 
@@ -591,6 +593,7 @@ interface InstantSettingsSlice {
   quitAppApproval: string;
   screenCaptureEnabled: boolean;
   axReadEnabled: boolean;
+  uiControlEnabled: boolean;
   memoryEnabled: boolean;
 }
 
@@ -605,6 +608,7 @@ function extractInstantSlice(settings: JsSettingsView): InstantSettingsSlice {
     quitAppApproval: desktop.quitAppApproval ?? "always",
     screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled),
     axReadEnabled: Boolean(desktop.axReadEnabled),
+    uiControlEnabled: Boolean(desktop.uiControlEnabled),
     memoryEnabled: Boolean(persona.memoryEnabled),
   };
 }
@@ -635,6 +639,9 @@ function applyInstantSlice(
   }
   if (patch.axReadEnabled !== undefined) {
     desktop.axReadEnabled = patch.axReadEnabled;
+  }
+  if (patch.uiControlEnabled !== undefined) {
+    desktop.uiControlEnabled = patch.uiControlEnabled;
   }
   next.desktop = desktop;
 
@@ -2589,6 +2596,46 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </Text>
               ) : null
             }
+          </View>
+
+          {/* Controlled UI Automation (focus_and_type / press_element / submit_element) */}
+          <View
+            testID="settings-desktop-ui-control-section"
+            class="gap-2 pt-2 border-t border-border/60"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="gap-0.5 flex-1">
+                <Text class="text-foreground text-xs font-medium">
+                  桌面操控（输入 / 点击 / 提交）
+                </Text>
+                <Text class="text-muted-foreground text-[11px]">
+                  默认关闭。开启后允许在动态风险审批与高亮预览下执行聚焦填字、点击与提交；依赖辅助功能权限，敏感应用与密码框恒定拦截。
+                </Text>
+              </View>
+              <View
+                testID="settings-desktop-ui-control-toggle"
+                class={
+                  effectiveInstant().uiControlEnabled
+                    ? "px-3 py-1 rounded-full bg-primary"
+                    : "px-3 py-1 rounded-full bg-secondary border border-border"
+                }
+                onPress={() =>
+                  persistInstantPatch({
+                    uiControlEnabled: !effectiveInstant().uiControlEnabled,
+                  })
+                }
+              >
+                <Text
+                  class={
+                    effectiveInstant().uiControlEnabled
+                      ? "text-primary-foreground text-xs font-medium"
+                      : "text-secondary-foreground text-xs font-medium"
+                  }
+                >
+                  {effectiveInstant().uiControlEnabled ? "已开启" : "已关闭"}
+                </Text>
+              </View>
+            </View>
           </View>
         </View>
 

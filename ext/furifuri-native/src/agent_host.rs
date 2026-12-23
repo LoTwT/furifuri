@@ -50,12 +50,21 @@ use furifuri_core::{
 use furifuri_desktop::{
     AxPermissionStatus, AxReaderExecutor, DEFAULT_SCREEN_CAPTURE_TIMEOUT, DesktopActionExecutor,
     DesktopError, MAX_HIGHLIGHT_LABEL_CHARS, MockAxReaderExecutor, MockDesktopExecutor,
-    MockScreenCaptureExecutor, OverlayHighlightShowCallback, ScreenCaptureExecutor,
-    ScreenCaptureNoticeCallback, ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent,
-    SensitiveAppPolicy, SharedAxSnapshotCache, SharedDesktopPolicy, default_ax_reader_executor,
-    default_desktop_executor, default_screen_capture_executor, register_all_desktop_tools,
-    register_highlight_element_tool, register_read_ui_tool_with_policy_and_cache, sanitize_ax_text,
+    MockScreenCaptureExecutor, MockUiActionExecutor, MockUiInputSafetyProbe,
+    OverlayHighlightShowCallback, ScreenCaptureExecutor, ScreenCaptureNoticeCallback,
+    ScreenCapturePermissionStatus, ScreenCapturePrivacyEvent, SensitiveAppPolicy,
+    SharedApprovalTimestamp, SharedAxSnapshotCache, SharedDesktopPolicy, UiActionExecutor,
+    default_ax_reader_executor, default_desktop_executor, default_screen_capture_executor,
+    default_ui_action_executor_with_approval, register_all_desktop_tools,
+    register_highlight_element_tool, register_read_ui_tool_with_policy_and_cache,
+    register_ui_control_tools, sanitize_ax_text,
 };
+
+// Compile-time guard: `furifuri-ptt` stays dependency-free (zero Cargo.lock diff) while sharing
+// the exact `FURIFURI_SYNTH_EVENT_MAGIC` constant with `furifuri-core` / `furifuri-desktop`.
+const _: () = assert!(
+    furifuri_core::FURIFURI_SYNTH_EVENT_MAGIC == furifuri_ptt::FURIFURI_SYNTH_EVENT_MAGIC
+);
 #[cfg(debug_assertions)]
 use furifuri_desktop::AxWindowSnapshot;
 use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime};
@@ -1480,6 +1489,7 @@ pub(crate) struct AgentHost {
     #[cfg(debug_assertions)]
     mock_ax_reader: Option<Arc<MockAxReaderExecutor>>,
     ax_snapshot_cache: SharedAxSnapshotCache,
+    last_approval_ts: SharedApprovalTimestamp,
     overlay: OverlayHighlightManager,
     runtime: AgentRuntime,
     audio: Arc<AudioEngine>,
@@ -1583,6 +1593,18 @@ impl AgentHost {
         } else {
             default_ax_reader_executor()
         };
+        let last_approval_ts = SharedApprovalTimestamp::new();
+        let ui_action_executor: Arc<dyn UiActionExecutor> = if use_headless_subsystems {
+            Arc::new(
+                MockUiActionExecutor::new(
+                    AxPermissionStatus::Granted,
+                    Arc::new(MockUiInputSafetyProbe::new_idle()),
+                )
+                .with_approval_timestamp(last_approval_ts.clone()),
+            )
+        } else {
+            default_ui_action_executor_with_approval(last_approval_ts.clone())
+        };
         let last_screen_capture = Arc::new(Mutex::new(None));
         let notice_cb = make_screen_capture_notice_callback(Arc::clone(&last_screen_capture));
         let tools = Self::build_default_tool_registry(
@@ -1604,6 +1626,8 @@ impl AgentHost {
             screen_capture,
             last_screen_capture,
             ax_reader,
+            ui_action_executor,
+            last_approval_ts,
             #[cfg(debug_assertions)]
             mock_ax_reader,
             AgentRuntimeConfig {
@@ -1627,6 +1651,8 @@ impl AgentHost {
         screen_capture: Arc<dyn ScreenCaptureExecutor>,
         last_screen_capture: Arc<Mutex<Option<ScreenCapturePrivacyEvent>>>,
         ax_reader: Arc<dyn AxReaderExecutor>,
+        ui_action_executor: Arc<dyn UiActionExecutor>,
+        last_approval_ts: SharedApprovalTimestamp,
         #[cfg(debug_assertions)] mock_ax_reader: Option<Arc<MockAxReaderExecutor>>,
         runtime_config: AgentRuntimeConfig,
         blob_gc_grace: Duration,
@@ -1731,6 +1757,18 @@ impl AgentHost {
                 ax_snapshot_cache.clone(),
                 desktop_policy.clone(),
                 show_cb,
+            );
+        }
+        if tools.get("focus_and_type").is_none()
+            && tools.get("press_element").is_none()
+            && tools.get("submit_element").is_none()
+        {
+            register_ui_control_tools(
+                &mut tools,
+                ui_action_executor,
+                ax_snapshot_cache.clone(),
+                desktop_policy.clone(),
+                Arc::new(SensitiveAppPolicy::default()),
             );
         }
 
@@ -1944,6 +1982,7 @@ impl AgentHost {
             voice_notices: Arc::clone(&voice_notices),
             overlay: overlay.clone(),
             ax_snapshot_cache: ax_snapshot_cache.clone(),
+            last_approval_ts: last_approval_ts.clone(),
             cancel: voice_generation_cancel.clone(),
         }));
 
@@ -1962,6 +2001,7 @@ impl AgentHost {
             #[cfg(debug_assertions)]
             mock_ax_reader,
             ax_snapshot_cache,
+            last_approval_ts,
             overlay,
             runtime,
             audio,
@@ -3143,6 +3183,11 @@ impl AgentHost {
         approved: bool,
         reason: Option<String>,
     ) -> Result<ApprovalResolution, AgentError> {
+        // HIGH-1: Record explicit approval timestamp BEFORE waking `tool.execute()` so
+        // GUI click approval enters the bounded post-approval quiet-settle window.
+        if approved {
+            self.last_approval_ts.record_now();
+        }
         self.runtime.resolve_approval(request_id, approved, reason)
     }
 
@@ -3932,6 +3977,7 @@ struct VoiceActorCtx {
     voice_notices: Arc<Mutex<VecDeque<VoiceRuntimeNoticeRecord>>>,
     overlay: OverlayHighlightManager,
     ax_snapshot_cache: SharedAxSnapshotCache,
+    last_approval_ts: SharedApprovalTimestamp,
     cancel: CancellationToken,
 }
 
@@ -4267,6 +4313,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
 
                         match classify_voice_approval(&text, approval_source) {
                             VoiceApprovalDecision::Approve => {
+                                ctx.last_approval_ts.record_now();
                                 let _ = ctx.runtime.resolve_approval(
                                     &bound.request_id,
                                     true,
@@ -4833,6 +4880,8 @@ pub(crate) struct TestMockRuntimeConfig {
     pub ax_grant_on_request: Option<bool>,
     /// Optional initial `desktop.ax_read_enabled` override persisted into test settings.
     pub ax_read_enabled: Option<bool>,
+    /// Optional initial `desktop.ui_control_enabled` override persisted into test settings.
+    pub ui_control_enabled: Option<bool>,
     /// Optional custom mock [`AxWindowSnapshot`] returned by `read_ui`.
     pub ax_snapshot: Option<AxWindowSnapshot>,
     /// Optional target rect registering a debug-only `mock_approval_preview_action` tool whose
@@ -5204,13 +5253,19 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
         true,
     )?;
 
-    if config.screen_capture_enabled.is_some() || config.ax_read_enabled.is_some() {
+    if config.screen_capture_enabled.is_some()
+        || config.ax_read_enabled.is_some()
+        || config.ui_control_enabled.is_some()
+    {
         let mut settings = host.get_settings();
         if let Some(enabled) = config.screen_capture_enabled {
             settings.desktop.screen_capture_enabled = enabled;
         }
         if let Some(enabled) = config.ax_read_enabled {
             settings.desktop.ax_read_enabled = enabled;
+        }
+        if let Some(enabled) = config.ui_control_enabled {
+            settings.desktop.ui_control_enabled = enabled;
         }
         host.save_settings(settings)?;
     }
@@ -5397,8 +5452,14 @@ fn install_test_host_with_runtime_config(
 
     let mock_ax = mock_ax_override
         .unwrap_or_else(|| Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted)));
+    let ax_perm = mock_ax.permission_status();
     let ax_reader: Arc<dyn AxReaderExecutor> =
         Arc::clone(&mock_ax) as Arc<dyn AxReaderExecutor>;
+    let last_approval_ts = SharedApprovalTimestamp::new();
+    let ui_action_executor: Arc<dyn UiActionExecutor> = Arc::new(
+        MockUiActionExecutor::new(ax_perm, Arc::new(MockUiInputSafetyProbe::new_idle()))
+            .with_approval_timestamp(last_approval_ts.clone()),
+    );
 
     let host = Arc::new(AgentHost::open_with_runtime_config(
         data_dir,
@@ -5411,6 +5472,8 @@ fn install_test_host_with_runtime_config(
         screen_capture,
         last_screen_capture,
         ax_reader,
+        ui_action_executor,
+        last_approval_ts,
         #[cfg(debug_assertions)]
         Some(mock_ax),
         runtime_config,
@@ -5759,6 +5822,7 @@ impl AgentHost {
             voice_notices: Arc::clone(&self.voice_notices),
             overlay: self.overlay.clone(),
             ax_snapshot_cache: self.ax_snapshot_cache.clone(),
+            last_approval_ts: self.last_approval_ts.clone(),
             cancel: new_cancel,
         }));
         *self
@@ -6571,6 +6635,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         };
         host.save_settings(updated_settings).unwrap();
 
@@ -6743,6 +6808,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
             ax_read_enabled: false,
+            ui_control_enabled: false,
         };
         host.save_settings(settings).unwrap();
 

@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use furifuri_agent::{
     AgentError, AgentTool, ToolAssessmentContext, ToolContext, ToolOutput, ToolRegistry,
@@ -52,12 +52,34 @@ pub const MAX_HIGHLIGHT_DURATION_MS: u64 = 8000;
 /// Maximum Unicode character length for sanitized highlight overlay labels (`80`).
 pub const MAX_HIGHLIGHT_LABEL_CHARS: usize = 80;
 
+/// Maximum age (`60s`) before a cached `read_ui` snapshot is rejected as `stale_snapshot`
+/// by mutating UI control tools (`focus_and_type` / `press_element` / `submit_element`).
+pub const DEFAULT_AX_SNAPSHOT_MAX_AGE_MS: u64 = 60_000;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as u64
+}
+
+#[derive(Debug, Clone)]
+struct CachedAxSnapshotEntry {
+    snapshot: AxWindowSnapshot,
+    captured_at_ms: u64,
+    #[cfg(target_os = "macos")]
+    handles: std::collections::HashMap<String, crate::macos_ax::OwnedAxElement>,
+}
+
 /// Thread-safe single-slot cache holding the latest sanitized [`AxWindowSnapshot`]
-/// produced by `read_ui`, shared with `highlight_element` (and future M4-PR4 tools)
-/// to resolve `element_id -> frame`.
+/// produced by `read_ui`, its capture timestamp (`captured_at_ms`), and on macOS its
+/// retained `HashMap<String, OwnedAxElement>` handle table.
+///
+/// Calling [`Self::clear`] (on toggle-off, conversation create/switch/delete) drops the
+/// cached snapshot and releases all macOS `OwnedAxElement` CoreFoundation references.
 #[derive(Debug, Clone, Default)]
 pub struct SharedAxSnapshotCache {
-    inner: Arc<Mutex<Option<AxWindowSnapshot>>>,
+    inner: Arc<Mutex<Option<CachedAxSnapshotEntry>>>,
 }
 
 impl SharedAxSnapshotCache {
@@ -66,14 +88,59 @@ impl SharedAxSnapshotCache {
     }
 
     pub fn store(&self, snapshot: AxWindowSnapshot) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
+        self.store_with_captured_at(snapshot, now_unix_ms());
+    }
+
+    pub fn store_with_captured_at(&self, snapshot: AxWindowSnapshot, captured_at_ms: u64) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedAxSnapshotEntry {
+            snapshot,
+            captured_at_ms,
+            #[cfg(target_os = "macos")]
+            handles: std::collections::HashMap::new(),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn store_with_handles(
+        &self,
+        snapshot: AxWindowSnapshot,
+        handles: std::collections::HashMap<String, crate::macos_ax::OwnedAxElement>,
+    ) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedAxSnapshotEntry {
+            snapshot,
+            captured_at_ms: now_unix_ms(),
+            handles,
+        });
     }
 
     pub fn latest(&self) -> Option<AxWindowSnapshot> {
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .as_ref()
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn captured_at_ms(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|entry| entry.captured_at_ms)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn lookup_handle(
+        &self,
+        snapshot_id: &str,
+        element_id: &str,
+    ) -> Option<crate::macos_ax::OwnedAxElement> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.as_ref()?;
+        if entry.snapshot.snapshot_id != snapshot_id {
+            return None;
+        }
+        entry.handles.get(element_id.trim()).cloned()
     }
 
     pub fn clear(&self) {
@@ -120,6 +187,99 @@ impl SharedAxSnapshotCache {
             ));
         };
         Ok((snapshot.snapshot_id, elem))
+    }
+
+    /// Returns the latest cached [`AxWindowSnapshot`] while enforcing `max_age_ms` staleness
+    /// and optional `expected_snapshot_id` guard (used by targetless `submit_element`).
+    pub fn lookup_fresh_snapshot(
+        &self,
+        expected_snapshot_id: Option<&str>,
+        max_age_ms: u64,
+    ) -> Result<AxWindowSnapshot, (&'static str, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard.as_ref() else {
+            return Err((
+                "snapshot_not_found",
+                "No cached read_ui snapshot is available. Call read_ui first.".to_owned(),
+            ));
+        };
+        let age_ms = now_unix_ms().saturating_sub(entry.captured_at_ms);
+        if age_ms > max_age_ms {
+            return Err((
+                "stale_snapshot",
+                format!(
+                    "Cached read_ui snapshot `{}` is stale ({age_ms}ms > {max_age_ms}ms). Call read_ui again before acting.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        }
+        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
+            && entry.snapshot.snapshot_id != expected
+        {
+            return Err((
+                "snapshot_mismatch",
+                format!(
+                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        }
+        Ok(entry.snapshot.clone())
+    }
+
+    /// Resolves `element_id` against the latest cached snapshot while enforcing a maximum
+    /// snapshot age (`max_age_ms`, default `60_000ms`), returning `stale_snapshot` if expired.
+    pub fn lookup_fresh_element(
+        &self,
+        element_id: &str,
+        expected_snapshot_id: Option<&str>,
+        max_age_ms: u64,
+    ) -> Result<(AxWindowSnapshot, AxElementSnapshot), (&'static str, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard.as_ref() else {
+            return Err((
+                "snapshot_not_found",
+                "No cached read_ui snapshot is available. Call read_ui first.".to_owned(),
+            ));
+        };
+        let age_ms = now_unix_ms().saturating_sub(entry.captured_at_ms);
+        if age_ms > max_age_ms {
+            return Err((
+                "stale_snapshot",
+                format!(
+                    "Cached read_ui snapshot `{}` is stale ({age_ms}ms > {max_age_ms}ms). Call read_ui again before acting.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        }
+        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
+            && entry.snapshot.snapshot_id != expected
+        {
+            return Err((
+                "snapshot_mismatch",
+                format!(
+                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        }
+        let target_id = element_id.trim();
+        let Some(elem) = entry
+            .snapshot
+            .elements
+            .iter()
+            .find(|e| e.element_id == target_id)
+            .cloned()
+        else {
+            return Err((
+                "element_not_found",
+                format!(
+                    "Element `{target_id}` was not found in latest snapshot `{}`.",
+                    entry.snapshot.snapshot_id
+                ),
+            ));
+        };
+        Ok((entry.snapshot.clone(), elem))
     }
 }
 
@@ -1233,6 +1393,12 @@ impl AgentTool for QuitAppTool {
                         }
                     };
 
+                    // [M4-PR0 F2] Re-check cancellation immediately after `spawn_blocking` returns
+                    // so a race between worker completion and cancellation never surfaces a stale result.
+                    if ctx.cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
+
                     match quit_res {
                         Ok(Ok(QuitAppOutcome::Terminated)) => Ok(ToolOutput::ok(json!({
                             "status": "terminated",
@@ -1574,7 +1740,19 @@ impl AgentTool for ReadUiTool {
             // per-field char caps, and max_nodes truncation even for custom/mock executors.
             let snapshot = sanitize_ax_snapshot(raw_snapshot, effective_budget.max_nodes);
             if let Some(ref cache) = self.snapshot_cache {
-                cache.store(snapshot.clone());
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(handles) = self.executor.take_snapshot_handles(&snapshot.snapshot_id)
+                    {
+                        cache.store_with_handles(snapshot.clone(), handles);
+                    } else {
+                        cache.store(snapshot.clone());
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    cache.store(snapshot.clone());
+                }
             }
             let element_count = snapshot.elements.len();
 

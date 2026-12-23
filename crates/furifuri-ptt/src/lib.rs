@@ -12,6 +12,18 @@ pub mod state_machine;
 
 pub const CRATE_NAME: &str = "furifuri-ptt";
 
+/// Magic `kCGEventSourceUserData` tag (ASCII `"FURISYNT"`) matching
+/// `furifuri_core::FURIFURI_SYNTH_EVENT_MAGIC` (verified at compile time in
+/// `furifuri-native` so `furifuri-ptt` stays dependency-free).
+pub const FURIFURI_SYNTH_EVENT_MAGIC: i64 = 0x4655_5249_5359_4E54;
+
+/// Returns `true` when an incoming macOS `.flagsChanged` event carries Furifuri's
+/// synthetic `kCGEventSourceUserData` magic tag and must be ignored by PTT monitors.
+#[inline]
+pub const fn should_ignore_synthetic_flags_event(user_data: i64) -> bool {
+    user_data == FURIFURI_SYNTH_EVENT_MAGIC
+}
+
 pub use binding::{
     ComboModifiers, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_LATCH_THRESHOLD_MS,
     DEFAULT_WATCHDOG_CONFIRM_POLLS, DEFAULT_WATCHDOG_INTERVAL_MS, KeyCode, PttBinding, PttConfig,
@@ -43,6 +55,20 @@ mod tests {
     #[test]
     fn crate_identity_smoke() {
         assert_eq!(CRATE_NAME, "furifuri-ptt");
+    }
+
+    #[test]
+    fn synthetic_flags_event_filter_matches_only_furifuri_magic() {
+        assert!(should_ignore_synthetic_flags_event(
+            FURIFURI_SYNTH_EVENT_MAGIC
+        ));
+        assert_eq!(FURIFURI_SYNTH_EVENT_MAGIC.to_be_bytes(), *b"FURISYNT");
+        assert!(!should_ignore_synthetic_flags_event(0));
+        assert!(!should_ignore_synthetic_flags_event(1));
+        assert!(!should_ignore_synthetic_flags_event(-1));
+        assert!(!should_ignore_synthetic_flags_event(
+            FURIFURI_SYNTH_EVENT_MAGIC.wrapping_add(1)
+        ));
     }
 
     #[test]

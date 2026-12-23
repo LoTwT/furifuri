@@ -27,11 +27,11 @@ crates/
 ├── furifuri-core/          # 纯 Rust headless 核心（多模态协议、VoiceSettings/DesktopSettings/PersonaSettings、MemoryRecord/MemoryStore、正交状态轴、事件、存储 Trait、Barge-in 闭环、UiPatchCoalescer、持久化 BlobStore）
 ├── furifuri-net/           # 共享网络底座（rustls/ring + native roots 零 aws-lc-sys、ProxyDecision、build_http_client、redact_secrets、SseFrameDecoder）
 ├── furifuri-storage/       # SQLite (rusqlite bundled + WAL，Schema v2 含 memories 表) 会话与长期记忆持久化、OS 密钥链（含 secret_probe）与原子 JsonSettingsStore
-├── furifuri-agent/         # 异步 AgentRuntime（语音协同/听觉截断/summarize_tail/ForegroundContext/ApprovalPolicy::Tainted/人设与 <user_memories> 装配）、ToolRegistry、remember_fact/forget_fact、MockLlmProvider 与 GeminiProvider（零依赖 furifuri-storage 与 furifuri-desktop）
+├── furifuri-agent/         # 异步 AgentRuntime（语音协同/听觉截断/summarize_tail/ForegroundContext/动态风控矩阵与 SHA-256 防漂移绑定/粘性污染/20 步·3 同参·8 UI 动作熔断/Flash↔Pro 双档切换/人设与 <user_memories> 装配）、ToolRegistry、remember_fact/forget_fact、MockLlmProvider 与 GeminiProvider（零依赖 furifuri-storage 与 furifuri-desktop）
 ├── furifuri-voice/         # 语音流水线（STT/TTS Trait、ws_proxy、GeminiLiveSttProvider、GeminiTtsProvider、OsNativeTtsProvider 含 os_tts_probe、SpeakableSanitizer、ProgressiveChunker、ProgressiveSpeechRouter、FollowUpController、VoiceApproval 分类、VoiceOrchestrator；严格零依赖 storage/agent/audio/desktop/nsh-core）
-├── furifuri-ptt/           # 跨平台 PTT 钩子与防卡麦看门狗（含 ptt_probe）
+├── furifuri-ptt/           # 跨平台 PTT 钩子、防卡麦看门狗（macOS HIDSystemState 物理探针 + FURIFURI_SYNTH_EVENT_MAGIC 合成事件过滤，含 ptt_probe）
 ├── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、AudioTransport 检测、SegmentPlaybackTracker、外部 MediaActivity 探针、设备热切换（含 audio_probe）
-└── furifuri-desktop/       # 确定性桌面动作（open_app / open_url / reveal_path，含 app_index_probe）与 macOS 14+ ScreenCaptureKit + ImageIO 按需单帧截屏（capture_screen，含 screen_capture_probe）
+└── furifuri-desktop/       # 确定性桌面动作（open_app / open_url / reveal_path / quit_app，含 app_index_probe）、macOS 14+ ScreenCaptureKit 单帧截屏（capture_screen，含 screen_capture_probe）、macOS AXUIElement 只读语义树（read_ui，含 ax_tree_probe）、共享 SensitiveAppPolicy、只读高亮指认（highlight_element）及受控语义操控执行器（focus_and_type / press_element / submit_element，含私有 CGEvent + 400ms 人类让渡 + 物理修饰键释放等待）
 ext/furifuri-native/        # 薄 nshm 胶水层，直接或传递依赖上述 8 个纯 Rust crate（其中 furifuri-net 经 furifuri-agent / furifuri-voice 传递复用）
 └── src/
     ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，注册 5 个原生桥接模块
@@ -55,15 +55,19 @@ src/
 │   └── m1-ui.test.tsx          # M1 组件无头测试（配套 m1-ui.harness.tsx）
 ├── windows/
 │   ├── Capsule.tsx         # L1 胶囊窗口（可见态按需 25Hz 电平订阅、自动显隐、500ms 审批防误触与手动关闭防闪回）
+│   ├── Overlay.tsx         # L1.8 全穿透局部包围盒高亮窗（kind="overlay"，支持琥珀色审批预览与天青色指认指针）
 │   ├── QuickAsk.tsx        # L1.5 快输弹窗（含“附带当前屏幕”按钮）
-│   ├── Main.tsx            # L2 主窗口（含“附带当前屏幕”、卡片朗读、Esc 扩展打断与 dev 面板宿主）
-│   ├── window-store.ts     # 窗口共享响应式状态、COW 补丁应用、按需看屏隐私提示与记忆/设置状态同步
+│   ├── Main.tsx            # L2 主窗口（含 Flash↔Pro 切换、“附带当前屏幕”、卡片朗读、Esc 扩展打断与 dev 面板宿主）
+│   ├── window-store.ts     # 窗口共享响应式状态、COW 补丁应用、Overlay 高亮状态、按需看屏隐私提示与记忆/设置状态同步
 │   ├── window-ui.test.tsx  # 多窗交互、粘贴/拖拽、IME 与设置缺省保值无头测试
 │   ├── m1-e2e.test.tsx     # M1 端到端离线无头集成测试（配套 test-helpers.ts）
 │   ├── m2-voice-e2e.test.tsx # M2 双平台 9 组语音 UI + 真实原生全栈无头 E2E 测试（配套 m2-voice-e2e.harness.tsx）
 │   ├── m3-approval-e2e.test.tsx # M3 双平台语音审批闭环与 Capsule 420×232 审批卡无头 E2E 测试
 │   ├── m3-screen-capture-e2e.test.tsx # M3 双平台按需看屏开关、附带屏幕与 Capsule 隐私徽标无头 E2E 测试
-│   └── m3-persona-memory-e2e.test.tsx # M3 双平台轻量人设保存与显式长期记忆 CRUD 无头 E2E 测试
+│   ├── m3-persona-memory-e2e.test.tsx # M3 双平台轻量人设保存与显式长期记忆 CRUD 无头 E2E 测试
+│   ├── m4-risk-and-tier-e2e.test.tsx # M4-PR1 双平台 Flash↔Pro 切换、风险原因徽标与即时保存回滚无头 E2E 测试
+│   ├── m4-overlay-ax-e2e.test.tsx # M4-PR3 双平台辅助功能三态开关、read_ui/highlight_element 与 Overlay 审批预览无头 E2E 测试
+│   └── m4-ui-control-e2e.test.tsx # M4-PR4 双平台“桌面操控”即时开关与受控 UI 动作 Overlay 审批闭环无头 E2E 测试
 └── dev/
     ├── PttPanel.tsx        # PTT 诊断面板槽位
     └── AudioPanel.tsx      # 音频诊断面板槽位
@@ -146,9 +150,9 @@ cargo run --release -p furifuri-voice --example os_tts_probe
 - **macOS `os_tts_probe` 说明**：`AVSpeechSynthesizer::writeUtterance_toBufferCallback` 在 `NSRunLoop::mainRunLoop()` 上分发回调；桌面应用由 AppKit 自动泵送主循环，独立 CLI 探针已在 `main` 线程显式泵送 `NSRunLoop`。
 - **Windows 探针说明**：在 Windows（如 `LO-WINDOWS`）执行 `audio_probe`、`os_tts_probe` 与 `secret_probe` 时，**均须在活动交互式控制台会话（Session 1）中运行**。
 
-### M3 本地应用索引与按需看屏探针
+### M3 / M4 桌面索引、按需看屏与无障碍语义树探针
 
-M3 新增以下两个独立真机探针（均只读或需显式开关，不被 `cargo test` 自动执行）：
+M3 与 M4 提供以下独立真机探针（均只读或需显式开关，不被 `cargo test` 自动执行）：
 
 ```sh
 # 1. 严格只读本地应用索引与确定性名称消歧探针（不启动任何应用）
@@ -160,13 +164,27 @@ cargo run -p furifuri-desktop --example screen_capture_probe
 
 # 仅在需要触发系统屏幕录制权限引导时显式附加 --request-permission
 cargo run -p furifuri-desktop --example screen_capture_probe -- --request-permission
+
+# 3. macOS AXUIElement 只读语义树探针（默认仅调用零弹窗 AXIsProcessTrusted()；
+#    已授权时在 300ms 预算内遍历当前前台窗口并打印裁剪后的语义树、元素坐标与耗时）
+cargo run -p furifuri-desktop --example ax_tree_probe
+
+# 可选参数：自定义节点/深度上限或显式弹出辅助功能权限引导
+cargo run -p furifuri-desktop --example ax_tree_probe -- --max-nodes 120 --max-depth 8
+cargo run -p furifuri-desktop --example ax_tree_probe -- --request-permission
 ```
 
-#### macOS `nsh dev` 屏幕录制（Screen Recording）TCC 授权实操注意
+#### macOS `nsh dev` 屏幕录制与辅助功能（Accessibility）TCC 授权实操注意
 
-1. **授权归属宿主/终端进程**：通过 `nsh dev` 或 CLI 探针运行时，macOS TCC 将「录屏与系统录音」权限归属于实际启动子进程的宿主应用（例如 Terminal、iTerm2、Ghostty 或 IDE 集成终端），而非源码目录本身；授权后通常需重启对应终端或 `nsh dev` 会话才立即生效。
-2. **Ad-hoc 重编导致 `cdhash` 失效**：未加正式 Developer ID 签名的本地开发构建（ad-hoc signature）在重新编译二进制后 `cdhash` 会变化，可能导致系统设置里“已勾选但实际仍返回 `denied`”。此时可在「系统设置 → 隐私与安全性 → 录屏与系统录音」中关闭再重新勾选（或移除后重新添加），必要时执行 `tccutil reset ScreenCapture` 清理旧条目后重新授权。
-3. **macOS 15+ 周期性再确认提示**：macOS 15（Sequoia）起系统会按月/周期对具备屏幕录制权限的应用弹出“是否继续允许访问屏幕内容”的确认弹窗，属系统隐私机制正常行为，点击允许即可继续使用按需看屏功能。
+1. **授权归属宿主/终端进程**：通过 `nsh dev` 或 CLI 探针运行时，macOS TCC 将「录屏与系统录音」及「辅助功能（Accessibility）」权限均归属于实际启动子进程的宿主应用（例如 Terminal、iTerm2、Ghostty 或 IDE 集成终端），而非源码目录本身；授权后通常需重启对应终端或 `nsh dev` 会话才立即生效。
+2. **Ad-hoc 重编导致 `cdhash` 失效**：未加正式 Developer ID 签名的本地开发构建（ad-hoc signature）在重新编译二进制后 `cdhash` 会变化，可能导致系统设置里“已勾选但实际仍返回 `denied`”。此时可在「系统设置 → 隐私与安全性 → 录屏与系统录音 / 辅助功能」中关闭再重新勾选（或移除后重新添加），必要时执行 `tccutil reset ScreenCapture` 或 `tccutil reset Accessibility` 清理旧条目后重新授权。
+3. **零自动弹窗原则与 macOS 15+ 周期性再确认**：所有启动路径与 `read_ui` / `focus_and_type` / `press_element` / `submit_element` / `capture_screen` 在未开启应用内开关或未授权时均严格使用只读预检（`AXIsProcessTrusted()` / `CGPreflightScreenCaptureAccess()`），绝不静默弹窗；仅当用户显式点击 Settings 中的权限请求按钮或 CLI 附加 `--request-permission` 时才触发系统引导。macOS 15（Sequoia）起系统会按月/周期对屏幕录制权限弹出再确认提示，属系统隐私机制正常行为。
+
+### M4 收口实测单测基线（macOS `aarch64`）
+
+- **Rust Workspace（`cargo test --workspace --locked`）**：**`388 / 388 passed`**（`furifuri-core` `56` / `furifuri-net` `8` / `furifuri-storage` `26` / `furifuri-agent` `72` [`27` lib + `45` integration] / `furifuri-voice` `73` [`27` lib + `19` orchestrator + `9` providers + `18` router_golden] / `furifuri-ptt` `19` / `furifuri-audio` `30` / `furifuri-desktop` `33` / `furifuri-native` `71`）。
+- **NSH 无头测试（`nsh test`）**：**`190 / 190 passed`**（`71` 原生 + `119` TSX，含全套双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
+- **依赖与跨平台门禁**：`Cargo.lock` 零新增 crate 漂移、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
 
 ### M2 架构与开发约束（后续迭代须保持）
 

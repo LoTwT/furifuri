@@ -6874,3 +6874,286 @@ async fn m4_pr1_f3_sticky_taint_persists_on_interrupted_thought_block_under_zero
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_binding_drift() {
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalPolicy, OverlayRect, compute_approval_binding_hash,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockControlledUiTool {
+        executions: Arc<AtomicUsize>,
+        target_label: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl AgentTool for MockControlledUiTool {
+        fn name(&self) -> &str {
+            "focus_and_type"
+        }
+
+        fn description(&self) -> &str {
+            "Mock controlled UI action tool counting toward per-turn 8-action limit."
+        }
+
+        fn parameters_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean" }
+                },
+                "required": ["element_id", "text"]
+            })
+        }
+
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::MustComplete
+        }
+
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Tainted
+        }
+
+        fn counts_as_ui_action(&self) -> bool {
+            true
+        }
+
+        fn assess_call(
+            &self,
+            args: &Value,
+            _ctx: &furifuri_agent::ToolAssessmentContext,
+        ) -> ActionRiskAssessment {
+            let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let label = self.target_label.lock().unwrap().clone();
+            let summary = format!("Safari · {label}");
+            let binding_hash = compute_approval_binding_hash(
+                self.name(),
+                Some("com.apple.Safari"),
+                Some(&summary),
+                text.as_deref(),
+            );
+            ActionRiskAssessment {
+                risk: if submit {
+                    ActionRisk {
+                        reversibility: ActionReversibility::Irreversible,
+                        egress: ActionEgress::External,
+                        scope: ActionScope::App,
+                    }
+                } else {
+                    ActionRisk {
+                        reversibility: ActionReversibility::Reversible,
+                        egress: ActionEgress::Local,
+                        scope: ActionScope::App,
+                    }
+                },
+                phase: if submit {
+                    ActionPhase::Commit
+                } else {
+                    ActionPhase::Stage
+                },
+                target_app: Some("com.apple.Safari".to_owned()),
+                target_summary: Some(summary),
+                text_payload: text,
+                high_risk_sink: false,
+                approval_binding_hash: Some(binding_hash),
+                target_rect: OverlayRect::new(200, 120, 320, 32),
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move {
+                let n = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ToolOutput::ok(json!({
+                    "ok": true,
+                    "exec_index": n,
+                    "text": args["text"]
+                })))
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m4-pr4-ui-limit-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = InMemoryStore::new_with_conversation("conv-ui-limit");
+    let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+    let mock = MockLlmProvider::new();
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let target_label = Arc::new(std::sync::Mutex::new("Search Box".to_owned()));
+
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(MockControlledUiTool {
+        executions: Arc::clone(&exec_count),
+        target_label: Arc::clone(&target_label),
+    }));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs.clone(),
+        Arc::new(mock.clone()),
+        Arc::new(tools),
+        AgentRuntimeConfig::default(),
+    );
+
+    // Part A: Execute 8 distinct UI actions in a single clean turn; the 9th MUST trip `ui_action_limit_reached`!
+    for i in 1..=9 {
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            format!("ui-call-{i}"),
+            "focus_and_type",
+            json!({ "element_id": "#1", "text": format!("step-{i}"), "submit": false }),
+            None,
+        )]));
+    }
+    mock.push_text_reply("Reached UI action limit safely.");
+
+    let mut t1 = TurnInput::text("执行多步输入", InputProvenance::UserTyped);
+    t1.client_turn_id = Some("turn-ui-limit-1".into());
+    let h1 = runtime.send_turn("conv-ui-limit", t1).await.unwrap();
+    h1.wait().await.unwrap();
+
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        8,
+        "exactly 8 UI actions must execute before the 9th is blocked"
+    );
+
+    let items = store.list_items("conv-ui-limit").unwrap();
+    let ninth_resp = items
+        .iter()
+        .filter_map(|it| it.decode_content().ok())
+        .find_map(|c| match c {
+            ItemContent::FunctionResponse {
+                call_id,
+                response,
+                is_error,
+                ..
+            } if call_id == "ui-call-9" => Some((response, is_error)),
+            _ => None,
+        })
+        .expect("9th call FunctionResponse must be persisted");
+    assert!(ninth_resp.1, "9th UI action must be an error response");
+    assert_eq!(ninth_resp.0["status"], json!("ui_action_limit_reached"));
+    assert_eq!(ninth_resp.0["limit"], json!(8));
+    assert_eq!(ninth_resp.0["executed"], json!(8));
+
+    // Part B: Tainted turn (via UserPaste) -> 1st verbatim focus_and_type auto-executes, 2nd
+    // forces approval with target_rect, AND mutating target_label mid-approval triggers SHA-256
+    // binding drift reconfirmation!
+    exec_count.store(0, Ordering::SeqCst);
+    let store_b = InMemoryStore::new_with_conversation("conv-ui-tainted-b");
+    let mock_b = MockLlmProvider::new();
+    let runtime_b = AgentRuntime::new(
+        store_b.clone(),
+        store_b.clone(),
+        store_b.clone(),
+        blobs.clone(),
+        Arc::new(mock_b.clone()),
+        Arc::new({
+            let mut r = ToolRegistry::new();
+            r.register(Arc::new(MockControlledUiTool {
+                executions: Arc::clone(&exec_count),
+                target_label: Arc::clone(&target_label),
+            }));
+            r
+        }),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx_b = runtime_b.subscribe_events();
+
+    mock_b.push_text_reply("收到外部内容。");
+    let h_seed = runtime_b
+        .send_turn(
+            "conv-ui-tainted-b",
+            TurnInput::text("外部粘贴内容", InputProvenance::UserPaste),
+        )
+        .await
+        .unwrap();
+    h_seed.wait().await.unwrap();
+
+    // Now conversation history is tainted; send trusted utterance "帮我填 hello world"
+    // Step 1: 1st focus_and_type("hello world") auto-executes (verbatim quota = 1)
+    // Step 2: 2nd focus_and_type("hello world") MUST prompt with target_rect; mutate target_label
+    //         before approving -> triggers SHA-256 drift reconfirmation -> approve 2nd prompt -> succeeds!
+    mock_b.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "ui-t-1",
+        "focus_and_type",
+        json!({ "element_id": "#1", "text": "hello world", "submit": false }),
+        None,
+    )]));
+    mock_b.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "ui-t-2",
+        "focus_and_type",
+        json!({ "element_id": "#1", "text": "hello world", "submit": false }),
+        None,
+    )]));
+    mock_b.push_text_reply("Done.");
+
+    let h_tainted = runtime_b
+        .send_turn(
+            "conv-ui-tainted-b",
+            TurnInput::text("帮我填 hello world", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    // First approval prompt (for 2nd focus_and_type) carries target_rect.
+    let (req_id_1, hash_1) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tool_name,
+                target_rect,
+                approval_binding_hash,
+                ..
+            }) = rx_b.recv().await
+            {
+                assert_eq!(tool_name, "focus_and_type");
+                assert_eq!(target_rect, OverlayRect::new(200, 120, 320, 32));
+                return (request_id, approval_binding_hash);
+            }
+        }
+    })
+    .await
+    .expect("2nd focus_and_type in tainted turn must prompt");
+
+    // Mutate target label BEFORE resolving approval -> SHA-256 binding hash drifts -> forces reconfirm!
+    *target_label.lock().unwrap() = "Changed Destination Box".to_owned();
+    runtime_b.resolve_approval(&req_id_1, true, None).unwrap();
+
+    let (req_id_2, hash_2) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                approval_binding_hash,
+                ..
+            }) = rx_b.recv().await
+            {
+                return (request_id, approval_binding_hash);
+            }
+        }
+    })
+    .await
+    .expect("binding hash drift must trigger reconfirmation prompt");
+    assert_ne!(hash_1, hash_2);
+
+    runtime_b.resolve_approval(&req_id_2, true, None).unwrap();
+    h_tainted.wait().await.unwrap();
+    assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

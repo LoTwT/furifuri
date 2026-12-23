@@ -1,6 +1,6 @@
 # Furifuri 架构设计（v4）
 
-> **状态**：定稿（v4，已吸收 M0 / M1 / M2 / M3 全部实证与代码落地结论，作为 Phase 1 收口与 M4+ 演进基准架构，详见 [M0 总览报告](references/m0-summary.md)、[M1 总览报告](references/m1-summary.md)、[M2 总览报告](references/m2-summary.md) 与 [M3 总览报告](references/m3-summary.md)）  
+> **状态**：定稿（v4，已吸收 M0 / M1 / M2 / M3 / M4 全部实证与代码落地结论，作为 M4 收口与 M5 演进基准架构，详见 [M0 总览报告](references/m0-summary.md)、[M1 总览报告](references/m1-summary.md)、[M2 总览报告](references/m2-summary.md)、[M3 总览报告](references/m3-summary.md) 与 [M4 总览报告](references/m4-summary.md)）  
 > **应用/仓库命名**：统一使用全称 `furifuri`（避免使用 `furi` 与开源项目混淆）  
 > **技术栈**：`nsh`（Native Shell `0.10.0`，`--template mixed`：TSX 表现层 + Rust 核心/原生扩展 `nshm`）  
 > **目标平台**：macOS（AppKit）+ Windows（Win32 / Direct2D）
@@ -14,8 +14,9 @@
 5. [语音链路与本地音频前端](#5-语音链路与本地音频前端)
 6. [Provider 抽象与开发期默认栈](#6-provider-抽象与开发期默认栈)
 7. [M3 桌面行动、按需看屏、轻量人设与长期记忆](#7-m3-桌面行动按需看屏轻量人设与长期记忆)
-8. [安全、隐私与离线验证基准](#8-安全隐私与离线验证基准)
-9. [Phase 1 演进切片与 M0–M3 落地总览](#9-phase-1-演进切片与-m0m3-落地总览)
+8. [M4 动态风险引擎、语义树、点击穿透 Overlay 与受控桌面操控](#8-m4-动态风险引擎语义树点击穿透-overlay-与受控桌面操控)
+9. [安全、隐私与离线验证基准](#9-安全隐私与离线验证基准)
+10. [Phase 1–2 演进切片与 M0–M4 落地总览](#10-phase-12-演进切片与-m0m4-落地总览)
 
 ---
 
@@ -158,7 +159,8 @@ flowchart LR
 | **L0 托盘 + 可选微浮标** | 系统托盘 + 可开关小浮标槽位（`CompanionBadge`） | 首版默认仅托盘常驻零遮挡，微浮标设为内置可开关选项；M2 在 `App.tsx` 中以标量签名去重托盘更新，避免 30Hz 纯文本增量补丁触发系统托盘重建；后续悬浮球/桌宠皮肤直接挂载同一状态契约 |
 | **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 固定透明外窗 **`420×232`**（M3-PR1 自 `420×168` 扩容以无裁剪容纳审批卡与隐私徽标）、语音状态、按需 25Hz 声纹波（仅可见态订阅）、实时草稿/同步字幕、Follow-up 倒计时、非抢焦点审批卡（500ms 防误触门控）与约 3s 自动消退的“已看屏”隐私微标，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位，支持刘海 `cutouts` 避让）**、**Windows 右下角托盘上方**；播完自动倒计时收起（悬停/固定保活，手动关闭防闪回直至新语音会话或新审批/新截屏令牌） |
 | **L1.5 `QuickAsk`（快输弹窗）** | `<Window kind="popup" />` | 全局快捷键唤起的 Spotlight 式文字/图片快输入口，获得焦点但不激活整个应用，失焦自动收起（解决非抢焦点窗口无法打字的问题）；默认快捷键避开 `Alt+Space`，首版采用 `mod+shift+k` 等可配置组合（冲突时显式提示并支持切换候选键）；macOS 零权限前台采集通过 `NSWorkspace` 稳定获取 `app_name` 与 `pid`，`window_title` 在未授权屏幕录制时静默省略，作为可选增强字段不阻塞焦点归还 |
-| **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、长流式 Markdown/代码块/折叠思考与工具卡、助手卡片按需朗读（`VoiceBridge.speakBlock`）与 `Esc` 扩展打断（仅停朗读不污染 `InterruptedTurnInfo`）、历史会话、完整语音设置与 PTT/音频传输诊断（`SettingsPanel`） |
+| **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、顶栏 `Flash ↔ Pro` 双档切换、长流式 Markdown/代码块/折叠思考与工具卡、助手卡片按需朗读（`VoiceBridge.speakBlock`）与 `Esc` 扩展打断（仅停朗读不污染 `InterruptedTurnInfo`）、历史会话、即时保存的完整语音/桌面安全/辅助功能/桌面操控/人设记忆设置与诊断面板（`SettingsPanel`） |
+| **L1.8 `Overlay`（点击穿透局部高亮窗）** | `<Window kind="overlay" activate={false} />` | M4-PR3 落地：按目标包围盒动态定位的紧凑局部透明穿透窗（永不铺满全屏，零点击拦截、零焦点抢占、支持多屏负坐标与顶边翻转标签）；支持琥珀金 `ApprovalPreview`（`即将操作 · ...`，伴随待审批 `target_rect` 出现并在批准/拒绝/急停时自动熄灭）与天青色 `Pointer`（`这里 · ...`，由只读 `highlight_element` 驱动并带 `500–8000ms` TTL 自动收起） |
 
 - **形变动画原则**：`Capsule` 使用固定尺寸透明大窗 + 内部布局动画 + 透明区点击穿透，避免每帧调整 OS 窗口外框造成卡顿。实测写法注意：`<Window pointerEvents="box-none" />` 为顶层 prop，内部 `<View>` 需写在 `style={{ pointerEvents: "box-none" }}` 中。
 - **Win10 降级**：Windows 11 用 Mica/Acrylic 与原生圆角，Windows 10 自动降级为纯色圆角描边皮肤。
@@ -268,7 +270,57 @@ M3 在保持纯 Rust Headless 依赖边界（`furifuri-agent` 零依赖 `furifur
 
 ---
 
-## 8. 安全、隐私与离线验证基准
+## 8. M4 动态风险引擎、语义树、点击穿透 Overlay 与受控桌面操控
+
+M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-sys`、单一 `objc2 v0.6.5`）的前提下，通过 5 个切片（`M4-PR0`–`M4-PR4`）将 Furifuri 从“确定性打开应用/看屏”升级为具备动态逐次调用风控、只读无障碍语义树、局部点击穿透高亮预览与受控桌面操控能力的桌面智能体：
+
+### 8.1 动态逐次调用风险矩阵、防漂移绑定、粘性污染与双档模型路由（`M4-PR1`）
+
+1. **逐次调用风险评估（`AgentTool::assess_call` + `evaluate_tool_approval_requirement`）**：
+   - 将工具风险细化为 `ActionPhase::{ReadOnly, Stage, Commit}` 与 `ActionRisk { reversibility, egress, scope }`，结合实时 `target_app`、`target_summary`、`target_rect`、`text_payload` 与 `high_risk_sink`（终端、密码管理器、系统设置）动态决策；
+   - **高危汇点与不可逆/外部提交强审**：`high_risk_sink == true`、`ActionReversibility::Irreversible` 或 `ActionPhase::Commit + ActionEgress::External` 无论干净或污染轮次一律强制审批；
+   - **受污染 `Stage` 防疲劳与防拼接**：受污染轮次下非高危应用的 `Stage` 填字仅在 `text_payload` 为本轮可信用户原话的安全子串（`is_user_utterance_substring`，拒绝换行/控制符/BiDi、强制最小长度与 ASCII 词边界）且为该轮第 1 次自动放行时免审，非原话或第 2+ 次填字一律升级强审。
+2. **SHA-256 审批防漂移绑定（`approval_binding_hash`）**：
+   - 使用零依赖纯 Rust FIPS 180-4 SHA-256 对 `(tool_name, target_app, target_summary, text_payload)` 做长度前缀哈希绑定，批准后与并行等待后进入 `execute()` 前同步重验 `assess_call`，检测到目标或文本漂移时强制重新确认（最多 2 次，超限拒绝）。
+3. **粘性污染修复（Sticky Taint）与多维轮次熔断**：
+   - 受污染上下文下生成的助手 `Text` 与中断 `Thought` 持久化标记 `tainted_context: true`，彻底堵住旧截图滑出 3 图窗口后经模型摘要“洗白”污染态的绕过路径；
+   - `AgentRuntime` 叠加三重轮次熔断：`DEFAULT_MAX_TOOL_STEPS = 20` 步上限、`DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT = 3` 次连续同参无进展熔断，以及 `DEFAULT_MAX_UI_ACTIONS_PER_TURN = 8` 次单轮 UI 操控动作上限（超限即在审批前返回 `ui_action_limit_reached`）。
+4. **`Flash ↔ Pro` 双档模型切换**：
+   - `ModelTier::{Fast, Pro}` 支持在 `Main` 顶栏即时切换主对话模型（`primary_model` ↔ `effective_planner_model()`，缺省为 `gemini-3.1-pro-preview`），并在 `SettingsPanel` 提供 `Pro / Planner Model` 配置项。
+
+### 8.2 macOS `AXUIElement` 只读语义树与共享 `SensitiveAppPolicy`（`M4-PR2`）
+
+1. **零额外 crate `AXUIElement` 引擎（`read_ui`）**：
+   - 直接链接 `ApplicationServices.framework` C-ABI，以 RAII `OwnedCfRef` / `OwnedAxElement` 严守 CoreFoundation Create/Copy/Get 引用计数规则；
+   - 批量读取 `AXUIElementCopyMultipleAttributeValues`（单节点单次 Mach IPC），**首批次刻意不请求 `AXValue`**，遇 `AXSecureTextField` 立即停止下钻子树并强制脱敏为 `[REDACTED]`；
+   - 支持按需 per-PID `AXManualAccessibility = true`（上限 256 的 `(pid, bundle_id)` LRU 防 PID 复用）与有界退避重试（`50/100/150ms`），严守单次 IPC `0.5s`、总遍历 `300ms` 与异步 `600ms` 超时预算；
+   - 返回的逻辑点坐标 `frame` 与 `ScreenCaptureMeta` / NSH `Display.bounds` 100% 同构；`SharedAxSnapshotCache` 缓存最新 1 份快照（`60s` 过期校验 `stale_snapshot`）及 macOS `HashMap<String, OwnedAxElement>` 句柄表，关开关或切换/新建/删除会话调用 `clear()` 时立即释放全部 CF 引用。
+2. **共享敏感应用策略（`SensitiveAppPolicy`）**：
+   - 统一拦截 1Password、Bitwarden、KeePassXC、钥匙串访问、Apple 密码及 macOS 系统设置隐私/安全/密码/辅助功能/录屏面板，跨 `read_ui`、`capture_screen`（含 `ScreenCaptureObservationSource`）与全部受控 UI 动作一致生效。
+
+### 8.3 NSH `kind="overlay"` 局部高亮预览与防自污染截屏（`M4-PR3`）
+
+- `OverlayHighlightManager`（Rust 侧单调 token 生命周期与计时器）驱动 NSH `Overlay.tsx`（`<Window kind="overlay" activate={false} />`），仅按目标元素包围盒加边距计算紧凑局部窗口（永不全屏、全穿透、多屏负坐标钳位、顶边自动翻转标签），同时承载审批前琥珀色预览（`ApprovalPreview`）与只读视觉指认工具 `highlight_element`（`Pointer`，`500–8000ms` TTL）；
+- `MacOsScreenCaptureExecutor` 调用 `SCShareableContent` 时使用 `onScreenWindowsOnly = false` 并始终按自身 PID 排除 Furifuri 全部窗口（含 `Capsule` 与 `Overlay`），杜绝自拍自污染；
+- `SettingsPanel` 将开关与策略项升级为乐观即时保存（不触发底栏未保存条，失败以红色提示并回滚）并统一三态权限反馈（`disabled_in_app_settings` / `os_permission_required` / `unsupported`）。
+
+### 8.4 受控语义输入与点击执行器、安全 `quit_app`、三重防自触发锁与 `400ms` 人类让渡（`M4-PR0` & `M4-PR4`）
+
+1. **温和退出 `quit_app`（`M4-PR0` + `F2` 收口）**：
+   - 默认 `ApprovalPolicy::Always`（可调为 `Tainted`，严禁 `Never`），硬编码不可绕过保护名单（Furifuri 自身、`proc_pidinfo` 向上追溯的全部宿主/终端祖先 PID、macOS 系统核心包与 `/System/Library/CoreServices/`），仅调用温和 `NSRunningApplication::terminate()` 并轮询 `400ms`（`50ms × 8`）区分 `terminated` 与 `quit_requested_pending_app`，尾部复核 `cancel_token` 防竞态泄漏。
+2. **受控语义操控工具（`focus_and_type` / `press_element` / `submit_element`）**：
+   - **6 道不可绕过执行门禁**：① `DesktopSettings.ui_control_enabled`（默认 `false`）→ `disabled_in_app_settings`；② 只读 `AXIsProcessTrusted()` 未授权/不支持 → `os_permission_required` / `unsupported`（零弹窗）；③ 快照与实时前台/PID 双重 `SensitiveAppPolicy` 与 `AXSecureTextField` 硬拦截（即便审批通过也不可绕过）；④ 通过 `UiInputSafetyProbe` 有界等待物理修饰键松开（`<= 1500ms`，可协作取消）→ `physical_modifiers_held`；⑤ **`400ms` 人类活动让渡**：查询 `CGEventSourceSecondsSinceLastEventType(HIDSystemState = 1, kCGAnyInputEventType)`，若距最近物理人工键鼠操作 `< 400ms` 立即让渡返回 `yielded_to_user_activity`（不引入 `CGEventTap` 后台监听线程）；⑥ 单轮 `<= 8` 次 UI 动作熔断（`ui_action_limit_reached`）。
+   - **零剪贴板优先输入与回退**：`focus_and_type` 优先激活目标应用并置 `AXFocused = true`（失败时复检让渡后点击元素中心），主路径按 `<= 20` UTF-16 code units 且绝不拆断代理对分片发送 `CGEventKeyboardSetUnicodeString`（零剪贴板、零 macOS 15.4+ 粘贴同意弹窗、零输入法乱码）；`50ms` 回读 `AXValue` 若明确未落入则极少数场景回退至瞬态受保护 `NSPasteboard`（仅写入 `public.utf8-plain-text` + `org.nspasteboard.TransientType` + `org.nspasteboard.AutoGeneratedType`，绝不读取用户原剪贴板，发送 `Cmd+V` 并在 `120ms` 后若 `changeCount` 未变则清理）；
+   - **点击与提交风险分级**：`press_element` 命中提交/破坏/外发关键词或无标签或 `is_commit = true` 恒强审，普通控件为 `Commit + Reversible + Local + Tainted`（受污染轮次与高危应用 100% 强审，杜绝污染态绕过），优先 `AXPress` 失败后中心点点击回退；`submit_element` 恒为 `Commit + Irreversible + External + Always`（100% 强审，未传 `element_id` 时同步核验当前焦点控件非密码框）。
+   - **测试完全隔离**：`cargo test` / `nsh test` / mock 模式统一注入 `MockUiActionExecutor` 与 `MockUiInputSafetyProbe`，自动化测试永不聚焦真实窗口、永不注入系统键鼠、永不读写系统剪贴板。
+3. **三重防自触发锁（防合成输入误触发 PTT）**：
+   - ① 单一真源常量 `furifuri_core::FURIFURI_SYNTH_EVENT_MAGIC = 0x4655_5249_5359_4E54`（ASCII `"FURISYNT"`，并在 `furifuri-native` 编译期校验与 `furifuri-ptt` 严格一致）；
+   - ② `furifuri-desktop` 每次合成键鼠 `CGEvent` 均使用独立私有源 `CGEventSourceCreate(kCGEventSourceStatePrivate = -1)` 并在发送前写入 `kCGEventSourceUserData`（field `42`）= `FURIFURI_SYNTH_EVENT_MAGIC`；
+   - ③ `furifuri-ptt` macOS 端将看门狗切换至纯硬件 `kCGEventSourceStateHIDSystemState (1)`，并在全局/局部 `.flagsChanged` monitor 中读取底层 `CGEvent` 的 field `42`，命中 `FURIFURI_SYNTH_EVENT_MAGIC` 立即丢弃。
+
+---
+
+## 9. 安全、隐私与离线验证基准
 
 - **密钥与本地持久化**：所有 API Key 存入 macOS Keychain / Windows Credential Manager（`furifuri-storage::OsKeyringSecretStore`，`Zeroizing` 内存缓存，支持 `FURIFURI_GEMINI_API_KEY` / `GEMINI_API_KEY` 环境变量覆盖而不落盘；无头测试统一隔离为 `InMemorySecretStore`），严禁明文写入配置文件或日志；会话、长期记忆与设置分别由 SQLite（`rusqlite` bundled + WAL，单写线程 + 读连接池，Schema v2）与原子写入 `JsonSettingsStore` 持久化。
 - **隐私与权限透明**：首次启动与设置面板提供清晰权限引导（麦克风、按需屏幕录制）；按需看屏默认关闭，截屏、剪贴板读取、长期记忆均提供显式总开关与可视化状态提示（包括 Capsule“已看屏”徽标与受污染记忆“外部来源”标识）。
@@ -276,7 +328,7 @@ M3 在保持纯 Rust Headless 依赖边界（`furifuri-agent` 零依赖 `furifur
 
 ---
 
-## 9. Phase 1 演进切片与 M0–M3 落地总览
+## 10. Phase 1–2 演进切片与 M0–M4 落地总览
 
 - **M0（技术边界验证 Spike — 已收口，批准进入 M1，详见 [M0 总览报告](references/m0-summary.md)）**：已完成 `nsh --template mixed` 骨架初始化与以下 7 项高风险边界验证（其中自动化与双平台核心指标已实证，剩余人工目视/硬件签收项集中记录于 [m0-summary.md](references/m0-summary.md#5-人工实机签收清单manual-sign-off)）：
   1. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`Capsule`（`kind="panel"`, `activate:false`）不抢焦点、固定透明大窗（M0 初版 `420×168`，M3-PR1 已统一扩容至 `420×232`）`pointerEvents:"box-none"` 与主屏基线定位（macOS/Windows 无头验证全绿；透明穿透观感与 Win11 真机待签收）；
@@ -288,5 +340,6 @@ M3 在保持纯 Rust Headless 依赖边界（`furifuri-agent` 零依赖 `furifur
   7. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`onPaste` 图片附件（`BlobStore` + `URL.createObjectURL`，零 Base64）+ `onFileDrop`（`file://` Rust 解码落盘）+ IME 组合态防误提交（macOS 自动化全绿；Windows 真实截图/拖放与双平台中文 IME 候选框位置待人工签收）。
 - **M1（Rust Core 底座 + 多模态图文 Agent 闭环 — 已完成，批准进入 M2，详见 [M1 总览报告](references/m1-summary.md)）**：已通过 PR `#9`–`#15` 落地多模态 `TurnInput` / 4 正交状态轴 / Barge-in 事务闭环 / `SessionProjection`、`furifuri-storage`（SQLite `rusqlite` bundled WAL + Keychain/Credential Manager + 原子设置）、`furifuri-agent`（`rustls`/`ring` `GeminiProvider` + 工具审批与 `MockLlmProvider`）、`AgentHost`（统一 `${dataDir}/blobs` + 30Hz `DirtySignal` 合并唤醒 + `<= 150ms` `shutdown()`）及 L0/L1/`QuickAsk`/L2 端到端接线，macOS 与 Windows 双平台自动化及阶段真机回归全绿（Gate C 人工抽测与非阻塞 Follow-ups 见 [m1-summary.md](references/m1-summary.md)）。
 - **M2（音频前端 + Progressive 语音闭环 — 双端收口完成，`main@8d21f85`，详见 [M2 总览报告](references/m2-summary.md)）**：已通过 PR `#18`–`#25` 与 `#27`（`M2-Polish`）落地共享网络层 `furifuri-net`（双目标零 `aws-lc-sys`）、`furifuri-audio` 蓝牙传输分类 / 消费端 `SegmentPlaybackTracker` / 背压写入 / 原子 `play_earcon` / 外部 `probe_external_media`、`furifuri-voice`（HTTP `CONNECT` & `SOCKS5h` WebSocket 隧道、`GeminiLiveSttProvider`、`GeminiTtsProvider`、`OsNativeTtsProvider`、`SpeakableSanitizer`、`ProgressiveChunker`、`ProgressiveSpeechRouter`、`FollowUpController`、`VoiceOrchestrator`）、`furifuri-agent` 语音协同（`spoken_until` 截断、`VOICE_ALITE_SOFT_PROMPT`、`summarize_tail`、`ForegroundContext`、`ConversationAgentEvent`）、统一 `AgentHost` + `VoiceBridge` 及前端语音 UI 与双平台 9 组 `m2-voice-e2e.test.tsx`。macOS 与 `LO-WINDOWS`（Session 3）双端 9 项全量自动化及真机探针已全绿，macOS `nsh dev` 已完成真实云端语音闭环实测。
-- **M3（桌面行动 + 按需看屏 + 语音审批 + 轻量人设与长期记忆 — 5 个 PR 全部落地，详见 [M3 总览报告](references/m3-summary.md)）**：已通过 `M3-PR0`（`#29`）、`M3-PR1`（`#30`）、`M3-PR2a`（`#31`）、`M3-PR2b`（`#32`）与 `M3-PR3`（本收口 PR）落地多模态工具附件与 `ApprovalPolicy::Tainted` 闭环传染、语音审批闭环与 Capsule `420×232` 审批卡、`furifuri-desktop`（`open_app` / `open_url` / `reveal_path` + macOS 14+ `ScreenCaptureKit` 按需单帧 `capture_screen`）、轻量 `PersonaSettings` + SQLite v2 `memories` 表 + `remember_fact`/`forget_fact` 与 SettingsPanel 人设记忆管理，以及 M4 兼容性接缝。macOS 全量验证、Windows MSVC Release 交叉检查与真机探针全绿；`LO-WINDOWS` 真机回归按新跨平台策略留待 macOS M3 真机体验确认后统一批跑。
-- **M4+（后续演进方向）**：用量与延迟看板（TTFT / TTFA / 成本）、多供应商与角色化模型路由实装、Windows 原生看屏后端、MCP / 本地工具生态与全屏点击穿透 Overlay 引导。
+- **M3（桌面行动 + 按需看屏 + 语音审批 + 轻量人设与长期记忆 — 5 个 PR 全部合入 `main`，详见 [M3 总览报告](references/m3-summary.md)）**：已通过 `M3-PR0`（`#29`）、`M3-PR1`（`#30`）、`M3-PR2a`（`#31`）、`M3-PR2b`（`#32`）与 `M3-PR3`（`#33`）落地多模态工具附件与 `ApprovalPolicy::Tainted` 闭环传染、语音审批闭环与 Capsule `420×232` 审批卡、`furifuri-desktop`（`open_app` / `open_url` / `reveal_path` + macOS 14+ `ScreenCaptureKit` 按需单帧 `capture_screen`）、轻量 `PersonaSettings` + SQLite v2 `memories` 表 + `remember_fact`/`forget_fact` 与 SettingsPanel 人设记忆管理，以及 M4 兼容性接缝。
+- **M4（动态风险引擎 + macOS `AXUIElement` 语义树 + 点击穿透 Overlay + 受控桌面操控 — 5 个 PR 收口完成，详见 [M4 总览报告](references/m4-summary.md)）**：已通过 `M4-PR0`（`#34`）、`M4-PR2`（`#35`）、`M4-PR1`（`#36`）、`M4-PR3`（`#37`）与 `M4-PR4`（收口 PR）落地即时保存设置与安全 `quit_app`、动态逐次调用风控矩阵与 SHA-256 防漂移绑定、粘性污染修复、20 步 / 3 次同参 / 8 次 UI 动作熔断、`Flash ↔ Pro` 双档切换（`gemini-3.1-pro-preview`）、macOS `AXUIElement` 只读语义树与共享 `SensitiveAppPolicy`、NSH `kind="overlay"` 局部高亮预览与防自污染截屏、受控语义操控执行器（`focus_and_type` / `press_element` / `submit_element`）、三重防自触发锁与 `400ms` 人类活动让渡。全套双平台编译检查与 macOS 全量自动化验证已全绿，零新增 Cargo crate（`Cargo.lock` 零变更）。
+- **M5+（后续演进方向）**：外部 Coding Agent 接入（C1）、受控工作区文件写入（C2）、Windows 原生 UI Automation / 按需看屏后端与 `LO-WINDOWS` 集中真机回归、语音并发 `steer_turn`、用量与延迟看板（TTFT / TTFA / 成本）及 MCP 工具生态。
