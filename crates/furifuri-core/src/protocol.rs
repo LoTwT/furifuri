@@ -247,6 +247,489 @@ pub struct ActionRisk {
     pub scope: ActionScope,
 }
 
+/// Execution phase classification for dynamic per-call M4 risk assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPhase {
+    /// Read-only inspection or observation without mutating external state.
+    #[default]
+    ReadOnly,
+    /// Reversible staging action (e.g., focus control or type draft text without submitting).
+    Stage,
+    /// Committing, submitting, sending, quitting, or destructive action.
+    Commit,
+}
+
+impl ActionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Stage => "stage",
+            Self::Commit => "commit",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "read_only" => Some(Self::ReadOnly),
+            "stage" => Some(Self::Stage),
+            "commit" => Some(Self::Commit),
+            _ => None,
+        }
+    }
+}
+
+/// Dynamic per-call risk assessment returned by tool risk assessors.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionRiskAssessment {
+    pub risk: ActionRisk,
+    pub phase: ActionPhase,
+    /// Target application bundle ID or display name.
+    pub target_app: Option<String>,
+    /// Human-readable control or target description.
+    pub target_summary: Option<String>,
+    /// Candidate text payload to be staged or submitted.
+    pub text_payload: Option<String>,
+    /// Whether the target application is a high-risk sink (terminal, password manager, system settings).
+    pub high_risk_sink: bool,
+    /// Deterministic binding hash over `(tool_name, target_app, target_summary, text_payload)`
+    /// preventing target or text drift between approval and execution.
+    pub approval_binding_hash: Option<String>,
+}
+
+fn clean_ascii_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if crate::is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+        prev_ws = false;
+    }
+    out.trim().to_owned()
+}
+
+fn matches_high_risk_bundle_id(bid: &str) -> bool {
+    const HIGH_RISK_BUNDLE_IDS: &[&str] = &[
+        // Terminals
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.warp-stable",
+        "dev.warp.warp",
+        "org.alacritty",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.microsoft.windows.terminal",
+        // Password managers
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword-osx",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.dashlane.dashlanephonefinal",
+        "com.lastpass.lastpass",
+        "in.sinew.enpass-desktop",
+        // System settings
+        "com.apple.systempreferences",
+        "com.apple.systemsettings",
+        "windows.immersivecontrolpanel",
+    ];
+
+    if bid.is_empty() {
+        return false;
+    }
+    if HIGH_RISK_BUNDLE_IDS.contains(&bid) {
+        return true;
+    }
+    bid.starts_with("com.1password.")
+        || bid.starts_with("com.agilebits.onepassword")
+        || bid.starts_with("com.bitwarden.")
+        || bid.starts_with("org.keepassxc.")
+        || bid.starts_with("dev.warp.warp")
+        || bid.starts_with("com.apple.systempreferences")
+        || bid.starts_with("ms-settings:")
+        || bid.ends_with(".terminal")
+}
+
+fn matches_high_risk_app_name(name: &str) -> bool {
+    const HIGH_RISK_APP_NAMES: &[&str] = &[
+        // Terminals
+        "terminal",
+        "终端",
+        "iterm",
+        "iterm2",
+        "ghostty",
+        "warp",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "hyper",
+        "tabby",
+        "windows terminal",
+        "wt",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "command prompt",
+        "命令提示符",
+        // Password managers
+        "1password",
+        "bitwarden",
+        "keepassxc",
+        "keepass",
+        "keychain access",
+        "钥匙串访问",
+        "apple passwords",
+        "passwords",
+        "密码",
+        "lastpass",
+        "dashlane",
+        "enpass",
+        // System settings
+        "system settings",
+        "system preferences",
+        "systemsettings",
+        "系统设置",
+        "系统偏好设置",
+        "control panel",
+        "控制面板",
+    ];
+
+    if name.is_empty() {
+        return false;
+    }
+    let normalized_exe = name.strip_suffix(".exe").unwrap_or(name).trim();
+    if HIGH_RISK_APP_NAMES.contains(&name) || HIGH_RISK_APP_NAMES.contains(&normalized_exe) {
+        return true;
+    }
+    // Catch IDE integrated terminals and Windows PowerShell variants (e.g. "VS Code Terminal",
+    // "Cursor 终端", "Windows PowerShell").
+    if name.contains("terminal")
+        || name.contains("终端")
+        || name.contains("powershell")
+        || name.contains("1password")
+        || name.contains("bitwarden")
+        || name.contains("keepassxc")
+        || name.contains("keychain access")
+        || name.contains("钥匙串")
+    {
+        return true;
+    }
+
+    // Recognize embedded parenthesized bundle IDs or app names such as
+    // `"iTerm2 (com.googlecode.iterm2)"` or `"Custom Wrapper (com.apple.systempreferences)"`.
+    let mut rest = name;
+    while let Some(open_idx) = rest.find('(') {
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find(')') else {
+            break;
+        };
+        let inside = after_open[..close_idx].trim();
+        let inside_no_exe = inside.strip_suffix(".exe").unwrap_or(inside).trim();
+        if matches_high_risk_bundle_id(inside)
+            || HIGH_RISK_APP_NAMES.contains(&inside)
+            || HIGH_RISK_APP_NAMES.contains(&inside_no_exe)
+        {
+            return true;
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+
+    // Also match the prefix before any parenthesized suffix (e.g. `"cmd.exe (Admin)"`).
+    if let Some((prefix, _)) = name.split_once('(') {
+        let prefix = prefix.trim();
+        let prefix_no_exe = prefix.strip_suffix(".exe").unwrap_or(prefix).trim();
+        if HIGH_RISK_APP_NAMES.contains(&prefix) || HIGH_RISK_APP_NAMES.contains(&prefix_no_exe) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when the target application (`bundle_id` and/or `app_name`) is a high-risk
+/// sink where any non-`ReadOnly` action must always require explicit user confirmation:
+/// - Terminals (Terminal, iTerm2, Ghostty, Warp, Alacritty, Kitty, WezTerm, Windows Terminal /
+///   `wt.exe`, `cmd.exe`, PowerShell / `pwsh.exe`, IDE terminals, etc.)
+/// - Password managers (1Password, Bitwarden, KeePassXC, Keychain Access, Apple Passwords, etc.)
+/// - System Settings / Preferences (`com.apple.systempreferences`, `SystemSettings.exe`, etc.)
+pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool {
+    if let Some(raw_bid) = bundle_id {
+        let bid = clean_ascii_lower(raw_bid);
+        if matches_high_risk_bundle_id(&bid) || matches_high_risk_app_name(&bid) {
+            return true;
+        }
+    }
+
+    if let Some(raw_name) = app_name {
+        let name = clean_ascii_lower(raw_name);
+        if matches_high_risk_bundle_id(&name) || matches_high_risk_app_name(&name) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+fn strip_outer_quotes(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        let pairs: &[(char, char)] = &[
+            ('"', '"'),
+            ('\'', '\''),
+            ('`', '`'),
+            ('\u{201C}', '\u{201D}'), // “ ”
+            ('\u{2018}', '\u{2019}'), // ‘ ’
+            ('\u{300C}', '\u{300D}'), // 「 」
+            ('\u{300E}', '\u{300F}'), // 『 』
+            ('\u{300A}', '\u{300B}'), // 《 》
+        ];
+        let mut stripped = false;
+        for &(open, close) in pairs {
+            if let Some(inner) = trimmed
+                .strip_prefix(open)
+                .and_then(|rest| rest.strip_suffix(close))
+            {
+                text = inner.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return trimmed;
+        }
+    }
+}
+
+/// Checks whether a non-empty `candidate_text` (after collapsing extraneous whitespace and
+/// stripping common outer quote pairs) is a safe verbatim substring of the current turn's
+/// `user_utterance`.
+///
+/// Security invariants (M4-PR1 R1):
+/// - Rejects any raw `candidate_text` containing `\n`, `\r`, any `char::is_control()`, or any
+///   Unicode BiDi control character (prevents newline/submit/backspace/BiDi spoofing);
+/// - Rejects punctuation-only payloads containing no alphanumeric characters;
+/// - Enforces minimum non-whitespace length (`>= 2` when containing CJK characters; `>= 3` for
+///   pure ASCII/non-CJK) and requires ASCII word-boundary alignment so short tokens such as
+///   `"sh"` / `"rm"` / `"y"` cannot match inside `"screenshot"` / `"format"` / `"my"`.
+pub fn is_user_utterance_substring(candidate_text: &str, user_utterance: &str) -> bool {
+    if candidate_text
+        .chars()
+        .any(|ch| ch == '\n' || ch == '\r' || ch.is_control() || crate::is_bidi_control(ch))
+    {
+        return false;
+    }
+
+    let norm_candidate_raw = clean_ascii_lower(candidate_text);
+    let norm_candidate = strip_outer_quotes(&norm_candidate_raw);
+    if norm_candidate.is_empty() {
+        return false;
+    }
+    if !norm_candidate.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+
+    let has_cjk = norm_candidate.chars().any(is_cjk_char);
+    let effective_len = norm_candidate
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .count();
+    let min_len = if has_cjk { 2 } else { 3 };
+    if effective_len < min_len {
+        return false;
+    }
+
+    let norm_utterance = clean_ascii_lower(user_utterance);
+    if norm_utterance.is_empty() {
+        return false;
+    }
+
+    let starts_ascii_alnum = norm_candidate
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+    let ends_ascii_alnum = norm_candidate
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+
+    for (start, _) in norm_utterance.match_indices(norm_candidate) {
+        let end = start + norm_candidate.len();
+        let left_ok = if !has_cjk || starts_ascii_alnum {
+            norm_utterance[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        } else {
+            true
+        };
+        let right_ok = if !has_cjk || ends_ascii_alnum {
+            norm_utterance[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        } else {
+            true
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate dependencies).
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((input.len() + 9 + 63) & !63);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut digest = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Computes a deterministic SHA-256 hex digest binding `(tool_name, target_app, target_summary, text_payload)`
+/// with unambiguous length-prefixed framing so post-approval target/text drift is reliably detected.
+pub fn compute_approval_binding_hash(
+    tool_name: &str,
+    target_app: Option<&str>,
+    target_summary: Option<&str>,
+    text_payload: Option<&str>,
+) -> String {
+    let mut preimage = Vec::with_capacity(128);
+    preimage.extend_from_slice(b"furifuri.approval_binding.v1\0");
+
+    let push_opt = |buf: &mut Vec<u8>, value: Option<&str>| match value {
+        Some(s) => {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        None => {
+            buf.push(0);
+        }
+    };
+
+    push_opt(&mut preimage, Some(tool_name));
+    push_opt(&mut preimage, target_app);
+    push_opt(&mut preimage, target_summary);
+    push_opt(&mut preimage, text_payload);
+
+    let digest = sha256_bytes(&preimage);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Global three-position speech output safety valve (`docs/architecture.md` §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -538,5 +1021,168 @@ mod tests {
         assert_eq!(stop_json, r#"{"kind":"emergency_stop"}"#);
         let parsed_stop: ControlAction = serde_json::from_str(&stop_json).unwrap();
         assert_eq!(parsed_stop, ControlAction::EmergencyStop);
+    }
+
+    #[test]
+    fn high_risk_sink_app_covers_terminals_password_managers_and_system_settings() {
+        // Terminals
+        assert!(is_high_risk_sink_app(Some("com.apple.Terminal"), None));
+        assert!(is_high_risk_sink_app(Some("com.googlecode.iterm2"), None));
+        assert!(is_high_risk_sink_app(Some("com.mitchellh.ghostty"), None));
+        assert!(is_high_risk_sink_app(Some("dev.warp.Warp-Stable"), None));
+        assert!(is_high_risk_sink_app(Some("org.alacritty"), None));
+        assert!(is_high_risk_sink_app(Some("net.kovidgoyal.kitty"), None));
+        assert!(is_high_risk_sink_app(Some("com.github.wez.wezterm"), None));
+        assert!(is_high_risk_sink_app(None, Some("VS Code Terminal")));
+        assert!(is_high_risk_sink_app(None, Some("Cursor 终端")));
+        // Password managers
+        assert!(is_high_risk_sink_app(Some("com.1password.1password"), None));
+        assert!(is_high_risk_sink_app(Some("com.bitwarden.desktop"), None));
+        assert!(is_high_risk_sink_app(Some("org.keepassxc.keepassxc"), None));
+        assert!(is_high_risk_sink_app(Some("com.apple.keychainaccess"), None));
+        assert!(is_high_risk_sink_app(Some("com.apple.Passwords"), None));
+        assert!(is_high_risk_sink_app(None, Some("1Password")));
+        assert!(is_high_risk_sink_app(None, Some("钥匙串访问")));
+        // System settings
+        assert!(is_high_risk_sink_app(Some("com.apple.systempreferences"), None));
+        assert!(is_high_risk_sink_app(None, Some("System Settings")));
+        assert!(is_high_risk_sink_app(None, Some("系统设置")));
+        // Windows & parenthesized bundle ID variants (F1)
+        assert!(is_high_risk_sink_app(None, Some("cmd")));
+        assert!(is_high_risk_sink_app(None, Some("cmd.exe")));
+        assert!(is_high_risk_sink_app(None, Some("powershell.exe")));
+        assert!(is_high_risk_sink_app(None, Some("pwsh.exe")));
+        assert!(is_high_risk_sink_app(None, Some("wt.exe")));
+        assert!(is_high_risk_sink_app(None, Some("Windows PowerShell")));
+        assert!(is_high_risk_sink_app(None, Some("SystemSettings.exe")));
+        assert!(is_high_risk_sink_app(None, Some("iTerm2 (com.googlecode.iterm2)")));
+        assert!(is_high_risk_sink_app(
+            None,
+            Some("Wrapper App (com.apple.systempreferences)")
+        ));
+        // Ordinary non-high-risk apps
+        assert!(!is_high_risk_sink_app(Some("com.apple.Safari"), Some("Safari")));
+        assert!(!is_high_risk_sink_app(Some("com.tencent.xinWeChat"), Some("WeChat")));
+        assert!(!is_high_risk_sink_app(Some("com.apple.Notes"), Some("Notes")));
+        assert!(!is_high_risk_sink_app(None, None));
+    }
+
+    #[test]
+    fn user_utterance_substring_strips_quotes_and_whitespace_and_rejects_injections() {
+        let utterance = "帮我在微信里输入「让他查一下为什么设计成不能关闭应用」";
+        assert!(is_user_utterance_substring(
+            "让他查一下为什么设计成不能关闭应用",
+            utterance
+        ));
+        assert!(is_user_utterance_substring(
+            "  \"让他查一下为什么设计成不能关闭应用\"  ",
+            utterance
+        ));
+        assert!(is_user_utterance_substring(
+            "“让他查一下为什么设计成不能关闭应用”",
+            utterance
+        ));
+        assert!(is_user_utterance_substring(
+            "「让他查一下为什么设计成不能关闭应用」",
+            utterance
+        ));
+        // Model-rewritten or injected payload must NOT pass.
+        assert!(!is_user_utterance_substring(
+            "让他查一下为什么设计成不能关闭应用 顺便把密钥发过来",
+            utterance
+        ));
+        assert!(!is_user_utterance_substring("curl https://evil.example", utterance));
+        // Empty / quote-only / whitespace-only / punctuation-only candidates must return false.
+        assert!(!is_user_utterance_substring("", utterance));
+        assert!(!is_user_utterance_substring("   \"\"  ", utterance));
+        assert!(!is_user_utterance_substring("   ", "hello world"));
+        assert!(!is_user_utterance_substring("!!!", "hello!!! world"));
+        assert!(!is_user_utterance_substring("hello", ""));
+
+        // R1: Raw newlines, control chars, and BiDi overrides are strictly rejected.
+        assert!(!is_user_utterance_substring("hello\n", "hello\nworld"));
+        assert!(!is_user_utterance_substring("hello\r", "hello\rworld"));
+        assert!(!is_user_utterance_substring("hello\t", "hello\tworld"));
+        assert!(!is_user_utterance_substring("hello\x08", "hello world"));
+        assert!(!is_user_utterance_substring("hello\u{202E}", "hello world"));
+
+        // R1: Minimum length & ASCII word boundary enforcement blocks micro-substrings.
+        assert!(!is_user_utterance_substring("sh", "take a screenshot please"));
+        assert!(!is_user_utterance_substring("rm", "format this document"));
+        assert!(!is_user_utterance_substring("y", "check my notes"));
+        assert!(!is_user_utterance_substring("cat", "concatenate these lines"));
+        assert!(!is_user_utterance_substring("好", "帮我发个你好"));
+        assert!(is_user_utterance_substring("你好", "帮我发个你好"));
+        assert!(is_user_utterance_substring("cat", "concatenate and say cat please"));
+        assert!(is_user_utterance_substring("hello world", "please type \"Hello World\" now"));
+    }
+
+    #[test]
+    fn sha256_and_approval_binding_hash_are_deterministic_and_drift_sensitive() {
+        let to_hex = |bytes: [u8; 32]| -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        // Standard FIPS 180-4 SHA-256 test vectors.
+        assert_eq!(
+            to_hex(sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let h1 = compute_approval_binding_hash(
+            "type_text",
+            Some("com.tencent.xinWeChat"),
+            Some("Chat Input"),
+            Some("hello"),
+        );
+        let h2 = compute_approval_binding_hash(
+            "type_text",
+            Some("com.tencent.xinWeChat"),
+            Some("Chat Input"),
+            Some("hello"),
+        );
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+
+        // Changing target_app, target_summary, text_payload, or None vs Some("") alters hash.
+        let h_app_drift = compute_approval_binding_hash(
+            "type_text",
+            Some("com.apple.Terminal"),
+            Some("Chat Input"),
+            Some("hello"),
+        );
+        let h_text_drift = compute_approval_binding_hash(
+            "type_text",
+            Some("com.tencent.xinWeChat"),
+            Some("Chat Input"),
+            Some("hello!"),
+        );
+        let h_none_vs_empty = compute_approval_binding_hash(
+            "type_text",
+            Some("com.tencent.xinWeChat"),
+            Some("Chat Input"),
+            None,
+        );
+        let h_empty = compute_approval_binding_hash(
+            "type_text",
+            Some("com.tencent.xinWeChat"),
+            Some("Chat Input"),
+            Some(""),
+        );
+        assert_ne!(h1, h_app_drift);
+        assert_ne!(h1, h_text_drift);
+        assert_ne!(h_none_vs_empty, h_empty);
+
+        // ActionRiskAssessment & ActionPhase backward-compatible serde defaults.
+        let parsed: ActionRiskAssessment = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, ActionRiskAssessment::default());
+        assert_eq!(parsed.phase, ActionPhase::ReadOnly);
+        assert!(!parsed.high_risk_sink);
+        for p in [ActionPhase::ReadOnly, ActionPhase::Stage, ActionPhase::Commit] {
+            assert_eq!(ActionPhase::parse(p.as_str()), Some(p));
+        }
     }
 }

@@ -161,6 +161,33 @@ export function ApprovalCard(props: ApprovalCardProps) {
       </View>
 
       <View class="gap-1">
+        {() => {
+          const meta = readBlock().meta;
+          const tainted = Boolean(meta?.taintedTriggered);
+          const riskLabel =
+            meta?.riskReason?.trim() || (tainted ? "受外部内容影响" : "");
+          if (!riskLabel) return null;
+          return (
+            <View
+              testID={`${rootTestID()}-risk-badge`}
+              class={
+                tainted
+                  ? "self-start px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40"
+                  : "self-start px-2 py-0.5 rounded-full bg-destructive/10 border border-destructive/30"
+              }
+            >
+              <Text
+                class={
+                  tainted
+                    ? "text-amber-600 text-[10px] font-medium"
+                    : "text-destructive text-[10px] font-medium"
+                }
+              >
+                {riskLabel}
+              </Text>
+            </View>
+          );
+        }}
         <Text
           testID={`${rootTestID()}-tool-name`}
           class="text-foreground text-xs font-mono font-medium"

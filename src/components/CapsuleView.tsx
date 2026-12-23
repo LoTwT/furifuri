@@ -21,6 +21,8 @@ export interface CapsulePendingApprovalView {
   argsJson?: string;
   isBackground?: boolean;
   taskLabel?: string | null;
+  riskReason?: string | null;
+  taintedTriggered?: boolean;
 }
 
 export interface CapsuleScreenCaptureNotice {
@@ -769,6 +771,33 @@ export function CapsuleView(props: CapsuleViewProps) {
                   ? `[后台] ${approval.toolName}`
                   : approval.toolName}
               </Text>
+              {(() => {
+                const tainted = Boolean(approval.taintedTriggered);
+                const riskLabel =
+                  approval.riskReason?.trim() || (tainted ? "受外部内容影响" : "");
+                if (!riskLabel) return null;
+                return (
+                  <View
+                    testID="capsule-approval-risk-badge"
+                    class={
+                      tainted
+                        ? "px-1.5 py-0.5 rounded bg-amber-500/20"
+                        : "px-1.5 py-0.5 rounded bg-destructive/15"
+                    }
+                  >
+                    <Text
+                      class={
+                        tainted
+                          ? "text-amber-600 text-[10px] font-medium"
+                          : "text-destructive text-[10px] font-medium"
+                      }
+                      style={{ numberOfLines: 1 }}
+                    >
+                      {riskLabel}
+                    </Text>
+                  </View>
+                );
+              })()}
               {guarded ? (
                 <View
                   testID="capsule-approval-guard-badge"

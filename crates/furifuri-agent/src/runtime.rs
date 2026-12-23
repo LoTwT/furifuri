@@ -6,22 +6,24 @@
 //! Strictly collaborates with persistence via `furifuri-core` traits (`ConversationStore`,
 //! `SettingsStore`, `SecretStore`, `BlobStore`) — zero dependency on `furifuri-storage`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    AgentEvent, ApprovalPolicy, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind, BlockMeta,
-    BlockRole, CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction,
-    ConversationAgentEvent, ConversationItem, ConversationStore, DEFAULT_MEMORY_CATEGORY,
-    ForegroundContext, InFlightTurnState, InputAxis, InputProvenance, InterruptReason,
-    InterruptedTurnClosure, InterruptedTurnInfo, ItemContent, ItemRole, MAX_MEMORY_CATEGORY_CHARS,
-    MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MemoryRecord, MemoryStore, OutputSafetyMode,
-    OverlayAxis, PendingApproval, PendingToolCall, PersonaSettings, RunAxis, SecretKey,
-    SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSource,
+    ActionEgress, ActionPhase, ActionReversibility, ActionRiskAssessment, AgentEvent,
+    ApprovalPolicy, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind, BlockMeta, BlockRole,
+    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, ConversationAgentEvent,
+    ConversationItem, ConversationStore, DEFAULT_MEMORY_CATEGORY, ForegroundContext,
+    InFlightTurnState, InputAxis, InputProvenance, InterruptReason, InterruptedTurnClosure,
+    InterruptedTurnInfo, ItemContent, ItemRole, MAX_MEMORY_CATEGORY_CHARS,
+    MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MemoryRecord, MemoryStore, ModelTier,
+    OutputSafetyMode, OverlayAxis, PendingApproval, PendingToolCall, PersonaSettings, RunAxis,
+    SecretKey, SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSource,
     TaskStatus, TaskSummary, TurnFailureKind, TurnInput, TurnIntent, TurnRecord, TurnStatus,
-    TurnStatusUpdate, UsageStats, close_interrupted_turn, floor_char_boundary, is_bidi_control,
+    TurnStatusUpdate, UsageStats, close_interrupted_turn, compute_approval_binding_hash,
+    floor_char_boundary, is_bidi_control, is_high_risk_sink_app, is_user_utterance_substring,
     sanitize_multiline_text, sanitize_single_line_text,
 };
 use futures_util::StreamExt;
@@ -41,8 +43,8 @@ use crate::provider::{
     ProviderFunctionCall, ProviderStreamEvent,
 };
 use crate::tools::{
-    AgentTool, DEFAULT_MAX_TOOL_OUTPUT_BYTES, ToolContext, ToolOutput, ToolRegistry,
-    truncate_tool_output_json,
+    AgentTool, DEFAULT_MAX_TOOL_OUTPUT_BYTES, ToolAssessmentContext, ToolContext, ToolOutput,
+    ToolRegistry, truncate_tool_output_json,
 };
 
 /// Dynamic A-lite soft style prompt appended to `system_instruction` ONLY for turns that will
@@ -351,16 +353,174 @@ pub fn format_foreground_context(fg: &ForegroundContext) -> Option<String> {
     ))
 }
 
+/// Default maximum model->tool->model iterations per turn before failing safely.
+pub const DEFAULT_MAX_TOOL_STEPS: usize = 20;
+/// Consecutive identical no-progress tool call threshold before tripping the loop circuit breaker.
+pub const DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT: usize = 3;
+/// Maximum automatic re-confirmations allowed if approval binding hash drifts after approval.
+const MAX_APPROVAL_DRIFT_RECONFIRMS: usize = 2;
+
+/// Structured outcome of M4 dynamic per-call approval evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalEvaluation {
+    pub requires_approval: bool,
+    pub risk_reason: Option<String>,
+    pub tainted_triggered: bool,
+    pub binding_hash: String,
+    pub assessment: ActionRiskAssessment,
+}
+
+/// Evaluates whether a specific tool call requires explicit user confirmation under the M4
+/// dynamic per-call risk matrix:
+/// - `ReadOnly`: follows the tool's declared `ApprovalPolicy` (default no prompt; `Always` prompts;
+///   `Tainted` prompts only when `is_tainted`).
+/// - Mandatory high-risk triggers (whenever `phase != ReadOnly` or `policy == Always`):
+///   - `policy == ApprovalPolicy::Always`
+///   - `assessment.high_risk_sink` (terminals, password managers, system settings)
+///   - `assessment.risk.reversibility == ActionReversibility::Irreversible`
+///   - `assessment.phase == ActionPhase::Commit && assessment.risk.egress == ActionEgress::External`
+/// - `Commit`: requires approval whenever `is_tainted || risk.egress == External || policy == Always`.
+/// - `Stage` (non-high-risk app focus / draft text):
+///   - clean context -> auto-execute;
+///   - tainted context -> if `text_payload` is non-empty and NOT a substring of `user_utterance`
+///     (`!is_user_utterance_substring`), require approval; otherwise (user's own dictated text or
+///     pure focus) auto-execute without approval fatigue.
+pub fn evaluate_tool_approval_requirement(
+    tool_name: &str,
+    policy: ApprovalPolicy,
+    mut assessment: ActionRiskAssessment,
+    is_tainted: bool,
+    user_utterance: &str,
+) -> ApprovalEvaluation {
+    let effective_high_risk_sink = assessment.high_risk_sink
+        || is_high_risk_sink_app(
+            assessment.target_app.as_deref(),
+            assessment.target_app.as_deref(),
+        );
+    assessment.high_risk_sink = effective_high_risk_sink;
+
+    let binding_hash = assessment
+        .approval_binding_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            compute_approval_binding_hash(
+                tool_name,
+                assessment.target_app.as_deref(),
+                assessment.target_summary.as_deref(),
+                assessment.text_payload.as_deref(),
+            )
+        });
+    assessment.approval_binding_hash = Some(binding_hash.clone());
+
+    let (requires_approval, risk_reason, tainted_triggered) = match assessment.phase {
+        ActionPhase::ReadOnly => match policy {
+            ApprovalPolicy::Always => (true, Some("高危操作确认".to_owned()), false),
+            ApprovalPolicy::Tainted if is_tainted => {
+                (true, Some("受外部内容影响".to_owned()), true)
+            }
+            ApprovalPolicy::Never | ApprovalPolicy::Tainted => (false, None, false),
+        },
+        ActionPhase::Stage => {
+            if effective_high_risk_sink {
+                (true, Some("高危应用操作确认".to_owned()), false)
+            } else if assessment.risk.reversibility == ActionReversibility::Irreversible {
+                (true, Some("不可逆高危操作确认".to_owned()), false)
+            } else if policy == ApprovalPolicy::Always {
+                (true, Some("高危操作确认".to_owned()), false)
+            } else if is_tainted {
+                if assessment.risk.egress == ActionEgress::External {
+                    (true, Some("受外部内容影响 · 外部访问确认".to_owned()), true)
+                } else {
+                    // [M4-PR1 R1] Never pre-trim `text_payload`: any non-empty payload (including
+                    // raw whitespace/newlines/control chars like " ", "\n", "\r", "\t") must pass
+                    // hardened `is_user_utterance_substring`; only `None` (pure focus) or empty
+                    // payload bypasses text verification.
+                    let non_user_payload = assessment
+                        .text_payload
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|payload| {
+                            !is_user_utterance_substring(payload, user_utterance)
+                        });
+                    if non_user_payload {
+                        (true, Some("受外部内容影响 · 文本非用户原话".to_owned()), true)
+                    } else {
+                        (false, None, false)
+                    }
+                }
+            } else {
+                (false, None, false)
+            }
+        }
+        ActionPhase::Commit => {
+            if effective_high_risk_sink {
+                (true, Some("高危应用操作确认".to_owned()), false)
+            } else if assessment.risk.reversibility == ActionReversibility::Irreversible {
+                (true, Some("不可逆高危操作确认".to_owned()), false)
+            } else if assessment.risk.egress == ActionEgress::External {
+                let reason = if is_tainted {
+                    "受外部内容影响 · 外部提交确认"
+                } else {
+                    "高危操作确认 · 外部提交"
+                };
+                (true, Some(reason.to_owned()), is_tainted)
+            } else if policy == ApprovalPolicy::Always {
+                (true, Some("高危操作确认".to_owned()), false)
+            } else if is_tainted {
+                (true, Some("受外部内容影响".to_owned()), true)
+            } else {
+                (false, None, false)
+            }
+        }
+    };
+
+    ApprovalEvaluation {
+        requires_approval,
+        risk_reason,
+        tainted_triggered,
+        binding_hash,
+        assessment,
+    }
+}
+
+/// Serializes any JSON [`Value`] into a deterministic canonical string with recursively sorted
+/// object keys so semantically identical tool arguments or outputs compare equal regardless of
+/// key ordering.
+pub fn canonicalize_json_value(value: &Value) -> String {
+    fn sort_value(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let sorted: BTreeMap<String, Value> = map
+                    .iter()
+                    .map(|(k, val)| (k.clone(), sort_value(val)))
+                    .collect();
+                let mut out = Map::with_capacity(sorted.len());
+                for (k, val) in sorted {
+                    out.insert(k, val);
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sort_value).collect()),
+            _ => v.clone(),
+        }
+    }
+    serde_json::to_string(&sort_value(value)).unwrap_or_else(|_| value.to_string())
+}
+
 /// Evaluates whether the history actually being sent to the LLM (`history_items`) taints
-/// the context for [`ApprovalPolicy::Tainted`] enforcement:
+/// the context for [`ApprovalPolicy::Tainted`] & M4 dynamic risk enforcement:
 /// 1. Any non-omitted historical image (`ImageRef` or `FunctionResponse.attachments`) inside the
 ///    rolling window `select_inline_history_image_slots(history_items, max_inline_history_images)`;
-/// 2. Any non-image `taints_context() == true` `FunctionResponse` still sent verbatim in history
-///    (while pure screenshot tool responses with `image/*` attachments follow the rolling window
-///    and clear once omitted);
+/// 2. Any non-image `taints_context() == true` `FunctionResponse` still sent verbatim in history;
 /// 3. Any persisted user `ItemContent::Text` or `ItemContent::AudioTranscript` explicitly marked
-///    with `tainted_context: true` (e.g. `FileBlob` attachment or untrusted provenance such as
-///    `UserPaste` / `UserFileDrop` / `ScreenCapture` / `SystemEvent` / `ToolOutput`).
+///    with `tainted_context: true`;
+/// 4. **M4 Sticky Taint (Sunna Finding #1)**: any persisted assistant `ItemRole::Model`
+///    `ItemContent::Text { tainted_context: true, .. }` generated under a tainted context —
+///    closing the taint-laundering bypass where an older screenshot rolls out of the 3-image
+///    window while the assistant's text summary of that screenshot remains in history.
 fn is_history_context_tainted(
     history_items: &[ConversationItem],
     tools: &ToolRegistry,
@@ -405,7 +565,22 @@ fn is_history_context_tainted(
                     return true;
                 }
             }
-            ItemRole::Model | ItemRole::System => {}
+            ItemRole::Model => {
+                if let Ok(
+                    ItemContent::Text {
+                        tainted_context: true,
+                        ..
+                    }
+                    | ItemContent::Thought {
+                        tainted_context: true,
+                        ..
+                    },
+                ) = item.decode_content()
+                {
+                    return true;
+                }
+            }
+            ItemRole::System => {}
         }
     }
 
@@ -509,7 +684,7 @@ pub struct AgentRuntimeConfig {
 impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
-            max_tool_steps: 12,
+            max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
             event_channel_capacity: 512,
             system_instruction: None,
             must_complete_grace: Duration::from_secs(30),
@@ -678,6 +853,7 @@ struct RuntimeInner {
     event_tx: broadcast::Sender<AgentEvent>,
     conversation_event_tx: broadcast::Sender<ConversationAgentEvent>,
     axes: Mutex<StateAxesSnapshot>,
+    model_tier: Mutex<ModelTier>,
     conversation_seqs: Mutex<HashMap<String, u64>>,
     scheduler: Mutex<ForegroundScheduler>,
     background_tasks: Mutex<HashMap<String, BackgroundTaskControl>>,
@@ -691,6 +867,19 @@ struct RuntimeInner {
 impl RuntimeInner {
     fn next_nonce(&self) -> u64 {
         self.next_id_nonce.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn model_tier(&self) -> ModelTier {
+        *self
+            .model_tier
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set_model_tier(&self, tier: ModelTier) -> ModelTier {
+        let mut slot = self.model_tier.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = tier;
+        *slot
     }
 
     /// Ensures the sequence baseline for `conversation_id` is seeded from persisted item
@@ -962,6 +1151,7 @@ impl AgentRuntime {
                 event_tx,
                 conversation_event_tx,
                 axes: Mutex::new(StateAxesSnapshot::default()),
+                model_tier: Mutex::new(ModelTier::Fast),
                 conversation_seqs: Mutex::new(HashMap::new()),
                 scheduler: Mutex::new(ForegroundScheduler::default()),
                 background_tasks: Mutex::new(HashMap::new()),
@@ -1029,6 +1219,17 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Returns the active runtime [`ModelTier`] (`Fast` -> `primary_model`,
+    /// `Pro` -> `effective_planner_model()`).
+    pub fn model_tier(&self) -> ModelTier {
+        self.inner.model_tier()
+    }
+
+    /// Switches the active runtime [`ModelTier`] immediately for subsequent LLM requests.
+    pub fn set_model_tier(&self, tier: ModelTier) -> ModelTier {
+        self.inner.set_model_tier(tier)
     }
 
     /// Updates the `input` orthogonal axis without disturbing `run`, `speech`, or `overlay`.
@@ -2365,7 +2566,17 @@ struct TrackedApproval {
     tool_name: String,
     summary: String,
     args_json: String,
+    risk_reason: Option<String>,
+    tainted_triggered: bool,
+    approval_binding_hash: Option<String>,
     resolved: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CallProgressEntry {
+    no_progress_streak: usize,
+    last_is_error: bool,
+    last_result_canonical: String,
 }
 
 struct TurnExecutionTracker {
@@ -2374,6 +2585,17 @@ struct TurnExecutionTracker {
     is_background: bool,
     tainted_by_input_or_tool: bool,
     active_foreground: Option<ForegroundContext>,
+    /// Trusted user utterances accumulated in this turn (excludes untrusted provenances such as
+    /// `UserPaste` / `UserFileDrop` / `ScreenCapture` / `SystemEvent` / `ToolOutput`).
+    user_utterance: String,
+    /// Number of auto-admitted (non-prompted) `ActionPhase::Stage` calls carrying non-empty
+    /// `text_payload` already allowed in this tainted turn. Any 2nd+ such call (same-step
+    /// parallel or cross-step serial) is forcibly escalated to user approval to prevent
+    /// multi-fragment payload stitching.
+    tainted_auto_staged_text_count: usize,
+    /// Per-call progress snapshot from the immediately preceding tool step for the
+    /// consecutive 3-step identical-call no-progress circuit breaker.
+    prev_step_calls: HashMap<(String, String), CallProgressEntry>,
     next_item_ord: u64,
     generated_text: String,
     accumulated_usage: Option<UsageStats>,
@@ -2388,6 +2610,7 @@ impl TurnExecutionTracker {
         is_background: bool,
         tainted_by_input_or_tool: bool,
         active_foreground: Option<ForegroundContext>,
+        initial_user_utterance: String,
     ) -> Self {
         Self {
             conversation_id,
@@ -2395,12 +2618,30 @@ impl TurnExecutionTracker {
             is_background,
             tainted_by_input_or_tool,
             active_foreground,
+            user_utterance: initial_user_utterance,
+            tainted_auto_staged_text_count: 0,
+            prev_step_calls: HashMap::new(),
             next_item_ord: 0,
             generated_text: String::new(),
             accumulated_usage: None,
             tracked_calls: Vec::new(),
             tracked_approvals: Vec::new(),
         }
+    }
+
+    fn append_trusted_utterance(&mut self, input: &TurnInput) {
+        if is_untrusted_provenance(input.provenance) {
+            return;
+        }
+        let text = input.primary_text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.user_utterance.is_empty() {
+            self.user_utterance.push('\n');
+        }
+        self.user_utterance.push_str(trimmed);
     }
 
     fn alloc_ord(&mut self) -> u64 {
@@ -2458,12 +2699,18 @@ async fn execute_foreground_turn(
     interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
     steer_queue: Arc<Mutex<VecDeque<TurnInput>>>,
 ) -> Result<TurnOutcome, AgentError> {
+    let initial_utterance = if is_untrusted_provenance(initial_input.provenance) {
+        String::new()
+    } else {
+        initial_input.primary_text()
+    };
     let mut tracker = TurnExecutionTracker::new(
         conversation_id.clone(),
         turn_record.id.clone(),
         false,
         is_turn_input_tainted(&initial_input),
         initial_input.foreground.clone(),
+        initial_utterance,
     );
 
     inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::TurnStarted {
@@ -2507,12 +2754,18 @@ async fn execute_background_turn(
     hard_abort_token: CancellationToken,
     interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
 ) -> Result<TurnOutcome, AgentError> {
+    let initial_utterance = if is_untrusted_provenance(initial_input.provenance) {
+        String::new()
+    } else {
+        initial_input.primary_text()
+    };
     let mut tracker = TurnExecutionTracker::new(
         conversation_id,
         turn_record.id.clone(),
         true,
         is_turn_input_tainted(&initial_input),
         initial_input.foreground.clone(),
+        initial_utterance,
     );
 
     match run_turn_body(
@@ -2552,9 +2805,36 @@ enum SlotToolResult {
 }
 
 enum ApprovalGateOutcome {
-    Approved,
+    Approved(String),
     Denied(ToolOutput),
     Interrupted(TurnOutcome),
+}
+
+/// [M4-PR1 R1] Enforces at most one auto-admitted (non-prompted) `ActionPhase::Stage` call
+/// carrying non-empty `text_payload` per tainted turn; the 2nd and subsequent calls (parallel
+/// or serial) are forcibly escalated to user confirmation to prevent fragment-stitching bypasses.
+fn maybe_escalate_repeated_tainted_stage_text(
+    eval: &mut ApprovalEvaluation,
+    effective_tainted: bool,
+    tracker: &mut TurnExecutionTracker,
+) {
+    let has_non_empty_stage_text = effective_tainted
+        && eval.assessment.phase == ActionPhase::Stage
+        && eval
+            .assessment
+            .text_payload
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+    if !has_non_empty_stage_text || eval.requires_approval {
+        return;
+    }
+    if tracker.tainted_auto_staged_text_count >= 1 {
+        eval.requires_approval = true;
+        eval.tainted_triggered = true;
+        eval.risk_reason = Some("受外部内容影响 · 多次连续填字需确认".to_owned());
+    } else {
+        tracker.tainted_auto_staged_text_count += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2564,243 +2844,207 @@ async fn run_tool_approval_gate(
     fc: &ProviderFunctionCall,
     tool: &Arc<dyn AgentTool>,
     effective_tainted: bool,
+    initial_eval: ApprovalEvaluation,
+    assessment_ctx: &ToolAssessmentContext,
     cancel_token: &CancellationToken,
     interrupt_metadata: &Arc<Mutex<Option<InterruptMetadata>>>,
 ) -> Result<ApprovalGateOutcome, AgentError> {
     let conversation_id = tracker.conversation_id.clone();
     let turn_id = tracker.turn_id.clone();
-    let request_id = format!("{}-apr-{}", turn_id, inner.next_nonce());
-    let approval_block_id = format!("{}-apr-card-{}", turn_id, inner.next_nonce());
-    let summary = tool.approval_summary(&fc.args);
     let args_json = fc.args.to_string();
-    let ord = tracker.alloc_ord();
+    let mut current_eval = initial_eval;
+    let mut drift_reconfirm_count = 0usize;
 
-    let ap_req_item = ConversationItem::from_content(
-        format!("{approval_block_id}-req"),
-        turn_id.clone(),
-        ord,
-        ItemRole::System,
-        &ItemContent::ApprovalRequest {
+    loop {
+        let request_id = format!("{}-apr-{}", turn_id, inner.next_nonce());
+        let approval_block_id = format!("{}-apr-card-{}", turn_id, inner.next_nonce());
+        let summary = tool.approval_summary(&fc.args);
+        let risk_reason = current_eval.risk_reason.clone();
+        let tainted_triggered = current_eval.tainted_triggered;
+        let approved_binding_hash = current_eval.binding_hash.clone();
+        let ord = tracker.alloc_ord();
+
+        let ap_req_item = ConversationItem::from_content(
+            format!("{approval_block_id}-req"),
+            turn_id.clone(),
+            ord,
+            ItemRole::System,
+            &ItemContent::ApprovalRequest {
+                request_id: request_id.clone(),
+                tool_name: fc.name.clone(),
+                summary: summary.clone(),
+                args_json: args_json.clone(),
+                block_id: Some(approval_block_id.clone()),
+                risk_reason: risk_reason.clone(),
+                tainted_triggered,
+                approval_binding_hash: Some(approved_binding_hash.clone()),
+            },
+            None,
+            None,
+            now_unix_ms(),
+        )?;
+        inner.store.append_item(&ap_req_item)?;
+
+        tracker.tracked_approvals.push(TrackedApproval {
+            block_id: approval_block_id.clone(),
             request_id: request_id.clone(),
             tool_name: fc.name.clone(),
             summary: summary.clone(),
             args_json: args_json.clone(),
-            block_id: Some(approval_block_id.clone()),
-        },
-        None,
-        None,
-        now_unix_ms(),
-    )?;
-    inner.store.append_item(&ap_req_item)?;
-
-    tracker.tracked_approvals.push(TrackedApproval {
-        block_id: approval_block_id.clone(),
-        request_id: request_id.clone(),
-        tool_name: fc.name.clone(),
-        summary: summary.clone(),
-        args_json: args_json.clone(),
-        resolved: false,
-    });
-
-    let (tx, mut rx) = oneshot::channel();
-    let (prompt_finished_tx, mut prompt_finished_rx) = watch::channel(None);
-    {
-        let mut order = inner
-            .pending_approval_order
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut map = inner
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        order.push_back(request_id.clone());
-        map.insert(
-            request_id.clone(),
-            PendingApprovalChannel {
-                info: PendingApprovalInfo {
-                    request_id: request_id.clone(),
-                    turn_id: turn_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                    tool_name: fc.name.clone(),
-                    summary: summary.clone(),
-                    is_background: tracker.is_background,
-                },
-                sender: tx,
-                prompt_finished_tx,
-            },
-        );
-    }
-
-    let remove_pending = |req_id: &str| {
-        let mut order = inner
-            .pending_approval_order
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut map = inner
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        order.retain(|id| id != req_id);
-        map.remove(req_id);
-    };
-
-    // F-07 fix: ALWAYS surface ApprovalRequested (for both foreground AND background turns)
-    // so background tasks never silently auto-deny or deadlock invisibly.
-    inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalRequested {
-        turn_id: turn_id.clone(),
-        seq,
-        block_id: approval_block_id.clone(),
-        request_id: request_id.clone(),
-        tool_name: fc.name.clone(),
-        summary: summary.clone(),
-        args_json: args_json.clone(),
-    });
-
-    if tracker.is_background {
-        inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
-            task.status = TaskStatus::AwaitingApproval;
-            task.pending_approval_id = Some(request_id.clone());
-            task.tainted = task.tainted || effective_tainted;
+            risk_reason: risk_reason.clone(),
+            tainted_triggered,
+            approval_binding_hash: Some(approved_binding_hash.clone()),
+            resolved: false,
         });
-    } else {
-        inner.update_run_axis(
-            &conversation_id,
-            &turn_id,
-            RunAxis::AwaitingApproval {
-                request_id: request_id.clone(),
-            },
-        );
-    }
 
-    // Approval timeout starts strictly AFTER `notify_approval_prompt_finished(request_id)` fires,
-    // guarded by a fallback total ceiling so approvals never hang permanently if no prompt event arrives.
-    let mut active_deadline: Option<tokio::time::Instant> = inner
-        .config
-        .approval_fallback_timeout
-        .or_else(|| {
-            inner
-                .config
-                .approval_timeout
-                .map(|d| d.saturating_add(Duration::from_secs(30)))
-        })
-        .map(|d| tokio::time::Instant::now() + d);
-
-    enum ApprovalWaitResult {
-        Decision(Result<ApprovalDecisionPayload, oneshot::error::RecvError>),
-        Expired,
-        Cancelled,
-    }
-
-    let wait_result = loop {
-        enum Step {
-            Cancelled,
-            Decision(Result<ApprovalDecisionPayload, oneshot::error::RecvError>),
-            PromptFinished(Result<(), watch::error::RecvError>),
-            TimedOut,
+        let (tx, mut rx) = oneshot::channel();
+        let (prompt_finished_tx, mut prompt_finished_rx) = watch::channel(None);
+        {
+            let mut order = inner
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut map = inner
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.push_back(request_id.clone());
+            map.insert(
+                request_id.clone(),
+                PendingApprovalChannel {
+                    info: PendingApprovalInfo {
+                        request_id: request_id.clone(),
+                        turn_id: turn_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        tool_name: fc.name.clone(),
+                        summary: summary.clone(),
+                        is_background: tracker.is_background,
+                    },
+                    sender: tx,
+                    prompt_finished_tx,
+                },
+            );
         }
 
-        let step = match active_deadline {
-            Some(deadline) => {
-                let sleep = tokio::time::sleep_until(deadline);
-                tokio::pin!(sleep);
-                tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => Step::Cancelled,
-                    res = &mut rx => Step::Decision(res),
-                    changed = prompt_finished_rx.changed() => Step::PromptFinished(changed),
-                    _ = &mut sleep => Step::TimedOut,
-                }
+        let remove_pending = |req_id: &str| {
+            let mut order = inner
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut map = inner
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.retain(|id| id != req_id);
+            map.remove(req_id);
+        };
+
+        // F-07 fix: ALWAYS surface ApprovalRequested (for both foreground AND background turns)
+        // so background tasks never silently auto-deny or deadlock invisibly.
+        inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalRequested {
+            turn_id: turn_id.clone(),
+            seq,
+            block_id: approval_block_id.clone(),
+            request_id: request_id.clone(),
+            tool_name: fc.name.clone(),
+            summary: summary.clone(),
+            args_json: args_json.clone(),
+            risk_reason: risk_reason.clone(),
+            tainted_triggered,
+            approval_binding_hash: Some(approved_binding_hash.clone()),
+        });
+
+        if tracker.is_background {
+            inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                task.status = TaskStatus::AwaitingApproval;
+                task.pending_approval_id = Some(request_id.clone());
+                task.tainted = task.tainted || effective_tainted;
+            });
+        } else {
+            inner.update_run_axis(
+                &conversation_id,
+                &turn_id,
+                RunAxis::AwaitingApproval {
+                    request_id: request_id.clone(),
+                },
+            );
+        }
+
+        // Approval timeout starts strictly AFTER `notify_approval_prompt_finished(request_id)` fires,
+        // guarded by a fallback total ceiling so approvals never hang permanently if no prompt event arrives.
+        let mut active_deadline: Option<tokio::time::Instant> = inner
+            .config
+            .approval_fallback_timeout
+            .or_else(|| {
+                inner
+                    .config
+                    .approval_timeout
+                    .map(|d| d.saturating_add(Duration::from_secs(30)))
+            })
+            .map(|d| tokio::time::Instant::now() + d);
+
+        enum ApprovalWaitResult {
+            Decision(Result<ApprovalDecisionPayload, oneshot::error::RecvError>),
+            Expired,
+            Cancelled,
+        }
+
+        let wait_result = loop {
+            enum Step {
+                Cancelled,
+                Decision(Result<ApprovalDecisionPayload, oneshot::error::RecvError>),
+                PromptFinished(Result<(), watch::error::RecvError>),
+                TimedOut,
             }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => Step::Cancelled,
-                    res = &mut rx => Step::Decision(res),
-                    changed = prompt_finished_rx.changed() => Step::PromptFinished(changed),
+
+            let step = match active_deadline {
+                Some(deadline) => {
+                    let sleep = tokio::time::sleep_until(deadline);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => Step::Cancelled,
+                        res = &mut rx => Step::Decision(res),
+                        changed = prompt_finished_rx.changed() => Step::PromptFinished(changed),
+                        _ = &mut sleep => Step::TimedOut,
+                    }
                 }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => Step::Cancelled,
+                        res = &mut rx => Step::Decision(res),
+                        changed = prompt_finished_rx.changed() => Step::PromptFinished(changed),
+                    }
+                }
+            };
+
+            match step {
+                Step::Cancelled => break ApprovalWaitResult::Cancelled,
+                Step::Decision(res) => break ApprovalWaitResult::Decision(res),
+                Step::PromptFinished(Ok(())) => {
+                    if let Some(finished_at) = *prompt_finished_rx.borrow()
+                        && let Some(post_prompt) = inner.config.approval_timeout
+                    {
+                        active_deadline = Some(finished_at + post_prompt);
+                    }
+                }
+                Step::PromptFinished(Err(_)) => {}
+                Step::TimedOut => break ApprovalWaitResult::Expired,
             }
         };
 
-        match step {
-            Step::Cancelled => break ApprovalWaitResult::Cancelled,
-            Step::Decision(res) => break ApprovalWaitResult::Decision(res),
-            Step::PromptFinished(Ok(())) => {
-                if let Some(finished_at) = *prompt_finished_rx.borrow()
-                    && let Some(post_prompt) = inner.config.approval_timeout
-                {
-                    active_deadline = Some(finished_at + post_prompt);
-                }
+        match wait_result {
+            ApprovalWaitResult::Cancelled => {
+                remove_pending(&request_id);
+                return Ok(ApprovalGateOutcome::Interrupted(
+                    finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
+                ));
             }
-            Step::PromptFinished(Err(_)) => {}
-            Step::TimedOut => break ApprovalWaitResult::Expired,
-        }
-    };
-
-    match wait_result {
-        ApprovalWaitResult::Cancelled => {
-            remove_pending(&request_id);
-            Ok(ApprovalGateOutcome::Interrupted(
-                finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
-            ))
-        }
-        ApprovalWaitResult::Expired => {
-            remove_pending(&request_id);
-            tracker.mark_approval_resolved(&request_id);
-            let reason = Some("approval_timeout".to_owned());
-            let dec_ord = tracker.alloc_ord();
-            let dec_item = ConversationItem::from_content(
-                format!("{approval_block_id}-dec"),
-                turn_id.clone(),
-                dec_ord,
-                ItemRole::System,
-                &ItemContent::ApprovalDecision {
-                    request_id: request_id.clone(),
-                    tool_name: fc.name.clone(),
-                    status: ApprovalStatus::Expired,
-                    reason: reason.clone(),
-                },
-                None,
-                None,
-                now_unix_ms(),
-            )?;
-            inner.store.append_item(&dec_item)?;
-
-            inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalResolved {
-                turn_id: turn_id.clone(),
-                seq,
-                block_id: approval_block_id,
-                request_id,
-                tool_name: fc.name.clone(),
-                summary,
-                args_json,
-                status: ApprovalStatus::Expired,
-                reason: reason.clone(),
-            });
-            if tracker.is_background {
-                inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
-                    task.status = TaskStatus::Running;
-                    task.pending_approval_id = None;
-                });
-            }
-            Ok(ApprovalGateOutcome::Denied(ToolOutput {
-                response: json!({
-                    "denied": true,
-                    "expired": true,
-                    "error": "Tool approval timed out",
-                    "reason": reason,
-                }),
-                is_error: true,
-                attachments: Vec::new(),
-            }))
-        }
-        ApprovalWaitResult::Decision(decision) => match decision {
-            Ok(ApprovalDecisionPayload {
-                approved: true,
-                reason,
-                ..
-            }) => {
+            ApprovalWaitResult::Expired => {
                 remove_pending(&request_id);
                 tracker.mark_approval_resolved(&request_id);
+                let reason = Some("approval_timeout".to_owned());
                 let dec_ord = tracker.alloc_ord();
                 let dec_item = ConversationItem::from_content(
                     format!("{approval_block_id}-dec"),
@@ -2810,7 +3054,7 @@ async fn run_tool_approval_gate(
                     &ItemContent::ApprovalDecision {
                         request_id: request_id.clone(),
                         tool_name: fc.name.clone(),
-                        status: ApprovalStatus::Approved,
+                        status: ApprovalStatus::Expired,
                         reason: reason.clone(),
                     },
                     None,
@@ -2819,60 +3063,21 @@ async fn run_tool_approval_gate(
                 )?;
                 inner.store.append_item(&dec_item)?;
 
-                inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalResolved {
-                    turn_id: turn_id.clone(),
-                    seq,
-                    block_id: approval_block_id,
-                    request_id,
-                    tool_name: fc.name.clone(),
-                    summary,
-                    args_json,
-                    status: ApprovalStatus::Approved,
-                    reason,
-                });
-                if tracker.is_background {
-                    inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
-                        task.status = TaskStatus::Running;
-                        task.pending_approval_id = None;
-                    });
-                }
-                Ok(ApprovalGateOutcome::Approved)
-            }
-            Ok(ApprovalDecisionPayload {
-                approved: false,
-                reason,
-                cancel_after_deny,
-            }) => {
-                remove_pending(&request_id);
-                tracker.mark_approval_resolved(&request_id);
-                let dec_ord = tracker.alloc_ord();
-                let dec_item = ConversationItem::from_content(
-                    format!("{approval_block_id}-dec"),
-                    turn_id.clone(),
-                    dec_ord,
-                    ItemRole::System,
-                    &ItemContent::ApprovalDecision {
-                        request_id: request_id.clone(),
+                inner.emit_conversation_event(&conversation_id, |seq| {
+                    AgentEvent::ApprovalResolved {
+                        turn_id: turn_id.clone(),
+                        seq,
+                        block_id: approval_block_id,
+                        request_id,
                         tool_name: fc.name.clone(),
-                        status: ApprovalStatus::Denied,
+                        summary,
+                        args_json: args_json.clone(),
+                        status: ApprovalStatus::Expired,
                         reason: reason.clone(),
-                    },
-                    None,
-                    None,
-                    now_unix_ms(),
-                )?;
-                inner.store.append_item(&dec_item)?;
-
-                inner.emit_conversation_event(&conversation_id, |seq| AgentEvent::ApprovalResolved {
-                    turn_id: turn_id.clone(),
-                    seq,
-                    block_id: approval_block_id,
-                    request_id,
-                    tool_name: fc.name.clone(),
-                    summary,
-                    args_json,
-                    status: ApprovalStatus::Denied,
-                    reason: reason.clone(),
+                        risk_reason,
+                        tainted_triggered,
+                        approval_binding_hash: Some(approved_binding_hash),
+                    }
                 });
                 if tracker.is_background {
                     inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
@@ -2880,30 +3085,174 @@ async fn run_tool_approval_gate(
                         task.pending_approval_id = None;
                     });
                 }
-                if cancel_after_deny {
-                    set_interrupt_metadata(
-                        interrupt_metadata,
-                        InterruptMetadata::reason_only(InterruptReason::Superseded),
-                    );
-                    cancel_token.cancel();
-                }
-                Ok(ApprovalGateOutcome::Denied(ToolOutput {
+                return Ok(ApprovalGateOutcome::Denied(ToolOutput {
                     response: json!({
                         "denied": true,
-                        "error": "Tool execution denied by user",
+                        "expired": true,
+                        "error": "Tool approval timed out",
                         "reason": reason,
                     }),
                     is_error: true,
                     attachments: Vec::new(),
-                }))
+                }));
             }
-            Err(_) => {
-                remove_pending(&request_id);
-                Ok(ApprovalGateOutcome::Interrupted(
-                    finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
-                ))
-            }
-        },
+            ApprovalWaitResult::Decision(decision) => match decision {
+                Ok(ApprovalDecisionPayload {
+                    approved: true,
+                    reason,
+                    ..
+                }) => {
+                    remove_pending(&request_id);
+                    tracker.mark_approval_resolved(&request_id);
+                    let dec_ord = tracker.alloc_ord();
+                    let dec_item = ConversationItem::from_content(
+                        format!("{approval_block_id}-dec"),
+                        turn_id.clone(),
+                        dec_ord,
+                        ItemRole::System,
+                        &ItemContent::ApprovalDecision {
+                            request_id: request_id.clone(),
+                            tool_name: fc.name.clone(),
+                            status: ApprovalStatus::Approved,
+                            reason: reason.clone(),
+                        },
+                        None,
+                        None,
+                        now_unix_ms(),
+                    )?;
+                    inner.store.append_item(&dec_item)?;
+
+                    inner.emit_conversation_event(&conversation_id, |seq| {
+                        AgentEvent::ApprovalResolved {
+                            turn_id: turn_id.clone(),
+                            seq,
+                            block_id: approval_block_id,
+                            request_id,
+                            tool_name: fc.name.clone(),
+                            summary,
+                            args_json: args_json.clone(),
+                            status: ApprovalStatus::Approved,
+                            reason,
+                            risk_reason,
+                            tainted_triggered,
+                            approval_binding_hash: Some(approved_binding_hash.clone()),
+                        }
+                    });
+                    if tracker.is_background {
+                        inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                            task.status = TaskStatus::Running;
+                            task.pending_approval_id = None;
+                        });
+                    }
+
+                    // M4-PR1 Approval Target + Text Binding Hash Recheck:
+                    // Immediately re-assess before entering `execute`. If target app, target
+                    // control summary, or text payload drifted after confirmation, refuse
+                    // execution and require fresh user confirmation.
+                    let recheck_assessment = tool.assess_call(&fc.args, assessment_ctx);
+                    let mut recheck_eval = evaluate_tool_approval_requirement(
+                        tool.name(),
+                        tool.approval_policy(),
+                        recheck_assessment,
+                        effective_tainted,
+                        &tracker.user_utterance,
+                    );
+                    if recheck_eval.binding_hash == approved_binding_hash {
+                        return Ok(ApprovalGateOutcome::Approved(approved_binding_hash));
+                    }
+
+                    if drift_reconfirm_count < MAX_APPROVAL_DRIFT_RECONFIRMS {
+                        drift_reconfirm_count += 1;
+                        recheck_eval.risk_reason =
+                            Some("目标或内容已变化 · 请重新确认".to_owned());
+                        current_eval = recheck_eval;
+                        continue;
+                    }
+
+                    return Ok(ApprovalGateOutcome::Denied(ToolOutput {
+                        response: json!({
+                            "denied": true,
+                            "binding_drift": true,
+                            "error": "Approval target or text payload changed repeatedly after confirmation; execution rejected.",
+                            "expected_hash": approved_binding_hash,
+                            "observed_hash": recheck_eval.binding_hash,
+                        }),
+                        is_error: true,
+                        attachments: Vec::new(),
+                    }));
+                }
+                Ok(ApprovalDecisionPayload {
+                    approved: false,
+                    reason,
+                    cancel_after_deny,
+                }) => {
+                    remove_pending(&request_id);
+                    tracker.mark_approval_resolved(&request_id);
+                    let dec_ord = tracker.alloc_ord();
+                    let dec_item = ConversationItem::from_content(
+                        format!("{approval_block_id}-dec"),
+                        turn_id.clone(),
+                        dec_ord,
+                        ItemRole::System,
+                        &ItemContent::ApprovalDecision {
+                            request_id: request_id.clone(),
+                            tool_name: fc.name.clone(),
+                            status: ApprovalStatus::Denied,
+                            reason: reason.clone(),
+                        },
+                        None,
+                        None,
+                        now_unix_ms(),
+                    )?;
+                    inner.store.append_item(&dec_item)?;
+
+                    inner.emit_conversation_event(&conversation_id, |seq| {
+                        AgentEvent::ApprovalResolved {
+                            turn_id: turn_id.clone(),
+                            seq,
+                            block_id: approval_block_id,
+                            request_id,
+                            tool_name: fc.name.clone(),
+                            summary,
+                            args_json: args_json.clone(),
+                            status: ApprovalStatus::Denied,
+                            reason: reason.clone(),
+                            risk_reason,
+                            tainted_triggered,
+                            approval_binding_hash: Some(approved_binding_hash),
+                        }
+                    });
+                    if tracker.is_background {
+                        inner.mutate_background_summary(&turn_id, &conversation_id, |task| {
+                            task.status = TaskStatus::Running;
+                            task.pending_approval_id = None;
+                        });
+                    }
+                    if cancel_after_deny {
+                        set_interrupt_metadata(
+                            interrupt_metadata,
+                            InterruptMetadata::reason_only(InterruptReason::Superseded),
+                        );
+                        cancel_token.cancel();
+                    }
+                    return Ok(ApprovalGateOutcome::Denied(ToolOutput {
+                        response: json!({
+                            "denied": true,
+                            "error": "Tool execution denied by user",
+                            "reason": reason,
+                        }),
+                        is_error: true,
+                        attachments: Vec::new(),
+                    }));
+                }
+                Err(_) => {
+                    remove_pending(&request_id);
+                    return Ok(ApprovalGateOutcome::Interrupted(
+                        finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
+                    ));
+                }
+            },
+        }
     }
 }
 
@@ -2994,10 +3343,18 @@ async fn run_turn_body(
             tracker.active_foreground.as_ref(),
         );
 
+        let active_tier = inner.model_tier();
+        let selected_model = settings
+            .provider
+            .effective_model_for_tier(active_tier)
+            .trim()
+            .to_owned();
+        let model_override = (!selected_model.is_empty()).then_some(selected_model);
+
         let request = LlmTurnRequest {
             conversation_id: conversation_id.clone(),
             turn_id: turn_id.clone(),
-            model: None,
+            model: model_override,
             system_instruction,
             items: history_items,
             tools: inner.tools.declarations(),
@@ -3019,7 +3376,12 @@ async fn run_turn_body(
         loop {
             let next_ev = tokio::select! {
                 _ = cancel_token.cancelled() => {
-                    let _ = close_and_persist_streaming_block(inner, tracker, active_block.take());
+                    let _ = close_and_persist_streaming_block(
+                        inner,
+                        tracker,
+                        active_block.take(),
+                        step_context_tainted,
+                    );
                     return Ok(finalize_interrupted_best_effort(
                         inner,
                         tracker,
@@ -3040,7 +3402,12 @@ async fn run_turn_body(
                     thought_signature,
                 }) => {
                     if active_block.as_ref().is_some_and(|b| !b.is_thought) {
-                        close_and_persist_streaming_block(inner, tracker, active_block.take())?;
+                        close_and_persist_streaming_block(
+                            inner,
+                            tracker,
+                            active_block.take(),
+                            step_context_tainted,
+                        )?;
                     }
                     match active_block.as_mut() {
                         None => {
@@ -3118,7 +3485,12 @@ async fn run_turn_body(
                     thought_signature,
                 }) => {
                     if active_block.as_ref().is_some_and(|b| b.is_thought) {
-                        close_and_persist_streaming_block(inner, tracker, active_block.take())?;
+                        close_and_persist_streaming_block(
+                            inner,
+                            tracker,
+                            active_block.take(),
+                            step_context_tainted,
+                        )?;
                     }
                     if !tracker.is_background {
                         let is_streaming = matches!(
@@ -3184,7 +3556,12 @@ async fn run_turn_body(
                     }
                 }
                 Ok(ProviderStreamEvent::FunctionCall(fc)) => {
-                    close_and_persist_streaming_block(inner, tracker, active_block.take())?;
+                    close_and_persist_streaming_block(
+                        inner,
+                        tracker,
+                        active_block.take(),
+                        step_context_tainted,
+                    )?;
 
                     let cancel_policy = inner
                         .tools
@@ -3245,16 +3622,31 @@ async fn run_turn_body(
                     if let Some(u) = usage {
                         step_usage = Some(u);
                     }
-                    close_and_persist_streaming_block(inner, tracker, active_block.take())?;
+                    close_and_persist_streaming_block(
+                        inner,
+                        tracker,
+                        active_block.take(),
+                        step_context_tainted,
+                    )?;
                 }
                 Err(err) => {
-                    let _ = close_and_persist_streaming_block(inner, tracker, active_block.take());
+                    let _ = close_and_persist_streaming_block(
+                        inner,
+                        tracker,
+                        active_block.take(),
+                        step_context_tainted,
+                    );
                     return Err(err);
                 }
             }
         }
 
-        close_and_persist_streaming_block(inner, tracker, active_block.take())?;
+        close_and_persist_streaming_block(
+            inner,
+            tracker,
+            active_block.take(),
+            step_context_tainted,
+        )?;
         if let Some(u) = step_usage {
             tracker.add_usage(u);
         }
@@ -3275,6 +3667,7 @@ async fn run_turn_body(
                         if is_turn_input_tainted(&steer_input) {
                             tracker.tainted_by_input_or_tool = true;
                         }
+                        tracker.append_trusted_utterance(&steer_input);
                         if let Some(fg) = steer_input.foreground.as_ref()
                             && format_foreground_context(fg).is_some()
                         {
@@ -3314,19 +3707,72 @@ async fn run_turn_body(
             });
         }
 
-        // [R1 + M3-PR0 Required-1] Two-phase approval evaluation for parallel calls:
-        // Phase 1 evaluates `Never` and `Always` tools first; if any admitted tool in Phase 1
-        // has `taints_context() == true`, `effective_tainted` becomes `true` immediately (while
-        // denied `Always` tools do NOT taint). Phase 2 then evaluates all `Tainted` tools against
-        // `effective_tainted`, closing both forward `[taint, tainted]` and reverse `[tainted, taint]`
-        // single-step parallel bypasses while preserving original `step_calls` result ordering.
+        // [M4-PR1 Dynamic Per-Call Risk Matrix + 3-Step Loop Circuit Breaker + Two-Phase Taint]
+        //
+        // 1. Consecutive identical-call no-progress circuit breaker: if the model invokes the
+        //    exact same `(tool_name, canonical_args_json)` for 3 consecutive steps with no
+        //    substantive progress (repeated failure or identical output), intercept immediately
+        //    and return a structured guidance error instructing the model to stop retrying.
+        // 2. Two-phase approval evaluation for remaining parallel calls:
+        //    - When `effective_tainted` is still `false`, Phase 1 evaluates taint-producing tools
+        //      (`tool.taints_context() == true`) first so any admitted tainting tool immediately
+        //      flips `effective_tainted = true` (while denied tainting tools do NOT taint).
+        //    - Phase 2 evaluates all remaining tools in their exact original `step_calls` order
+        //      against the final `effective_tainted` and trusted `user_utterance`, closing both
+        //      forward `[taint, sensitive]` and reverse `[sensitive, taint]` parallel bypasses
+        //      while preserving natural approval and result ordering.
         let mut slot_results: Vec<Option<SlotToolResult>> =
             (0..step_calls.len()).map(|_| None).collect();
-        let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
-        let mut phase1_indices: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
-        let mut phase2_tainted_indices: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
+        let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>, Option<String>)> = Vec::new();
+        let mut any_approval_awaited = false;
+        let mut phase1_taint_producers: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
+        let mut phase2_ordered: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
+        let mut step_call_keys: Vec<(String, String)> = Vec::with_capacity(step_calls.len());
+        let mut circuit_breaker_tripped_slots: HashSet<usize> = HashSet::new();
+
+        let mut effective_tainted = step_context_tainted || tracker.tainted_by_input_or_tool;
+
+        let step_user_utterance = tracker.user_utterance.clone();
+        let step_foreground = tracker.active_foreground.clone();
+        let make_assessment_ctx = |tainted: bool| ToolAssessmentContext {
+            conversation_id: conversation_id.clone(),
+            turn_id: turn_id.clone(),
+            is_context_tainted: tainted,
+            user_utterance: step_user_utterance.clone(),
+            foreground: step_foreground.clone(),
+        };
 
         for (idx, (fc, _block_id, _cancel_policy)) in step_calls.iter().enumerate() {
+            let call_key = (fc.name.clone(), canonicalize_json_value(&fc.args));
+            step_call_keys.push(call_key.clone());
+
+            // Check consecutive identical-call no-progress circuit breaker before execution/approval.
+            if let Some(prev_entry) = tracker.prev_step_calls.get(&call_key)
+                && prev_entry.no_progress_streak
+                    >= DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT.saturating_sub(1)
+            {
+                let attempts = prev_entry.no_progress_streak + 1;
+                circuit_breaker_tripped_slots.insert(idx);
+                slot_results[idx] = Some(SlotToolResult::Immediate {
+                    output: ToolOutput {
+                        response: json!({
+                            "circuit_breaker_triggered": true,
+                            "reason": "consecutive_identical_tool_call",
+                            "tool_name": fc.name,
+                            "consecutive_attempts": attempts,
+                            "error": format!(
+                                "检测到连续 {attempts} 步使用完全相同参数重复调用 `{}` 且无实质进展，已熔断拦截。请立即停止重试，并如实向用户反馈当前卡点与已尝试的操作。",
+                                fc.name
+                            ),
+                        }),
+                        is_error: true,
+                        attachments: Vec::new(),
+                    },
+                    tainted_context: false,
+                });
+                continue;
+            }
+
             let Some(tool) = inner.tools.get(&fc.name) else {
                 slot_results[idx] = Some(SlotToolResult::Immediate {
                     output: ToolOutput::err(format!("unknown tool `{}`", fc.name)),
@@ -3334,82 +3780,98 @@ async fn run_turn_body(
                 });
                 continue;
             };
-            match tool.approval_policy() {
-                ApprovalPolicy::Never | ApprovalPolicy::Always => {
-                    phase1_indices.push((idx, tool));
-                }
-                ApprovalPolicy::Tainted => {
-                    phase2_tainted_indices.push((idx, tool));
-                }
+
+            if !effective_tainted && tool.taints_context() {
+                phase1_taint_producers.push((idx, tool));
+            } else {
+                phase2_ordered.push((idx, tool));
             }
         }
 
-        let mut effective_tainted = step_context_tainted || tracker.tainted_by_input_or_tool;
-
-        // Phase 1: Never & Always tools.
-        for (idx, tool) in phase1_indices {
+        // Phase 1: Taint-producing tools evaluated first when context starts clean.
+        for (idx, tool) in phase1_taint_producers {
             let fc = &step_calls[idx].0;
-            match tool.approval_policy() {
-                ApprovalPolicy::Never => {
-                    if tool.taints_context() {
-                        effective_tainted = true;
-                    }
-                    slot_results[idx] = Some(SlotToolResult::PendingRun);
-                    ready_to_run.push((idx, tool));
+            let assessment_ctx = make_assessment_ctx(effective_tainted);
+            let mut eval = evaluate_tool_approval_requirement(
+                tool.name(),
+                tool.approval_policy(),
+                tool.assess_call(&fc.args, &assessment_ctx),
+                effective_tainted,
+                &tracker.user_utterance,
+            );
+            maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
+            if !eval.requires_approval {
+                if tool.taints_context() {
+                    effective_tainted = true;
                 }
-                ApprovalPolicy::Always => {
-                    match run_tool_approval_gate(
-                        inner,
-                        tracker,
-                        fc,
-                        &tool,
-                        effective_tainted,
-                        cancel_token,
-                        interrupt_metadata,
-                    )
-                    .await?
-                    {
-                        ApprovalGateOutcome::Approved => {
-                            if tool.taints_context() {
-                                effective_tainted = true;
-                            }
-                            slot_results[idx] = Some(SlotToolResult::PendingRun);
-                            ready_to_run.push((idx, tool));
-                        }
-                        ApprovalGateOutcome::Denied(denied_out) => {
-                            slot_results[idx] = Some(SlotToolResult::Immediate {
-                                output: denied_out,
-                                tainted_context: false,
-                            });
-                        }
-                        ApprovalGateOutcome::Interrupted(outcome) => return Ok(outcome),
-                    }
-                }
-                ApprovalPolicy::Tainted => unreachable!(),
-            }
-        }
-
-        // Phase 2: Tainted tools evaluated against `effective_tainted`.
-        for (idx, tool) in phase2_tainted_indices {
-            let fc = &step_calls[idx].0;
-            if effective_tainted {
+                slot_results[idx] = Some(SlotToolResult::PendingRun);
+                ready_to_run.push((idx, tool, None));
+            } else {
+                any_approval_awaited = true;
                 match run_tool_approval_gate(
                     inner,
                     tracker,
                     fc,
                     &tool,
                     effective_tainted,
+                    eval,
+                    &assessment_ctx,
                     cancel_token,
                     interrupt_metadata,
                 )
                 .await?
                 {
-                    ApprovalGateOutcome::Approved => {
+                    ApprovalGateOutcome::Approved(approved_hash) => {
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
-                        ready_to_run.push((idx, tool));
+                        ready_to_run.push((idx, tool, Some(approved_hash)));
+                    }
+                    ApprovalGateOutcome::Denied(denied_out) => {
+                        slot_results[idx] = Some(SlotToolResult::Immediate {
+                            output: denied_out,
+                            tainted_context: false,
+                        });
+                    }
+                    ApprovalGateOutcome::Interrupted(outcome) => return Ok(outcome),
+                }
+            }
+        }
+
+        // Phase 2: All remaining tools evaluated in exact `step_calls` order against final `effective_tainted`.
+        for (idx, tool) in phase2_ordered {
+            let fc = &step_calls[idx].0;
+            let assessment_ctx = make_assessment_ctx(effective_tainted);
+            let mut eval = evaluate_tool_approval_requirement(
+                tool.name(),
+                tool.approval_policy(),
+                tool.assess_call(&fc.args, &assessment_ctx),
+                effective_tainted,
+                &tracker.user_utterance,
+            );
+            maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
+            if eval.requires_approval {
+                any_approval_awaited = true;
+                match run_tool_approval_gate(
+                    inner,
+                    tracker,
+                    fc,
+                    &tool,
+                    effective_tainted,
+                    eval,
+                    &assessment_ctx,
+                    cancel_token,
+                    interrupt_metadata,
+                )
+                .await?
+                {
+                    ApprovalGateOutcome::Approved(approved_hash) => {
+                        if tool.taints_context() {
+                            effective_tainted = true;
+                        }
+                        slot_results[idx] = Some(SlotToolResult::PendingRun);
+                        ready_to_run.push((idx, tool, Some(approved_hash)));
                     }
                     ApprovalGateOutcome::Denied(denied_out) => {
                         slot_results[idx] = Some(SlotToolResult::Immediate {
@@ -3424,16 +3886,110 @@ async fn run_turn_body(
                     effective_tainted = true;
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
-                ready_to_run.push((idx, tool));
+                ready_to_run.push((idx, tool, None));
+            }
+        }
+
+        // [M4-PR1 R2] Final synchronous TOCTOU binding-hash verification right before launching
+        // `futs`: if any slot waited while a sibling approval was pending, verify that approved
+        // slots still match their `approved_binding_hash` (and auto-admitted slots did not drift
+        // into requiring approval) with zero `.await` before entering `tool.execute(...)`.
+        if any_approval_awaited && !ready_to_run.is_empty() {
+            let mut parallel_drift_reconfirm_counts: HashMap<usize, usize> = HashMap::new();
+            loop {
+                let assessment_ctx = make_assessment_ctx(effective_tainted);
+                let mut drifted: Option<(usize, Option<String>, ApprovalEvaluation)> = None;
+                for (pos, (idx, tool, approved_hash)) in ready_to_run.iter().enumerate() {
+                    let fc = &step_calls[*idx].0;
+                    let recheck_assessment = tool.assess_call(&fc.args, &assessment_ctx);
+                    let recheck_eval = evaluate_tool_approval_requirement(
+                        tool.name(),
+                        tool.approval_policy(),
+                        recheck_assessment,
+                        effective_tainted,
+                        &tracker.user_utterance,
+                    );
+                    match approved_hash.as_deref() {
+                        Some(expected_hash) if recheck_eval.binding_hash != expected_hash => {
+                            drifted =
+                                Some((pos, Some(expected_hash.to_owned()), recheck_eval));
+                            break;
+                        }
+                        None if recheck_eval.requires_approval => {
+                            drifted = Some((pos, None, recheck_eval));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let Some((pos, expected_hash, mut recheck_eval)) = drifted else {
+                    break;
+                };
+
+                let (idx, tool) = {
+                    let entry = &ready_to_run[pos];
+                    (entry.0, Arc::clone(&entry.1))
+                };
+                let reconfirm_count = parallel_drift_reconfirm_counts.entry(idx).or_insert(0);
+                if *reconfirm_count < MAX_APPROVAL_DRIFT_RECONFIRMS {
+                    *reconfirm_count += 1;
+                    if expected_hash.is_some() {
+                        recheck_eval.risk_reason =
+                            Some("目标或内容在并行等待期间已变化 · 请重新确认".to_owned());
+                    }
+                    let fc = &step_calls[idx].0;
+                    match run_tool_approval_gate(
+                        inner,
+                        tracker,
+                        fc,
+                        &tool,
+                        effective_tainted,
+                        recheck_eval,
+                        &assessment_ctx,
+                        cancel_token,
+                        interrupt_metadata,
+                    )
+                    .await?
+                    {
+                        ApprovalGateOutcome::Approved(new_hash) => {
+                            ready_to_run[pos].2 = Some(new_hash);
+                        }
+                        ApprovalGateOutcome::Denied(denied_out) => {
+                            ready_to_run.remove(pos);
+                            slot_results[idx] = Some(SlotToolResult::Immediate {
+                                output: denied_out,
+                                tainted_context: false,
+                            });
+                        }
+                        ApprovalGateOutcome::Interrupted(outcome) => return Ok(outcome),
+                    }
+                } else {
+                    ready_to_run.remove(pos);
+                    slot_results[idx] = Some(SlotToolResult::Immediate {
+                        output: ToolOutput {
+                            response: json!({
+                                "denied": true,
+                                "binding_drift": true,
+                                "error": "Approval target or text payload changed repeatedly while waiting for parallel approvals; execution rejected.",
+                                "expected_hash": expected_hash,
+                                "observed_hash": recheck_eval.binding_hash,
+                            }),
+                            is_error: true,
+                            attachments: Vec::new(),
+                        },
+                        tainted_context: false,
+                    });
+                }
             }
         }
 
         if !ready_to_run.is_empty() {
-            let ran_tainting_tool = ready_to_run.iter().any(|(_, tool)| tool.taints_context());
+            let ran_tainting_tool = ready_to_run.iter().any(|(_, tool, _)| tool.taints_context());
             if !tracker.is_background {
                 let tool_ids: Vec<String> = ready_to_run
                     .iter()
-                    .map(|(idx, _)| step_calls[*idx].0.call_id.clone())
+                    .map(|(idx, _, _)| step_calls[*idx].0.call_id.clone())
                     .collect();
                 inner.update_run_axis(
                     &conversation_id,
@@ -3443,7 +3999,7 @@ async fn run_turn_body(
             }
 
             let grace = inner.config.must_complete_grace;
-            let futs = ready_to_run.iter().map(|(idx, tool)| {
+            let futs = ready_to_run.iter().map(|(idx, tool, _)| {
                 let idx = *idx;
                 let fc = &step_calls[idx].0;
                 let policy = tool.cancel_policy();
@@ -3556,14 +4112,57 @@ async fn run_turn_body(
             }
         }
 
-        // [R1 + R3] Persist and broadcast all tool results strictly in `step_calls` order.
+        // [R1 + R3] Persist and broadcast all tool results strictly in `step_calls` order,
+        // while updating consecutive-call no-progress tracking for the loop circuit breaker.
         let turn_cancelled = cancel_token.is_cancelled();
-        for ((fc, block_id, cancel_policy), slot) in step_calls.into_iter().zip(slot_results) {
+        let mut next_step_calls: HashMap<(String, String), CallProgressEntry> = HashMap::new();
+        for (idx, (((fc, block_id, cancel_policy), slot), call_key)) in step_calls
+            .into_iter()
+            .zip(slot_results)
+            .zip(step_call_keys)
+            .enumerate()
+        {
             match slot {
                 Some(SlotToolResult::Immediate {
                     output,
                     tainted_context,
                 }) => {
+                    let cur_is_error = output.is_error;
+                    let cur_result_canonical = canonicalize_json_value(&output.response);
+                    if circuit_breaker_tripped_slots.contains(&idx) {
+                        let prev_streak = tracker
+                            .prev_step_calls
+                            .get(&call_key)
+                            .map(|e| e.no_progress_streak)
+                            .unwrap_or(DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT - 1);
+                        next_step_calls.insert(
+                            call_key,
+                            CallProgressEntry {
+                                no_progress_streak: prev_streak + 1,
+                                last_is_error: true,
+                                last_result_canonical: cur_result_canonical,
+                            },
+                        );
+                    } else {
+                        let no_progress_streak = match tracker.prev_step_calls.get(&call_key) {
+                            Some(prev)
+                                if (cur_is_error && prev.last_is_error)
+                                    || cur_result_canonical == prev.last_result_canonical =>
+                            {
+                                prev.no_progress_streak + 1
+                            }
+                            _ => 1,
+                        };
+                        next_step_calls.insert(
+                            call_key,
+                            CallProgressEntry {
+                                no_progress_streak,
+                                last_is_error: cur_is_error,
+                                last_result_canonical: cur_result_canonical,
+                            },
+                        );
+                    }
+
                     persist_and_emit_tool_result(
                         inner,
                         tracker,
@@ -3577,13 +4176,28 @@ async fn run_turn_body(
                 }
                 Some(SlotToolResult::Aborted) | Some(SlotToolResult::PendingRun) | None => {
                     if !turn_cancelled {
+                        let fallback_out =
+                            ToolOutput::err("tool execution did not produce a result");
+                        let cur_result_canonical = canonicalize_json_value(&fallback_out.response);
+                        let no_progress_streak = match tracker.prev_step_calls.get(&call_key) {
+                            Some(prev) if prev.last_is_error => prev.no_progress_streak + 1,
+                            _ => 1,
+                        };
+                        next_step_calls.insert(
+                            call_key,
+                            CallProgressEntry {
+                                no_progress_streak,
+                                last_is_error: true,
+                                last_result_canonical: cur_result_canonical,
+                            },
+                        );
                         persist_and_emit_tool_result(
                             inner,
                             tracker,
                             &fc,
                             &block_id,
                             cancel_policy,
-                            ToolOutput::err("tool execution did not produce a result"),
+                            fallback_out,
                             false,
                             false,
                         )?;
@@ -3593,6 +4207,7 @@ async fn run_turn_body(
                 }
             }
         }
+        tracker.prev_step_calls = next_step_calls;
 
         if cancel_token.is_cancelled() {
             return Ok(finalize_interrupted_best_effort(
@@ -3608,6 +4223,7 @@ async fn run_turn_body(
                 if is_turn_input_tainted(&steer_input) {
                     tracker.tainted_by_input_or_tool = true;
                 }
+                tracker.append_trusted_utterance(&steer_input);
                 if let Some(fg) = steer_input.foreground.as_ref()
                     && format_foreground_context(fg).is_some()
                 {
@@ -3889,6 +4505,7 @@ fn close_and_persist_streaming_block(
     inner: &RuntimeInner,
     tracker: &mut TurnExecutionTracker,
     block: Option<StreamingBlockState>,
+    tainted_context: bool,
 ) -> Result<(), AgentError> {
     let Some(block) = block else {
         return Ok(());
@@ -3921,15 +4538,21 @@ fn close_and_persist_streaming_block(
 
     let ord = tracker.alloc_ord();
     let content = if block.is_thought {
+        // M4 sticky taint (F3): also persist `tainted_context` on Thought blocks so an
+        // interruption mid-thought under `max_inline_history_images == 0` can never launder taint.
         ItemContent::Thought {
             text: block.text.clone(),
             collapsed: true,
             duration_ms: Some(duration_ms),
+            tainted_context,
         }
     } else {
+        // M4 sticky taint (Sunna Finding #1): mark assistant text generated under a tainted
+        // context with `tainted_context: true` so rolling a screenshot out of the 3-image window
+        // can never launder tainted summaries back into a clean context.
         ItemContent::Text {
             markdown: block.text.clone(),
-            tainted_context: false,
+            tainted_context,
         }
     };
     let provider_raw_json = block.build_provider_raw_json();
@@ -4110,6 +4733,9 @@ fn finalize_interrupted_best_effort(
                     args_json: tracked.args_json.clone(),
                     status: closed_ap.status,
                     reason: Some(reason.as_str().to_owned()),
+                    risk_reason: tracked.risk_reason.clone(),
+                    tainted_triggered: tracked.tainted_triggered,
+                    approval_binding_hash: tracked.approval_binding_hash.clone(),
                 }
             });
         }

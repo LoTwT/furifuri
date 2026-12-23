@@ -42,7 +42,7 @@ use furifuri_core::{
     AgentEvent, AppSettings, AudioTransport, BlobStore, ConcurrencyPolicy, ContentPart,
     ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
     IngestResult, InputAxis, InputProvenance, InterruptReason, MemoryRecord, MemoryStore,
-    OutputSafetyMode, RunAxis, SecretKey, SecretStatus, SecretStore, SensitivityLevel,
+    ModelTier, OutputSafetyMode, RunAxis, SecretKey, SecretStatus, SecretStore, SensitivityLevel,
     SessionProjection, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot,
     TurnFailureKind, TurnInput, TurnIntent, UiPatchCoalescer, project_agent_event,
     project_items_to_blocks,
@@ -1317,6 +1317,14 @@ impl AgentHost {
             loaded.active_conversation_id = Some(active);
         }
         loaded
+    }
+
+    pub(crate) fn get_model_tier(&self) -> ModelTier {
+        self.runtime.model_tier()
+    }
+
+    pub(crate) fn set_model_tier(&self, tier: ModelTier) -> ModelTier {
+        self.runtime.set_model_tier(tier)
     }
 
     fn stop_speech_sync(&self) -> Option<SpeechInterruptionReport> {
@@ -5286,14 +5294,18 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let mock_llm = Arc::new(MockLlmProvider::new());
-        // Turn 1 (clean voice turn): open_app Mole -> auto-executes without approval -> reply
-        mock_llm.push_step(MockStep::new(vec![make_fc(
-            "call-clean-mole",
-            "open_app",
-            json!({ "app_query": "Mole" }),
-        )]));
+        // Turn 1 (clean voice turn): open_app Mole + open_url (default Tainted policy) ->
+        // both auto-execute cleanly without approval -> reply.
+        mock_llm.push_step(MockStep::new(vec![
+            make_fc("call-clean-mole", "open_app", json!({ "app_query": "Mole" })),
+            make_fc(
+                "call-clean-url",
+                "open_url",
+                json!({ "url": "https://example.com/docs" }),
+            ),
+        ]));
         mock_llm.push_step(MockStep::new(vec![MockStreamChunk::Text(
-            "已为你打开 Mole。".into(),
+            "已为你打开 Mole 和文档页面。".into(),
         )]));
 
         // Turn 2 (tainted UserPaste turn): open_app Mole + open_url with query -> both gated!
@@ -5373,7 +5385,7 @@ mod tests {
                 .find(|info| info.turn_id == turn_id)
         };
 
-        // --- 1. Clean voice turn -> open_app executes immediately with NO approval ---
+        // --- 1. Clean voice turn -> open_app & open_url (default Tainted policy) execute immediately with NO approval ---
         let (conv_id, turn1_id, _) = host.send_turn(None, clean_voice).unwrap();
         assert!(
             wait_until(Duration::from_secs(3), || {
@@ -5383,13 +5395,23 @@ mod tests {
                     .flatten()
                     .is_some_and(|t| t.status == TurnStatus::Completed)
             }),
-            "clean open_app turn should complete without waiting for approval"
+            "clean open_app + open_url turn should complete without waiting for approval"
         );
-        assert_eq!(desktop_executor.recorded_actions().len(), 1);
-        assert!(matches!(
-            &desktop_executor.recorded_actions()[0],
-            RecordedDesktopAction::LaunchApp(e) if e.bundle_id == "com.example.mole"
-        ));
+        let recorded_clean = desktop_executor.recorded_actions();
+        assert_eq!(recorded_clean.len(), 2);
+        assert!(
+            recorded_clean.iter().any(|action| matches!(
+                action,
+                RecordedDesktopAction::LaunchApp(e) if e.bundle_id == "com.example.mole"
+            )),
+            "expected LaunchApp(com.example.mole) in {recorded_clean:?}"
+        );
+        assert!(
+            recorded_clean.iter().any(|action| {
+                *action == RecordedDesktopAction::OpenUrl("https://example.com/docs".to_owned())
+            }),
+            "expected clean OpenUrl to auto-execute under default Tainted policy in {recorded_clean:?}"
+        );
 
         // --- 2. Tainted turn (UserPaste) -> both open_app & open_url require approval ---
         desktop_executor.clear_recorded();

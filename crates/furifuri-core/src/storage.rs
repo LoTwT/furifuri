@@ -24,6 +24,8 @@ pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.google
 pub const DEFAULT_PRIMARY_MODEL: &str = "gemini-3.8-flash";
 /// Default lightweight fast model identifier (summarization / tail handoff / quick replies).
 pub const DEFAULT_LITE_MODEL: &str = "gemini-3.5-flash-lite";
+/// Default Pro / planner reasoning model identifier when `ProviderConfig::planner_model` is unset.
+pub const DEFAULT_PLANNER_MODEL: &str = "gemini-3.1-pro-preview";
 /// Default HTTP request timeout in milliseconds.
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 /// Default QuickAsk global shortcut (never hijacks Alt+Space).
@@ -393,6 +395,9 @@ pub enum ItemContent {
         collapsed: bool,
         #[serde(default)]
         duration_ms: Option<u64>,
+        /// Whether this persisted reasoning block was generated under a tainted LLM context.
+        #[serde(default)]
+        tainted_context: bool,
     },
     ImageRef {
         blob_id: String,
@@ -442,6 +447,12 @@ pub enum ItemContent {
         args_json: String,
         #[serde(default)]
         block_id: Option<String>,
+        #[serde(default)]
+        risk_reason: Option<String>,
+        #[serde(default)]
+        tainted_triggered: bool,
+        #[serde(default)]
+        approval_binding_hash: Option<String>,
     },
     ApprovalDecision {
         request_id: String,
@@ -587,6 +598,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                 text,
                 collapsed,
                 duration_ms,
+                ..
             } => {
                 blocks.push(BlockSnapshot {
                     block_id: item.id.clone(),
@@ -729,6 +741,9 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                 summary,
                 args_json,
                 block_id,
+                risk_reason,
+                tainted_triggered,
+                approval_binding_hash,
             } => {
                 let idx = blocks.len();
                 approval_index.insert((item.turn_id.clone(), request_id.clone()), idx);
@@ -745,6 +760,9 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                         args_json,
                         status: ApprovalStatus::Pending,
                         reason: None,
+                        risk_reason,
+                        tainted_triggered,
+                        approval_binding_hash,
                     }),
                     completed: false,
                     last_seq: seq,
@@ -785,6 +803,9 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                             args_json: "{}".to_owned(),
                             status,
                             reason,
+                            risk_reason: None,
+                            tainted_triggered: false,
+                            approval_binding_hash: None,
                         }),
                         completed: true,
                         last_seq: seq,
@@ -1129,6 +1150,33 @@ pub trait SecretStore: Send + Sync {
     fn status(&self, key: SecretKey) -> Result<SecretStatus, StorageError>;
 }
 
+/// Session / host-level runtime model tier switch (`Fast` -> `primary_model`,
+/// `Pro` -> `effective_planner_model()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    #[default]
+    Fast,
+    Pro,
+}
+
+impl ModelTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Pro => "pro",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" | "flash" => Some(Self::Fast),
+            "pro" | "planner" => Some(Self::Pro),
+            _ => None,
+        }
+    }
+}
+
 /// LLM provider network and model selection settings (never holds plaintext API keys).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -1140,7 +1188,7 @@ pub struct ProviderConfig {
     /// When `true`, bypasses system/configured proxies and connects directly.
     pub force_direct: bool,
     pub request_timeout_ms: u64,
-    /// Optional M4 role model override for planning (falls back to `primary_model`).
+    /// Optional M4 role model override for Pro / planning tier (falls back to `DEFAULT_PLANNER_MODEL`).
     #[serde(default)]
     pub planner_model: Option<String>,
     /// Optional M4 role model override for vision / screen grounding (falls back to `primary_model`).
@@ -1157,7 +1205,14 @@ impl ProviderConfig {
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .unwrap_or(self.primary_model.as_str())
+            .unwrap_or(DEFAULT_PLANNER_MODEL)
+    }
+
+    pub fn effective_model_for_tier(&self, tier: ModelTier) -> &str {
+        match tier {
+            ModelTier::Fast => self.primary_model.as_str(),
+            ModelTier::Pro => self.effective_planner_model(),
+        }
     }
 
     pub fn effective_vision_model(&self) -> &str {
@@ -1649,6 +1704,7 @@ mod tests {
                     text: "thinking...".into(),
                     collapsed: true,
                     duration_ms: Some(120),
+                    tainted_context: false,
                 },
             ),
             (
@@ -1700,6 +1756,9 @@ mod tests {
                     summary: "Write notes.md".into(),
                     args_json: r#"{"path":"notes.md"}"#.into(),
                     block_id: Some("ap-1".into()),
+                    risk_reason: None,
+                    tainted_triggered: false,
+                    approval_binding_hash: None,
                 },
             ),
             (
@@ -1818,6 +1877,7 @@ mod tests {
                     text: "Need tool".into(),
                     collapsed: true,
                     duration_ms: Some(50),
+                    tainted_context: false,
                 },
                 None,
                 Some("sig-th".into()),
@@ -1870,6 +1930,9 @@ mod tests {
                     summary: "Restart service".into(),
                     args_json: "{}".into(),
                     block_id: Some("ap-card-1".into()),
+                    risk_reason: Some("高危操作确认".into()),
+                    tainted_triggered: false,
+                    approval_binding_hash: Some("hash-1".into()),
                 },
                 None,
                 None,
@@ -2138,7 +2201,18 @@ mod tests {
         assert_eq!(legacy.provider.planner_model, None);
         assert_eq!(legacy.provider.vision_model, None);
         assert_eq!(legacy.provider.summarizer_model, None);
-        assert_eq!(legacy.provider.effective_planner_model(), "gemini-2.5-flash");
+        assert_eq!(
+            legacy.provider.effective_planner_model(),
+            DEFAULT_PLANNER_MODEL
+        );
+        assert_eq!(
+            legacy.provider.effective_model_for_tier(ModelTier::Fast),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            legacy.provider.effective_model_for_tier(ModelTier::Pro),
+            "gemini-3.1-pro-preview"
+        );
         assert_eq!(legacy.provider.effective_vision_model(), "gemini-2.5-flash");
         assert_eq!(legacy.provider.effective_summarizer_model(), "gemini-2.5-flash-lite");
         assert_eq!(legacy.voice.api_base_url, None);

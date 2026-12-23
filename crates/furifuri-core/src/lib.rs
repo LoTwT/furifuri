@@ -41,9 +41,10 @@ pub use patch_coalescer::{
     apply_patch_batch,
 };
 pub use protocol::{
-    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, CancelPolicy,
-    ConcurrencyPolicy, ContentPart, ControlAction, DraftTurn, InputProvenance, OutputSafetyMode,
-    SensitivityLevel, TurnInput, TurnIntent,
+    ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment, ActionScope,
+    ApprovalPolicy, CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, DraftTurn,
+    InputProvenance, OutputSafetyMode, SensitivityLevel, TurnInput, TurnIntent,
+    compute_approval_binding_hash, is_high_risk_sink_app, is_user_utterance_substring,
 };
 pub use state_axes::{
     CompanionPhase, InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSource,
@@ -54,17 +55,18 @@ pub use storage::{
     ConversationStore, ConversationSummary, CrashRecoveryReport, DEFAULT_COMPANION_NAME,
     DEFAULT_FIRST_SENTENCE_MIN_CHARS, DEFAULT_FOLLOW_UP_WINDOW_MS, DEFAULT_GEMINI_API_BASE_URL,
     DEFAULT_LITE_MODEL, DEFAULT_MEMORY_CATEGORY, DEFAULT_NEAR_FIELD_RMS_RATIO,
-    DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT, DEFAULT_REQUEST_TIMEOUT_MS,
-    DEFAULT_SPEECH_BUDGET_CHARS, DEFAULT_STT_MODEL, DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE,
-    DesktopSettings, InterruptReason, InterruptedTurnInfo, ItemContent, ItemKind, ItemRole,
-    MAX_COMPANION_NAME_CHARS, MAX_FOLLOW_UP_WINDOW_MS, MAX_MEMORY_CATEGORY_CHARS,
-    MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MAX_NEAR_FIELD_RMS_RATIO,
-    MAX_PERSONA_PROMPT_CHARS, MAX_USER_NICKNAME_CHARS, MIN_FIRST_SENTENCE_MIN_CHARS,
-    MIN_FOLLOW_UP_WINDOW_MS, MIN_NEAR_FIELD_RMS_RATIO, MemoryRecord, MemoryStore, PersonaSettings,
-    ProviderConfig, PttKeySetting, SecretKey, SecretSource, SecretStatus, SecretStore,
-    SettingsStore, StorageError, TtsBackendKind, TurnRecord, TurnStatus, TurnStatusUpdate,
-    UsageStats, VoiceSettings, mask_secret_hint, normalize_memory_key, project_items_to_blocks,
-    sanitize_multiline_text, sanitize_single_line_text,
+    DEFAULT_PLANNER_MODEL, DEFAULT_PRIMARY_MODEL, DEFAULT_QUICK_ASK_SHORTCUT,
+    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPEECH_BUDGET_CHARS, DEFAULT_STT_MODEL, DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE, DesktopSettings, InterruptReason, InterruptedTurnInfo, ItemContent,
+    ItemKind, ItemRole, MAX_COMPANION_NAME_CHARS, MAX_FOLLOW_UP_WINDOW_MS,
+    MAX_MEMORY_CATEGORY_CHARS, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS,
+    MAX_NEAR_FIELD_RMS_RATIO, MAX_PERSONA_PROMPT_CHARS, MAX_USER_NICKNAME_CHARS,
+    MIN_FIRST_SENTENCE_MIN_CHARS, MIN_FOLLOW_UP_WINDOW_MS, MIN_NEAR_FIELD_RMS_RATIO, MemoryRecord,
+    MemoryStore, ModelTier, PersonaSettings, ProviderConfig, PttKeySetting, SecretKey,
+    SecretSource, SecretStatus, SecretStore, SettingsStore, StorageError, TtsBackendKind,
+    TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats, VoiceSettings, mask_secret_hint,
+    normalize_memory_key, project_items_to_blocks, sanitize_multiline_text,
+    sanitize_single_line_text,
 };
 pub use voice::{
     AudioTransport, FollowUpEnvironment, MediaActivity, SegmentKind, SpeechCaptionSnapshot,

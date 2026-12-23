@@ -1400,6 +1400,9 @@ async fn scenario_6_safety_interrupts_stream_lagged_and_tail_handoff() {
         tool_name: "write_file".into(),
         summary: "Write file".into(),
         args_json: "{}".into(),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
 
@@ -2882,6 +2885,9 @@ async fn m3_approval_requested_speaks_isolated_prompt_emits_finished_and_blocks_
         tool_name: "open_app".into(),
         summary: "打开应用 Safari".into(),
         args_json: r#"{"app":"Safari"}"#.into(),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
 
@@ -2937,6 +2943,9 @@ async fn m3_approval_requested_speaks_isolated_prompt_emits_finished_and_blocks_
         tool_name: "open_app".into(),
         summary: "打开应用 Finder".into(),
         args_json: "{}".into(),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
     let silent_finished = recv_until(&mut rx, &mut events, |e| {
@@ -3027,6 +3036,9 @@ async fn m3_approval_resolved_approved_and_denied_resumes_speech_without_repeati
             tool_name: "open_app".into(),
             summary: "打开应用 Safari".into(),
             args_json: "{}".into(),
+            risk_reason: None,
+            tainted_triggered: false,
+            approval_binding_hash: None,
         }))
         .await;
         playback.wait_writes_at_least(writes_before_prompt + 1).await;
@@ -3052,6 +3064,9 @@ async fn m3_approval_resolved_approved_and_denied_resumes_speech_without_repeati
             args_json: "{}".into(),
             status,
             reason: None,
+            risk_reason: None,
+            tainted_triggered: false,
+            approval_binding_hash: None,
         }))
         .await;
 
@@ -3184,6 +3199,9 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
         tool_name: "open_app".into(),
         summary: "打开应用 Safari".into(),
         args_json: "{}".into(),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
     playback.wait_writes_at_least(writes_before_prompt + 1).await;
@@ -3204,6 +3222,9 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
         args_json: "{}".into(),
         status: ApprovalStatus::Approved,
         reason: Some("voice_ptt_confirmed".into()),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
 
@@ -3336,6 +3357,9 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         tool_name: "open_app".into(),
         summary: "步骤一确认".into(),
         args_json: "{}".into(),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
     orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
@@ -3348,6 +3372,9 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         args_json: "{}".into(),
         status: ApprovalStatus::Approved,
         reason: None,
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
 
@@ -3360,6 +3387,9 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         tool_name: "open_app".into(),
         summary: "步骤二确认".into(),
         args_json: "{}".into(),
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
     orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
@@ -3372,6 +3402,9 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         args_json: "{}".into(),
         status: ApprovalStatus::Approved,
         reason: None,
+        risk_reason: None,
+        tainted_triggered: false,
+        approval_binding_hash: None,
     }))
     .await;
 
