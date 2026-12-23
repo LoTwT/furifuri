@@ -10,7 +10,7 @@
 //!     tools), `AgentRuntime` enforces explicit user approval with a deterministically sanitized
 //!     summary, and approved writes are tagged `tainted: true`.
 //! - Both tools honor `settings.persona.memory_enabled` dynamically (returning
-//!   `{ "status": "disabled_by_user" }` without touching the database when disabled).
+//!   `{ "status": "disabled_in_app_settings" }` without touching the database when disabled).
 //! - Blocking `MemoryStore` / `SettingsStore` I/O is always offloaded via `spawn_blocking` and
 //!   raced with `tokio::select! { biased; _ = ctx.cancel_token.cancelled() => ..., ... }` so
 //!   the 2-thread Tokio runtime is never blocked and cancellation resolves in milliseconds.
@@ -217,7 +217,7 @@ impl AgentTool for RememberFactTool {
                 let settings = settings_store.load_settings()?;
                 if !settings.persona.memory_enabled {
                     return Ok(ToolOutput::ok(json!({
-                        "status": "disabled_by_user",
+                        "status": "disabled_in_app_settings",
                         "saved": false,
                     })));
                 }
@@ -366,7 +366,7 @@ impl AgentTool for ForgetFactTool {
                 let settings = settings_store.load_settings()?;
                 if !settings.persona.memory_enabled {
                     return Ok(ToolOutput::ok(json!({
-                        "status": "disabled_by_user",
+                        "status": "disabled_in_app_settings",
                         "deleted": false,
                     })));
                 }
@@ -611,7 +611,7 @@ mod tests {
         let remember = RememberFactTool::new(mem.clone(), settings.clone());
         let forget = ForgetFactTool::new(mem.clone(), settings.clone());
 
-        // Disabled toggle returns disabled_by_user immediately without touching DB.
+        // Disabled toggle returns disabled_in_app_settings immediately without touching DB.
         {
             let mut s = settings.load_settings().unwrap();
             s.persona.memory_enabled = false;
@@ -628,14 +628,14 @@ mod tests {
             .execute(json!({"key": "k", "content": "v"}), ctx_disabled.clone())
             .await
             .unwrap();
-        assert_eq!(out.response["status"], json!("disabled_by_user"));
+        assert_eq!(out.response["status"], json!("disabled_in_app_settings"));
         assert_eq!(mem.list_memories().unwrap().len(), 1);
 
         let out_forget = forget
             .execute(json!({"key_or_id": "existing"}), ctx_disabled)
             .await
             .unwrap();
-        assert_eq!(out_forget.response["status"], json!("disabled_by_user"));
+        assert_eq!(out_forget.response["status"], json!("disabled_in_app_settings"));
         assert_eq!(mem.list_memories().unwrap().len(), 1);
 
         // Re-enable and verify Abortable cancellation completes in < 100ms despite 120ms

@@ -21,6 +21,7 @@ import {
 import {
   QUICK_ASK_SHORTCUT_CANDIDATES,
   captureScreenForComposer,
+  formatComposerScreenCaptureError,
   capturedForeground,
   classifyEscapeAction,
   closeQuickAsk,
@@ -172,9 +173,7 @@ export function QuickAskWindow(props: QuickAskWindowProps) {
         attachments.update((prev) => [...prev, chip]);
         notice.set(null);
       } else {
-        notice.set(
-          res.message?.trim() || "无法截取当前屏幕，请检查屏幕录制权限设置。",
-        );
+        notice.set(formatComposerScreenCaptureError(res));
       }
     } catch (err) {
       notice.set(`截屏失败: ${String(err)}`);

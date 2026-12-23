@@ -1173,6 +1173,27 @@ export async function requestScreenCapturePermission(): Promise<JsScreenCaptureS
  * storing JPEG bytes in Rust `BlobStore` (zero Base64 over QuickJS) and surfacing
  * the visible Capsule `"已看屏"` privacy badge on success.
  */
+/**
+ * Formats an inline composer screen-capture failure message using unified 3-state status codes
+ * (`os_permission_required` | `disabled_in_app_settings` | `unsupported`).
+ */
+export function formatComposerScreenCaptureError(
+  result: Pick<JsComposerScreenCaptureResult, "status" | "message">,
+): string {
+  const custom = result.message?.trim();
+  if (custom) return custom;
+  switch (result.status) {
+    case "os_permission_required":
+      return "未授予屏幕录制权限，请先在「设置 → Desktop Actions Security」中点击“请求屏幕录制权限”并在系统设置中开启。";
+    case "disabled_in_app_settings":
+      return "Furifuri 应用设置中的「允许按需看屏」开关处于关闭状态，请在「设置 → Desktop Actions Security」中打开。";
+    case "unsupported":
+      return "当前操作系统暂不支持按需截屏。";
+    default:
+      return "无法截取当前屏幕，请检查屏幕录制权限设置。";
+  }
+}
+
 export async function captureScreenForComposer(): Promise<JsComposerScreenCaptureResult> {
   const result = await resolveSyncOrAsync(AgentBridge.captureScreenForComposer());
   if (result.ok && result.blobId) {
@@ -1795,7 +1816,14 @@ export async function saveSettings(
       modifiers: [...next.pttBinding.modifiers],
     },
     voice: normalizeVoiceSettings(next.voice),
-    desktop: normalizeDesktopSettings(next.desktop ?? prevSettings.desktop),
+    desktop: normalizeDesktopSettings(
+      next.desktop
+        ? {
+            ...normalizeDesktopSettings(prevSettings.desktop),
+            ...next.desktop,
+          }
+        : prevSettings.desktop,
+    ),
     persona: normalizePersonaSettings(next.persona ?? prevSettings.persona),
   };
   const saved = await resolveSyncOrAsync(AgentBridge.saveSettings(payload));

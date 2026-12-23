@@ -334,13 +334,20 @@ impl BackwardCompatibleVoiceSettings {
     }
 }
 
+fn default_quit_app_approval() -> ApprovalPolicy {
+    ApprovalPolicy::Always
+}
+
 /// Backward-tolerant mirror of [`DesktopSettings`] supplying fail-safe defaults for omitted
-/// fields and upgrading hand-edited `"never"` back to `Tainted`.
+/// fields and upgrading hand-edited `"never"` back to `Tainted` (`open_app`/`open_url`) or
+/// `Always` (`quit_app`).
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct BackwardCompatibleDesktopSettings {
     open_app_approval: ApprovalPolicy,
     open_url_approval: ApprovalPolicy,
+    #[serde(default = "default_quit_app_approval")]
+    quit_app_approval: ApprovalPolicy,
     #[serde(default)]
     screen_capture_enabled: bool,
 }
@@ -351,6 +358,7 @@ impl Default for BackwardCompatibleDesktopSettings {
         Self {
             open_app_approval: d.open_app_approval,
             open_url_approval: d.open_url_approval,
+            quit_app_approval: d.quit_app_approval,
             screen_capture_enabled: d.screen_capture_enabled,
         }
     }
@@ -361,6 +369,7 @@ impl BackwardCompatibleDesktopSettings {
         DesktopSettings {
             open_app_approval: self.open_app_approval,
             open_url_approval: self.open_url_approval,
+            quit_app_approval: self.quit_app_approval,
             screen_capture_enabled: self.screen_capture_enabled,
         }
         .normalized()
@@ -571,7 +580,8 @@ mod tests {
         assert_eq!(persona_loaded.persona.persona_prompt, "");
         assert!(!persona_loaded.persona.memory_enabled);
 
-        // Partial `desktop` object and hand-edited `"never"` fail-safe upgrade to `Tainted`.
+        // Partial `desktop` object and hand-edited `"never"` fail-safe upgrade (`open_url` -> `Tainted`,
+        // omitted `quit_app_approval` -> `Always`, hand-edited `"never"` `quit_app_approval` -> `Always`).
         fs::write(
             &path,
             r#"{
@@ -591,6 +601,27 @@ mod tests {
         assert_eq!(
             desktop_loaded.desktop.open_url_approval,
             ApprovalPolicy::Tainted
+        );
+        assert_eq!(
+            desktop_loaded.desktop.quit_app_approval,
+            ApprovalPolicy::Always
+        );
+
+        fs::write(
+            &path,
+            r#"{
+                "desktop": {
+                    "quit_app_approval": "never"
+                }
+            }"#,
+        )
+        .unwrap();
+        let quit_never_loaded = store
+            .load_settings()
+            .expect("hand-edited quit_app_approval=never should upgrade to Always");
+        assert_eq!(
+            quit_never_loaded.desktop.quit_app_approval,
+            ApprovalPolicy::Always
         );
 
         // Partial `voice` object from an upgraded M1/M2 settings.json fills omitted voice fields.
