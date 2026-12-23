@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment, ApprovalPolicy,
-    BlobAttachment, CancelPolicy, ForegroundContext, compute_approval_binding_hash,
+    ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+    ApprovalPolicy, BlobAttachment, CancelPolicy, ForegroundContext, compute_approval_binding_hash,
     floor_char_boundary,
 };
 use futures_util::future::BoxFuture;
@@ -208,6 +208,17 @@ pub trait AgentTool: Send + Sync {
         let risk = self.action_risk();
         let phase = match risk.reversibility {
             ActionReversibility::ReadOnly => ActionPhase::ReadOnly,
+            ActionReversibility::Reversible
+                if risk.egress == ActionEgress::External
+                    && self.approval_policy() == ApprovalPolicy::Tainted =>
+            {
+                // Preserve full `ApprovalPolicy::Tainted` compatibility for existing
+                // `Reversible + External + Tainted` tools (such as `OpenUrlTool`) relying on the
+                // default implementation: clean turns auto-execute while tainted turns always
+                // require approval. Tools explicitly overriding `assess_call` with
+                // `ActionPhase::Commit + ActionEgress::External` still force approval even clean.
+                ActionPhase::Stage
+            }
             ActionReversibility::Reversible | ActionReversibility::Irreversible => {
                 ActionPhase::Commit
             }

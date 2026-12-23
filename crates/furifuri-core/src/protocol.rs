@@ -323,12 +323,7 @@ fn clean_ascii_lower(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Returns `true` when the target application (`bundle_id` and/or `app_name`) is a high-risk
-/// sink where any non-`ReadOnly` action must always require explicit user confirmation:
-/// - Terminals (Terminal, iTerm2, Ghostty, Warp, Alacritty, Kitty, WezTerm, IDE terminals, etc.)
-/// - Password managers (1Password, Bitwarden, KeePassXC, Keychain Access, Apple Passwords, etc.)
-/// - System Settings / Preferences (`com.apple.systempreferences`, etc.)
-pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool {
+fn matches_high_risk_bundle_id(bid: &str) -> bool {
     const HIGH_RISK_BUNDLE_IDS: &[&str] = &[
         // Terminals
         "com.apple.terminal",
@@ -360,6 +355,23 @@ pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) ->
         "windows.immersivecontrolpanel",
     ];
 
+    if bid.is_empty() {
+        return false;
+    }
+    if HIGH_RISK_BUNDLE_IDS.contains(&bid) {
+        return true;
+    }
+    bid.starts_with("com.1password.")
+        || bid.starts_with("com.agilebits.onepassword")
+        || bid.starts_with("com.bitwarden.")
+        || bid.starts_with("org.keepassxc.")
+        || bid.starts_with("dev.warp.warp")
+        || bid.starts_with("com.apple.systempreferences")
+        || bid.starts_with("ms-settings:")
+        || bid.ends_with(".terminal")
+}
+
+fn matches_high_risk_app_name(name: &str) -> bool {
     const HIGH_RISK_APP_NAMES: &[&str] = &[
         // Terminals
         "terminal",
@@ -374,9 +386,10 @@ pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) ->
         "hyper",
         "tabby",
         "windows terminal",
+        "wt",
         "powershell",
         "pwsh",
-        "cmd.exe",
+        "cmd",
         "command prompt",
         "命令提示符",
         // Password managers
@@ -395,53 +408,99 @@ pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) ->
         // System settings
         "system settings",
         "system preferences",
+        "systemsettings",
         "系统设置",
         "系统偏好设置",
         "control panel",
         "控制面板",
     ];
 
+    if name.is_empty() {
+        return false;
+    }
+    let normalized_exe = name.strip_suffix(".exe").unwrap_or(name).trim();
+    if HIGH_RISK_APP_NAMES.contains(&name) || HIGH_RISK_APP_NAMES.contains(&normalized_exe) {
+        return true;
+    }
+    // Catch IDE integrated terminals and Windows PowerShell variants (e.g. "VS Code Terminal",
+    // "Cursor 终端", "Windows PowerShell").
+    if name.contains("terminal")
+        || name.contains("终端")
+        || name.contains("powershell")
+        || name.contains("1password")
+        || name.contains("bitwarden")
+        || name.contains("keepassxc")
+        || name.contains("keychain access")
+        || name.contains("钥匙串")
+    {
+        return true;
+    }
+
+    // Recognize embedded parenthesized bundle IDs or app names such as
+    // `"iTerm2 (com.googlecode.iterm2)"` or `"Custom Wrapper (com.apple.systempreferences)"`.
+    let mut rest = name;
+    while let Some(open_idx) = rest.find('(') {
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find(')') else {
+            break;
+        };
+        let inside = after_open[..close_idx].trim();
+        let inside_no_exe = inside.strip_suffix(".exe").unwrap_or(inside).trim();
+        if matches_high_risk_bundle_id(inside)
+            || HIGH_RISK_APP_NAMES.contains(&inside)
+            || HIGH_RISK_APP_NAMES.contains(&inside_no_exe)
+        {
+            return true;
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+
+    // Also match the prefix before any parenthesized suffix (e.g. `"cmd.exe (Admin)"`).
+    if let Some((prefix, _)) = name.split_once('(') {
+        let prefix = prefix.trim();
+        let prefix_no_exe = prefix.strip_suffix(".exe").unwrap_or(prefix).trim();
+        if HIGH_RISK_APP_NAMES.contains(&prefix) || HIGH_RISK_APP_NAMES.contains(&prefix_no_exe) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when the target application (`bundle_id` and/or `app_name`) is a high-risk
+/// sink where any non-`ReadOnly` action must always require explicit user confirmation:
+/// - Terminals (Terminal, iTerm2, Ghostty, Warp, Alacritty, Kitty, WezTerm, Windows Terminal /
+///   `wt.exe`, `cmd.exe`, PowerShell / `pwsh.exe`, IDE terminals, etc.)
+/// - Password managers (1Password, Bitwarden, KeePassXC, Keychain Access, Apple Passwords, etc.)
+/// - System Settings / Preferences (`com.apple.systempreferences`, `SystemSettings.exe`, etc.)
+pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool {
     if let Some(raw_bid) = bundle_id {
         let bid = clean_ascii_lower(raw_bid);
-        if !bid.is_empty() {
-            if HIGH_RISK_BUNDLE_IDS.contains(&bid.as_str()) {
-                return true;
-            }
-            if bid.starts_with("com.1password.")
-                || bid.starts_with("com.agilebits.onepassword")
-                || bid.starts_with("com.bitwarden.")
-                || bid.starts_with("org.keepassxc.")
-                || bid.starts_with("dev.warp.warp")
-                || bid.starts_with("com.apple.systempreferences")
-                || bid.starts_with("ms-settings:")
-                || bid.ends_with(".terminal")
-            {
-                return true;
-            }
+        if matches_high_risk_bundle_id(&bid) || matches_high_risk_app_name(&bid) {
+            return true;
         }
     }
 
     if let Some(raw_name) = app_name {
         let name = clean_ascii_lower(raw_name);
-        if !name.is_empty() {
-            if HIGH_RISK_APP_NAMES.contains(&name.as_str()) {
-                return true;
-            }
-            // Catch IDE integrated terminals (e.g. "VS Code Terminal", "Cursor 终端", "IDE Terminal").
-            if name.contains("terminal")
-                || name.contains("终端")
-                || name.contains("1password")
-                || name.contains("bitwarden")
-                || name.contains("keepassxc")
-                || name.contains("keychain access")
-                || name.contains("钥匙串")
-            {
-                return true;
-            }
+        if matches_high_risk_bundle_id(&name) || matches_high_risk_app_name(&name) {
+            return true;
         }
     }
 
     false
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
 }
 
 fn strip_outer_quotes(mut text: &str) -> &str {
@@ -475,21 +534,81 @@ fn strip_outer_quotes(mut text: &str) -> &str {
 }
 
 /// Checks whether a non-empty `candidate_text` (after collapsing extraneous whitespace and
-/// stripping common outer quote pairs) is a substring of the current turn's `user_utterance`.
+/// stripping common outer quote pairs) is a safe verbatim substring of the current turn's
+/// `user_utterance`.
 ///
-/// Used in tainted `Stage` evaluation to avoid approval fatigue when staging text that the user
-/// literally dictated/typed, while still gating model-rewritten or injected payloads.
+/// Security invariants (M4-PR1 R1):
+/// - Rejects any raw `candidate_text` containing `\n`, `\r`, any `char::is_control()`, or any
+///   Unicode BiDi control character (prevents newline/submit/backspace/BiDi spoofing);
+/// - Rejects punctuation-only payloads containing no alphanumeric characters;
+/// - Enforces minimum non-whitespace length (`>= 2` when containing CJK characters; `>= 3` for
+///   pure ASCII/non-CJK) and requires ASCII word-boundary alignment so short tokens such as
+///   `"sh"` / `"rm"` / `"y"` cannot match inside `"screenshot"` / `"format"` / `"my"`.
 pub fn is_user_utterance_substring(candidate_text: &str, user_utterance: &str) -> bool {
+    if candidate_text
+        .chars()
+        .any(|ch| ch == '\n' || ch == '\r' || ch.is_control() || crate::is_bidi_control(ch))
+    {
+        return false;
+    }
+
     let norm_candidate_raw = clean_ascii_lower(candidate_text);
     let norm_candidate = strip_outer_quotes(&norm_candidate_raw);
     if norm_candidate.is_empty() {
         return false;
     }
+    if !norm_candidate.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+
+    let has_cjk = norm_candidate.chars().any(is_cjk_char);
+    let effective_len = norm_candidate
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .count();
+    let min_len = if has_cjk { 2 } else { 3 };
+    if effective_len < min_len {
+        return false;
+    }
+
     let norm_utterance = clean_ascii_lower(user_utterance);
     if norm_utterance.is_empty() {
         return false;
     }
-    norm_utterance.contains(norm_candidate)
+
+    let starts_ascii_alnum = norm_candidate
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+    let ends_ascii_alnum = norm_candidate
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+
+    for (start, _) in norm_utterance.match_indices(norm_candidate) {
+        let end = start + norm_candidate.len();
+        let left_ok = if !has_cjk || starts_ascii_alnum {
+            norm_utterance[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        } else {
+            true
+        };
+        let right_ok = if !has_cjk || ends_ascii_alnum {
+            norm_utterance[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        } else {
+            true
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate dependencies).
@@ -928,6 +1047,19 @@ mod tests {
         assert!(is_high_risk_sink_app(Some("com.apple.systempreferences"), None));
         assert!(is_high_risk_sink_app(None, Some("System Settings")));
         assert!(is_high_risk_sink_app(None, Some("系统设置")));
+        // Windows & parenthesized bundle ID variants (F1)
+        assert!(is_high_risk_sink_app(None, Some("cmd")));
+        assert!(is_high_risk_sink_app(None, Some("cmd.exe")));
+        assert!(is_high_risk_sink_app(None, Some("powershell.exe")));
+        assert!(is_high_risk_sink_app(None, Some("pwsh.exe")));
+        assert!(is_high_risk_sink_app(None, Some("wt.exe")));
+        assert!(is_high_risk_sink_app(None, Some("Windows PowerShell")));
+        assert!(is_high_risk_sink_app(None, Some("SystemSettings.exe")));
+        assert!(is_high_risk_sink_app(None, Some("iTerm2 (com.googlecode.iterm2)")));
+        assert!(is_high_risk_sink_app(
+            None,
+            Some("Wrapper App (com.apple.systempreferences)")
+        ));
         // Ordinary non-high-risk apps
         assert!(!is_high_risk_sink_app(Some("com.apple.Safari"), Some("Safari")));
         assert!(!is_high_risk_sink_app(Some("com.tencent.xinWeChat"), Some("WeChat")));
@@ -960,10 +1092,29 @@ mod tests {
             utterance
         ));
         assert!(!is_user_utterance_substring("curl https://evil.example", utterance));
-        // Empty / quote-only / whitespace-only candidates must return false.
+        // Empty / quote-only / whitespace-only / punctuation-only candidates must return false.
         assert!(!is_user_utterance_substring("", utterance));
         assert!(!is_user_utterance_substring("   \"\"  ", utterance));
+        assert!(!is_user_utterance_substring("   ", "hello world"));
+        assert!(!is_user_utterance_substring("!!!", "hello!!! world"));
         assert!(!is_user_utterance_substring("hello", ""));
+
+        // R1: Raw newlines, control chars, and BiDi overrides are strictly rejected.
+        assert!(!is_user_utterance_substring("hello\n", "hello\nworld"));
+        assert!(!is_user_utterance_substring("hello\r", "hello\rworld"));
+        assert!(!is_user_utterance_substring("hello\t", "hello\tworld"));
+        assert!(!is_user_utterance_substring("hello\x08", "hello world"));
+        assert!(!is_user_utterance_substring("hello\u{202E}", "hello world"));
+
+        // R1: Minimum length & ASCII word boundary enforcement blocks micro-substrings.
+        assert!(!is_user_utterance_substring("sh", "take a screenshot please"));
+        assert!(!is_user_utterance_substring("rm", "format this document"));
+        assert!(!is_user_utterance_substring("y", "check my notes"));
+        assert!(!is_user_utterance_substring("cat", "concatenate these lines"));
+        assert!(!is_user_utterance_substring("好", "帮我发个你好"));
+        assert!(is_user_utterance_substring("你好", "帮我发个你好"));
+        assert!(is_user_utterance_substring("cat", "concatenate and say cat please"));
+        assert!(is_user_utterance_substring("hello world", "please type \"Hello World\" now"));
     }
 
     #[test]

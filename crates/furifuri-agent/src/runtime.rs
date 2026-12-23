@@ -431,16 +431,25 @@ pub fn evaluate_tool_approval_requirement(
             } else if policy == ApprovalPolicy::Always {
                 (true, Some("高危操作确认".to_owned()), false)
             } else if is_tainted {
-                let non_user_payload = assessment
-                    .text_payload
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|payload| !is_user_utterance_substring(payload, user_utterance));
-                if non_user_payload {
-                    (true, Some("受外部内容影响 · 文本非用户原话".to_owned()), true)
+                if assessment.risk.egress == ActionEgress::External {
+                    (true, Some("受外部内容影响 · 外部访问确认".to_owned()), true)
                 } else {
-                    (false, None, false)
+                    // [M4-PR1 R1] Never pre-trim `text_payload`: any non-empty payload (including
+                    // raw whitespace/newlines/control chars like " ", "\n", "\r", "\t") must pass
+                    // hardened `is_user_utterance_substring`; only `None` (pure focus) or empty
+                    // payload bypasses text verification.
+                    let non_user_payload = assessment
+                        .text_payload
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|payload| {
+                            !is_user_utterance_substring(payload, user_utterance)
+                        });
+                    if non_user_payload {
+                        (true, Some("受外部内容影响 · 文本非用户原话".to_owned()), true)
+                    } else {
+                        (false, None, false)
+                    }
                 }
             } else {
                 (false, None, false)
@@ -557,10 +566,16 @@ fn is_history_context_tainted(
                 }
             }
             ItemRole::Model => {
-                if let Ok(ItemContent::Text {
-                    tainted_context: true,
-                    ..
-                }) = item.decode_content()
+                if let Ok(
+                    ItemContent::Text {
+                        tainted_context: true,
+                        ..
+                    }
+                    | ItemContent::Thought {
+                        tainted_context: true,
+                        ..
+                    },
+                ) = item.decode_content()
                 {
                     return true;
                 }
@@ -2573,6 +2588,11 @@ struct TurnExecutionTracker {
     /// Trusted user utterances accumulated in this turn (excludes untrusted provenances such as
     /// `UserPaste` / `UserFileDrop` / `ScreenCapture` / `SystemEvent` / `ToolOutput`).
     user_utterance: String,
+    /// Number of auto-admitted (non-prompted) `ActionPhase::Stage` calls carrying non-empty
+    /// `text_payload` already allowed in this tainted turn. Any 2nd+ such call (same-step
+    /// parallel or cross-step serial) is forcibly escalated to user approval to prevent
+    /// multi-fragment payload stitching.
+    tainted_auto_staged_text_count: usize,
     /// Per-call progress snapshot from the immediately preceding tool step for the
     /// consecutive 3-step identical-call no-progress circuit breaker.
     prev_step_calls: HashMap<(String, String), CallProgressEntry>,
@@ -2599,6 +2619,7 @@ impl TurnExecutionTracker {
             tainted_by_input_or_tool,
             active_foreground,
             user_utterance: initial_user_utterance,
+            tainted_auto_staged_text_count: 0,
             prev_step_calls: HashMap::new(),
             next_item_ord: 0,
             generated_text: String::new(),
@@ -2784,9 +2805,36 @@ enum SlotToolResult {
 }
 
 enum ApprovalGateOutcome {
-    Approved,
+    Approved(String),
     Denied(ToolOutput),
     Interrupted(TurnOutcome),
+}
+
+/// [M4-PR1 R1] Enforces at most one auto-admitted (non-prompted) `ActionPhase::Stage` call
+/// carrying non-empty `text_payload` per tainted turn; the 2nd and subsequent calls (parallel
+/// or serial) are forcibly escalated to user confirmation to prevent fragment-stitching bypasses.
+fn maybe_escalate_repeated_tainted_stage_text(
+    eval: &mut ApprovalEvaluation,
+    effective_tainted: bool,
+    tracker: &mut TurnExecutionTracker,
+) {
+    let has_non_empty_stage_text = effective_tainted
+        && eval.assessment.phase == ActionPhase::Stage
+        && eval
+            .assessment
+            .text_payload
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+    if !has_non_empty_stage_text || eval.requires_approval {
+        return;
+    }
+    if tracker.tainted_auto_staged_text_count >= 1 {
+        eval.requires_approval = true;
+        eval.tainted_triggered = true;
+        eval.risk_reason = Some("受外部内容影响 · 多次连续填字需确认".to_owned());
+    } else {
+        tracker.tainted_auto_staged_text_count += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3110,7 +3158,7 @@ async fn run_tool_approval_gate(
                         &tracker.user_utterance,
                     );
                     if recheck_eval.binding_hash == approved_binding_hash {
-                        return Ok(ApprovalGateOutcome::Approved);
+                        return Ok(ApprovalGateOutcome::Approved(approved_binding_hash));
                     }
 
                     if drift_reconfirm_count < MAX_APPROVAL_DRIFT_RECONFIRMS {
@@ -3675,7 +3723,8 @@ async fn run_turn_body(
         //      while preserving natural approval and result ordering.
         let mut slot_results: Vec<Option<SlotToolResult>> =
             (0..step_calls.len()).map(|_| None).collect();
-        let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
+        let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>, Option<String>)> = Vec::new();
+        let mut any_approval_awaited = false;
         let mut phase1_taint_producers: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
         let mut phase2_ordered: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
         let mut step_call_keys: Vec<(String, String)> = Vec::with_capacity(step_calls.len());
@@ -3743,20 +3792,22 @@ async fn run_turn_body(
         for (idx, tool) in phase1_taint_producers {
             let fc = &step_calls[idx].0;
             let assessment_ctx = make_assessment_ctx(effective_tainted);
-            let eval = evaluate_tool_approval_requirement(
+            let mut eval = evaluate_tool_approval_requirement(
                 tool.name(),
                 tool.approval_policy(),
                 tool.assess_call(&fc.args, &assessment_ctx),
                 effective_tainted,
                 &tracker.user_utterance,
             );
+            maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
             if !eval.requires_approval {
                 if tool.taints_context() {
                     effective_tainted = true;
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
-                ready_to_run.push((idx, tool));
+                ready_to_run.push((idx, tool, None));
             } else {
+                any_approval_awaited = true;
                 match run_tool_approval_gate(
                     inner,
                     tracker,
@@ -3770,12 +3821,12 @@ async fn run_turn_body(
                 )
                 .await?
                 {
-                    ApprovalGateOutcome::Approved => {
+                    ApprovalGateOutcome::Approved(approved_hash) => {
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
-                        ready_to_run.push((idx, tool));
+                        ready_to_run.push((idx, tool, Some(approved_hash)));
                     }
                     ApprovalGateOutcome::Denied(denied_out) => {
                         slot_results[idx] = Some(SlotToolResult::Immediate {
@@ -3792,14 +3843,16 @@ async fn run_turn_body(
         for (idx, tool) in phase2_ordered {
             let fc = &step_calls[idx].0;
             let assessment_ctx = make_assessment_ctx(effective_tainted);
-            let eval = evaluate_tool_approval_requirement(
+            let mut eval = evaluate_tool_approval_requirement(
                 tool.name(),
                 tool.approval_policy(),
                 tool.assess_call(&fc.args, &assessment_ctx),
                 effective_tainted,
                 &tracker.user_utterance,
             );
+            maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
             if eval.requires_approval {
+                any_approval_awaited = true;
                 match run_tool_approval_gate(
                     inner,
                     tracker,
@@ -3813,12 +3866,12 @@ async fn run_turn_body(
                 )
                 .await?
                 {
-                    ApprovalGateOutcome::Approved => {
+                    ApprovalGateOutcome::Approved(approved_hash) => {
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
-                        ready_to_run.push((idx, tool));
+                        ready_to_run.push((idx, tool, Some(approved_hash)));
                     }
                     ApprovalGateOutcome::Denied(denied_out) => {
                         slot_results[idx] = Some(SlotToolResult::Immediate {
@@ -3833,16 +3886,110 @@ async fn run_turn_body(
                     effective_tainted = true;
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
-                ready_to_run.push((idx, tool));
+                ready_to_run.push((idx, tool, None));
+            }
+        }
+
+        // [M4-PR1 R2] Final synchronous TOCTOU binding-hash verification right before launching
+        // `futs`: if any slot waited while a sibling approval was pending, verify that approved
+        // slots still match their `approved_binding_hash` (and auto-admitted slots did not drift
+        // into requiring approval) with zero `.await` before entering `tool.execute(...)`.
+        if any_approval_awaited && !ready_to_run.is_empty() {
+            let mut parallel_drift_reconfirm_counts: HashMap<usize, usize> = HashMap::new();
+            loop {
+                let assessment_ctx = make_assessment_ctx(effective_tainted);
+                let mut drifted: Option<(usize, Option<String>, ApprovalEvaluation)> = None;
+                for (pos, (idx, tool, approved_hash)) in ready_to_run.iter().enumerate() {
+                    let fc = &step_calls[*idx].0;
+                    let recheck_assessment = tool.assess_call(&fc.args, &assessment_ctx);
+                    let recheck_eval = evaluate_tool_approval_requirement(
+                        tool.name(),
+                        tool.approval_policy(),
+                        recheck_assessment,
+                        effective_tainted,
+                        &tracker.user_utterance,
+                    );
+                    match approved_hash.as_deref() {
+                        Some(expected_hash) if recheck_eval.binding_hash != expected_hash => {
+                            drifted =
+                                Some((pos, Some(expected_hash.to_owned()), recheck_eval));
+                            break;
+                        }
+                        None if recheck_eval.requires_approval => {
+                            drifted = Some((pos, None, recheck_eval));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let Some((pos, expected_hash, mut recheck_eval)) = drifted else {
+                    break;
+                };
+
+                let (idx, tool) = {
+                    let entry = &ready_to_run[pos];
+                    (entry.0, Arc::clone(&entry.1))
+                };
+                let reconfirm_count = parallel_drift_reconfirm_counts.entry(idx).or_insert(0);
+                if *reconfirm_count < MAX_APPROVAL_DRIFT_RECONFIRMS {
+                    *reconfirm_count += 1;
+                    if expected_hash.is_some() {
+                        recheck_eval.risk_reason =
+                            Some("目标或内容在并行等待期间已变化 · 请重新确认".to_owned());
+                    }
+                    let fc = &step_calls[idx].0;
+                    match run_tool_approval_gate(
+                        inner,
+                        tracker,
+                        fc,
+                        &tool,
+                        effective_tainted,
+                        recheck_eval,
+                        &assessment_ctx,
+                        cancel_token,
+                        interrupt_metadata,
+                    )
+                    .await?
+                    {
+                        ApprovalGateOutcome::Approved(new_hash) => {
+                            ready_to_run[pos].2 = Some(new_hash);
+                        }
+                        ApprovalGateOutcome::Denied(denied_out) => {
+                            ready_to_run.remove(pos);
+                            slot_results[idx] = Some(SlotToolResult::Immediate {
+                                output: denied_out,
+                                tainted_context: false,
+                            });
+                        }
+                        ApprovalGateOutcome::Interrupted(outcome) => return Ok(outcome),
+                    }
+                } else {
+                    ready_to_run.remove(pos);
+                    slot_results[idx] = Some(SlotToolResult::Immediate {
+                        output: ToolOutput {
+                            response: json!({
+                                "denied": true,
+                                "binding_drift": true,
+                                "error": "Approval target or text payload changed repeatedly while waiting for parallel approvals; execution rejected.",
+                                "expected_hash": expected_hash,
+                                "observed_hash": recheck_eval.binding_hash,
+                            }),
+                            is_error: true,
+                            attachments: Vec::new(),
+                        },
+                        tainted_context: false,
+                    });
+                }
             }
         }
 
         if !ready_to_run.is_empty() {
-            let ran_tainting_tool = ready_to_run.iter().any(|(_, tool)| tool.taints_context());
+            let ran_tainting_tool = ready_to_run.iter().any(|(_, tool, _)| tool.taints_context());
             if !tracker.is_background {
                 let tool_ids: Vec<String> = ready_to_run
                     .iter()
-                    .map(|(idx, _)| step_calls[*idx].0.call_id.clone())
+                    .map(|(idx, _, _)| step_calls[*idx].0.call_id.clone())
                     .collect();
                 inner.update_run_axis(
                     &conversation_id,
@@ -3852,7 +3999,7 @@ async fn run_turn_body(
             }
 
             let grace = inner.config.must_complete_grace;
-            let futs = ready_to_run.iter().map(|(idx, tool)| {
+            let futs = ready_to_run.iter().map(|(idx, tool, _)| {
                 let idx = *idx;
                 let fc = &step_calls[idx].0;
                 let policy = tool.cancel_policy();
@@ -4391,10 +4538,13 @@ fn close_and_persist_streaming_block(
 
     let ord = tracker.alloc_ord();
     let content = if block.is_thought {
+        // M4 sticky taint (F3): also persist `tainted_context` on Thought blocks so an
+        // interruption mid-thought under `max_inline_history_images == 0` can never launder taint.
         ItemContent::Thought {
             text: block.text.clone(),
             collapsed: true,
             duration_ms: Some(duration_ms),
+            tainted_context,
         }
     } else {
         // M4 sticky taint (Sunna Finding #1): mark assistant text generated under a tainted

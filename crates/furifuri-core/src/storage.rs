@@ -395,6 +395,9 @@ pub enum ItemContent {
         collapsed: bool,
         #[serde(default)]
         duration_ms: Option<u64>,
+        /// Whether this persisted reasoning block was generated under a tainted LLM context.
+        #[serde(default)]
+        tainted_context: bool,
     },
     ImageRef {
         blob_id: String,
@@ -595,6 +598,7 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                 text,
                 collapsed,
                 duration_ms,
+                ..
             } => {
                 blocks.push(BlockSnapshot {
                     block_id: item.id.clone(),
@@ -1700,6 +1704,7 @@ mod tests {
                     text: "thinking...".into(),
                     collapsed: true,
                     duration_ms: Some(120),
+                    tainted_context: false,
                 },
             ),
             (
@@ -1872,6 +1877,7 @@ mod tests {
                     text: "Need tool".into(),
                     collapsed: true,
                     duration_ms: Some(50),
+                    tainted_context: false,
                 },
                 None,
                 Some("sig-th".into()),

@@ -1518,6 +1518,7 @@ mod tests {
                     text: thought.0,
                     collapsed: true,
                     duration_ms: None,
+                    tainted_context: false,
                 },
                 thought.1,
                 thought.2,
