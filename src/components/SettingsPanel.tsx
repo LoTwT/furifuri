@@ -592,6 +592,7 @@ function serializeFormFields(settings: JsSettingsView): string {
       apiBaseUrl: settings.provider.apiBaseUrl,
       primaryModel: settings.provider.primaryModel,
       liteModel: settings.provider.liteModel,
+      plannerModel: settings.provider.plannerModel ?? null,
       proxyUrl: settings.provider.proxyUrl ?? null,
       forceDirect: Boolean(settings.provider.forceDirect),
       requestTimeoutMs: settings.provider.requestTimeoutMs,
@@ -630,6 +631,7 @@ function hasUnsavedFormEdits(
   if (Boolean(draft.provider.forceDirect) !== Boolean(saved.provider.forceDirect)) return true;
   if (draft.provider.primaryModel !== saved.provider.primaryModel) return true;
   if (draft.provider.liteModel !== saved.provider.liteModel) return true;
+  if ((draft.provider.plannerModel ?? "") !== (saved.provider.plannerModel ?? "")) return true;
 
   if (draft.pttBinding.kind !== saved.pttBinding.kind) return true;
   if ((draft.pttBinding.modifier ?? null) !== (saved.pttBinding.modifier ?? null)) return true;
@@ -699,6 +701,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const saveNotice = signal<string | null>(null);
   const instantSaveBusy = signal(false);
   const instantSaveNotice = signal<string | null>(null);
+  const instantSaveFailed = signal(false);
   const diagnosticsBusy = signal(false);
   const screenPermBusy = signal(false);
   const screenPermNotice = signal<string | null>(null);
@@ -787,6 +790,23 @@ export function SettingsPanel(props: SettingsPanelProps) {
             }
             for (const w of waiters) w.resolve(saved);
           } catch (err) {
+            if (!disposed && instantKeys.length > 0) {
+              instantOverlay.update((prev) => {
+                let changed = false;
+                const next: Partial<InstantSettingsSlice> = { ...prev };
+                for (const k of instantKeys) {
+                  if (
+                    !(k in queuedInstantPatch) &&
+                    k in next &&
+                    next[k] === mergedInstant[k]
+                  ) {
+                    delete next[k];
+                    changed = true;
+                  }
+                }
+                return changed ? next : prev;
+              });
+            }
             for (const w of waiters) w.reject(err);
           }
           continue;
@@ -798,6 +818,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         const batchPatch = queuedInstantPatch;
         queuedInstantPatch = {};
         instantSaveBusy.set(true);
+        instantSaveFailed.set(false);
         instantSaveNotice.set("保存中…");
 
         const effectivePatch: Partial<InstantSettingsSlice> = {
@@ -812,18 +833,24 @@ export function SettingsPanel(props: SettingsPanelProps) {
           const saved = await Promise.resolve(props.onSaveSettings(payload));
           if (disposed) break;
           reconcileInstantOverlay(pendingKeys, saved);
+          instantSaveFailed.set(false);
           instantSaveNotice.set("已即时保存");
         } catch (err) {
           if (disposed) break;
           instantOverlay.update((prev) => {
             const next: Partial<InstantSettingsSlice> = { ...prev };
             for (const k of pendingKeys) {
-              if (!(k in queuedInstantPatch)) {
+              if (
+                !(k in queuedInstantPatch) &&
+                k in next &&
+                next[k] === effectivePatch[k]
+              ) {
                 delete next[k];
               }
             }
             return next;
           });
+          instantSaveFailed.set(true);
           instantSaveNotice.set(`即时保存失败: ${String(err)}`);
         }
       }
@@ -866,6 +893,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
       p.apiBaseUrl,
       p.primaryModel,
       p.liteModel,
+      p.plannerModel ?? null,
       p.proxyUrl ?? null,
       Boolean(p.forceDirect),
       p.requestTimeoutMs,
@@ -897,6 +925,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     prev.apiBaseUrl !== next.apiBaseUrl ||
     prev.primaryModel !== next.primaryModel ||
     prev.liteModel !== next.liteModel ||
+    (prev.plannerModel ?? null) !== (next.plannerModel ?? null) ||
     prev.proxyUrl !== next.proxyUrl ||
     prev.forceDirect !== next.forceDirect ||
     prev.requestTimeoutMs !== next.requestTimeoutMs;
@@ -1165,6 +1194,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
     payload.provider.primaryModel = payload.provider.primaryModel.trim();
     payload.provider.liteModel = payload.provider.liteModel.trim();
+    payload.provider.plannerModel = payload.provider.plannerModel?.trim() || null;
 
     if (payload.pttBinding.kind === "combo") {
       payload.pttBinding.modifier = null;
@@ -1234,6 +1264,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         nearFieldRatioText.set(String(normalizeVoiceSettings(cloned.voice).nearFieldRmsRatio));
       }
       saveNotice.set("Settings saved.");
+      instantSaveFailed.set(false);
       instantSaveNotice.set(null);
     } catch (err) {
       if (disposed) return;
@@ -1293,14 +1324,25 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   class={
                     instantSaveBusy()
                       ? "px-2 py-0.5 rounded-full bg-secondary"
-                      : "px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40"
+                      : instantSaveFailed()
+                        ? "px-2 py-0.5 rounded-full bg-destructive/15 border border-destructive/40"
+                        : "px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40"
                   }
                 >
                   <Text
+                    testID={
+                      instantSaveBusy()
+                        ? "settings-instant-save-text-busy"
+                        : instantSaveFailed()
+                          ? "settings-instant-save-text-error"
+                          : "settings-instant-save-text-ok"
+                    }
                     class={
                       instantSaveBusy()
                         ? "text-secondary-foreground text-[10px] font-medium"
-                        : "text-emerald-600 text-[10px] font-medium"
+                        : instantSaveFailed()
+                          ? "text-destructive text-[10px] font-medium"
+                          : "text-emerald-600 text-[10px] font-medium"
                     }
                   >
                     {instantSaveNotice()}
@@ -1493,6 +1535,22 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
               />
             </View>
+          </View>
+
+          <View class="gap-1">
+            <Text class="text-muted-foreground text-[11px]">Pro / Planner Model ID</Text>
+            <Input
+              testID="settings-planner-model-input"
+              value={draft().provider.plannerModel ?? ""}
+              placeholder="gemini-3.1-pro-preview"
+              onChange={({ value }) =>
+                updateDraft((next) => {
+                  next.provider.plannerModel = value;
+                  return next;
+                })
+              }
+              class="px-2.5 py-1.5 rounded-md border border-border bg-card text-foreground text-xs font-mono"
+            />
           </View>
         </View>
 

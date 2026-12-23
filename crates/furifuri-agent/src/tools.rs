@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
-    ActionRisk, ApprovalPolicy, BlobAttachment, CancelPolicy, floor_char_boundary,
+    ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment, ApprovalPolicy,
+    BlobAttachment, CancelPolicy, ForegroundContext, compute_approval_binding_hash,
+    floor_char_boundary,
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,17 @@ pub struct ToolContext {
     /// Whether the active LLM context for this tool step is tainted (e.g. screenshot,
     /// `UserPaste`, rolling-window historical image, or parallel tainting tool).
     pub is_context_tainted: bool,
+}
+
+/// Read-only context supplied to [`AgentTool::assess_call`] for dynamic per-call M4 risk
+/// assessment without adding breaking required fields to [`ToolContext`].
+#[derive(Debug, Clone, Default)]
+pub struct ToolAssessmentContext {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub is_context_tainted: bool,
+    pub user_utterance: String,
+    pub foreground: Option<ForegroundContext>,
 }
 
 /// Structured output returned by a tool execution.
@@ -184,6 +197,37 @@ pub trait AgentTool: Send + Sync {
     /// Lightweight structured risk descriptor for M4 policy evolution (defaults to read-only).
     fn action_risk(&self) -> ActionRisk {
         ActionRisk::default()
+    }
+
+    /// Dynamic per-call risk assessment evaluated by `AgentRuntime`'s M4 risk matrix before
+    /// approval and re-verified immediately before `execute` to detect target/text drift.
+    ///
+    /// Defaults to deriving from [`Self::action_risk`] and [`Self::approval_summary`],
+    /// preserving 100% source and behavioral compatibility for all existing tools.
+    fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
+        let risk = self.action_risk();
+        let phase = match risk.reversibility {
+            ActionReversibility::ReadOnly => ActionPhase::ReadOnly,
+            ActionReversibility::Reversible | ActionReversibility::Irreversible => {
+                ActionPhase::Commit
+            }
+        };
+        let target_summary = Some(self.approval_summary(args));
+        let binding_hash = compute_approval_binding_hash(
+            self.name(),
+            None,
+            target_summary.as_deref(),
+            None,
+        );
+        ActionRiskAssessment {
+            risk,
+            phase,
+            target_app: None,
+            target_summary,
+            text_payload: None,
+            high_risk_sink: false,
+            approval_binding_hash: Some(binding_hash),
+        }
     }
 
     /// Returns `true` when this tool injects untrusted external observations (e.g. screen capture

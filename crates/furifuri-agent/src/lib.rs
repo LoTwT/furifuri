@@ -29,19 +29,21 @@ pub use provider::{
     ProviderFunctionCall, ProviderStreamEvent, ToolDeclaration,
 };
 pub use runtime::{
-    AgentRuntime, AgentRuntimeConfig, ApprovalResolution, DEFAULT_PERSONA_STYLE_GUIDE,
+    AgentRuntime, AgentRuntimeConfig, ApprovalEvaluation, ApprovalResolution,
+    DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT, DEFAULT_MAX_TOOL_STEPS, DEFAULT_PERSONA_STYLE_GUIDE,
     InterruptSummary, MAX_PROMPT_MEMORIES, MAX_PROMPT_MEMORIES_CHARS, PendingApprovalInfo,
     TurnHandle, TurnOutcome, VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction,
     build_effective_system_instruction_with_foreground,
-    build_effective_system_instruction_with_persona_and_memories, format_audible_interruption_note,
+    build_effective_system_instruction_with_persona_and_memories, canonicalize_json_value,
+    evaluate_tool_approval_requirement, format_audible_interruption_note,
     format_foreground_context, format_persona_instruction, format_user_memories_block,
     is_turn_input_tainted, should_inject_voice_soft_prompt,
 };
 pub use sse::{SseDecodeError, SseEvent, SseFrameDecoder};
 pub use tools::{
     AgentTool, DEFAULT_MAX_TOOL_OUTPUT_BYTES, GetCurrentTimeTool, ReadEnvironmentSummaryTool,
-    RecordTurnCheckpointTool, ToolContext, ToolOutput, ToolRegistry, TurnCheckpoint,
-    format_unix_secs_iso8601_utc, truncate_tool_output_json,
+    RecordTurnCheckpointTool, ToolAssessmentContext, ToolContext, ToolOutput, ToolRegistry,
+    TurnCheckpoint, format_unix_secs_iso8601_utc, truncate_tool_output_json,
 };
 
 pub const CRATE_NAME: &str = "furifuri-agent";

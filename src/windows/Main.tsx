@@ -50,6 +50,7 @@ import {
   lastForegroundRestore,
   lastPatchStats,
   memories,
+  modelTier,
   openQuickAsk,
   pttDiagnostics,
   quickAskShortcut,
@@ -74,6 +75,7 @@ import {
   switchConversation,
   testConnectivity,
   toggleCapsule,
+  toggleModelTier,
   updateMemory,
   upsertMemory,
   voiceStatus,
@@ -462,6 +464,30 @@ export function MainWindow(props: MainWindowProps) {
             </View>
 
             <View class="flex-row flex-wrap items-center gap-1.5">
+              <View
+                testID="main-model-tier-toggle"
+                class={
+                  modelTier() === "pro"
+                    ? "px-2.5 py-1.5 rounded-md bg-violet-500/15 border border-violet-500/40"
+                    : "px-2.5 py-1.5 rounded-md bg-secondary border border-border"
+                }
+                onPress={() => {
+                  void toggleModelTier().catch((err) => {
+                    statusNotice.set(`Failed to switch model tier: ${String(err)}`);
+                  });
+                }}
+              >
+                <Text
+                  testID="main-model-tier-label"
+                  class={
+                    modelTier() === "pro"
+                      ? "text-violet-600 text-xs font-semibold"
+                      : "text-secondary-foreground text-xs font-medium"
+                  }
+                >
+                  {modelTier() === "pro" ? "Pro" : "Fast"}
+                </Text>
+              </View>
               <View
                 testID="main-toggle-settings"
                 class={

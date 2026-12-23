@@ -12,8 +12,8 @@ use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
     AppSettings, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy,
     ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopSettings, ForegroundContext,
-    InputAxis, InputProvenance, InterruptReason, MemoryRecord, OutputSafetyMode, OverlayAxis,
-    PersonaSettings, ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel,
+    InputAxis, InputProvenance, InterruptReason, MemoryRecord, ModelTier, OutputSafetyMode,
+    OverlayAxis, PersonaSettings, ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel,
     SpeechAxis, StateAxesSnapshot, TaskSource, TaskStatus, TaskSummary, ToolCallStatus,
     TurnFailureKind, TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
 };
@@ -250,6 +250,9 @@ pub struct JsBlockMeta {
     pub is_error: Option<bool>,
     pub thought_signature: Option<String>,
     pub reason: Option<String>,
+    pub risk_reason: Option<String>,
+    pub tainted_triggered: Option<bool>,
+    pub approval_binding_hash: Option<String>,
     pub blob_id: Option<String>,
     pub mime: Option<String>,
     pub width: Option<u32>,
@@ -296,6 +299,9 @@ impl From<BlockMeta> for JsBlockMeta {
                 args_json,
                 status,
                 reason,
+                risk_reason,
+                tainted_triggered,
+                approval_binding_hash,
             } => Self {
                 meta_type: "approval".to_owned(),
                 request_id: Some(request_id),
@@ -304,6 +310,9 @@ impl From<BlockMeta> for JsBlockMeta {
                 args_json: Some(args_json),
                 status: Some(status.as_str().to_owned()),
                 reason,
+                risk_reason,
+                tainted_triggered: Some(tainted_triggered),
+                approval_binding_hash,
                 ..Self::default()
             },
             BlockMeta::Image {
@@ -392,6 +401,9 @@ impl JsBlockMeta {
                     .and_then(ApprovalStatus::parse)
                     .unwrap_or(ApprovalStatus::Pending),
                 reason: self.reason,
+                risk_reason: self.risk_reason,
+                tainted_triggered: self.tainted_triggered.unwrap_or(false),
+                approval_binding_hash: self.approval_binding_hash,
             }),
             "image" => Ok(BlockMeta::Image {
                 blob_id: self.blob_id.unwrap_or_default(),
@@ -1298,6 +1310,26 @@ impl AgentBridge {
         }
     }
 
+    /// Returns the active runtime model tier (`"fast"` or `"pro"`).
+    pub(crate) fn get_model_tier() -> String {
+        match agent_host::ensure_host() {
+            Ok(host) => host.get_model_tier().as_str().to_owned(),
+            Err(_) => ModelTier::Fast.as_str().to_owned(),
+        }
+    }
+
+    /// Switches the active runtime model tier immediately (`"fast"` -> `primary_model`,
+    /// `"pro"` -> `effective_planner_model()`).
+    pub(crate) fn set_model_tier(tier: String) -> Result<String, JsError> {
+        let parsed = ModelTier::parse(&tier).ok_or_else(|| {
+            JsError::Type(format!(
+                "unknown modelTier `{tier}`; expected `fast` or `pro`"
+            ))
+        })?;
+        let host = agent_host::ensure_host().map_err(JsError::Error)?;
+        Ok(host.set_model_tier(parsed).as_str().to_owned())
+    }
+
     /// Validates and persists updated non-secret settings.
     ///
     /// When `settings.voice`, `settings.desktop`, or `settings.persona` is `None` (legacy TSX
@@ -1914,6 +1946,58 @@ mod tests {
         let js_meta: JsBlockMeta = core_meta.clone().into();
         assert_eq!(js_meta.meta_type, "tool_call");
         assert_eq!(js_meta.into_core().unwrap(), core_meta);
+
+        let approval_meta = BlockMeta::Approval {
+            request_id: "req-m4".into(),
+            tool_name: "gui_action".into(),
+            summary: "Send message".into(),
+            args_json: r#"{"text":"hi"}"#.into(),
+            status: ApprovalStatus::Pending,
+            reason: None,
+            risk_reason: Some("受外部内容影响 · 文本非用户原话".into()),
+            tainted_triggered: true,
+            approval_binding_hash: Some("a".repeat(64)),
+        };
+        let js_apr: JsBlockMeta = approval_meta.clone().into();
+        assert_eq!(js_apr.meta_type, "approval");
+        assert_eq!(
+            js_apr.risk_reason.as_deref(),
+            Some("受外部内容影响 · 文本非用户原话")
+        );
+        assert_eq!(js_apr.tainted_triggered, Some(true));
+        assert_eq!(js_apr.approval_binding_hash.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(js_apr.into_core().unwrap(), approval_meta);
+    }
+
+    #[test]
+    fn m4_pr1_model_tier_bridge_switching_and_voice_fast_track_guardrail() {
+        use furifuri_voice::router::{SpeechLane, classify_lane};
+
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-model-tier");
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        assert_eq!(AgentBridge::get_model_tier(), "fast");
+        assert_eq!(AgentBridge::set_model_tier("pro".to_owned()).unwrap(), "pro");
+        assert_eq!(AgentBridge::get_model_tier(), "pro");
+        assert!(AgentBridge::set_model_tier("invalid-tier".to_owned()).is_err());
+
+        // Switching to Pro tier must NOT mark plain voice turns as heavy tools.
+        let voice_turn = TurnInput::text("今天天气怎么样", InputProvenance::UserVoice);
+        let speech_ctx = agent_host::build_turn_speech_context("turn-pro-voice".into(), &voice_turn);
+        assert!(!speech_ctx.has_heavy_tools);
+        assert_eq!(
+            classify_lane(OutputSafetyMode::Auto, &speech_ctx),
+            SpeechLane::FastTrack
+        );
+
+        assert_eq!(AgentBridge::set_model_tier("fast".to_owned()).unwrap(), "fast");
+        assert_eq!(AgentBridge::get_model_tier(), "fast");
+        assert!(AgentBridge::reset_test_runtime());
     }
 
     // -------------------------------------------------------------------------
@@ -2401,6 +2485,9 @@ mod tests {
                 summary: "Crashed pending approval".to_owned(),
                 args_json: "{}".to_owned(),
                 block_id: Some("crashed-apr-block".to_owned()),
+                risk_reason: None,
+                tainted_triggered: false,
+                approval_binding_hash: None,
             },
             None,
             None,

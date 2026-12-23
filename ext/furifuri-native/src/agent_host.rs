@@ -42,7 +42,7 @@ use furifuri_core::{
     AgentEvent, AppSettings, AudioTransport, BlobStore, ConcurrencyPolicy, ContentPart,
     ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
     IngestResult, InputAxis, InputProvenance, InterruptReason, MemoryRecord, MemoryStore,
-    OutputSafetyMode, RunAxis, SecretKey, SecretStatus, SecretStore, SensitivityLevel,
+    ModelTier, OutputSafetyMode, RunAxis, SecretKey, SecretStatus, SecretStore, SensitivityLevel,
     SessionProjection, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot,
     TurnFailureKind, TurnInput, TurnIntent, UiPatchCoalescer, project_agent_event,
     project_items_to_blocks,
@@ -1317,6 +1317,14 @@ impl AgentHost {
             loaded.active_conversation_id = Some(active);
         }
         loaded
+    }
+
+    pub(crate) fn get_model_tier(&self) -> ModelTier {
+        self.runtime.model_tier()
+    }
+
+    pub(crate) fn set_model_tier(&self, tier: ModelTier) -> ModelTier {
+        self.runtime.set_model_tier(tier)
     }
 
     fn stop_speech_sync(&self) -> Option<SpeechInterruptionReport> {

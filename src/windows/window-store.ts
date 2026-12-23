@@ -63,6 +63,7 @@ export {
 
 export type CapsuleStatus = "idle" | "listening" | "thinking" | "speaking";
 export type QuickAskShortcutStatus = "pending" | "registered" | "conflict" | "unavailable";
+export type ModelTierValue = "fast" | "pro";
 
 /** Fixed outer transparent window bounds for Capsule (avoids OS window resize jank). */
 export const CAPSULE_WINDOW_SIZE: Size = { width: 420, height: 232 };
@@ -77,6 +78,8 @@ export interface PendingCapsuleApproval {
   argsJson: string;
   isBackground: boolean;
   taskLabel?: string | null;
+  riskReason?: string | null;
+  taintedTriggered?: boolean;
 }
 
 /** Default QuickAsk global shortcut candidates (never hijacks Alt+Space). */
@@ -179,6 +182,7 @@ export function defaultSettingsView(): JsSettingsView {
       proxyUrl: null,
       forceDirect: false,
       requestTimeoutMs: 60000,
+      plannerModel: null,
     },
     outputSafetyMode: "auto",
     pttBinding: {
@@ -472,6 +476,8 @@ export function findPendingCapsuleApproval(
         argsJson: block?.meta?.argsJson ?? "{}",
         isBackground: false,
         taskLabel: null,
+        riskReason: block?.meta?.riskReason ?? null,
+        taintedTriggered: Boolean(block?.meta?.taintedTriggered),
       };
     }
   }
@@ -496,6 +502,8 @@ export function findPendingCapsuleApproval(
           argsJson: block?.meta?.argsJson ?? "{}",
           isBackground: true,
           taskLabel: task.label || null,
+          riskReason: block?.meta?.riskReason ?? null,
+          taintedTriggered: Boolean(block?.meta?.taintedTriggered || task.tainted),
         };
       }
     }
@@ -517,6 +525,8 @@ export function findPendingCapsuleApproval(
         argsJson: b.meta.argsJson ?? "{}",
         isBackground: false,
         taskLabel: null,
+        riskReason: b.meta.riskReason ?? null,
+        taintedTriggered: Boolean(b.meta.taintedTriggered),
       };
     }
   }
@@ -665,6 +675,7 @@ export const sessionProjection = signal<JsSessionProjection>(emptyProjection());
 export const conversations = signal<JsConversationSummary[]>([]);
 export const activeConversationId = signal<string | null>(null);
 export const appSettings = signal<JsSettingsView>(defaultSettingsView());
+export const modelTier = signal<ModelTierValue>("fast");
 export const memories = signal<JsMemoryRecord[]>([]);
 export const secretStatus = signal<JsSecretStatusView>({
   hasKey: false,
@@ -984,6 +995,38 @@ export async function syncProjectionSnapshot(): Promise<JsSessionProjection> {
   }
   syncAutoCapsuleOnVoiceActivity(snap);
   return snap;
+}
+
+/** Normalizes native `getModelTier()` / `setModelTier()` strings into `"fast" | "pro"`. */
+export function normalizeModelTier(raw?: string | null): ModelTierValue {
+  return (raw ?? "").trim().toLowerCase() === "pro" ? "pro" : "fast";
+}
+
+/** Refreshes the active runtime model tier (`fast` | `pro`) from the native host. */
+export async function refreshModelTier(): Promise<ModelTierValue> {
+  try {
+    const raw = await resolveSyncOrAsync(AgentBridge.getModelTier());
+    const tier = normalizeModelTier(raw);
+    modelTier.set(tier);
+    return tier;
+  } catch {
+    return modelTier();
+  }
+}
+
+/** Switches the active runtime model tier immediately (`fast` -> primary, `pro` -> planner). */
+export async function setModelTier(tier: ModelTierValue): Promise<ModelTierValue> {
+  const updated = normalizeModelTier(
+    await resolveSyncOrAsync(AgentBridge.setModelTier(tier)),
+  );
+  modelTier.set(updated);
+  return updated;
+}
+
+/** Toggles between `fast` and `pro` model tiers immediately. */
+export async function toggleModelTier(): Promise<ModelTierValue> {
+  const next: ModelTierValue = modelTier() === "pro" ? "fast" : "pro";
+  return await setModelTier(next);
 }
 
 /** Refreshes the sidebar conversation list from native SQLite storage. */
@@ -1401,6 +1444,7 @@ export async function hydrateFromNative(): Promise<void> {
   }
 
   const list = await refreshConversations();
+  await refreshModelTier();
   await refreshMemories();
   await refreshVoiceDiagnostics();
   if (syncedPtt?.lastError) {

@@ -174,6 +174,12 @@ pub enum BlockMeta {
         args_json: String,
         status: ApprovalStatus,
         reason: Option<String>,
+        #[serde(default)]
+        risk_reason: Option<String>,
+        #[serde(default)]
+        tainted_triggered: bool,
+        #[serde(default)]
+        approval_binding_hash: Option<String>,
     },
     Image {
         blob_id: String,
@@ -310,6 +316,12 @@ pub enum AgentEvent {
         tool_name: String,
         summary: String,
         args_json: String,
+        #[serde(default)]
+        risk_reason: Option<String>,
+        #[serde(default)]
+        tainted_triggered: bool,
+        #[serde(default)]
+        approval_binding_hash: Option<String>,
     },
     ApprovalResolved {
         turn_id: String,
@@ -321,6 +333,12 @@ pub enum AgentEvent {
         args_json: String,
         status: ApprovalStatus,
         reason: Option<String>,
+        #[serde(default)]
+        risk_reason: Option<String>,
+        #[serde(default)]
+        tainted_triggered: bool,
+        #[serde(default)]
+        approval_binding_hash: Option<String>,
     },
     StateAxesChanged {
         turn_id: String,
@@ -661,6 +679,9 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             tool_name,
             summary,
             args_json,
+            risk_reason,
+            tainted_triggered,
+            approval_binding_hash,
         } => vec![StreamEvent::RichBlockStarted {
             turn_id: turn_id.clone(),
             seq: projected_seq_base(seq_cursor, *seq),
@@ -675,6 +696,9 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                 args_json: args_json.clone(),
                 status: ApprovalStatus::Pending,
                 reason: None,
+                risk_reason: risk_reason.clone(),
+                tainted_triggered: *tainted_triggered,
+                approval_binding_hash: approval_binding_hash.clone(),
             }),
         }],
         AgentEvent::ApprovalResolved {
@@ -687,6 +711,9 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             args_json,
             status,
             reason,
+            risk_reason,
+            tainted_triggered,
+            approval_binding_hash,
         } => {
             let base = projected_seq_base(seq_cursor, *seq);
             let s1 = projected_seq_step(base, 0);
@@ -703,6 +730,9 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                         args_json: args_json.clone(),
                         status: *status,
                         reason: reason.clone(),
+                        risk_reason: risk_reason.clone(),
+                        tainted_triggered: *tainted_triggered,
+                        approval_binding_hash: approval_binding_hash.clone(),
                     },
                 },
                 StreamEvent::BlockCompleted {
@@ -895,6 +925,9 @@ mod tests {
                 tool_name: "write_file".into(),
                 summary: "Write file".into(),
                 args_json: "{}".into(),
+                risk_reason: Some("高危操作确认".into()),
+                tainted_triggered: false,
+                approval_binding_hash: Some("hash-1".into()),
             },
             // Multi-step (2 events): seq 5 -> 17, 18
             AgentEvent::ApprovalResolved {
@@ -907,6 +940,9 @@ mod tests {
                 args_json: "{}".into(),
                 status: ApprovalStatus::Approved,
                 reason: None,
+                risk_reason: Some("高危操作确认".into()),
+                tainted_triggered: false,
+                approval_binding_hash: Some("hash-1".into()),
             },
             // Multi-step (3 events): seq 6 -> 21, 22, 23
             AgentEvent::TurnFailed {
