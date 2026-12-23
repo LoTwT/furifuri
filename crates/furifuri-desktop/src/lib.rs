@@ -25,10 +25,14 @@ pub use app_index::{
 };
 pub use error::{DesktopActionError, DesktopError};
 pub use executor::{
-    DesktopActionExecutor, MockDesktopExecutor, RecordedDesktopAction, default_desktop_executor,
+    DesktopActionExecutor, FURIFURI_BUNDLE_ID, MockDesktopExecutor, PROTECTED_CORE_BUNDLE_IDS,
+    ProtectedProcessContext, QUIT_POLL_INTERVAL, QUIT_POLL_MAX_STEPS, QuitAppOutcome,
+    RecordedDesktopAction, RunningAppEntry, default_desktop_executor, is_core_services_path,
+    is_protected_core_bundle_id, is_protected_query, is_protected_running_app,
+    is_user_applications_accessory_bundle,
 };
 #[cfg(target_os = "macos")]
-pub use macos::MacOsDesktopExecutor;
+pub use macos::{MacOsDesktopExecutor, collect_ancestor_pids};
 #[cfg(target_os = "macos")]
 pub use macos_screen_capture::{
     MacOsScreenCaptureExecutor, is_macos_14_or_newer, macos_os_version,
@@ -48,7 +52,7 @@ pub use screen_capture::{
 #[cfg(not(target_os = "macos"))]
 pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
 pub use tools::{
-    CaptureScreenTool, OpenAppTool, OpenUrlTool, RevealPathTool, SharedDesktopPolicy,
+    CaptureScreenTool, OpenAppTool, OpenUrlTool, QuitAppTool, RevealPathTool, SharedDesktopPolicy,
     register_all_desktop_tools, register_desktop_tools, register_screen_capture_tool,
 };
 pub use url_guard::{
@@ -62,7 +66,7 @@ pub const CRATE_NAME: &str = "furifuri-desktop";
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -227,6 +231,7 @@ mod tests {
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Always,
             open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
@@ -235,6 +240,7 @@ mod tests {
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Never,
             open_url_approval: ApprovalPolicy::Never,
+            quit_app_approval: ApprovalPolicy::Never,
             screen_capture_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
@@ -338,6 +344,7 @@ mod tests {
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Always,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
@@ -414,14 +421,17 @@ mod tests {
     }
 
     #[test]
-    fn register_desktop_tools_exposes_only_three_tools_and_never_list_installed_apps() {
+    fn register_desktop_tools_exposes_four_action_tools_and_never_list_installed_apps() {
         let mut reg = ToolRegistry::new();
         let executor = Arc::new(MockDesktopExecutor::with_sample_apps());
         register_desktop_tools(&mut reg, executor, SharedDesktopPolicy::default());
 
-        assert_eq!(reg.list_names(), vec!["open_app", "open_url", "reveal_path"]);
+        assert_eq!(
+            reg.list_names(),
+            vec!["open_app", "open_url", "quit_app", "reveal_path"]
+        );
         assert!(reg.get("list_installed_apps").is_none());
-        assert_eq!(reg.declarations().len(), 3);
+        assert_eq!(reg.declarations().len(), 4);
         let _ = PathBuf::from(".");
     }
 
@@ -756,24 +766,56 @@ mod tests {
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Never);
         assert!(tool.taints_context());
 
-        // 1. Default policy has screen_capture_enabled == false -> blocked without calling executor!
+        // 1. Default policy has screen_capture_enabled == false -> returns
+        //    `disabled_in_app_settings` with accurate read-only `os_permission` without calling capture!
         let disabled = tool.execute(json!({}), make_ctx()).await.unwrap();
         assert!(!disabled.is_error);
-        assert_eq!(disabled.response["status"], json!("disabled_by_user"));
+        assert_eq!(disabled.response["status"], json!("disabled_in_app_settings"));
+        assert_eq!(disabled.response["os_permission"], json!("granted"));
+        assert!(
+            disabled.response["message"]
+                .as_str()
+                .unwrap()
+                .contains("macOS 系统屏幕录制权限已授权"),
+            "expected explicit granted guidance, got: {}",
+            disabled.response
+        );
         assert!(disabled.attachments.is_empty());
         assert_eq!(executor.capture_call_count(), 0);
         assert!(notices.lock().unwrap().is_empty());
 
-        // 2. Enable toggle, but deny TCC permission -> returns structured permission_required without calling capture!
+        // Also verify `disabled_in_app_settings` reports denied & unsupported accurately.
+        executor.set_permission(ScreenCapturePermissionStatus::Denied);
+        let disabled_denied = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(
+            disabled_denied.response["status"],
+            json!("disabled_in_app_settings")
+        );
+        assert_eq!(disabled_denied.response["os_permission"], json!("denied"));
+
+        executor.set_permission(ScreenCapturePermissionStatus::Unsupported);
+        let disabled_unsupported = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(
+            disabled_unsupported.response["status"],
+            json!("disabled_in_app_settings")
+        );
+        assert_eq!(
+            disabled_unsupported.response["os_permission"],
+            json!("unsupported")
+        );
+
+        // 2. Enable toggle, but deny TCC permission -> returns structured os_permission_required without calling capture!
         policy.update(DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
         });
         executor.set_permission(ScreenCapturePermissionStatus::Denied);
         let denied = tool.execute(json!({}), make_ctx()).await.unwrap();
         assert!(!denied.is_error);
-        assert_eq!(denied.response["status"], json!("permission_required"));
+        assert_eq!(denied.response["status"], json!("os_permission_required"));
+        assert_eq!(denied.response["os_permission"], json!("denied"));
         assert!(denied.attachments.is_empty());
         assert_eq!(executor.capture_call_count(), 0);
 
@@ -822,7 +864,7 @@ mod tests {
         assert!(obs.attachment.screen_capture.is_some());
         assert!(blobs.get(&obs.attachment.blob_id).is_some());
 
-        // 6. register_all_desktop_tools registers all 4 desktop tools and never list_installed_apps.
+        // 6. register_all_desktop_tools registers all 5 desktop tools and never list_installed_apps.
         let mut reg = ToolRegistry::new();
         register_all_desktop_tools(
             &mut reg,
@@ -834,7 +876,13 @@ mod tests {
         );
         assert_eq!(
             reg.list_names(),
-            vec!["open_app", "open_url", "reveal_path", "capture_screen"]
+            vec![
+                "open_app",
+                "open_url",
+                "quit_app",
+                "reveal_path",
+                "capture_screen"
+            ]
         );
         assert!(reg.get("list_installed_apps").is_none());
 
@@ -861,6 +909,7 @@ mod tests {
         let policy = SharedDesktopPolicy::new(DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
         });
 
@@ -940,5 +989,272 @@ mod tests {
             !blob_dir.exists(),
             "blob_dir must not be recreated after cancelled/timed-out captures exit"
         );
+    }
+
+    #[tokio::test]
+    async fn quit_app_tool_policy_blacklist_accessory_ambiguity_pending_and_cancel() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        use furifuri_agent::AgentError;
+        use furifuri_core::contains_bidi_control;
+
+        let executor = Arc::new(MockDesktopExecutor::with_sample_apps());
+        let self_pid = std::process::id() as i32;
+        let ancestor_terminal_pid = 100_006; // Terminal in sample running apps
+
+        let mut ancestors = HashSet::new();
+        ancestors.insert(ancestor_terminal_pid);
+        executor.set_protected_context(ProtectedProcessContext {
+            self_pid,
+            self_bundle_id: Some("dev.eruoo.furifuri".to_owned()),
+            ancestor_pids: ancestors,
+        });
+
+        let mut running = vec![
+            RunningAppEntry::new(
+                100_001,
+                AppEntry::new(
+                    "Finder",
+                    "com.apple.finder",
+                    "/System/Library/CoreServices/Finder.app",
+                ),
+            ),
+            RunningAppEntry::new(
+                100_002,
+                AppEntry::new("Safari", "com.apple.Safari", "/System/Applications/Safari.app"),
+            ),
+            RunningAppEntry::accessory(
+                100_005,
+                AppEntry::new("Mole", "com.example.mole", "/Applications/Mole.app"),
+            ),
+            RunningAppEntry::new(
+                100_007,
+                AppEntry::new(
+                    "Mole Cleaner",
+                    "com.example.mole.cleaner",
+                    "/Applications/Mole Cleaner.app",
+                ),
+            ),
+            RunningAppEntry::new(
+                ancestor_terminal_pid,
+                AppEntry::new(
+                    "Terminal",
+                    "com.apple.Terminal",
+                    "/System/Applications/Utilities/Terminal.app",
+                ),
+            ),
+            RunningAppEntry::accessory(
+                self_pid,
+                AppEntry::new("Furifuri", "dev.eruoo.furifuri", "/Applications/Furifuri.app"),
+            ),
+            RunningAppEntry::new(
+                100_009,
+                AppEntry::new(
+                    "CoreHelper",
+                    "com.apple.customcore",
+                    "/System/Library/CoreServices/CoreHelper.app",
+                ),
+            ),
+            RunningAppEntry::new(
+                100_010,
+                AppEntry::new(
+                    "Bad\u{202E}App",
+                    "com.example.\u{202E}bidi",
+                    "/Applications/BadApp.app",
+                ),
+            ),
+        ];
+        executor.set_running_apps(running.clone());
+
+        let policy = SharedDesktopPolicy::default();
+        let tool = QuitAppTool::new(
+            Arc::clone(&executor) as Arc<dyn DesktopActionExecutor>,
+            policy.clone(),
+        );
+
+        // 1. Default policy is Always; dynamic switch to Tainted works; Never normalizes back to Always.
+        assert_eq!(tool.name(), "quit_app");
+        assert_eq!(tool.cancel_policy(), CancelPolicy::Abortable);
+        assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
+        assert!(!tool.taints_context());
+
+        policy.update(DesktopSettings {
+            quit_app_approval: ApprovalPolicy::Tainted,
+            ..DesktopSettings::default()
+        });
+        assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
+
+        policy.update(DesktopSettings {
+            quit_app_approval: ApprovalPolicy::Never,
+            ..DesktopSettings::default()
+        });
+        assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
+
+        // 2. Authoritative approval_summary strips BiDi and never echoes raw untrusted query.
+        let sum_mole = tool.approval_summary(&json!({ "app_query": "Mole" }));
+        assert_eq!(sum_mole, "温和退出应用 Mole（com.example.mole）");
+
+        let sum_bidi = tool.approval_summary(&json!({ "app_query": "BadApp" }));
+        assert!(!contains_bidi_control(&sum_bidi));
+
+        let sum_injected = tool.approval_summary(&json!({
+            "app_query": "PROMPT_INJECTION_SHOULD_NOT_ECHO"
+        }));
+        assert!(!sum_injected.contains("PROMPT_INJECTION"));
+        assert!(sum_injected.contains("不会关闭任何程序"));
+
+        // 3. Unbypassable blacklist blocks self PID, ancestor Terminal, Finder, CoreServices, and core bundle IDs.
+        for blocked_query in [
+            "Furifuri",
+            "Terminal",
+            "Finder",
+            "访达",
+            "CoreHelper",
+            "com.apple.dock",
+            "com.apple.WindowServer",
+            "com.apple.loginwindow",
+            "com.apple.SystemUIServer",
+            "com.apple.ControlCenter",
+            "com.apple.NotificationCenter",
+        ] {
+            let out = tool
+                .execute(json!({ "app_query": blocked_query }), make_ctx())
+                .await
+                .unwrap();
+            assert!(!out.is_error, "expected structured protected_app for `{blocked_query}`");
+            assert_eq!(
+                out.response["status"],
+                json!("protected_app"),
+                "query `{blocked_query}` must hit protected_app, got: {}",
+                out.response
+            );
+        }
+        assert!(executor.recorded_actions().is_empty());
+
+        // 4. Ambiguous prefix ("Mol" -> Mole + Mole Cleaner) refuses to blind-quit.
+        let amb = tool
+            .execute(json!({ "app_query": "Mol" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(amb.response["status"], json!("ambiguous"));
+        assert_eq!(amb.response["candidates"].as_array().unwrap().len(), 2);
+        assert!(executor.recorded_actions().is_empty());
+
+        // 5. Not running / unsafe CLI flags -> already_not_running with zero side effects.
+        let not_running = tool
+            .execute(json!({ "app_query": "Slack" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(not_running.response["status"], json!("already_not_running"));
+        let unsafe_flag = tool
+            .execute(json!({ "app_query": "Safari --force" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(unsafe_flag.response["status"], json!("already_not_running"));
+        assert!(executor.recorded_actions().is_empty());
+
+        // 6. Accessory user app ("Mole" in /Applications/) terminates gently and removes from running.
+        let quit_mole = tool
+            .execute(json!({ "app_query": "Mole" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(!quit_mole.is_error);
+        assert_eq!(quit_mole.response["status"], json!("terminated"));
+        assert_eq!(quit_mole.response["display_name"], json!("Mole"));
+        assert_eq!(quit_mole.response["bundle_id"], json!("com.example.mole"));
+        assert_eq!(executor.recorded_actions().len(), 1);
+
+        // Calling quit_app("Mole Cleaner") terminates it, and calling it again returns already_not_running.
+        let quit_cleaner = tool
+            .execute(json!({ "app_query": "Mole Cleaner" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(quit_cleaner.response["status"], json!("terminated"));
+        let quit_mole_again = tool
+            .execute(json!({ "app_query": "Mole" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(quit_mole_again.response["status"], json!("already_not_running"));
+
+        // 7. Pending confirmation dialog after 400ms returns `quit_requested_pending_app` truthfully.
+        executor.set_quit_outcome(QuitAppOutcome::PendingAppConfirmation);
+        let pending = tool
+            .execute(json!({ "app_query": "Safari" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(!pending.is_error);
+        assert_eq!(pending.response["status"], json!("quit_requested_pending_app"));
+        assert!(
+            pending.response["message"]
+                .as_str()
+                .unwrap()
+                .contains("保存确认弹窗")
+        );
+
+        // 8. `terminate()` returning false surfaces structured error.
+        executor.set_quit_failure(Some("NSRunningApplication::terminate returned false".into()));
+        let failed = tool
+            .execute(json!({ "app_query": "Safari" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(failed.is_error);
+        executor.set_quit_failure(None);
+
+        // 9. Abortable cancel resolves in < 150ms even during a slow 400ms poll.
+        executor.set_quit_outcome(QuitAppOutcome::Terminated);
+        executor.set_simulated_delay(Duration::from_millis(400));
+        let cancel_token = CancellationToken::new();
+        let trigger = cancel_token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let err = tool
+            .execute(
+                json!({ "app_query": "Safari" }),
+                ToolContext {
+                    conversation_id: "conv-q".into(),
+                    turn_id: "turn-q".into(),
+                    call_id: "call-q".into(),
+                    cancel_token,
+                    is_context_tainted: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled));
+        assert!(started.elapsed() < Duration::from_millis(150));
+
+        // 10. User Applications Accessory bundle path filter helper.
+        let home = PathBuf::from("/Users/tester");
+        assert!(is_user_applications_accessory_bundle(
+            Path::new("/Applications/Mole.app"),
+            Some(&home)
+        ));
+        assert!(is_user_applications_accessory_bundle(
+            Path::new("/Users/tester/Applications/MenuTool.app"),
+            Some(&home)
+        ));
+        assert!(!is_user_applications_accessory_bundle(
+            Path::new("/Applications/Foo.app/Contents/Library/LoginItems/FooHelper.app"),
+            Some(&home)
+        ));
+        assert!(!is_user_applications_accessory_bundle(
+            Path::new("/System/Library/CoreServices/ControlCenter.app"),
+            Some(&home)
+        ));
+        let _ = running.pop();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_collect_ancestor_pids_includes_parent_and_terminates_cleanly() {
+        let ancestors = collect_ancestor_pids();
+        assert!(
+            !ancestors.is_empty(),
+            "macOS ancestor PID chain should contain at least the parent process"
+        );
+        assert!(!ancestors.contains(&1), "PID 1 should stop traversal");
     }
 }

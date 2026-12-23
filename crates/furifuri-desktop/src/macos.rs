@@ -9,7 +9,9 @@
 //! - `NSBundle::bundleWithPath` (read-only Info.plist extraction)
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::fs;
+use std::mem::{MaybeUninit, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -23,8 +25,103 @@ use objc2_foundation::{NSArray, NSBundle, NSError, NSString, NSURL};
 
 use crate::app_index::AppEntry;
 use crate::error::DesktopActionError;
-use crate::executor::DesktopActionExecutor;
+use crate::executor::{
+    DesktopActionExecutor, ProtectedProcessContext, QUIT_POLL_INTERVAL, QUIT_POLL_MAX_STEPS,
+    QuitAppOutcome, RunningAppEntry, is_protected_core_bundle_id, is_protected_running_app,
+    is_user_applications_accessory_bundle,
+};
 use crate::url_guard::validate_and_normalize_url;
+
+/// Darwin `PROC_PIDT_SHORTBSDINFO` flavor constant from `<sys/proc_info.h>`.
+const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+
+/// Maximum ancestor chain depth walked up toward PID 1 (prevents infinite loops on corrupted info).
+const MAX_ANCESTOR_HOPS: usize = 64;
+
+/// Exact macOS ABI layout of `struct proc_bsdshortinfo` (`<sys/proc_info.h>`, 64 bytes).
+#[repr(C)]
+struct ProcBsdShortInfo {
+    pbsi_pid: u32,
+    pbsi_ppid: u32,
+    pbsi_pgid: u32,
+    pbsi_status: u32,
+    pbsi_comm: [u8; 16],
+    pbsi_flags: u32,
+    pbsi_uid: u32,
+    pbsi_gid: u32,
+    pbsi_ruid: u32,
+    pbsi_rgid: u32,
+    pbsi_svuid: u32,
+    pbsi_svgid: u32,
+    pbsi_rfu: u32,
+}
+
+unsafe extern "C" {
+    fn getppid() -> i32;
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut c_void,
+        buffersize: i32,
+    ) -> i32;
+}
+
+/// Queries the parent PID of `pid` on macOS via `libproc`'s `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`.
+/// Returns `None` for invalid PIDs, PID <= 1, or exited processes. Zero external crates and zero
+/// child processes.
+fn parent_pid_of(pid: i32) -> Option<i32> {
+    if pid <= 1 {
+        return None;
+    }
+    let mut info = MaybeUninit::<ProcBsdShortInfo>::zeroed();
+    let expected = size_of::<ProcBsdShortInfo>() as i32;
+    // SAFETY: `info` is a valid aligned `ProcBsdShortInfo` buffer of size `expected`, and
+    // `proc_pidinfo` is provided by macOS libSystem.
+    let written = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast::<c_void>(),
+            expected,
+        )
+    };
+    if written < expected {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` wrote the full `ProcBsdShortInfo` structure.
+    let info = unsafe { info.assume_init() };
+    let ppid = i32::try_from(info.pbsi_ppid).ok()?;
+    (ppid > 0 && ppid != pid).then_some(ppid)
+}
+
+/// Walks the process tree upward from `getppid()` to PID 1 on macOS, collecting all ancestor PIDs
+/// so `quit_app` can never terminate the host terminal / IDE / launcher running `nsh dev`.
+pub fn collect_ancestor_pids() -> HashSet<i32> {
+    let mut ancestors = HashSet::new();
+    // SAFETY: `getppid` is an async-signal-safe POSIX syscall with no preconditions.
+    let mut cur = unsafe { getppid() };
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        if cur <= 1 || !ancestors.insert(cur) {
+            break;
+        }
+        match parent_pid_of(cur) {
+            Some(next) if next > 1 => cur = next,
+            _ => break,
+        }
+    }
+    ancestors
+}
+
+fn current_process_bundle_id() -> Option<String> {
+    autoreleasepool(|_| {
+        NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|s| s.to_string().trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
 
 /// Bounded directory recursion depth below each application root (prevents full-disk walks).
 const MAX_SCAN_DEPTH: usize = 2;
@@ -177,6 +274,207 @@ impl DesktopActionExecutor for MacOsDesktopExecutor {
             });
         }
         Ok(entries)
+    }
+
+    fn protected_process_context(&self) -> ProtectedProcessContext {
+        ProtectedProcessContext {
+            self_pid: std::process::id() as i32,
+            self_bundle_id: current_process_bundle_id(),
+            ancestor_pids: collect_ancestor_pids(),
+        }
+    }
+
+    fn list_running_apps(&self) -> Result<Vec<RunningAppEntry>, DesktopActionError> {
+        let protected_ctx = self.protected_process_context();
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        Ok(autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let running = workspace.runningApplications();
+            let count = running.count();
+            let mut entries = Vec::new();
+
+            for idx in 0..count {
+                let app = running.objectAtIndex(idx);
+                if app.isTerminated() {
+                    continue;
+                }
+                let pid = app.processIdentifier();
+                if pid <= 0 {
+                    continue;
+                }
+
+                let policy = app.activationPolicy();
+                let is_self_or_ancestor =
+                    pid == protected_ctx.self_pid || protected_ctx.ancestor_pids.contains(&pid);
+                let bundle_path = app
+                    .bundleURL()
+                    .and_then(|u| u.path())
+                    .map(|p| PathBuf::from(p.to_string()));
+                let bundle_id = app
+                    .bundleIdentifier()
+                    .map(|s| s.to_string().trim().to_owned())
+                    .unwrap_or_default();
+
+                let include_as_regular = policy == NSApplicationActivationPolicy::Regular;
+                let include_as_user_accessory = policy == NSApplicationActivationPolicy::Accessory
+                    && !is_protected_core_bundle_id(&bundle_id)
+                    && bundle_path.as_deref().is_some_and(|p| {
+                        is_user_applications_accessory_bundle(p, home_dir.as_deref())
+                    });
+
+                if !include_as_regular && !include_as_user_accessory && !is_self_or_ancestor {
+                    continue;
+                }
+
+                let entry = if let Some(ref app_path) = bundle_path
+                    && let Some(mut inspected) = inspect_app_bundle(app_path)
+                {
+                    if inspected.bundle_id.is_empty() && !bundle_id.is_empty() {
+                        inspected.bundle_id = bundle_id.clone();
+                    }
+                    if let Some(loc) = app.localizedName() {
+                        let loc_str = loc.to_string();
+                        if !loc_str.trim().is_empty()
+                            && !loc_str.eq_ignore_ascii_case(&inspected.display_name)
+                            && !inspected
+                                .aliases
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(&loc_str))
+                        {
+                            inspected.aliases.push(loc_str);
+                        }
+                    }
+                    inspected
+                } else {
+                    let app_path = bundle_path.unwrap_or_default();
+                    let display_name = app
+                        .localizedName()
+                        .map(|s| s.to_string().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            app_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_default();
+                    if display_name.is_empty() && bundle_id.is_empty() {
+                        continue;
+                    }
+                    AppEntry::new(display_name, bundle_id, app_path)
+                };
+
+                entries.push(RunningAppEntry {
+                    pid,
+                    entry,
+                    is_accessory: policy == NSApplicationActivationPolicy::Accessory,
+                });
+            }
+
+            entries.sort_by(|a, b| {
+                a.entry
+                    .display_name
+                    .to_lowercase()
+                    .cmp(&b.entry.display_name.to_lowercase())
+                    .then_with(|| a.entry.bundle_id.cmp(&b.entry.bundle_id))
+                    .then_with(|| a.pid.cmp(&b.pid))
+            });
+            entries
+        }))
+    }
+
+    fn quit_app(
+        &self,
+        target: &RunningAppEntry,
+        cancel_check: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<QuitAppOutcome, DesktopActionError> {
+        let protected_ctx = self.protected_process_context();
+        if let Some(reason) = is_protected_running_app(target, &protected_ctx) {
+            return Err(DesktopActionError::SecurityBlocked(format!(
+                "refused to quit protected application `{}` ({reason})",
+                target.entry.display_name
+            )));
+        }
+
+        if cancel_check() {
+            return Err(DesktopActionError::TimedOut(
+                "quit_app cancelled before sending terminate request".to_owned(),
+            ));
+        }
+
+        // Send strictly gentle `NSRunningApplication::terminate()` — NEVER `forceTerminate()`.
+        let initial_outcome = autoreleasepool(|_| -> Result<Option<QuitAppOutcome>, DesktopActionError> {
+            let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid)
+            else {
+                return Ok(Some(QuitAppOutcome::AlreadyNotRunning));
+            };
+
+            // Guard against PID reuse between enumeration and termination.
+            if !target.entry.bundle_id.trim().is_empty() {
+                let live_bid = app
+                    .bundleIdentifier()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if !live_bid.is_empty()
+                    && !live_bid.eq_ignore_ascii_case(target.entry.bundle_id.trim())
+                {
+                    return Ok(Some(QuitAppOutcome::AlreadyNotRunning));
+                }
+            }
+
+            if app.isTerminated() {
+                return Ok(Some(QuitAppOutcome::Terminated));
+            }
+
+            if !app.terminate() {
+                return Err(DesktopActionError::ExecutionFailed(format!(
+                    "NSRunningApplication::terminate returned false for `{}` ({})",
+                    target.entry.display_name, target.entry.bundle_id
+                )));
+            }
+
+            if app.isTerminated() {
+                return Ok(Some(QuitAppOutcome::Terminated));
+            }
+
+            Ok(None)
+        })?;
+
+        if let Some(done) = initial_outcome {
+            return Ok(done);
+        }
+
+        // Poll `isTerminated()` up to 400ms (8 x 50ms), checking `cancel_check` each step.
+        for _ in 0..QUIT_POLL_MAX_STEPS {
+            if cancel_check() {
+                return Err(DesktopActionError::TimedOut(
+                    "quit_app cancelled while awaiting termination".to_owned(),
+                ));
+            }
+            std::thread::sleep(QUIT_POLL_INTERVAL);
+            if cancel_check() {
+                return Err(DesktopActionError::TimedOut(
+                    "quit_app cancelled while awaiting termination".to_owned(),
+                ));
+            }
+
+            let terminated = autoreleasepool(|_| {
+                match NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid) {
+                    None => true,
+                    Some(app) => app.isTerminated(),
+                }
+            });
+            if terminated {
+                return Ok(QuitAppOutcome::Terminated);
+            }
+        }
+
+        Ok(QuitAppOutcome::PendingAppConfirmation)
     }
 
     fn launch_app(&self, entry: &AppEntry) -> Result<(), DesktopActionError> {

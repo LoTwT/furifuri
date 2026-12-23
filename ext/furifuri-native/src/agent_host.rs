@@ -830,9 +830,9 @@ pub(crate) struct AgentHost {
 
 impl AgentHost {
     /// Builds the default [`ToolRegistry`] combining Furifuri's 3 built-in safe M1 tools
-    /// with all 4 M3 desktop tools (`open_app`, `open_url`, `reveal_path`, `capture_screen`),
-    /// sharing `desktop_policy` and `blobs` for immediate runtime settings updates and
-    /// content-addressed screenshot persistence.
+    /// with all 5 desktop tools (`open_app`, `open_url`, `quit_app`, `reveal_path`,
+    /// `capture_screen`), sharing `desktop_policy` and `blobs` for immediate runtime settings
+    /// updates and content-addressed screenshot persistence.
     pub(crate) fn build_default_tool_registry(
         action_executor: Arc<dyn DesktopActionExecutor>,
         capture_executor: Arc<dyn ScreenCaptureExecutor>,
@@ -1530,7 +1530,7 @@ impl AgentHost {
             ScreenCapturePermissionStatus::Denied => {
                 return ComposerScreenCaptureOutcome {
                     ok: false,
-                    status: "permission_required".to_owned(),
+                    status: "os_permission_required".to_owned(),
                     message: Some(
                         "未授予屏幕录制权限，请先在「设置 → Desktop Actions Security」中点击“请求屏幕录制权限”并在系统设置中开启。"
                             .to_owned(),
@@ -1688,7 +1688,7 @@ impl AgentHost {
                 Ok(Ok(Err(DesktopError::PermissionRequired(msg)))) => {
                     ComposerScreenCaptureOutcome {
                         ok: false,
-                        status: "permission_required".to_owned(),
+                        status: "os_permission_required".to_owned(),
                         message: Some(msg),
                         blob_id: None,
                         mime: None,
@@ -5474,6 +5474,7 @@ mod tests {
         updated_settings.desktop = DesktopSettings {
             open_app_approval: ApprovalPolicy::Always,
             open_url_approval: ApprovalPolicy::Always,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
         };
         host.save_settings(updated_settings).unwrap();
@@ -5644,6 +5645,7 @@ mod tests {
         settings.desktop = DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: true,
         };
         host.save_settings(settings).unwrap();
@@ -5915,6 +5917,174 @@ mod tests {
             })
             .unwrap();
         assert!(crud_ok);
+
+        assert!(reset_test_runtime_state());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end M4-PR0 native integration test:
+    /// 1. `AgentHost` registers `quit_app` alongside all desktop + memory tools while keeping
+    ///    plain voice turns strictly on `SpeechLane::FastTrack` (`has_heavy_tools == false`);
+    /// 2. `quit_app` defaults to `ApprovalPolicy::Always` (pauses for approval on a clean turn,
+    ///    renders authoritative summary, and executes gently via `MockDesktopExecutor`);
+    /// 3. Live `save_settings` switching `quit_app_approval` to `Tainted` updates
+    ///    `SharedDesktopPolicy` immediately without restart so a subsequent clean turn runs
+    ///    without an approval prompt, while protected apps (`Finder`) return `protected_app`.
+    #[test]
+    fn m4_pr0_quit_app_host_wiring_policy_sync_and_fast_track_guardrail() {
+        use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk, ProviderFunctionCall};
+        use furifuri_core::{ApprovalPolicy, DesktopSettings, TurnStatus};
+        use furifuri_desktop::RecordedDesktopAction;
+        use furifuri_voice::router::{SpeechLane, classify_lane};
+        use serde_json::json;
+
+        fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            pred()
+        }
+
+        fn make_fc(call_id: &str, name: &str, args: serde_json::Value) -> MockStreamChunk {
+            MockStreamChunk::FunctionCall(ProviderFunctionCall {
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                provider_raw_json: json!({
+                    "functionCall": { "name": name, "args": args }
+                })
+                .to_string(),
+                args,
+                thought_signature: None,
+            })
+        }
+
+        let _lock = test_bridge_lock();
+        let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-test-m4-pr0-quit-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mock_llm = Arc::new(MockLlmProvider::new());
+        // Turn 1: Clean turn calls quit_app("Mole") under default `Always` -> requires approval!
+        mock_llm.push_step(MockStep::new(vec![make_fc(
+            "call-quit-mole",
+            "quit_app",
+            json!({ "app_query": "Mole" }),
+        )]));
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::Text(
+            "已经温和退出 Mole。".into(),
+        )]));
+        // Turn 2: After switching quit_app_approval to `Tainted`, clean turn calls quit_app("Safari") -> no approval prompt!
+        mock_llm.push_step(MockStep::new(vec![make_fc(
+            "call-quit-safari",
+            "quit_app",
+            json!({ "app_query": "Safari" }),
+        )]));
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::Text(
+            "已经温和退出 Safari。".into(),
+        )]));
+
+        let desktop_executor = Arc::new(MockDesktopExecutor::with_sample_apps());
+        let capture_executor = Arc::new(MockScreenCaptureExecutor::new(
+            ScreenCapturePermissionStatus::Granted,
+        ));
+        let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+        let last_screen_capture = Arc::new(Mutex::new(None));
+        let desktop_policy = SharedDesktopPolicy::default();
+        let tools = AgentHost::build_default_tool_registry(
+            Arc::clone(&desktop_executor) as Arc<dyn DesktopActionExecutor>,
+            Arc::clone(&capture_executor) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            desktop_policy.clone(),
+            Some(make_screen_capture_notice_callback(Arc::clone(
+                &last_screen_capture,
+            ))),
+        );
+        assert!(tools.get("quit_app").is_some());
+
+        let host = install_test_host_with_screen_capture(
+            dir.clone(),
+            Arc::clone(&blobs),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::clone(&mock_llm) as Arc<dyn AgentLlmProvider>,
+            tools,
+            desktop_policy,
+            Arc::clone(&capture_executor) as Arc<dyn ScreenCaptureExecutor>,
+            last_screen_capture,
+        )
+        .unwrap();
+
+        // Guardrail: mounting ALL desktop (including quit_app) + memory tools keeps plain voice
+        // turns strictly `has_heavy_tools == false` -> `SpeechLane::FastTrack`.
+        let plain_voice = TurnInput::text("帮我关掉 Mole", InputProvenance::UserVoice);
+        let speech_ctx = build_turn_speech_context("turn-m4-pr0-fast".into(), &plain_voice);
+        assert!(!speech_ctx.has_heavy_tools);
+        assert_eq!(
+            classify_lane(OutputSafetyMode::Auto, &speech_ctx),
+            SpeechLane::FastTrack
+        );
+
+        // Turn 1: Default Always policy requires explicit approval on clean turn.
+        let (conv_id, turn1_id, _) = host.send_turn(None, plain_voice).unwrap();
+        let mut pending = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            pending = host
+                .runtime
+                .pending_approval_ids()
+                .into_iter()
+                .filter_map(|id| host.runtime.pending_approval_info(&id))
+                .find(|info| info.turn_id == turn1_id);
+            pending.is_some()
+        }));
+        let apr = pending.unwrap();
+        assert_eq!(apr.tool_name, "quit_app");
+        assert_eq!(apr.summary, "温和退出应用 Mole（com.example.mole）");
+        host.resolve_approval(&apr.request_id, true, None).unwrap();
+
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.store()
+                .get_turn(&turn1_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+        assert!(matches!(
+            desktop_executor.recorded_actions().as_slice(),
+            [RecordedDesktopAction::QuitApp(r)] if r.entry.bundle_id == "com.example.mole"
+        ));
+
+        // Turn 2: Switch `quit_app_approval` to `Tainted` live -> clean turn executes without prompt.
+        desktop_executor.clear_recorded();
+        let mut settings = host.get_settings();
+        settings.desktop = DesktopSettings {
+            quit_app_approval: ApprovalPolicy::Tainted,
+            ..settings.desktop
+        };
+        host.save_settings(settings).unwrap();
+
+        let (_, turn2_id, _) = host
+            .send_turn(
+                Some(conv_id),
+                TurnInput::text("再帮我关掉 Safari", InputProvenance::UserTyped),
+            )
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.store()
+                .get_turn(&turn2_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        }));
+        assert!(matches!(
+            desktop_executor.recorded_actions().as_slice(),
+            [RecordedDesktopAction::QuitApp(r)] if r.entry.bundle_id == "com.apple.Safari"
+        ));
 
         assert!(reset_test_runtime_state());
         let _ = fs::remove_dir_all(&dir);

@@ -444,4 +444,153 @@ for (const platform of ["macos", "windows"] as const) {
       AgentBridge.resetTestRuntime();
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // M4-PR0 E2E 6: Clicking "允许按需看屏" toggle (WITHOUT clicking bottom Save
+  // Settings) immediately persists to native settings.json & SharedDesktopPolicy,
+  // preserves unsaved text input edits with sticky unsaved bar, and unblocks
+  // `capture_screen` immediately.
+  // ---------------------------------------------------------------------------
+  test(`[${platform}] M4-PR0 E2E 6: Settings toggles persist immediately without clicking Save Settings, preserve unsaved text edits, and unblock capture_screen`, async () => {
+    const dataDir = makeTempDataDir(`m4-pr0-instant-save-${platform}`);
+    const configured = AgentBridge.configureTestMockRuntime(
+      JSON.stringify({
+        data_dir: dataDir,
+        initial_api_key: "AIzaSyM4Pr0InstantSaveTest",
+        screen_capture_permission: "granted",
+        screen_capture_enabled: false,
+        coalesce_window_ms: 20,
+        steps: [
+          {
+            chunks: [
+              {
+                type: "function_call",
+                call_id: "call-cap-before-toggle",
+                name: "capture_screen",
+                args: { reason: "check before toggle" },
+              },
+            ],
+          },
+          {
+            chunks: [{ type: "text", text: "应用内按需看屏开关目前关闭。" }],
+          },
+          {
+            chunks: [
+              {
+                type: "function_call",
+                call_id: "call-cap-after-toggle",
+                name: "capture_screen",
+                args: { reason: "check after instant toggle" },
+              },
+            ],
+          },
+          {
+            chunks: [{ type: "text", text: "即时开启开关后已成功看到屏幕。" }],
+          },
+        ],
+      }),
+    );
+    expect(configured).toBe(true);
+    setScreenCaptureNoticeDurationMs(220);
+
+    const app = await open("../../App.tsx", {
+      platform,
+      width: 1120,
+      height: 760,
+      host: { params: { capsuleAutoHideDelayMs: 60 } },
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    try {
+      await app.reopen();
+      await app.press("id:main-toggle-settings");
+      await app.waitUntil(() => app.shows("id:settings-desktop-screen-capture-toggle"));
+
+      // 1. Before toggle: screenCaptureEnabled is false, quitAppApproval defaults to "always",
+      //    and sticky unsaved bar is hidden.
+      expect(AgentBridge.getSettings().desktop?.screenCaptureEnabled).toBe(false);
+      expect(AgentBridge.getSettings().desktop?.quitAppApproval).toBe("always");
+      expect(app.shows("id:settings-unsaved-bar")).toBe(false);
+
+      // Trigger capture_screen while app toggle is OFF -> returns disabled_in_app_settings with os_permission="granted".
+      const ackBefore = AgentBridge.sendTurn({
+        text: "先试着看一眼屏幕",
+        provenance: "user_typed",
+      });
+      expect(ackBefore.accepted).toBe(true);
+      await app.waitUntil(() =>
+        UiBridge.getSnapshot().blocks.some(
+          (b) => b.content.includes("应用内按需看屏开关目前关闭") && b.completed,
+        ),
+      );
+      const beforeToolBlock = UiBridge.getSnapshot().blocks.find(
+        (b) => b.meta?.metaType === "tool_call" && b.meta.callId === "call-cap-before-toggle",
+      );
+      expect(beforeToolBlock?.meta?.resultJson).toContain('"disabled_in_app_settings"');
+      expect(beforeToolBlock?.meta?.resultJson).toContain('"os_permission":"granted"');
+
+      // 2. Type an unsaved text edit -> sticky unsaved bar appears at bottom.
+      await app.clear("id:settings-persona-companion-name");
+      await app.type("id:settings-persona-companion-name", "MochiDraft");
+      await app.waitUntil(() => app.shows("id:settings-unsaved-bar"));
+      expect(app.shows("id:settings-unsaved-save-button")).toBe(true);
+
+      // 3. Click ONLY the "允许按需看屏" toggle and quit_app "Tainted" button — DO NOT click Save Settings!
+      await app.press("id:settings-desktop-screen-capture-toggle");
+      await app.press("id:settings-desktop-quit-app-tainted");
+      await app.waitUntil(
+        () =>
+          AgentBridge.getSettings().desktop?.screenCaptureEnabled === true &&
+          AgentBridge.getSettings().desktop?.quitAppApproval === "tainted",
+      );
+      expect(AgentBridge.getScreenCaptureStatus().enabled).toBe(true);
+
+      // Unsaved text input edit MUST be preserved (never wiped by instant toggle save) and sticky bar remains visible.
+      expect(app.value("id:settings-persona-companion-name")).toBe("MochiDraft");
+      expect(AgentBridge.getSettings().persona?.companionName).toBe("Furifuri");
+      expect(app.shows("id:settings-unsaved-bar")).toBe(true);
+
+      // 4. Immediately invoke capture_screen WITHOUT ever clicking Save Settings -> MUST succeed!
+      const ackAfter = AgentBridge.sendTurn({
+        text: "现在再看一眼屏幕",
+        provenance: "user_typed",
+      });
+      expect(ackAfter.accepted).toBe(true);
+      await app.waitUntil(
+        () =>
+          app.windowIds().includes("capsule") &&
+          app.shows("id:capsule-screen-capture-badge"),
+      );
+      await app.waitUntil(() =>
+        UiBridge.getSnapshot().blocks.some(
+          (b) => b.content.includes("即时开启开关后已成功看到屏幕") && b.completed,
+        ),
+      );
+      const afterToolBlock = UiBridge.getSnapshot().blocks.find(
+        (b) => b.meta?.metaType === "tool_call" && b.meta.callId === "call-cap-after-toggle",
+      );
+      expect(afterToolBlock?.meta?.resultJson).toContain('"status":"ok"');
+      expect(afterToolBlock?.meta?.resultJson).not.toContain("disabled_in_app_settings");
+
+      // 5. Clicking sticky bar's Save Settings persists the text edit and hides the bar cleanly.
+      await app.press("id:settings-unsaved-save-button");
+      await app.waitUntil(
+        () =>
+          AgentBridge.getSettings().persona?.companionName === "MochiDraft" &&
+          !app.shows("id:settings-unsaved-bar"),
+      );
+      expect(AgentBridge.getSettings().desktop?.screenCaptureEnabled).toBe(true);
+      expect(AgentBridge.getSettings().desktop?.quitAppApproval).toBe("tainted");
+    } finally {
+      setScreenCaptureNoticeDurationMs(3000);
+      clearScreenCapturePrivacyNotice();
+      AgentBridge.resetTestRuntime();
+    }
+  });
 }

@@ -4808,7 +4808,7 @@ async fn m3_pr3_memory_tools_taint_approval_injection_and_disable_toggle() {
         !last_sys.contains("<user_memories>"),
         "memory_enabled=false must NOT inject <user_memories>: {last_sys}"
     );
-    // Verify tool output persisted as disabled_by_user.
+    // Verify tool output persisted as disabled_in_app_settings.
     let items = store.turn_items_all("conv-m3-mem");
     let has_disabled_resp = items.iter().any(|item| {
         matches!(
@@ -4817,10 +4817,13 @@ async fn m3_pr3_memory_tools_taint_approval_injection_and_disable_toggle() {
                 ref name,
                 ref response,
                 ..
-            }) if name == "remember_fact" && response["status"] == json!("disabled_by_user")
+            }) if name == "remember_fact" && response["status"] == json!("disabled_in_app_settings")
         )
     });
-    assert!(has_disabled_resp, "expected disabled_by_user FunctionResponse");
+    assert!(
+        has_disabled_resp,
+        "expected disabled_in_app_settings FunctionResponse"
+    );
 }
 
 /// M3-PR3 Follow-up-2: Single-step parallel `[capture_screen_stub, remember_fact]` in BOTH

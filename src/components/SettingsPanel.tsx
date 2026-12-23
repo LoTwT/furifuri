@@ -6,6 +6,7 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
 } from "nsh";
 import { Input } from "nsh/base";
@@ -79,6 +80,23 @@ export const DESKTOP_APPROVAL_OPTIONS: ReadonlyArray<{
   },
 ];
 
+export const QUIT_APP_APPROVAL_OPTIONS: ReadonlyArray<{
+  value: "always" | "tainted";
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "always",
+    label: "Always (Default)",
+    description: "Confirm every quit_app invocation",
+  },
+  {
+    value: "tainted",
+    label: "Tainted",
+    description: "Confirm only when context is tainted",
+  },
+];
+
 const VALID_DESKTOP_APPROVAL_POLICIES = new Set(["tainted", "always"]);
 
 export const MEMORY_CATEGORY_OPTIONS: ReadonlyArray<{
@@ -144,6 +162,7 @@ export function defaultDesktopSettingsView(): JsDesktopSettingsView {
   return {
     openAppApproval: "tainted",
     openUrlApproval: "tainted",
+    quitAppApproval: "always",
     screenCaptureEnabled: false,
   };
 }
@@ -160,9 +179,15 @@ export function normalizeDesktopSettings(
   const openUrl = VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openUrlApproval)
     ? desktop.openUrlApproval
     : base.openUrlApproval;
+  const quitApp =
+    desktop.quitAppApproval &&
+    VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.quitAppApproval)
+      ? desktop.quitAppApproval
+      : base.quitAppApproval;
   return {
     openAppApproval: openApp,
     openUrlApproval: openUrl,
+    quitAppApproval: quitApp,
     screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled ?? false),
   };
 }
@@ -189,6 +214,10 @@ export function validateDesktopSettings(
   }
   if (!VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openUrlApproval)) {
     return `Unsupported open_url approval policy "${desktop.openUrlApproval}".`;
+  }
+  const quitPolicy = desktop.quitAppApproval ?? "always";
+  if (!VALID_DESKTOP_APPROVAL_POLICIES.has(quitPolicy)) {
+    return `Unsupported quit_app approval policy "${quitPolicy}".`;
   }
   return null;
 }
@@ -496,13 +525,164 @@ export interface SettingsPanelProps {
  * - Output safety valve (`Auto` / `Silent` / `VoiceFirst`), PTT key binding, L0 micro-badge toggle
  * - Async connectivity probe (`Promise<JsConnectivityResult>`) with loading, latency, and error states
  */
+interface InstantSettingsSlice {
+  outputSafetyMode: string;
+  showL0Badge: boolean;
+  openAppApproval: string;
+  openUrlApproval: string;
+  quitAppApproval: string;
+  screenCaptureEnabled: boolean;
+  memoryEnabled: boolean;
+}
+
+function extractInstantSlice(settings: JsSettingsView): InstantSettingsSlice {
+  const desktop = normalizeDesktopSettings(settings.desktop);
+  const persona = normalizePersonaSettings(settings.persona);
+  return {
+    outputSafetyMode: settings.outputSafetyMode,
+    showL0Badge: Boolean(settings.showL0Badge),
+    openAppApproval: desktop.openAppApproval,
+    openUrlApproval: desktop.openUrlApproval,
+    quitAppApproval: desktop.quitAppApproval ?? "always",
+    screenCaptureEnabled: Boolean(desktop.screenCaptureEnabled),
+    memoryEnabled: Boolean(persona.memoryEnabled),
+  };
+}
+
+function applyInstantSlice(
+  base: JsSettingsView,
+  patch: Partial<InstantSettingsSlice>,
+): JsSettingsView {
+  const next = cloneSettings(base);
+  if (patch.outputSafetyMode !== undefined) {
+    next.outputSafetyMode = patch.outputSafetyMode;
+  }
+  if (patch.showL0Badge !== undefined) {
+    next.showL0Badge = patch.showL0Badge;
+  }
+  const desktop = normalizeDesktopSettings(next.desktop);
+  if (patch.openAppApproval !== undefined) {
+    desktop.openAppApproval = patch.openAppApproval;
+  }
+  if (patch.openUrlApproval !== undefined) {
+    desktop.openUrlApproval = patch.openUrlApproval;
+  }
+  if (patch.quitAppApproval !== undefined) {
+    desktop.quitAppApproval = patch.quitAppApproval;
+  }
+  if (patch.screenCaptureEnabled !== undefined) {
+    desktop.screenCaptureEnabled = patch.screenCaptureEnabled;
+  }
+  next.desktop = desktop;
+
+  const persona = normalizePersonaSettings(next.persona);
+  if (patch.memoryEnabled !== undefined) {
+    persona.memoryEnabled = patch.memoryEnabled;
+  }
+  next.persona = persona;
+  return next;
+}
+
+function serializeFormFields(settings: JsSettingsView): string {
+  const voice = normalizeVoiceSettings(settings.voice);
+  const persona = normalizePersonaSettings(settings.persona);
+  return JSON.stringify({
+    provider: {
+      providerId: settings.provider.providerId,
+      apiBaseUrl: settings.provider.apiBaseUrl,
+      primaryModel: settings.provider.primaryModel,
+      liteModel: settings.provider.liteModel,
+      proxyUrl: settings.provider.proxyUrl ?? null,
+      forceDirect: Boolean(settings.provider.forceDirect),
+      requestTimeoutMs: settings.provider.requestTimeoutMs,
+    },
+    pttBinding: {
+      kind: settings.pttBinding.kind,
+      modifier: settings.pttBinding.modifier ?? null,
+      modifiers: [...settings.pttBinding.modifiers],
+      key: settings.pttBinding.key ?? null,
+    },
+    quickAskShortcut: settings.quickAskShortcut,
+    voice,
+    persona: {
+      companionName: persona.companionName,
+      userNickname: persona.userNickname,
+      personaPrompt: persona.personaPrompt,
+    },
+  });
+}
+
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function hasUnsavedFormEdits(
+  draft: JsSettingsView,
+  saved: JsSettingsView,
+  followUpWindowText: string,
+  nearFieldRatioText: string,
+): boolean {
+  if ((draft.provider.proxyUrl ?? "") !== (saved.provider.proxyUrl ?? "")) return true;
+  if (Boolean(draft.provider.forceDirect) !== Boolean(saved.provider.forceDirect)) return true;
+  if (draft.provider.primaryModel !== saved.provider.primaryModel) return true;
+  if (draft.provider.liteModel !== saved.provider.liteModel) return true;
+
+  if (draft.pttBinding.kind !== saved.pttBinding.kind) return true;
+  if ((draft.pttBinding.modifier ?? null) !== (saved.pttBinding.modifier ?? null)) return true;
+  if ((draft.pttBinding.key ?? null) !== (saved.pttBinding.key ?? null)) return true;
+  if (!areStringArraysEqual(draft.pttBinding.modifiers, saved.pttBinding.modifiers)) return true;
+
+  if (draft.quickAskShortcut !== saved.quickAskShortcut) return true;
+
+  const dv = normalizeVoiceSettings(draft.voice);
+  const sv = normalizeVoiceSettings(saved.voice);
+  if (dv.sttModel !== sv.sttModel) return true;
+  if (dv.ttsBackend !== sv.ttsBackend) return true;
+  if (dv.ttsModel !== sv.ttsModel) return true;
+  if (dv.ttsVoice !== sv.ttsVoice) return true;
+  if ((dv.inputDeviceId ?? null) !== (sv.inputDeviceId ?? null)) return true;
+  if (Boolean(dv.followUpEnabled) !== Boolean(sv.followUpEnabled)) return true;
+  if (Boolean(dv.disableFollowUpOnBluetooth) !== Boolean(sv.disableFollowUpOnBluetooth)) {
+    return true;
+  }
+  if (Boolean(dv.pttChimeEnabled) !== Boolean(sv.pttChimeEnabled)) return true;
+  if (Boolean(dv.hotwordsEnabled) !== Boolean(sv.hotwordsEnabled)) return true;
+  if (followUpWindowText !== String(sv.followUpWindowMs)) return true;
+  if (nearFieldRatioText !== String(sv.nearFieldRmsRatio)) return true;
+
+  const dp = draft.persona ?? defaultPersonaSettingsView();
+  const sp = normalizePersonaSettings(saved.persona);
+  if ((dp.companionName ?? "") !== sp.companionName) return true;
+  if ((dp.userNickname ?? "") !== sp.userNickname) return true;
+  if ((dp.personaPrompt ?? "") !== sp.personaPrompt) return true;
+
+  return false;
+}
+
 export function SettingsPanel(props: SettingsPanelProps) {
   let disposed = false;
   let probeSeq = 0;
 
-  const draft = linkedSignal<JsSettingsView>(() => cloneSettings(readMaybe(props.settings)));
+  // Track only manual-save form fields so instant toggle/policy saves updating `props.settings`
+  // NEVER reset or discard unsaved user edits in text boxes, shortcuts, or voice inputs.
+  const savedFormSig = computed(() => serializeFormFields(readMaybe(props.settings)));
+  const draft = linkedSignal<JsSettingsView>(() => {
+    savedFormSig();
+    return untracked(() => cloneSettings(readMaybe(props.settings)));
+  });
   const secretView = linkedSignal<JsSecretStatusView>(() => ({
     ...readMaybe(props.secretStatus),
+  }));
+
+  // Optimistic instant-save overlay for boolean toggles & segmented policy controls.
+  const instantOverlay = signal<Partial<InstantSettingsSlice>>({});
+  const effectiveInstant = computed<InstantSettingsSlice>(() => ({
+    ...extractInstantSlice(readMaybe(props.settings)),
+    ...instantOverlay(),
   }));
 
   const envOverride = computed(() => isEnvOverrideSource(secretView().source));
@@ -517,6 +697,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
   const saveBusy = signal(false);
   const saveNotice = signal<string | null>(null);
+  const instantSaveBusy = signal(false);
+  const instantSaveNotice = signal<string | null>(null);
   const diagnosticsBusy = signal(false);
   const screenPermBusy = signal(false);
   const screenPermNotice = signal<string | null>(null);
@@ -533,17 +715,134 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const memoryNotice = signal<string | null>(null);
 
   const followUpWindowText = linkedSignal<string>(() => {
-    const voice = normalizeVoiceSettings(readMaybe(props.settings).voice);
+    savedFormSig();
+    const voice = untracked(() => normalizeVoiceSettings(readMaybe(props.settings).voice));
     return String(voice.followUpWindowMs);
   });
   const nearFieldRatioText = linkedSignal<string>(() => {
-    const voice = normalizeVoiceSettings(readMaybe(props.settings).voice);
+    savedFormSig();
+    const voice = untracked(() => normalizeVoiceSettings(readMaybe(props.settings).voice));
     return String(voice.nearFieldRmsRatio);
   });
 
+  const hasUnsavedChanges = computed(() =>
+    hasUnsavedFormEdits(
+      draft(),
+      readMaybe(props.settings),
+      followUpWindowText(),
+      nearFieldRatioText(),
+    ),
+  );
+
+  // Serialized write queue with latest-value coalescing shared by instant toggles and Save Settings.
+  let writeQueueActive = false;
+  let queuedInstantPatch: Partial<InstantSettingsSlice> = {};
+  let queuedFullPayload: JsSettingsView | null = null;
+  let fullSaveWaiters: Array<{
+    resolve: (saved: JsSettingsView | void) => void;
+    reject: (err: unknown) => void;
+  }> = [];
+
+  const reconcileInstantOverlay = (
+    keys: ReadonlyArray<keyof InstantSettingsSlice>,
+    savedSource?: JsSettingsView | void,
+  ) => {
+    const persisted = extractInstantSlice(savedSource ?? readMaybe(props.settings));
+    instantOverlay.update((prev) => {
+      let changed = false;
+      const next: Partial<InstantSettingsSlice> = { ...prev };
+      for (const k of keys) {
+        if (k in queuedInstantPatch) continue;
+        if (k in next && next[k] === persisted[k]) {
+          delete next[k];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  const drainWriteQueue = async () => {
+    if (writeQueueActive || !props.onSaveSettings) return;
+    writeQueueActive = true;
+    try {
+      while (!disposed) {
+        if (queuedFullPayload !== null) {
+          const baseFull = queuedFullPayload;
+          queuedFullPayload = null;
+          const waiters = fullSaveWaiters;
+          fullSaveWaiters = [];
+          const mergedInstant: Partial<InstantSettingsSlice> = {
+            ...instantOverlay(),
+            ...queuedInstantPatch,
+          };
+          const instantKeys = Object.keys(mergedInstant) as Array<keyof InstantSettingsSlice>;
+          queuedInstantPatch = {};
+          const payload = applyInstantSlice(baseFull, mergedInstant);
+
+          try {
+            const saved = await Promise.resolve(props.onSaveSettings(payload));
+            if (!disposed) {
+              reconcileInstantOverlay(instantKeys, saved);
+            }
+            for (const w of waiters) w.resolve(saved);
+          } catch (err) {
+            for (const w of waiters) w.reject(err);
+          }
+          continue;
+        }
+
+        const pendingKeys = Object.keys(queuedInstantPatch) as Array<keyof InstantSettingsSlice>;
+        if (pendingKeys.length === 0) break;
+
+        const batchPatch = queuedInstantPatch;
+        queuedInstantPatch = {};
+        instantSaveBusy.set(true);
+        instantSaveNotice.set("保存中…");
+
+        const effectivePatch: Partial<InstantSettingsSlice> = {
+          ...instantOverlay(),
+          ...batchPatch,
+        };
+        // Persist strictly against the last saved valid form fields + latest instant toggle state
+        // so unsaved / partially-typed text fields are neither prematurely saved nor discarded.
+        const payload = applyInstantSlice(readMaybe(props.settings), effectivePatch);
+
+        try {
+          const saved = await Promise.resolve(props.onSaveSettings(payload));
+          if (disposed) break;
+          reconcileInstantOverlay(pendingKeys, saved);
+          instantSaveNotice.set("已即时保存");
+        } catch (err) {
+          if (disposed) break;
+          instantOverlay.update((prev) => {
+            const next: Partial<InstantSettingsSlice> = { ...prev };
+            for (const k of pendingKeys) {
+              if (!(k in queuedInstantPatch)) {
+                delete next[k];
+              }
+            }
+            return next;
+          });
+          instantSaveNotice.set(`即时保存失败: ${String(err)}`);
+        }
+      }
+    } finally {
+      writeQueueActive = false;
+      if (!disposed) {
+        instantSaveBusy.set(false);
+      }
+    }
+  };
+
+  const persistInstantPatch = (patch: Partial<InstantSettingsSlice>) => {
+    instantOverlay.update((prev) => ({ ...prev, ...patch }));
+    queuedInstantPatch = { ...queuedInstantPatch, ...patch };
+    if (!props.onSaveSettings) return;
+    void drainWriteQueue();
+  };
+
   const currentVoice = () => normalizeVoiceSettings(draft().voice);
-  const currentDesktop = () => normalizeDesktopSettings(draft().desktop);
-  const currentPersona = () => normalizePersonaSettings(draft().persona);
   const currentMemories = () =>
     (props.memories !== undefined ? readMaybe(props.memories) : null) ?? [];
   const currentVoiceStatus = () =>
@@ -559,9 +858,21 @@ export function SettingsPanel(props: SettingsPanelProps) {
     currentAudioTransports().filter((item) => item.kind === "input"),
   );
 
-  // Invalidate any in-flight connectivity probe whenever parent settings or secretStatus change.
+  // Invalidate any in-flight connectivity probe whenever provider config or secretStatus change.
+  const savedProviderSig = computed(() => {
+    const p = readMaybe(props.settings).provider;
+    return JSON.stringify([
+      p.providerId,
+      p.apiBaseUrl,
+      p.primaryModel,
+      p.liteModel,
+      p.proxyUrl ?? null,
+      Boolean(p.forceDirect),
+      p.requestTimeoutMs,
+    ]);
+  });
   const connectivity = linkedSignal<ConnectivityState>(() => {
-    readMaybe(props.settings);
+    savedProviderSig();
     readMaybe(props.secretStatus);
     probeSeq += 1;
     return { phase: "idle" };
@@ -664,15 +975,6 @@ export function SettingsPanel(props: SettingsPanelProps) {
   ) => {
     updateDraft((next) => {
       next.voice = updater(normalizeVoiceSettings(next.voice));
-      return next;
-    });
-  };
-
-  const updateDesktopDraft = (
-    updater: (desktop: JsDesktopSettingsView) => JsDesktopSettingsView,
-  ) => {
-    updateDraft((next) => {
-      next.desktop = updater(normalizeDesktopSettings(next.desktop));
       return next;
     });
   };
@@ -859,7 +1161,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
       return;
     }
 
-    const payload = cloneSettings(draft());
+    const payload = applyInstantSlice(cloneSettings(draft()), effectiveInstant());
     payload.provider.proxyUrl = payload.provider.proxyUrl?.trim() || null;
     payload.provider.primaryModel = payload.provider.primaryModel.trim();
     payload.provider.liteModel = payload.provider.liteModel.trim();
@@ -912,11 +1214,18 @@ export function SettingsPanel(props: SettingsPanelProps) {
       saveNotice.set(`Invalid persona settings: ${personaError}`);
       return;
     }
-    payload.persona = normalizePersonaSettings(rawPersona);
+    payload.persona = normalizePersonaSettings({
+      ...rawPersona,
+      memoryEnabled: effectiveInstant().memoryEnabled,
+    });
 
     saveBusy.set(true);
     try {
-      const saved = await Promise.resolve(props.onSaveSettings(payload));
+      const saved = await new Promise<JsSettingsView | void>((resolve, reject) => {
+        queuedFullPayload = payload;
+        fullSaveWaiters.push({ resolve, reject });
+        void drainWriteQueue();
+      });
       if (disposed) return;
       if (saved) {
         const cloned = cloneSettings(saved);
@@ -925,6 +1234,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         nearFieldRatioText.set(String(normalizeVoiceSettings(cloned.voice).nearFieldRmsRatio));
       }
       saveNotice.set("Settings saved.");
+      instantSaveNotice.set(null);
     } catch (err) {
       if (disposed) return;
       saveNotice.set(`Failed to save settings: ${String(err)}`);
@@ -963,17 +1273,42 @@ export function SettingsPanel(props: SettingsPanelProps) {
   };
 
   return (
-    <Scroll
+    <View
       testID={props.testID ?? "settings-panel"}
-      class="flex-1 rounded-lg border border-border bg-card p-4"
+      class="flex-1 rounded-lg border border-border bg-card overflow-hidden"
     >
-      <View class="gap-4">
-        <View class="gap-0.5">
-          <Text class="text-foreground text-base font-semibold">Settings</Text>
-          <Text class="text-muted-foreground text-xs">
-            Provider credentials, network proxy, voice safety valve, and companion behavior.
-          </Text>
-        </View>
+      <Scroll class="flex-1 p-4">
+        <View class="gap-4">
+          <View class="flex-row items-start justify-between gap-2">
+            <View class="gap-0.5 flex-1">
+              <Text class="text-foreground text-base font-semibold">Settings</Text>
+              <Text class="text-muted-foreground text-xs">
+                Provider credentials, network proxy, voice safety valve, and companion behavior.
+              </Text>
+            </View>
+            {() =>
+              instantSaveNotice() ? (
+                <View
+                  testID="settings-instant-save-notice"
+                  class={
+                    instantSaveBusy()
+                      ? "px-2 py-0.5 rounded-full bg-secondary"
+                      : "px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40"
+                  }
+                >
+                  <Text
+                    class={
+                      instantSaveBusy()
+                        ? "text-secondary-foreground text-[10px] font-medium"
+                        : "text-emerald-600 text-[10px] font-medium"
+                    }
+                  >
+                    {instantSaveNotice()}
+                  </Text>
+                </View>
+              ) : null
+            }
+          </View>
 
         {/* API Key Section */}
         <View
@@ -1175,20 +1510,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 <View
                   testID={`settings-safety-${mode.value}`}
                   class={
-                    draft().outputSafetyMode === mode.value
+                    effectiveInstant().outputSafetyMode === mode.value
                       ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
                       : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
                   }
                   onPress={() =>
-                    updateDraft((next) => {
-                      next.outputSafetyMode = mode.value;
-                      return next;
-                    })
+                    persistInstantPatch({ outputSafetyMode: mode.value })
                   }
                 >
                   <Text
                     class={
-                      draft().outputSafetyMode === mode.value
+                      effectiveInstant().outputSafetyMode === mode.value
                         ? "text-primary-foreground text-xs font-medium"
                         : "text-secondary-foreground text-xs font-medium"
                     }
@@ -1197,7 +1529,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   </Text>
                   <Text
                     class={
-                      draft().outputSafetyMode === mode.value
+                      effectiveInstant().outputSafetyMode === mode.value
                         ? "text-primary-foreground/80 text-[10px]"
                         : "text-muted-foreground text-[10px]"
                     }
@@ -1334,25 +1666,22 @@ export function SettingsPanel(props: SettingsPanelProps) {
             <View
               testID="settings-l0-badge-toggle"
               class={
-                draft().showL0Badge
+                effectiveInstant().showL0Badge
                   ? "px-3 py-1 rounded-full bg-primary"
                   : "px-3 py-1 rounded-full bg-secondary"
               }
               onPress={() =>
-                updateDraft((next) => {
-                  next.showL0Badge = !next.showL0Badge;
-                  return next;
-                })
+                persistInstantPatch({ showL0Badge: !effectiveInstant().showL0Badge })
               }
             >
               <Text
                 class={
-                  draft().showL0Badge
+                  effectiveInstant().showL0Badge
                     ? "text-primary-foreground text-xs font-medium"
                     : "text-secondary-foreground text-xs font-medium"
                 }
               >
-                {draft().showL0Badge ? "L0 Badge: On" : "L0 Badge: Off"}
+                {effectiveInstant().showL0Badge ? "L0 Badge: On" : "L0 Badge: Off"}
               </Text>
             </View>
           </View>
@@ -1757,7 +2086,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               Desktop Actions Security
             </Text>
             <Text class="text-muted-foreground text-[11px]">
-              Approval policy for deterministic open_app and open_url actions (applies immediately on save).
+              Approval policy for deterministic open_app, open_url, and quit_app actions (toggles save immediately).
             </Text>
           </View>
 
@@ -1768,20 +2097,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 <View
                   testID={`settings-desktop-open-app-${option.value}`}
                   class={
-                    currentDesktop().openAppApproval === option.value
+                    effectiveInstant().openAppApproval === option.value
                       ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
                       : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
                   }
                   onPress={() =>
-                    updateDesktopDraft((desktop) => ({
-                      ...desktop,
-                      openAppApproval: option.value,
-                    }))
+                    persistInstantPatch({ openAppApproval: option.value })
                   }
                 >
                   <Text
                     class={
-                      currentDesktop().openAppApproval === option.value
+                      effectiveInstant().openAppApproval === option.value
                         ? "text-primary-foreground text-xs font-medium"
                         : "text-secondary-foreground text-xs font-medium"
                     }
@@ -1790,7 +2116,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   </Text>
                   <Text
                     class={
-                      currentDesktop().openAppApproval === option.value
+                      effectiveInstant().openAppApproval === option.value
                         ? "text-primary-foreground/80 text-[10px]"
                         : "text-muted-foreground text-[10px]"
                     }
@@ -1809,20 +2135,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 <View
                   testID={`settings-desktop-open-url-${option.value}`}
                   class={
-                    currentDesktop().openUrlApproval === option.value
+                    effectiveInstant().openUrlApproval === option.value
                       ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
                       : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
                   }
                   onPress={() =>
-                    updateDesktopDraft((desktop) => ({
-                      ...desktop,
-                      openUrlApproval: option.value,
-                    }))
+                    persistInstantPatch({ openUrlApproval: option.value })
                   }
                 >
                   <Text
                     class={
-                      currentDesktop().openUrlApproval === option.value
+                      effectiveInstant().openUrlApproval === option.value
                         ? "text-primary-foreground text-xs font-medium"
                         : "text-secondary-foreground text-xs font-medium"
                     }
@@ -1831,7 +2154,45 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   </Text>
                   <Text
                     class={
-                      currentDesktop().openUrlApproval === option.value
+                      effectiveInstant().openUrlApproval === option.value
+                        ? "text-primary-foreground/80 text-[10px]"
+                        : "text-muted-foreground text-[10px]"
+                    }
+                  >
+                    {option.description}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+
+          <View class="gap-1.5">
+            <Text class="text-muted-foreground text-[11px]">Quit Application (quit_app)</Text>
+            <View class="flex-row gap-2">
+              {QUIT_APP_APPROVAL_OPTIONS.map((option) => (
+                <View
+                  testID={`settings-desktop-quit-app-${option.value}`}
+                  class={
+                    effectiveInstant().quitAppApproval === option.value
+                      ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
+                      : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
+                  }
+                  onPress={() =>
+                    persistInstantPatch({ quitAppApproval: option.value })
+                  }
+                >
+                  <Text
+                    class={
+                      effectiveInstant().quitAppApproval === option.value
+                        ? "text-primary-foreground text-xs font-medium"
+                        : "text-secondary-foreground text-xs font-medium"
+                    }
+                  >
+                    {option.label}
+                  </Text>
+                  <Text
+                    class={
+                      effectiveInstant().quitAppApproval === option.value
                         ? "text-primary-foreground/80 text-[10px]"
                         : "text-muted-foreground text-[10px]"
                     }
@@ -1860,25 +2221,24 @@ export function SettingsPanel(props: SettingsPanelProps) {
               <View
                 testID="settings-desktop-screen-capture-toggle"
                 class={
-                  currentDesktop().screenCaptureEnabled
+                  effectiveInstant().screenCaptureEnabled
                     ? "px-3 py-1 rounded-full bg-primary"
                     : "px-3 py-1 rounded-full bg-secondary border border-border"
                 }
                 onPress={() =>
-                  updateDesktopDraft((desktop) => ({
-                    ...desktop,
-                    screenCaptureEnabled: !Boolean(desktop.screenCaptureEnabled),
-                  }))
+                  persistInstantPatch({
+                    screenCaptureEnabled: !effectiveInstant().screenCaptureEnabled,
+                  })
                 }
               >
                 <Text
                   class={
-                    currentDesktop().screenCaptureEnabled
+                    effectiveInstant().screenCaptureEnabled
                       ? "text-primary-foreground text-xs font-medium"
                       : "text-secondary-foreground text-xs font-medium"
                   }
                 >
-                  {currentDesktop().screenCaptureEnabled ? "已开启" : "已关闭"}
+                  {effectiveInstant().screenCaptureEnabled ? "已开启" : "已关闭"}
                 </Text>
               </View>
             </View>
@@ -2045,25 +2405,24 @@ export function SettingsPanel(props: SettingsPanelProps) {
             <View
               testID="settings-persona-memory-toggle"
               class={
-                currentPersona().memoryEnabled
+                effectiveInstant().memoryEnabled
                   ? "px-3 py-1 rounded-full bg-primary"
                   : "px-3 py-1 rounded-full bg-secondary border border-border"
               }
               onPress={() =>
-                updatePersonaDraft((persona) => ({
-                  ...persona,
-                  memoryEnabled: !Boolean(persona.memoryEnabled),
-                }))
+                persistInstantPatch({
+                  memoryEnabled: !effectiveInstant().memoryEnabled,
+                })
               }
             >
               <Text
                 class={
-                  currentPersona().memoryEnabled
+                  effectiveInstant().memoryEnabled
                     ? "text-primary-foreground text-xs font-medium"
                     : "text-secondary-foreground text-xs font-medium"
                 }
               >
-                {currentPersona().memoryEnabled ? "已开启" : "已关闭"}
+                {effectiveInstant().memoryEnabled ? "已开启" : "已关闭"}
               </Text>
             </View>
           </View>
@@ -2608,6 +2967,36 @@ export function SettingsPanel(props: SettingsPanelProps) {
           }}
         </View>
       </View>
-    </Scroll>
+      </Scroll>
+
+      {() =>
+        hasUnsavedChanges() ? (
+          <View
+            testID="settings-unsaved-bar"
+            class="px-4 py-2.5 border-t border-border bg-card flex-row items-center justify-between gap-3"
+          >
+            <View class="gap-0.5 flex-1">
+              <Text class="text-foreground text-xs font-medium">
+                有未保存的文本或参数修改
+              </Text>
+              <Text class="text-muted-foreground text-[11px]">
+                开关与策略按钮已即时生效；其余文本框、快捷键或语音参数请点击保存。
+              </Text>
+            </View>
+            <View
+              testID="settings-unsaved-save-button"
+              class="px-3.5 py-1.5 rounded-md bg-primary"
+              onPress={() => {
+                void handleSaveSettings();
+              }}
+            >
+              <Text class="text-primary-foreground text-xs font-medium">
+                {saveBusy() ? "Saving…" : "Save Settings"}
+              </Text>
+            </View>
+          </View>
+        ) : null
+      }
+    </View>
   );
 }

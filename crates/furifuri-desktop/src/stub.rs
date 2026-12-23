@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::app_index::AppEntry;
 use crate::error::{DesktopActionError, DesktopError};
-use crate::executor::DesktopActionExecutor;
+use crate::executor::{DesktopActionExecutor, QuitAppOutcome, RunningAppEntry};
 use crate::screen_capture::{CapturedFrame, ScreenCaptureExecutor, ScreenCapturePermissionStatus};
 
 /// Non-macOS placeholder [`DesktopActionExecutor`] returning explicit `UnsupportedPlatform`
@@ -18,10 +18,26 @@ impl DesktopActionExecutor for StubDesktopExecutor {
         Ok(Vec::new())
     }
 
+    fn list_running_apps(&self) -> Result<Vec<RunningAppEntry>, DesktopActionError> {
+        Ok(Vec::new())
+    }
+
     fn launch_app(&self, entry: &AppEntry) -> Result<(), DesktopActionError> {
         Err(DesktopActionError::UnsupportedPlatform(format!(
             "launching `{}` is not yet implemented on `{}`",
             entry.display_name,
+            std::env::consts::OS
+        )))
+    }
+
+    fn quit_app(
+        &self,
+        target: &RunningAppEntry,
+        _cancel_check: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<QuitAppOutcome, DesktopActionError> {
+        Err(DesktopActionError::UnsupportedPlatform(format!(
+            "quitting `{}` is not yet implemented on `{}`",
+            target.entry.display_name,
             std::env::consts::OS
         )))
     }

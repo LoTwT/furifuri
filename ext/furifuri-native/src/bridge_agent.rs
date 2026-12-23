@@ -587,6 +587,8 @@ pub struct JsDesktopSettingsView {
     pub open_app_approval: String,
     /// `"tainted" | "always"`
     pub open_url_approval: String,
+    /// `"always" | "tainted"` (defaults to `"always"`).
+    pub quit_app_approval: Option<String>,
     /// Opt-in on-demand screen capture master toggle (defaults to `false`).
     pub screen_capture_enabled: Option<bool>,
 }
@@ -597,6 +599,7 @@ impl From<DesktopSettings> for JsDesktopSettingsView {
         Self {
             open_app_approval: normalized.open_app_approval.as_str().to_owned(),
             open_url_approval: normalized.open_url_approval.as_str().to_owned(),
+            quit_app_approval: Some(normalized.quit_app_approval.as_str().to_owned()),
             screen_capture_enabled: Some(normalized.screen_capture_enabled),
         }
     }
@@ -616,9 +619,14 @@ impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
                 None => Err(JsError::Type(format!("unknown {field} `{raw}`"))),
             }
         };
+        let quit_app_approval = match value.quit_app_approval.as_deref() {
+            Some(raw) => parse_desktop_policy("quitAppApproval", raw)?,
+            None => ApprovalPolicy::Always,
+        };
         let settings = Self {
             open_app_approval: parse_desktop_policy("openAppApproval", &value.open_app_approval)?,
             open_url_approval: parse_desktop_policy("openUrlApproval", &value.open_url_approval)?,
+            quit_app_approval,
             screen_capture_enabled: value.screen_capture_enabled.unwrap_or(false),
         };
         settings.validate().map_err(JsError::Type)?;
@@ -935,7 +943,7 @@ impl From<agent_host::ScreenCaptureStatusSnapshot> for JsScreenCaptureStatusView
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsComposerScreenCaptureResult {
     pub ok: bool,
-    /// `"ok" | "permission_required" | "unsupported" | "error"`
+    /// `"ok" | "os_permission_required" | "unsupported" | "error"`
     pub status: String,
     pub message: Option<String>,
     pub blob_id: Option<String>,
@@ -1303,17 +1311,31 @@ impl AgentBridge {
             .desktop
             .as_ref()
             .is_some_and(|d| d.screen_capture_enabled.is_none());
+        let quit_app_omitted = settings
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.quit_app_approval.is_none());
         let mut parsed = AppSettings::try_from(settings)?;
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
-        if voice_omitted || desktop_omitted || screen_capture_omitted || persona_omitted {
+        if voice_omitted
+            || desktop_omitted
+            || screen_capture_omitted
+            || quit_app_omitted
+            || persona_omitted
+        {
             let current = host.get_settings();
             if voice_omitted {
                 parsed.voice = current.voice;
             }
             if desktop_omitted {
                 parsed.desktop = current.desktop;
-            } else if screen_capture_omitted {
-                parsed.desktop.screen_capture_enabled = current.desktop.screen_capture_enabled;
+            } else {
+                if screen_capture_omitted {
+                    parsed.desktop.screen_capture_enabled = current.desktop.screen_capture_enabled;
+                }
+                if quit_app_omitted {
+                    parsed.desktop.quit_app_approval = current.desktop.quit_app_approval;
+                }
             }
             if persona_omitted {
                 parsed.persona = current.persona;
@@ -3131,15 +3153,17 @@ mod tests {
             Some(JsDesktopSettingsView {
                 open_app_approval: "tainted".to_owned(),
                 open_url_approval: "tainted".to_owned(),
+                quit_app_approval: Some("always".to_owned()),
                 screen_capture_enabled: Some(false),
             })
         );
 
-        // Save `always` for open_app, `tainted` for open_url, and `screen_capture_enabled: true`.
+        // Save `always` for open_app, `tainted` for open_url & quit_app, and `screen_capture_enabled: true`.
         let mut next = initial.clone();
         next.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "always".to_owned(),
             open_url_approval: "tainted".to_owned(),
+            quit_app_approval: Some("tainted".to_owned()),
             screen_capture_enabled: Some(true),
         });
         let saved = AgentBridge::save_settings(next).unwrap();
@@ -3148,6 +3172,7 @@ mod tests {
             Some(JsDesktopSettingsView {
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
+                quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
             })
         );
@@ -3161,18 +3186,48 @@ mod tests {
             Some(JsDesktopSettingsView {
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
+                quit_app_approval: Some("tainted".to_owned()),
                 screen_capture_enabled: Some(true),
             })
         );
 
-        // Attempting to weaken policy to `never` is rejected with JsError::Type.
-        let mut invalid = preserved;
+        // Legacy caller omitting `quit_app_approval: None` preserves persisted `tainted`.
+        let mut partial_desktop = preserved.clone();
+        partial_desktop.desktop = Some(JsDesktopSettingsView {
+            open_app_approval: "always".to_owned(),
+            open_url_approval: "tainted".to_owned(),
+            quit_app_approval: None,
+            screen_capture_enabled: None,
+        });
+        let preserved_partial = AgentBridge::save_settings(partial_desktop).unwrap();
+        assert_eq!(
+            preserved_partial.desktop,
+            Some(JsDesktopSettingsView {
+                open_app_approval: "always".to_owned(),
+                open_url_approval: "tainted".to_owned(),
+                quit_app_approval: Some("tainted".to_owned()),
+                screen_capture_enabled: Some(true),
+            })
+        );
+
+        // Attempting to weaken policy to `never` is rejected with JsError::Type (open_app & quit_app).
+        let mut invalid = preserved_partial.clone();
         invalid.desktop = Some(JsDesktopSettingsView {
             open_app_approval: "never".to_owned(),
             open_url_approval: "tainted".to_owned(),
+            quit_app_approval: Some("always".to_owned()),
             screen_capture_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid).is_err());
+
+        let mut invalid_quit = preserved_partial;
+        invalid_quit.desktop = Some(JsDesktopSettingsView {
+            open_app_approval: "tainted".to_owned(),
+            open_url_approval: "tainted".to_owned(),
+            quit_app_approval: Some("never".to_owned()),
+            screen_capture_enabled: Some(false),
+        });
+        assert!(AgentBridge::save_settings(invalid_quit).is_err());
 
         assert!(AgentBridge::reset_test_runtime());
     }
@@ -3198,14 +3253,14 @@ mod tests {
         assert!(status.supported);
         assert_eq!(status.last_captured_at_ms, None);
 
-        // 2. Composer capture while denied returns structured permission_required without blob.
+        // 2. Composer capture while denied returns structured os_permission_required without blob.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let denied_res = rt.block_on(AgentBridge::capture_screen_for_composer());
         assert!(!denied_res.ok);
-        assert_eq!(denied_res.status, "permission_required");
+        assert_eq!(denied_res.status, "os_permission_required");
         assert!(denied_res.blob_id.is_none());
         assert!(denied_res.message.as_deref().is_some_and(|m| !m.is_empty()));
 

@@ -34,6 +34,7 @@ import {
   appSettings,
   audioTransports,
   captureScreenForComposer,
+  formatComposerScreenCaptureError,
   classifyEscapeAction,
   clearApiKey,
   clearMemories,
@@ -171,9 +172,7 @@ export function MainWindow(props: MainWindowProps) {
           res.width && res.height ? ` (${res.width}×${res.height})` : "";
         statusNotice.set(`已附带当前屏幕截图${dims}（BlobStore 内容寻址，零 Base64）。`);
       } else {
-        statusNotice.set(
-          res.message?.trim() || "无法截取当前屏幕，请检查屏幕录制权限设置。",
-        );
+        statusNotice.set(formatComposerScreenCaptureError(res));
       }
     } catch (err) {
       statusNotice.set(`截屏失败: ${String(err)}`);

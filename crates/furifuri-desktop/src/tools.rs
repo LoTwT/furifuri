@@ -2,6 +2,7 @@
 //! on-demand single-frame screen capture tool (`capture_screen`) registered into
 //! [`furifuri_agent::ToolRegistry`] without exposing any app-listing tool.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -13,9 +14,12 @@ use furifuri_core::{
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::app_index::{AppResolution, resolve_app_query, sanitize_summary_text};
+use crate::app_index::{AppEntry, AppResolution, resolve_app_query, sanitize_summary_text};
 use crate::error::DesktopError;
-use crate::executor::DesktopActionExecutor;
+use crate::executor::{
+    DesktopActionExecutor, QuitAppOutcome, RunningAppEntry, is_protected_query,
+    is_protected_running_app,
+};
 use crate::path_guard::expand_and_validate_reveal_path;
 use crate::screen_capture::{
     DEFAULT_SCREEN_CAPTURE_TIMEOUT, ScreenCaptureExecutor, ScreenCaptureNoticeCallback,
@@ -24,6 +28,64 @@ use crate::screen_capture::{
 use crate::url_guard::{
     MAX_APPROVAL_URL_CHARS, format_url_for_approval, validate_and_normalize_url,
 };
+
+struct CancelOnDrop {
+    dropped: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(dropped: Arc<AtomicBool>) -> Self {
+        Self {
+            dropped,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn find_matching_running_apps<'a>(
+    running_apps: &'a [RunningAppEntry],
+    matched: &AppEntry,
+) -> Vec<&'a RunningAppEntry> {
+    if !matched.bundle_id.trim().is_empty() {
+        let by_bid: Vec<&RunningAppEntry> = running_apps
+            .iter()
+            .filter(|r| r.entry.bundle_id.eq_ignore_ascii_case(matched.bundle_id.trim()))
+            .collect();
+        if !by_bid.is_empty() {
+            return by_bid;
+        }
+    }
+    if !matched.app_path.as_os_str().is_empty() {
+        let by_path: Vec<&RunningAppEntry> = running_apps
+            .iter()
+            .filter(|r| r.entry.app_path == matched.app_path)
+            .collect();
+        if !by_path.is_empty() {
+            return by_path;
+        }
+    }
+    running_apps
+        .iter()
+        .filter(|r| {
+            r.entry
+                .display_name
+                .eq_ignore_ascii_case(&matched.display_name)
+        })
+        .collect()
+}
 
 /// Isolates synchronous filesystem / OS metadata reads inside `approval_summary` from
 /// starving a multi-threaded Tokio worker pool while remaining safe on current-thread
@@ -611,22 +673,37 @@ impl AgentTool for CaptureScreenTool {
             }
 
             if !self.policy.snapshot().screen_capture_enabled {
+                let os_perm = self.executor.permission_status();
+                let message = match os_perm {
+                    ScreenCapturePermissionStatus::Granted => {
+                        "macOS 系统屏幕录制权限已授权，仅 Furifuri 应用设置中的「允许按需看屏」开关处于关闭状态，请引导用户在 Furifuri 设置 → Desktop Actions Security 中打开该开关（切勿告知用户缺少系统录屏权限）。"
+                    }
+                    ScreenCapturePermissionStatus::Denied => {
+                        "Furifuri 应用设置中的「允许按需看屏」开关处于关闭状态，且系统屏幕录制权限尚未授权。请引导用户在 Furifuri 设置 → Desktop Actions Security 中先请求屏幕录制权限并开启「允许按需看屏」开关。"
+                    }
+                    ScreenCapturePermissionStatus::Unsupported => {
+                        "Furifuri 应用设置中的「允许按需看屏」开关处于关闭状态，且当前系统暂不支持原生按需截屏。"
+                    }
+                };
                 return Ok(ToolOutput::ok(json!({
-                    "status": "disabled_by_user",
-                    "message": "Screen capture is disabled in Settings. Ask the user to enable 'Allow on-demand screen capture' in Settings -> Desktop Actions Security."
+                    "status": "disabled_in_app_settings",
+                    "os_permission": os_perm.as_str(),
+                    "message": message,
                 })));
             }
 
             match self.executor.permission_status() {
                 ScreenCapturePermissionStatus::Denied => {
                     return Ok(ToolOutput::ok(json!({
-                        "status": "permission_required",
+                        "status": "os_permission_required",
+                        "os_permission": "denied",
                         "message": "Screen Recording permission has not been granted. Ask the user to grant permission in Settings -> Desktop Actions Security."
                     })));
                 }
                 ScreenCapturePermissionStatus::Unsupported => {
                     return Ok(ToolOutput::ok(json!({
                         "status": "unsupported",
+                        "os_permission": "unsupported",
                         "message": "On-demand screen capture is not supported on this OS or platform."
                     })));
                 }
@@ -702,7 +779,8 @@ impl AgentTool for CaptureScreenTool {
                 Ok(Ok(Ok(pair))) => pair,
                 Ok(Ok(Err(DesktopError::PermissionRequired(msg)))) => {
                     return Ok(ToolOutput::ok(json!({
-                        "status": "permission_required",
+                        "status": "os_permission_required",
+                        "os_permission": "denied",
                         "message": msg,
                     })));
                 }
@@ -711,12 +789,15 @@ impl AgentTool for CaptureScreenTool {
                 ))) => {
                     return Ok(ToolOutput::ok(json!({
                         "status": "unsupported",
+                        "os_permission": "unsupported",
                         "message": msg,
                     })));
                 }
                 Ok(Ok(Err(DesktopError::DisabledByUser(msg)))) => {
+                    let os_perm = self.executor.permission_status();
                     return Ok(ToolOutput::ok(json!({
-                        "status": "disabled_by_user",
+                        "status": "disabled_in_app_settings",
+                        "os_permission": os_perm.as_str(),
                         "message": msg,
                     })));
                 }
@@ -781,7 +862,299 @@ impl AgentTool for CaptureScreenTool {
     }
 }
 
-/// Registers only the 3 deterministic M3-PR2a desktop action tools (`open_app`, `open_url`,
+/// Deterministic desktop tool #4: gently requests a currently running application to quit.
+///
+/// - `CancelPolicy::Abortable`, `taints_context() == false`;
+/// - Default `ApprovalPolicy::Always` (switchable to `Tainted` via [`SharedDesktopPolicy`],
+///   never `Never`);
+/// - Hardcoded unbypassable protection blacklist (self PID/bundle, ancestor process chain,
+///   macOS core system bundles & `/System/Library/CoreServices/`);
+/// - Calls only gentle `NSRunningApplication::terminate()` (never `forceTerminate()`) and
+///   polls `isTerminated()` up to 400ms (`50ms x 8`) to distinguish `terminated` vs
+///   `quit_requested_pending_app`.
+pub struct QuitAppTool {
+    executor: Arc<dyn DesktopActionExecutor>,
+    policy: SharedDesktopPolicy,
+}
+
+impl QuitAppTool {
+    pub fn new(executor: Arc<dyn DesktopActionExecutor>, policy: SharedDesktopPolicy) -> Self {
+        Self { executor, policy }
+    }
+}
+
+impl AgentTool for QuitAppTool {
+    fn name(&self) -> &str {
+        "quit_app"
+    }
+
+    fn description(&self) -> &str {
+        "Gently asks a currently running desktop application to quit by name or bundle identifier (never force-quits). Refuses protected system apps, Furifuri itself, and host terminal ancestors; reports when an app is still waiting on a save confirmation dialog."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "app_query": {
+                    "type": "string",
+                    "description": "Running application display name or bundle identifier to gently quit (e.g. 'Safari', 'Mole', 'WeChat', 'com.apple.Safari')."
+                }
+            },
+            "required": ["app_query"]
+        })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> ApprovalPolicy {
+        self.policy.snapshot().quit_app_approval
+    }
+
+    fn action_risk(&self) -> ActionRisk {
+        ActionRisk {
+            reversibility: ActionReversibility::Reversible,
+            egress: ActionEgress::None,
+            scope: ActionScope::App,
+        }
+    }
+
+    fn taints_context(&self) -> bool {
+        false
+    }
+
+    fn approval_summary(&self, args: &Value) -> String {
+        let Some(query) = args.get("app_query").and_then(Value::as_str) else {
+            return "解析运行中的应用（缺少 app_query 参数，不会关闭任何程序）".to_owned();
+        };
+
+        let (running_res, protected_ctx) = run_sync_io(|| {
+            (
+                self.executor.list_running_apps(),
+                self.executor.protected_process_context(),
+            )
+        });
+        let Ok(running_apps) = running_res else {
+            return "解析运行中的应用（运行应用列表暂时不可用，不会关闭未知程序）".to_owned();
+        };
+
+        let entries: Vec<AppEntry> = running_apps.iter().map(|r| r.entry.clone()).collect();
+        match resolve_app_query(&entries, query) {
+            AppResolution::Matched(entry) => {
+                let name = sanitize_summary_text(&entry.display_name, 64);
+                let bundle = sanitize_summary_text(&entry.bundle_id, 96);
+                let matches = find_matching_running_apps(&running_apps, &entry);
+                let is_protected = matches
+                    .iter()
+                    .any(|r| is_protected_running_app(r, &protected_ctx).is_some());
+                if is_protected {
+                    if bundle.is_empty() {
+                        format!("拒绝退出受保护的系统或宿主应用 {name}（已拦截，不会关闭）")
+                    } else {
+                        format!("拒绝退出受保护的系统或宿主应用 {name}（{bundle}）（已拦截，不会关闭）")
+                    }
+                } else if bundle.is_empty() {
+                    format!("温和退出应用 {name}")
+                } else {
+                    format!("温和退出应用 {name}（{bundle}）")
+                }
+            }
+            AppResolution::Ambiguous(candidates) => {
+                let names = candidates
+                    .iter()
+                    .take(3)
+                    .map(|c| sanitize_summary_text(&c.display_name, 32))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                format!(
+                    "解析运行中的应用（存在 {} 个候选项：{}，不会直接关闭）",
+                    candidates.len(),
+                    names
+                )
+            }
+            AppResolution::NotFound => {
+                if is_protected_query(query, &protected_ctx).is_some() {
+                    "拒绝退出受保护的系统或宿主应用（已拦截，不会关闭）".to_owned()
+                } else {
+                    "解析运行中的应用（目标应用当前未运行或无效，不会关闭任何程序）".to_owned()
+                }
+            }
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let Some(query) = args
+                .get("app_query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                return Ok(ToolOutput::err(
+                    "missing required string parameter `app_query`",
+                ));
+            };
+
+            let executor = Arc::clone(&self.executor);
+            let list_handle = tokio::task::spawn_blocking(move || {
+                let running = executor.list_running_apps()?;
+                let protected_ctx = executor.protected_process_context();
+                Ok::<_, DesktopError>((running, protected_ctx))
+            });
+            let (running_apps, protected_ctx) = tokio::select! {
+                biased;
+                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                res = list_handle => match res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
+                    Err(join_err) => {
+                        return Ok(ToolOutput::err(format!(
+                            "desktop running apps task failed: {join_err}"
+                        )));
+                    }
+                },
+            };
+
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let entries: Vec<AppEntry> = running_apps.iter().map(|r| r.entry.clone()).collect();
+            match resolve_app_query(&entries, &query) {
+                AppResolution::Matched(matched_entry) => {
+                    let matched_running = find_matching_running_apps(&running_apps, &matched_entry);
+                    let Some(&primary_target) = matched_running.first() else {
+                        return Ok(ToolOutput::ok(json!({
+                            "status": "already_not_running",
+                            "query": query,
+                            "display_name": matched_entry.display_name,
+                            "bundle_id": matched_entry.bundle_id,
+                        })));
+                    };
+
+                    for candidate in &matched_running {
+                        if let Some(reason) = is_protected_running_app(candidate, &protected_ctx) {
+                            return Ok(ToolOutput::ok(json!({
+                                "status": "protected_app",
+                                "display_name": candidate.entry.display_name,
+                                "bundle_id": candidate.entry.bundle_id,
+                                "reason": reason,
+                                "message": "该应用属于受保护的系统核心进程、Furifuri 自身或当前宿主祖先进程，禁止通过 quit_app 关闭。",
+                            })));
+                        }
+                    }
+
+                    let target = primary_target.clone();
+                    let executor = Arc::clone(&self.executor);
+                    let dropped_flag = Arc::new(AtomicBool::new(false));
+                    let mut drop_guard = CancelOnDrop::new(Arc::clone(&dropped_flag));
+                    let cancel_token = ctx.cancel_token.clone();
+                    let dropped_for_worker = Arc::clone(&dropped_flag);
+                    let target_for_worker = target.clone();
+                    let quit_handle = tokio::task::spawn_blocking(move || {
+                        let cancel_check = move || {
+                            cancel_token.is_cancelled()
+                                || dropped_for_worker.load(Ordering::Acquire)
+                        };
+                        executor.quit_app(&target_for_worker, &cancel_check)
+                    });
+
+                    let quit_res = tokio::select! {
+                        biased;
+                        _ = ctx.cancel_token.cancelled() => {
+                            dropped_flag.store(true, Ordering::Release);
+                            return Err(AgentError::Cancelled);
+                        }
+                        res = quit_handle => {
+                            drop_guard.disarm();
+                            res
+                        }
+                    };
+
+                    match quit_res {
+                        Ok(Ok(QuitAppOutcome::Terminated)) => Ok(ToolOutput::ok(json!({
+                            "status": "terminated",
+                            "display_name": target.entry.display_name,
+                            "bundle_id": target.entry.bundle_id,
+                        }))),
+                        Ok(Ok(QuitAppOutcome::PendingAppConfirmation)) => Ok(ToolOutput::ok(json!({
+                            "status": "quit_requested_pending_app",
+                            "display_name": target.entry.display_name,
+                            "bundle_id": target.entry.bundle_id,
+                            "message": "已发送温和退出请求，但应用尚未退出，可能正在显示保存确认弹窗等待用户处理。",
+                        }))),
+                        Ok(Ok(QuitAppOutcome::AlreadyNotRunning)) => Ok(ToolOutput::ok(json!({
+                            "status": "already_not_running",
+                            "display_name": target.entry.display_name,
+                            "bundle_id": target.entry.bundle_id,
+                        }))),
+                        Ok(Err(DesktopError::SecurityBlocked(msg))) => Ok(ToolOutput::ok(json!({
+                            "status": "protected_app",
+                            "display_name": target.entry.display_name,
+                            "bundle_id": target.entry.bundle_id,
+                            "message": msg,
+                        }))),
+                        Ok(Err(DesktopError::UnsupportedPlatform(msg))) => Ok(ToolOutput::ok(json!({
+                            "status": "unsupported",
+                            "display_name": target.entry.display_name,
+                            "bundle_id": target.entry.bundle_id,
+                            "message": msg,
+                        }))),
+                        Ok(Err(err)) => Ok(ToolOutput::err(err.to_string())),
+                        Err(join_err) => Ok(ToolOutput::err(format!(
+                            "desktop quit_app task failed: {join_err}"
+                        ))),
+                    }
+                }
+                AppResolution::Ambiguous(candidates) => {
+                    let candidate_list: Vec<Value> = candidates
+                        .into_iter()
+                        .map(|c| {
+                            json!({
+                                "display_name": c.display_name,
+                                "bundle_id": c.bundle_id,
+                            })
+                        })
+                        .collect();
+                    Ok(ToolOutput::ok(json!({
+                        "status": "ambiguous",
+                        "query": query,
+                        "candidates": candidate_list,
+                    })))
+                }
+                AppResolution::NotFound => {
+                    if let Some(reason) = is_protected_query(&query, &protected_ctx) {
+                        Ok(ToolOutput::ok(json!({
+                            "status": "protected_app",
+                            "query": query,
+                            "reason": reason,
+                            "message": "该应用属于受保护的系统核心进程、Furifuri 自身或当前宿主祖先进程，禁止通过 quit_app 关闭。",
+                        })))
+                    } else {
+                        Ok(ToolOutput::ok(json!({
+                            "status": "already_not_running",
+                            "query": query,
+                            "message": "目标应用当前未运行，无需退出。",
+                        })))
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Registers the 4 deterministic desktop action tools (`open_app`, `open_url`, `quit_app`,
 /// `reveal_path`) into `registry`. Intentionally never exposes any `list_installed_apps` tool.
 pub fn register_desktop_tools(
     registry: &mut ToolRegistry,
@@ -792,7 +1165,14 @@ pub fn register_desktop_tools(
         Arc::clone(&executor),
         policy.clone(),
     )));
-    registry.register(Arc::new(OpenUrlTool::new(Arc::clone(&executor), policy)));
+    registry.register(Arc::new(OpenUrlTool::new(
+        Arc::clone(&executor),
+        policy.clone(),
+    )));
+    registry.register(Arc::new(QuitAppTool::new(
+        Arc::clone(&executor),
+        policy,
+    )));
     registry.register(Arc::new(RevealPathTool::new(executor)));
 }
 
@@ -811,8 +1191,8 @@ pub fn register_screen_capture_tool(
     registry.register(Arc::new(tool));
 }
 
-/// Registers all 4 M3 desktop tools (`open_app`, `open_url`, `reveal_path`, `capture_screen`)
-/// into `registry`. Intentionally never exposes any `list_installed_apps` tool.
+/// Registers all 5 desktop tools (`open_app`, `open_url`, `quit_app`, `reveal_path`,
+/// `capture_screen`) into `registry`. Intentionally never exposes any `list_installed_apps` tool.
 pub fn register_all_desktop_tools(
     registry: &mut ToolRegistry,
     action_executor: Arc<dyn DesktopActionExecutor>,

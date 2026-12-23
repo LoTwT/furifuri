@@ -1397,26 +1397,32 @@ impl Default for VoiceSettings {
     }
 }
 
+fn default_quit_app_approval() -> ApprovalPolicy {
+    ApprovalPolicy::Always
+}
+
 /// Non-secret desktop action approval policy & privacy settings persisted inside [`AppSettings`].
 ///
-/// Controls whether deterministic desktop actions (`open_app` / `open_url`) require
-/// approval only when the LLM context is tainted (`Tainted`, default) or on every
-/// invocation (`Always`), as well as the opt-in on-demand screen capture master toggle
-/// (`screen_capture_enabled`, strictly `false` by default). `ApprovalPolicy::Never` is
-/// intentionally disallowed for `open_app` / `open_url` so tainted-context exfiltration /
-/// execution guardrails cannot be weakened via settings.
+/// Controls whether deterministic desktop actions (`open_app` / `open_url` / `quit_app`) require
+/// approval only when the LLM context is tainted (`Tainted`) or on every invocation (`Always`),
+/// as well as the opt-in on-demand screen capture master toggle (`screen_capture_enabled`,
+/// strictly `false` by default). `quit_app_approval` defaults to `Always` as a fail-safe.
+/// `ApprovalPolicy::Never` is intentionally disallowed for all three desktop actions so
+/// tainted-context exfiltration / execution / termination guardrails cannot be weakened via settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
     pub open_app_approval: ApprovalPolicy,
     pub open_url_approval: ApprovalPolicy,
+    #[serde(default = "default_quit_app_approval")]
+    pub quit_app_approval: ApprovalPolicy,
     /// Opt-in privacy master toggle for on-demand single-frame screen capture (default: `false`).
     #[serde(default)]
     pub screen_capture_enabled: bool,
 }
 
 impl DesktopSettings {
-    /// Validates that both desktop action approval policies are `Tainted` or `Always`.
+    /// Validates that all desktop action approval policies are `Tainted` or `Always`.
     pub fn validate(&self) -> Result<(), String> {
         if self.open_app_approval == ApprovalPolicy::Never {
             return Err("openAppApproval must be `tainted` or `always`".to_owned());
@@ -1424,17 +1430,23 @@ impl DesktopSettings {
         if self.open_url_approval == ApprovalPolicy::Never {
             return Err("openUrlApproval must be `tainted` or `always`".to_owned());
         }
+        if self.quit_app_approval == ApprovalPolicy::Never {
+            return Err("quitAppApproval must be `tainted` or `always`".to_owned());
+        }
         Ok(())
     }
 
     /// Normalizes hand-edited or legacy deserialized settings into fail-safe bounds
-    /// (`Never` is upgraded to `Tainted`).
+    /// (`Never` is upgraded to `Tainted` for `open_app`/`open_url` and to `Always` for `quit_app`).
     pub fn normalized(mut self) -> Self {
         if self.open_app_approval == ApprovalPolicy::Never {
             self.open_app_approval = ApprovalPolicy::Tainted;
         }
         if self.open_url_approval == ApprovalPolicy::Never {
             self.open_url_approval = ApprovalPolicy::Tainted;
+        }
+        if self.quit_app_approval == ApprovalPolicy::Never {
+            self.quit_app_approval = ApprovalPolicy::Always;
         }
         self
     }
@@ -1445,6 +1457,7 @@ impl Default for DesktopSettings {
         Self {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Always,
             screen_capture_enabled: false,
         }
     }
@@ -2132,11 +2145,13 @@ mod tests {
         assert_eq!(legacy.desktop, DesktopSettings::default());
         assert_eq!(legacy.desktop.open_app_approval, ApprovalPolicy::Tainted);
         assert_eq!(legacy.desktop.open_url_approval, ApprovalPolicy::Tainted);
+        assert_eq!(legacy.desktop.quit_app_approval, ApprovalPolicy::Always);
         assert!(!legacy.desktop.screen_capture_enabled);
         assert_eq!(
             DesktopSettings {
                 open_app_approval: ApprovalPolicy::Never,
                 open_url_approval: ApprovalPolicy::Never,
+                quit_app_approval: ApprovalPolicy::Never,
                 screen_capture_enabled: false,
             }
             .normalized(),
@@ -2145,6 +2160,15 @@ mod tests {
         assert!(DesktopSettings {
             open_app_approval: ApprovalPolicy::Never,
             open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Always,
+            screen_capture_enabled: false,
+        }
+        .validate()
+        .is_err());
+        assert!(DesktopSettings {
+            open_app_approval: ApprovalPolicy::Tainted,
+            open_url_approval: ApprovalPolicy::Tainted,
+            quit_app_approval: ApprovalPolicy::Never,
             screen_capture_enabled: false,
         }
         .validate()
@@ -2152,6 +2176,7 @@ mod tests {
         assert!(DesktopSettings {
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Always,
+            quit_app_approval: ApprovalPolicy::Tainted,
             screen_capture_enabled: true,
         }
         .validate()
