@@ -124,15 +124,17 @@ impl SharedAxSnapshotCache {
 }
 
 /// Callback invoked by [`HighlightElementTool`] to display a click-through overlay highlight
-/// managed by the host (`OverlayHighlightManager`).
+/// managed by the host (`OverlayHighlightManager`). Returns `None` when the host is already
+/// shutting down so no highlight state is materialized after teardown begins.
 pub type OverlayHighlightShowCallback = Arc<
     dyn Fn(
             OverlayHighlightKind,
             OverlayRect,
             Option<String>,
             Option<String>,
+            Option<String>,
             Duration,
-        ) -> OverlayHighlightState
+        ) -> Option<OverlayHighlightState>
         + Send
         + Sync,
 >;
@@ -1856,13 +1858,23 @@ impl AgentTool for HighlightElementTool {
                     })));
                 };
 
-            let state = (self.on_show)(
+            // Re-check cancellation immediately before lighting up the screen so an aborted
+            // turn never flashes a stale overlay highlight.
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let conv_id = (!ctx.conversation_id.trim().is_empty()).then_some(ctx.conversation_id);
+            let Some(state) = (self.on_show)(
                 OverlayHighlightKind::Pointer,
                 rect,
                 resolved_label,
                 None,
+                conv_id,
                 Duration::from_millis(duration_ms),
-            );
+            ) else {
+                return Err(AgentError::Cancelled);
+            };
 
             Ok(ToolOutput::ok(json!({
                 "ok": true,

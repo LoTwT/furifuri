@@ -18,7 +18,7 @@ use furifuri_core::{
     TaskSource, TaskStatus, TaskSummary, ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent,
     VoiceSettings, derive_companion_phase,
 };
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use furifuri_core::OverlayHighlightKind;
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
@@ -2042,9 +2042,9 @@ impl AgentBridge {
             let core_rect = OverlayRect::try_from(rect)?;
             let ttl = duration_ms.map(|ms| std::time::Duration::from_millis(ms.max(10)));
             let host = agent_host::ensure_host().map_err(JsError::Error)?;
-            Ok(host
-                .show_overlay_highlight(parsed_kind, core_rect, label, request_id, ttl)
-                .into())
+            host.show_overlay_highlight(parsed_kind, core_rect, label, request_id, ttl)
+                .map(Into::into)
+                .ok_or_else(|| JsError::Error("overlay manager is shut down".to_owned()))
         }
         #[cfg(not(debug_assertions))]
         {
@@ -4071,6 +4071,404 @@ mod tests {
         assert!(AgentBridge::get_overlay_highlight().is_some());
         let _ = AgentBridge::emergency_stop();
         assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_overlay_priority_bg_fallback_and_non_stealing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mgr = agent_host::OverlayHighlightManager::new(shutdown, Some("conv-a".to_owned()));
+
+        let rect_fg = OverlayRect::new(10, 10, 100, 30).unwrap();
+        let rect_bg1 = OverlayRect::new(200, 20, 120, 32).unwrap();
+        let rect_bg2 = OverlayRect::new(400, 30, 140, 34).unwrap();
+        let rect_ptr = OverlayRect::new(600, 40, 90, 24).unwrap();
+
+        // Pointer shown first; foreground approval supersedes it immediately.
+        mgr.show_pointer(&handle, Some("conv-a".to_owned()), rect_ptr, Some("Ptr".to_owned()), None);
+        assert_eq!(mgr.current().unwrap().kind, OverlayHighlightKind::Pointer);
+
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-fg".to_owned(),
+            "req-fg".to_owned(),
+            false,
+            Some(rect_fg),
+            Some("FG Action".to_owned()),
+            None,
+        );
+        assert_eq!(mgr.current().unwrap().request_id.as_deref(), Some("req-fg"));
+        assert_eq!(mgr.current().unwrap().rect, rect_fg);
+
+        // Concurrent background approvals arrive while req-fg is pending: MUST NOT steal highlight!
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-bg1".to_owned(),
+            "req-bg1".to_owned(),
+            true,
+            Some(rect_bg1),
+            Some("BG 1".to_owned()),
+            None,
+        );
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-bg2".to_owned(),
+            "req-bg2".to_owned(),
+            true,
+            Some(rect_bg2),
+            Some("BG 2".to_owned()),
+            None,
+        );
+        assert_eq!(
+            mgr.current().unwrap().request_id.as_deref(),
+            Some("req-fg"),
+            "background approvals must not preempt foreground approval"
+        );
+
+        // Resolving foreground req-fg automatically falls back to FIFO first background req-bg1.
+        assert!(mgr.resolve_approval("req-fg"));
+        let cur = mgr.current().expect("must fall back to req-bg1");
+        assert_eq!(cur.request_id.as_deref(), Some("req-bg1"));
+        assert_eq!(cur.rect, rect_bg1);
+
+        // Resolving later req-bg2 MUST NOT extinguish req-bg1!
+        assert!(mgr.resolve_approval("req-bg2"));
+        let still_bg1 = mgr.current().expect("resolving req-bg2 must keep req-bg1 lit");
+        assert_eq!(still_bg1.request_id.as_deref(), Some("req-bg1"));
+
+        // A foreground approval with target_rect=None hides req-bg1 while pending (no mis-pointing),
+        // then restoring req-bg1 once resolved.
+        mgr.register_approval_preview(
+            &handle,
+            "conv-a".to_owned(),
+            "turn-fg2".to_owned(),
+            "req-fg-norect".to_owned(),
+            false,
+            None,
+            Some("Quit App".to_owned()),
+            None,
+        );
+        assert!(
+            mgr.current().is_none(),
+            "foreground approval without rect must suppress lower-priority bg rect"
+        );
+        assert!(mgr.resolve_approval("req-fg-norect"));
+        assert_eq!(mgr.current().unwrap().request_id.as_deref(), Some("req-bg1"));
+
+        // Resolving final approval falls back cleanly to unexpired Pointer.
+        assert!(mgr.resolve_approval("req-bg1"));
+        let ptr = mgr.current().expect("should fall back to unexpired pointer");
+        assert_eq!(ptr.kind, OverlayHighlightKind::Pointer);
+        assert_eq!(ptr.rect, rect_ptr);
+    }
+
+    #[test]
+    fn m4_pr3_foreground_interrupt_preserves_bg_approval_while_emergency_stop_clears_all() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-fg-interrupt-vs-bg");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "approval_preview_tool_rect": { "x": 150, "y": 220, "width": 160, "height": 36 },
+            "steps": [
+                {
+                    "chunks": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call-bg-apr",
+                            "name": "mock_approval_preview_action",
+                            "args": { "label": "后台发送" }
+                        }
+                    ]
+                },
+                {
+                    "chunks": [
+                        { "type": "delay", "ms": 2000 },
+                        { "type": "text", "text": "slow foreground" }
+                    ]
+                }
+            ]
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        let conv = AgentBridge::create_conversation(Some("Interrupt Isolation".to_owned()));
+        let _ = AgentBridge::switch_conversation(conv.id.clone()).unwrap();
+
+        // 1. Start background task that blocks awaiting approval with target_rect.
+        let bg_ack = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            text: "后台执行操作".to_owned(),
+            concurrency_policy: Some("background".to_owned()),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        assert!(bg_ack.accepted);
+
+        let mut bg_req_id = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            let Some(ov) = AgentBridge::get_overlay_highlight() else {
+                return false;
+            };
+            if ov.kind == "approval_preview" && ov.label.as_deref() == Some("后台发送") {
+                bg_req_id = ov.request_id.clone();
+                return true;
+            }
+            false
+        }));
+        let bg_req_id = bg_req_id.expect("background approval request_id");
+
+        // 2. Also set a conversation Pointer (hidden beneath pending bg approval) and start a slow
+        //    foreground turn, then interrupt ONLY the foreground turn.
+        let _ = AgentBridge::trigger_test_overlay_highlight(
+            "pointer".to_owned(),
+            JsOverlayRect {
+                x: 20,
+                y: 20,
+                width: 40,
+                height: 20,
+            },
+            Some("FG Ptr".to_owned()),
+            None,
+            Some(5000),
+        )
+        .unwrap();
+        let fg_ack = AgentBridge::send_turn(JsSendTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            text: "前台慢任务".to_owned(),
+            concurrency_policy: Some("interrupt".to_owned()),
+            ..JsSendTurnInput::default()
+        })
+        .unwrap();
+        assert!(fg_ack.accepted);
+
+        // Interrupt foreground turn: MUST NOT extinguish the pending background ApprovalPreview!
+        let interrupt_res = AgentBridge::interrupt_turn(Some(JsInterruptTurnInput {
+            conversation_id: Some(conv.id.clone()),
+            turn_id: Some(fg_ack.turn_id.clone()),
+            reason: Some("user_cancel".to_owned()),
+        }));
+        assert!(interrupt_res.interrupted);
+
+        // Give event pump time to process TurnInterrupted for the foreground turn.
+        std::thread::sleep(Duration::from_millis(80));
+        let still_bg = AgentBridge::get_overlay_highlight()
+            .expect("foreground interrupt MUST preserve pending background ApprovalPreview");
+        assert_eq!(still_bg.kind, "approval_preview");
+        assert_eq!(still_bg.request_id.as_deref(), Some(bg_req_id.as_str()));
+
+        // 3. EmergencyStop globally clears everything (including background ApprovalPreview).
+        let _ = AgentBridge::emergency_stop();
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_inactive_conversation_isolation_switch_recompute_and_delete_cleanup() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-conv-isolation");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        let conv_a = AgentBridge::create_conversation(Some("Conv A".to_owned()));
+        let conv_b = AgentBridge::create_conversation(Some("Conv B".to_owned()));
+        // Activate Conv A.
+        let _ = AgentBridge::switch_conversation(conv_a.id.clone()).unwrap();
+
+        let host = agent_host::ensure_host().unwrap();
+        let rect_a_ptr = OverlayRect::new(30, 30, 80, 24).unwrap();
+        let rect_b_apr = OverlayRect::new(420, 180, 200, 44).unwrap();
+
+        // Pointer active in Conv A.
+        host.overlay_manager().show_pointer(
+            host.rt_handle(),
+            Some(conv_a.id.clone()),
+            rect_a_ptr,
+            Some("Conv A Ptr".to_owned()),
+            None,
+        );
+        assert_eq!(
+            AgentBridge::get_overlay_highlight().unwrap().label.as_deref(),
+            Some("Conv A Ptr")
+        );
+
+        // Non-active Conv B receives an ApprovalRequested: MUST NOT hijack Conv A's desktop!
+        host.overlay_manager().register_approval_preview(
+            host.rt_handle(),
+            conv_b.id.clone(),
+            "turn-b".to_owned(),
+            "req-b".to_owned(),
+            false,
+            Some(rect_b_apr),
+            Some("Conv B Action".to_owned()),
+            None,
+        );
+        let cur_on_a = AgentBridge::get_overlay_highlight().unwrap();
+        assert_eq!(cur_on_a.kind, "pointer");
+        assert_eq!(cur_on_a.label.as_deref(), Some("Conv A Ptr"));
+
+        // Switching to Conv B clears Conv A's Pointer and immediately surfaces Conv B's ApprovalPreview!
+        let _ = AgentBridge::switch_conversation(conv_b.id.clone()).unwrap();
+        let cur_on_b = AgentBridge::get_overlay_highlight()
+            .expect("switching to Conv B must restore its pending ApprovalPreview");
+        assert_eq!(cur_on_b.kind, "approval_preview");
+        assert_eq!(cur_on_b.request_id.as_deref(), Some("req-b"));
+        assert_eq!(cur_on_b.label.as_deref(), Some("Conv B Action"));
+
+        // Switching back to Conv A hides Conv B's approval and does NOT resurrect cleared Pointer.
+        let _ = AgentBridge::switch_conversation(conv_a.id.clone()).unwrap();
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        // Switching back to Conv B restores req-b, then deleting Conv B purges its pending approvals.
+        let _ = AgentBridge::switch_conversation(conv_b.id.clone()).unwrap();
+        assert_eq!(
+            AgentBridge::get_overlay_highlight()
+                .unwrap()
+                .request_id
+                .as_deref(),
+            Some("req-b")
+        );
+        assert!(AgentBridge::delete_conversation(conv_b.id));
+        assert!(AgentBridge::get_overlay_highlight().is_none());
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_pr3_overlay_shutdown_guard_drops_concurrent_show() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mgr = agent_host::OverlayHighlightManager::new(
+            shutdown.clone(),
+            Some("conv-shut".to_owned()),
+        );
+        let rect = OverlayRect::new(100, 100, 120, 40).unwrap();
+
+        assert!(
+            mgr.show_pointer(&handle, Some("conv-shut".to_owned()), rect, Some("Before".to_owned()), None)
+                .is_some()
+        );
+        assert!(mgr.current().is_some());
+
+        // Simulate AgentHost::shutdown(): cancel token FIRST, then clear_all().
+        shutdown.cancel();
+        assert!(mgr.clear_all());
+        assert!(mgr.current().is_none());
+
+        // Any post-shutdown show_pointer / register_approval_preview MUST be dropped cleanly.
+        assert!(
+            mgr.show_pointer(
+                &handle,
+                Some("conv-shut".to_owned()),
+                rect,
+                Some("After Ptr".to_owned()),
+                Some(Duration::from_secs(5)),
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.register_approval_preview(
+                &handle,
+                "conv-shut".to_owned(),
+                "turn-1".to_owned(),
+                "req-after".to_owned(),
+                false,
+                Some(rect),
+                Some("After Apr".to_owned()),
+                Some(Duration::from_secs(5)),
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.current().is_none(),
+            "overlay current state must stay None after shutdown"
+        );
+    }
+
+    #[test]
+    fn m4_pr3_ax_snapshot_cache_clears_on_disable_and_conversation_transitions() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-pr3-ax-cache-clear");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "ax_permission": "granted",
+            "ax_read_enabled": true,
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        let host = agent_host::ensure_host().unwrap();
+        let sample_snap = furifuri_desktop::AxWindowSnapshot {
+            snapshot_id: "ax-cache-test-1".to_owned(),
+            pid: 4242,
+            app_name: "Safari".to_owned(),
+            bundle_id: Some("com.apple.Safari".to_owned()),
+            window_title: "Cache Check".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 5,
+            elements: Vec::new(),
+        };
+
+        // 1. Disabling ax_read_enabled via save_settings clears cached AX snapshot.
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        assert!(host.ax_snapshot_cache().latest().is_some());
+        let mut settings = AgentBridge::get_settings();
+        settings.desktop.as_mut().unwrap().ax_read_enabled = Some(false);
+        AgentBridge::save_settings(settings).unwrap();
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "disabling ax_read_enabled must clear SharedAxSnapshotCache"
+        );
+
+        // Re-enable ax_read_enabled and verify conversation create / switch / delete each clear cache.
+        let mut settings = AgentBridge::get_settings();
+        settings.desktop.as_mut().unwrap().ax_read_enabled = Some(true);
+        AgentBridge::save_settings(settings).unwrap();
+
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        assert!(host.ax_snapshot_cache().latest().is_some());
+        let c1 = AgentBridge::create_conversation(Some("Cache C1".to_owned()));
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "create_conversation must clear SharedAxSnapshotCache"
+        );
+
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        let c2 = AgentBridge::create_conversation(Some("Cache C2".to_owned()));
+        assert!(host.ax_snapshot_cache().latest().is_none());
+
+        host.ax_snapshot_cache().store(sample_snap.clone());
+        let _ = AgentBridge::switch_conversation(c1.id.clone()).unwrap();
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "switch_conversation must clear SharedAxSnapshotCache"
+        );
+
+        host.ax_snapshot_cache().store(sample_snap);
+        assert!(AgentBridge::delete_conversation(c2.id));
+        assert!(
+            host.ax_snapshot_cache().latest().is_none(),
+            "delete_conversation must clear SharedAxSnapshotCache"
+        );
 
         assert!(AgentBridge::reset_test_runtime());
     }

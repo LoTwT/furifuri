@@ -2244,20 +2244,20 @@ mod tests {
         let next_tok = Arc::new(AtomicU64::new(1));
         let highlight = HighlightElementTool::new(
             cache.clone(),
-            Arc::new(move |kind, rect, label, request_id, ttl| {
+            Arc::new(move |kind, rect, label, request_id, _conversation_id, ttl| {
                 shown_cb
                     .lock()
                     .unwrap()
                     .push((kind, rect, label.clone(), ttl));
                 let tok = next_tok.fetch_add(1, Ordering::SeqCst);
-                OverlayHighlightState {
+                Some(OverlayHighlightState {
                     token: tok,
                     kind,
                     rect,
                     label,
                     request_id,
                     expires_at_ms: Some(1_700_000_000_000 + ttl.as_millis() as u64),
-                }
+                })
             }),
         )
         .with_desktop_policy(policy.clone());
@@ -2351,6 +2351,25 @@ mod tests {
             .unwrap();
         assert_eq!(bad_rect.response["ok"], json!(false));
         assert_eq!(bad_rect.response["status"], json!("invalid_rect"));
+        assert_eq!(shown.lock().unwrap().len(), 2);
+
+        // (e) Cancelled context MUST return AgentError::Cancelled without invoking on_show.
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let cancel_err = highlight
+            .execute(
+                json!({ "rect": { "x": 40, "y": 40, "width": 120, "height": 32 }, "label": "Should not show" }),
+                ToolContext {
+                    conversation_id: "conv-cancel-hl".into(),
+                    turn_id: "turn-cancel-hl".into(),
+                    call_id: "call-cancel-hl".into(),
+                    cancel_token: cancelled_token,
+                    is_context_tainted: false,
+                },
+            )
+            .await
+            .expect_err("cancelled HighlightElementTool must return AgentError::Cancelled");
+        assert!(matches!(cancel_err, furifuri_agent::AgentError::Cancelled));
         assert_eq!(shown.lock().unwrap().len(), 2);
     }
 }

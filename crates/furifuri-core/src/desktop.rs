@@ -51,14 +51,14 @@ pub struct OverlayRect {
 
 impl OverlayRect {
     /// Constructs a validated [`OverlayRect`], rejecting zero dimensions or extreme out-of-bounds
-    /// coordinates.
+    /// coordinates (using `unsigned_abs()` so `i32::MIN` never overflows or wraps).
     pub fn new(x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
-        let max_coord = MAX_OVERLAY_COORD_ABS as i32;
+        let max_coord = MAX_OVERLAY_COORD_ABS as u32;
         let max_dim = MAX_OVERLAY_DIMENSION as u32;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return None;
         }
-        if x.abs() > max_coord || y.abs() > max_coord {
+        if x.unsigned_abs() > max_coord || y.unsigned_abs() > max_coord {
             return None;
         }
         Some(Self {
@@ -308,6 +308,10 @@ mod tests {
         );
         assert_eq!(OverlayRect::new(0, 0, 0, 10), None);
         assert_eq!(OverlayRect::new(0, 0, 10, 0), None);
+        // Regression [M4-PR3 Follow-up-2]: i32::MIN must never panic or wrap around via abs().
+        assert_eq!(OverlayRect::new(i32::MIN, 0, 10, 10), None);
+        assert_eq!(OverlayRect::new(0, i32::MIN, 10, 10), None);
+        assert_eq!(OverlayRect::new(i32::MAX, 0, 10, 10), None);
 
         // OverlayHighlightState roundtrips cleanly with Eq + serde.
         let state = OverlayHighlightState {
