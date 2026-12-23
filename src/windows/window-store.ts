@@ -12,6 +12,7 @@ import {
   Ptt,
   UiBridge,
   VoiceBridge,
+  type JsAccessibilityStatusView,
   type JsApprovalDecisionInput,
   type JsApprovalDecisionResult,
   type JsAttachmentPartInput,
@@ -23,6 +24,7 @@ import {
   type JsForegroundContext,
   type JsInterruptTurnResult,
   type JsMemoryRecord,
+  type JsOverlayHighlight,
   type JsPttKeySetting,
   type JsScreenCaptureStatusView,
   type JsSecretStatusView,
@@ -653,6 +655,14 @@ export const screenCaptureStatus = signal<JsScreenCaptureStatusView>({
   lastCapturedAtMs: null,
   lastCaptureSummary: null,
 });
+export const accessibilityStatus = signal<JsAccessibilityStatusView>({
+  enabled: false,
+  osPermission: "unsupported",
+  status: "disabled_in_app_settings",
+  message: null,
+});
+/** Active click-through highlight displayed by the `kind="overlay"` window (null when hidden). */
+export const overlayHighlight = signal<JsOverlayHighlight | null>(null);
 /** Active visible privacy notice displayed at the top of Capsule after any screen capture. */
 export const screenCaptureNotice = signal<CapsuleScreenCaptureNotice | null>(null);
 /** Auto-decay duration (ms) for the Capsule "已看屏" / "Screen captured" privacy indicator (~3s). */
@@ -1211,6 +1221,95 @@ export async function requestScreenCapturePermission(): Promise<JsScreenCaptureS
   return status;
 }
 
+/** Read-only Accessibility (`read_ui`) toggle & three-state OS permission refresh (zero OS popups). */
+export async function refreshAccessibilityStatus(): Promise<JsAccessibilityStatusView | null> {
+  try {
+    const status = await resolveSyncOrAsync(AgentBridge.getAccessibilityStatus());
+    if (status) {
+      accessibilityStatus.set(status);
+      return status;
+    }
+  } catch {
+    // Ignore when bridge is unavailable in isolated unit tests.
+  }
+  return null;
+}
+
+/** Explicitly requests OS Accessibility permission (called only from Settings button). */
+export async function requestAccessibilityPermission(): Promise<JsAccessibilityStatusView> {
+  const status = await resolveSyncOrAsync(
+    AgentBridge.requestAccessibilityPermission(),
+  );
+  accessibilityStatus.set(status);
+  return status;
+}
+
+/** Pulls the currently active overlay highlight snapshot from Rust. */
+export async function refreshOverlayHighlight(): Promise<JsOverlayHighlight | null> {
+  try {
+    const current = await resolveSyncOrAsync(AgentBridge.getOverlayHighlight());
+    overlayHighlight.set(current ?? null);
+    return current ?? null;
+  } catch {
+    return overlayHighlight();
+  }
+}
+
+/** Clears any active overlay highlight via Rust and resets local overlay signal immediately. */
+export async function clearOverlayHighlight(): Promise<boolean> {
+  overlayHighlight.set(null);
+  try {
+    return Boolean(await resolveSyncOrAsync(AgentBridge.clearOverlayHighlight()));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Subscribes to Rust's event-driven `AgentBridge.subscribeOverlayHighlight` stream
+ * (zero polling timers when idle) and returns a cleanup handle.
+ */
+export function subscribeToOverlayHighlight(): () => void {
+  let disposed = false;
+  let stopHandle: (() => void) | null = null;
+
+  void refreshOverlayHighlight();
+
+  try {
+    const result = AgentBridge.subscribeOverlayHighlight((highlight) => {
+      if (disposed) return;
+      overlayHighlight.set(highlight ?? null);
+    }) as (() => void) | PromiseLike<() => void>;
+
+    if (isPromiseLike<() => void>(result)) {
+      void Promise.resolve(result).then((fn) => {
+        if (disposed) {
+          if (typeof fn === "function") fn();
+        } else if (typeof fn === "function") {
+          stopHandle = fn;
+        }
+      });
+    } else if (typeof result === "function") {
+      stopHandle = result;
+    }
+  } catch {
+    // Ignore if AgentBridge.subscribeOverlayHighlight is unavailable in an isolated unit test.
+  }
+
+  return () => {
+    disposed = true;
+    if (stopHandle) {
+      const fn = stopHandle;
+      stopHandle = null;
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  };
+}
+
 /**
  * Captures a single frame for the Main / QuickAsk composer "Attach Screen" button,
  * storing JPEG bytes in Rust `BlobStore` (zero Base64 over QuickJS) and surfacing
@@ -1251,11 +1350,12 @@ export async function captureScreenForComposer(): Promise<JsComposerScreenCaptur
   return result;
 }
 
-/** Refreshes voice status, host audio endpoint transports, PTT diagnostics, and screen capture status in parallel. */
+/** Refreshes voice status, host audio endpoint transports, PTT diagnostics, screen capture, and accessibility status in parallel. */
 export async function refreshVoiceDiagnostics(): Promise<void> {
   await Promise.all([
     refreshVoiceStatus(),
     refreshScreenCaptureStatus(),
+    refreshAccessibilityStatus(),
     Promise.resolve()
       .then(() => resolveSyncOrAsync(VoiceBridge.listAudioTransports()))
       .then((transports) => {
@@ -1447,6 +1547,7 @@ export async function hydrateFromNative(): Promise<void> {
   await refreshModelTier();
   await refreshMemories();
   await refreshVoiceDiagnostics();
+  await refreshOverlayHighlight();
   if (syncedPtt?.lastError) {
     pttDiagnostics.update((prev) =>
       prev && !prev.lastError
@@ -1901,6 +2002,7 @@ export async function saveSettings(
     void refreshVoiceStatus();
   }
   void refreshScreenCaptureStatus();
+  void refreshAccessibilityStatus();
   return normalizedSaved;
 }
 

@@ -5120,6 +5120,7 @@ async fn m4_pr1_dynamic_risk_matrix_stage_commit_high_risk_sink_and_user_utteran
                 text_payload,
                 high_risk_sink,
                 approval_binding_hash: Some(hash),
+                target_rect: None,
             }
         }
 
@@ -5440,6 +5441,7 @@ async fn m4_pr1_approval_binding_hash_drift_refuses_execution_and_reconfirms() {
                 text_payload: Some(payload.to_owned()),
                 high_risk_sink: app == "com.apple.Terminal",
                 approval_binding_hash: Some(hash),
+                target_rect: None,
             }
         }
 
@@ -5997,6 +5999,7 @@ async fn m4_pr1_r1_adversarial_stage_whitespace_control_micro_and_multi_stitch_b
                 text_payload,
                 high_risk_sink: false,
                 approval_binding_hash: Some(hash),
+                target_rect: None,
             }
         }
 
@@ -6280,6 +6283,7 @@ async fn m4_pr1_r2_parallel_multi_approval_toctou_drift_blocks_execution_and_rec
                 text_payload: Some(payload),
                 high_risk_sink: app == "com.apple.Terminal",
                 approval_binding_hash: Some(hash),
+                target_rect: None,
             }
         }
 
@@ -6544,6 +6548,7 @@ async fn m4_pr1_f2_default_assess_call_preserves_reversible_external_tainted_too
                     Some("Send Message"),
                     Some("hello"),
                 )),
+                target_rect: None,
             }
         }
 

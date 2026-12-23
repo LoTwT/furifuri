@@ -238,6 +238,7 @@ pub trait AgentTool: Send + Sync {
             text_payload: None,
             high_risk_sink: false,
             approval_binding_hash: Some(binding_hash),
+            target_rect: None,
         }
     }
 

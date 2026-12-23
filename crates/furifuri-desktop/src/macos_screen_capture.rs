@@ -45,6 +45,7 @@ use crate::screen_capture::{
     CapturedFrame, DEFAULT_JPEG_QUALITY, DisplayCandidate, MAX_CAPTURE_LONG_EDGE_PX,
     ScreenCaptureExecutor, ScreenCapturePermissionStatus, WindowCandidate,
     compute_scaled_dimensions, is_valid_jpeg_magic, now_unix_ms, select_target_display_and_window,
+    should_exclude_capture_window,
 };
 use crate::sensitive_app::ForegroundAppInfo;
 
@@ -285,8 +286,9 @@ impl ScreenCaptureExecutor for MacOsScreenCaptureExecutor {
                             let owner_pid = unsafe { win.owningApplication() }
                                 .map(|app| unsafe { app.processID() })
                                 .unwrap_or(-1);
-                            if owner_pid == self_pid {
-                                // Hard safety invariant #3: exclude ALL windows owned by Furifuri.
+                            if should_exclude_capture_window(owner_pid, self_pid) {
+                                // Hard safety invariant #3: exclude ALL windows owned by Furifuri
+                                // (including newly mounted or hidden-then-shown Overlay windows).
                                 excluded_windows.push(win);
                                 continue;
                             }
@@ -461,9 +463,12 @@ impl ScreenCaptureExecutor for MacOsScreenCaptureExecutor {
             );
 
             unsafe {
+                // `onScreenWindowsOnly = false` guarantees freshly mounted or recently hidden
+                // self-owned `Overlay` windows (`self_pid`) still appear in `sc_windows` and are
+                // passed to `excluded_windows` so screenshots can never self-contaminate.
                 SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
                     false,
-                    true,
+                    false,
                     &content_block,
                 );
             }

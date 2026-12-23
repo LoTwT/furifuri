@@ -10,6 +10,7 @@ import {
 } from "./src/tray-state";
 import { CapsuleWindow } from "./src/windows/Capsule";
 import { MainWindow } from "./src/windows/Main";
+import { OverlayWindow } from "./src/windows/Overlay";
 import { QuickAskWindow } from "./src/windows/QuickAsk";
 import {
   appSettings,
@@ -18,11 +19,13 @@ import {
   isCapsuleVisible,
   isSpeechActiveInProjection,
   openQuickAsk,
+  overlayHighlight,
   sessionProjection,
   setOutputSafetyMode,
   speakingBlockId,
   stopSpeechOnly,
   subscribeToAgentPatches,
+  subscribeToOverlayHighlight,
   toggleCapsule,
 } from "./src/windows/window-store";
 
@@ -50,6 +53,7 @@ function App() {
     });
   const quitApp = () => {
     clearScreenCapturePrivacyNotice();
+    overlayHighlight.set(null);
     AgentBridge.shutdown();
     Application.quit();
   };
@@ -57,9 +61,11 @@ function App() {
   const offReopen = Application.on("reopen", openMain);
   const offQuit = Application.on("quit", () => {
     clearScreenCapturePrivacyNotice();
+    overlayHighlight.set(null);
     AgentBridge.shutdown();
   });
   const stopPatches = subscribeToAgentPatches();
+  const stopOverlay = subscribeToOverlayHighlight();
 
   void hydrateFromNative();
 
@@ -111,6 +117,8 @@ function App() {
 
   cleanup(() => {
     clearScreenCapturePrivacyNotice();
+    overlayHighlight.set(null);
+    stopOverlay();
     stopPatches();
     offQuit();
     offReopen();
@@ -122,6 +130,7 @@ function App() {
       <MainWindow open={mainOpen} onRequestHide={hideMain} onQuit={quitApp} />
       <CapsuleWindow onOpenMain={openMain} />
       <QuickAskWindow onOpenMain={openMain} />
+      <OverlayWindow />
     </>
   );
 }

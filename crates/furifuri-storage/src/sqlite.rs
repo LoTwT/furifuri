@@ -2938,6 +2938,7 @@ mod tests {
                         risk_reason: None,
                         tainted_triggered: false,
                         approval_binding_hash: None,
+                        target_rect: None,
                     },
                     None,
                     None,

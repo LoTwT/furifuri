@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::desktop::OverlayRect;
 use crate::patch_coalescer::{BlockKind, StreamEvent};
 use crate::protocol::{CancelPolicy, InputProvenance};
 use crate::state_axes::{StateAxesSnapshot, TaskSummary};
@@ -180,6 +181,8 @@ pub enum BlockMeta {
         tainted_triggered: bool,
         #[serde(default)]
         approval_binding_hash: Option<String>,
+        #[serde(default)]
+        target_rect: Option<OverlayRect>,
     },
     Image {
         blob_id: String,
@@ -322,6 +325,8 @@ pub enum AgentEvent {
         tainted_triggered: bool,
         #[serde(default)]
         approval_binding_hash: Option<String>,
+        #[serde(default)]
+        target_rect: Option<OverlayRect>,
     },
     ApprovalResolved {
         turn_id: String,
@@ -339,6 +344,8 @@ pub enum AgentEvent {
         tainted_triggered: bool,
         #[serde(default)]
         approval_binding_hash: Option<String>,
+        #[serde(default)]
+        target_rect: Option<OverlayRect>,
     },
     StateAxesChanged {
         turn_id: String,
@@ -682,6 +689,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             risk_reason,
             tainted_triggered,
             approval_binding_hash,
+            target_rect,
         } => vec![StreamEvent::RichBlockStarted {
             turn_id: turn_id.clone(),
             seq: projected_seq_base(seq_cursor, *seq),
@@ -699,6 +707,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                 risk_reason: risk_reason.clone(),
                 tainted_triggered: *tainted_triggered,
                 approval_binding_hash: approval_binding_hash.clone(),
+                target_rect: *target_rect,
             }),
         }],
         AgentEvent::ApprovalResolved {
@@ -714,6 +723,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             risk_reason,
             tainted_triggered,
             approval_binding_hash,
+            target_rect,
         } => {
             let base = projected_seq_base(seq_cursor, *seq);
             let s1 = projected_seq_step(base, 0);
@@ -733,6 +743,7 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                         risk_reason: risk_reason.clone(),
                         tainted_triggered: *tainted_triggered,
                         approval_binding_hash: approval_binding_hash.clone(),
+                        target_rect: *target_rect,
                     },
                 },
                 StreamEvent::BlockCompleted {
@@ -928,6 +939,7 @@ mod tests {
                 risk_reason: Some("高危操作确认".into()),
                 tainted_triggered: false,
                 approval_binding_hash: Some("hash-1".into()),
+                target_rect: OverlayRect::new(120, 80, 240, 32),
             },
             // Multi-step (2 events): seq 5 -> 17, 18
             AgentEvent::ApprovalResolved {
@@ -943,6 +955,7 @@ mod tests {
                 risk_reason: Some("高危操作确认".into()),
                 tainted_triggered: false,
                 approval_binding_hash: Some("hash-1".into()),
+                target_rect: OverlayRect::new(120, 80, 240, 32),
             },
             // Multi-step (3 events): seq 6 -> 21, 22, 23
             AgentEvent::TurnFailed {

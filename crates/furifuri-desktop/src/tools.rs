@@ -3,20 +3,24 @@
 //! [`furifuri_agent::ToolRegistry`] without exposing any app-listing tool.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use furifuri_agent::{AgentError, AgentTool, ToolContext, ToolOutput, ToolRegistry};
+use furifuri_agent::{
+    AgentError, AgentTool, ToolAssessmentContext, ToolContext, ToolOutput, ToolRegistry,
+};
 use furifuri_core::{
-    ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy, BlobAttachment,
-    BlobStore, CancelPolicy, DesktopSettings,
+    ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment, ActionScope,
+    ApprovalPolicy, BlobAttachment, BlobStore, CancelPolicy, DesktopSettings, OverlayHighlightKind,
+    OverlayHighlightState, OverlayRect, ScreenRect, compute_approval_binding_hash,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::app_index::{AppEntry, AppResolution, resolve_app_query, sanitize_summary_text};
 use crate::ax::{
-    AxPermissionStatus, AxReadBudget, AxReaderExecutor, sanitize_ax_snapshot,
+    AxElementSnapshot, AxPermissionStatus, AxReadBudget, AxReaderExecutor, AxWindowSnapshot,
+    sanitize_ax_snapshot, sanitize_ax_text,
 };
 use crate::error::DesktopError;
 use crate::executor::{
@@ -38,6 +42,100 @@ pub const DEFAULT_READ_UI_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Maximum `max_depth` parameter accepted by [`ReadUiTool`] (matches JSON schema `1..=16`).
 pub const MAX_READ_UI_TOOL_DEPTH: usize = 16;
+
+/// Default display duration for `highlight_element` (`3500ms`).
+pub const DEFAULT_HIGHLIGHT_DURATION_MS: u64 = 3500;
+/// Minimum allowed TTL for `highlight_element` (`500ms`).
+pub const MIN_HIGHLIGHT_DURATION_MS: u64 = 500;
+/// Maximum allowed TTL for `highlight_element` (`8000ms`).
+pub const MAX_HIGHLIGHT_DURATION_MS: u64 = 8000;
+/// Maximum Unicode character length for sanitized highlight overlay labels (`80`).
+pub const MAX_HIGHLIGHT_LABEL_CHARS: usize = 80;
+
+/// Thread-safe single-slot cache holding the latest sanitized [`AxWindowSnapshot`]
+/// produced by `read_ui`, shared with `highlight_element` (and future M4-PR4 tools)
+/// to resolve `element_id -> frame`.
+#[derive(Debug, Clone, Default)]
+pub struct SharedAxSnapshotCache {
+    inner: Arc<Mutex<Option<AxWindowSnapshot>>>,
+}
+
+impl SharedAxSnapshotCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(&self, snapshot: AxWindowSnapshot) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
+    }
+
+    pub fn latest(&self) -> Option<AxWindowSnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn clear(&self) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Resolves `element_id` (and optional `snapshot_id` guard) against the cached latest snapshot.
+    pub fn lookup_element(
+        &self,
+        element_id: &str,
+        expected_snapshot_id: Option<&str>,
+    ) -> Result<(String, AxElementSnapshot), (&'static str, String)> {
+        let Some(snapshot) = self.latest() else {
+            return Err((
+                "snapshot_not_found",
+                "No cached read_ui snapshot is available. Call read_ui first or supply an explicit rect."
+                    .to_owned(),
+            ));
+        };
+        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
+            && snapshot.snapshot_id != expected
+        {
+            return Err((
+                "snapshot_mismatch",
+                format!(
+                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
+                    snapshot.snapshot_id
+                ),
+            ));
+        }
+        let target_id = element_id.trim();
+        let Some(elem) = snapshot
+            .elements
+            .iter()
+            .find(|e| e.element_id == target_id)
+            .cloned()
+        else {
+            return Err((
+                "element_not_found",
+                format!(
+                    "Element `{target_id}` was not found in latest snapshot `{}`.",
+                    snapshot.snapshot_id
+                ),
+            ));
+        };
+        Ok((snapshot.snapshot_id, elem))
+    }
+}
+
+/// Callback invoked by [`HighlightElementTool`] to display a click-through overlay highlight
+/// managed by the host (`OverlayHighlightManager`).
+pub type OverlayHighlightShowCallback = Arc<
+    dyn Fn(
+            OverlayHighlightKind,
+            OverlayRect,
+            Option<String>,
+            Option<String>,
+            Duration,
+        ) -> OverlayHighlightState
+        + Send
+        + Sync,
+>;
 
 fn sensitive_app_blocked_output(matched: &SensitiveAppMatch) -> ToolOutput {
     ToolOutput::ok(json!({
@@ -825,6 +923,7 @@ impl AgentTool for CaptureScreenTool {
                 Ok(Ok(Ok(pair))) => pair,
                 Ok(Ok(Err(DesktopError::PermissionRequired(msg)))) => {
                     return Ok(ToolOutput::ok(json!({
+                        "ok": false,
                         "status": "os_permission_required",
                         "os_permission": "denied",
                         "message": msg,
@@ -834,6 +933,7 @@ impl AgentTool for CaptureScreenTool {
                     DesktopError::UnsupportedOs(msg) | DesktopError::UnsupportedPlatform(msg),
                 ))) => {
                     return Ok(ToolOutput::ok(json!({
+                        "ok": false,
                         "status": "unsupported",
                         "os_permission": "unsupported",
                         "message": msg,
@@ -1214,6 +1314,8 @@ impl AgentTool for QuitAppTool {
 pub struct ReadUiTool {
     executor: Arc<dyn AxReaderExecutor>,
     sensitive_policy: Arc<SensitiveAppPolicy>,
+    desktop_policy: Option<SharedDesktopPolicy>,
+    snapshot_cache: Option<SharedAxSnapshotCache>,
     budget: AxReadBudget,
     timeout: Duration,
 }
@@ -1226,9 +1328,24 @@ impl ReadUiTool {
         Self {
             executor,
             sensitive_policy,
+            desktop_policy: None,
+            snapshot_cache: None,
             budget: AxReadBudget::default(),
             timeout: DEFAULT_READ_UI_TIMEOUT,
         }
+    }
+
+    /// Attaches the live [`SharedDesktopPolicy`] so `DesktopSettings::ax_read_enabled`
+    /// gates Accessibility reads without popping OS permission dialogs when disabled.
+    pub fn with_desktop_policy(mut self, policy: SharedDesktopPolicy) -> Self {
+        self.desktop_policy = Some(policy);
+        self
+    }
+
+    /// Attaches a shared [`SharedAxSnapshotCache`] populated on every successful `read_ui` call.
+    pub fn with_snapshot_cache(mut self, cache: SharedAxSnapshotCache) -> Self {
+        self.snapshot_cache = Some(cache);
+        self
     }
 
     /// Overrides the default [`AxReadBudget`].
@@ -1307,17 +1424,44 @@ impl AgentTool for ReadUiTool {
                 return Err(AgentError::Cancelled);
             }
 
+            // Guardrail #0: Respect opt-in `DesktopSettings::ax_read_enabled` when wired,
+            // returning unified three-state structured JSON with zero OS permission prompts.
+            if let Some(ref policy) = self.desktop_policy
+                && !policy.snapshot().ax_read_enabled
+            {
+                let os_perm = self.executor.permission_status();
+                let message = match os_perm {
+                    AxPermissionStatus::Granted => {
+                        "系统辅助功能权限已授权，仅 Furifuri 应用设置中的「界面读取（辅助功能 / Accessibility）」开关处于关闭状态，请引导用户在 Furifuri 设置 → Desktop Actions Security 中打开该开关（切勿告知用户缺少系统辅助功能权限）。"
+                    }
+                    AxPermissionStatus::Denied => {
+                        "Furifuri 应用设置中的「界面读取（辅助功能 / Accessibility）」开关处于关闭状态，且系统辅助功能权限尚未授权。请引导用户在 Furifuri 设置 → Desktop Actions Security 中先请求辅助功能权限并开启界面读取开关。"
+                    }
+                    AxPermissionStatus::Unsupported => {
+                        "Furifuri 应用设置中的「界面读取（辅助功能 / Accessibility）」开关处于关闭状态，且当前平台暂不支持原生界面语义树读取。"
+                    }
+                };
+                return Ok(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "disabled_in_app_settings",
+                    "os_permission": os_perm.as_str(),
+                    "message": message,
+                })));
+            }
+
             // Guardrail #1: Zero-prompt read-only permission preflight before spawning IPC.
             match self.executor.permission_status() {
                 AxPermissionStatus::Denied => {
                     return Ok(ToolOutput::ok(json!({
+                        "ok": false,
                         "status": "os_permission_required",
                         "os_permission": "denied",
-                        "message": "macOS Accessibility permission has not been granted. Ask the user to grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility."
+                        "message": "macOS Accessibility permission has not been granted. Ask the user to grant Accessibility permission in Settings -> Desktop Actions Security."
                     })));
                 }
                 AxPermissionStatus::Unsupported => {
                     return Ok(ToolOutput::ok(json!({
+                        "ok": false,
                         "status": "unsupported",
                         "os_permission": "unsupported",
                         "message": "Accessibility semantic tree reading is not supported on this platform."
@@ -1374,6 +1518,7 @@ impl AgentTool for ReadUiTool {
                 Ok(Ok(Ok(snapshot))) => snapshot,
                 Ok(Ok(Err(DesktopError::PermissionRequired(msg)))) => {
                     return Ok(ToolOutput::ok(json!({
+                        "ok": false,
                         "status": "os_permission_required",
                         "os_permission": "denied",
                         "message": msg,
@@ -1383,6 +1528,7 @@ impl AgentTool for ReadUiTool {
                     DesktopError::UnsupportedOs(msg) | DesktopError::UnsupportedPlatform(msg),
                 ))) => {
                     return Ok(ToolOutput::ok(json!({
+                        "ok": false,
                         "status": "unsupported",
                         "os_permission": "unsupported",
                         "message": msg,
@@ -1425,9 +1571,13 @@ impl AgentTool for ReadUiTool {
             // Defense-in-depth #2: guarantee AXSecureTextField redaction, BiDi stripping,
             // per-field char caps, and max_nodes truncation even for custom/mock executors.
             let snapshot = sanitize_ax_snapshot(raw_snapshot, effective_budget.max_nodes);
+            if let Some(ref cache) = self.snapshot_cache {
+                cache.store(snapshot.clone());
+            }
             let element_count = snapshot.elements.len();
 
             Ok(ToolOutput::ok(json!({
+                "ok": true,
                 "status": "ok",
                 "snapshot_id": snapshot.snapshot_id,
                 "pid": snapshot.pid,
@@ -1444,6 +1594,292 @@ impl AgentTool for ReadUiTool {
     }
 }
 
+/// Read-only visual pointer tool (`highlight_element`) that draws a non-interactive,
+/// click-through highlight box over a cached `read_ui` element or explicit screen rectangle
+/// for a bounded TTL (`500ms..=8000ms`, default `3500ms`).
+///
+/// - `ActionRisk { ReadOnly, None, Session }`, `ActionPhase::ReadOnly`,
+///   `ApprovalPolicy::Never`, `CancelPolicy::Abortable`, `taints_context() == false`;
+/// - Zero clicks, zero keystrokes, zero focus stealing.
+pub struct HighlightElementTool {
+    snapshot_cache: SharedAxSnapshotCache,
+    desktop_policy: Option<SharedDesktopPolicy>,
+    on_show: OverlayHighlightShowCallback,
+}
+
+impl HighlightElementTool {
+    pub fn new(
+        snapshot_cache: SharedAxSnapshotCache,
+        on_show: OverlayHighlightShowCallback,
+    ) -> Self {
+        Self {
+            snapshot_cache,
+            desktop_policy: None,
+            on_show,
+        }
+    }
+
+    /// Attaches the live [`SharedDesktopPolicy`] so `element_id` lookups surface a clear
+    /// message when `ax_read_enabled` is disabled while explicit `rect` highlighting remains
+    /// available as a pure read-only visual pointer.
+    pub fn with_desktop_policy(mut self, policy: SharedDesktopPolicy) -> Self {
+        self.desktop_policy = Some(policy);
+        self
+    }
+}
+
+fn clamp_highlight_duration_ms(args: &Value) -> u64 {
+    let Some(raw) = args.get("duration_ms") else {
+        return DEFAULT_HIGHLIGHT_DURATION_MS;
+    };
+    if let Some(u) = raw.as_u64() {
+        return u.clamp(MIN_HIGHLIGHT_DURATION_MS, MAX_HIGHLIGHT_DURATION_MS);
+    }
+    if let Some(i) = raw.as_i64() {
+        return if i <= 0 {
+            MIN_HIGHLIGHT_DURATION_MS
+        } else {
+            (i as u64).clamp(MIN_HIGHLIGHT_DURATION_MS, MAX_HIGHLIGHT_DURATION_MS)
+        };
+    }
+    if let Some(f) = raw.as_f64()
+        && f.is_finite()
+    {
+        return if f <= 0.0 {
+            MIN_HIGHLIGHT_DURATION_MS
+        } else {
+            (f.round() as u64).clamp(MIN_HIGHLIGHT_DURATION_MS, MAX_HIGHLIGHT_DURATION_MS)
+        };
+    }
+    DEFAULT_HIGHLIGHT_DURATION_MS
+}
+
+fn parse_explicit_overlay_rect(val: &Value) -> Option<OverlayRect> {
+    let obj = val.as_object()?;
+    let x = obj.get("x")?.as_f64()?;
+    let y = obj.get("y")?.as_f64()?;
+    let width = obj.get("width")?.as_f64()?;
+    let height = obj.get("height")?.as_f64()?;
+    OverlayRect::from_screen_rect(&ScreenRect::new(x, y, width, height))
+}
+
+impl AgentTool for HighlightElementTool {
+    fn name(&self) -> &str {
+        "highlight_element"
+    }
+
+    fn description(&self) -> &str {
+        "Draws a temporary, non-interactive click-through highlight box on screen to point out a UI element (by element_id from the latest read_ui snapshot or by explicit logical Point rect). Read-only visual guidance; never clicks or steals focus."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "element_id": {
+                    "type": "string",
+                    "description": "Optional element_id returned by the latest read_ui snapshot (e.g. '#1')."
+                },
+                "snapshot_id": {
+                    "type": "string",
+                    "description": "Optional snapshot_id to verify against the cached read_ui snapshot."
+                },
+                "rect": {
+                    "type": "object",
+                    "description": "Optional explicit screen rectangle in global logical Points when element_id is omitted.",
+                    "properties": {
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "width": { "type": "number" },
+                        "height": { "type": "number" }
+                    },
+                    "required": ["x", "y", "width", "height"]
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional short caption shown beside the highlight frame (sanitized, max 80 chars)."
+                },
+                "duration_ms": {
+                    "type": "integer",
+                    "description": "Optional highlight lifetime in milliseconds (clamped to 500..=8000, default 3500)."
+                }
+            }
+        })
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Abortable
+    }
+
+    fn approval_policy(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Never
+    }
+
+    fn action_risk(&self) -> ActionRisk {
+        ActionRisk {
+            reversibility: ActionReversibility::ReadOnly,
+            egress: ActionEgress::None,
+            scope: ActionScope::Session,
+        }
+    }
+
+    fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
+        let target_summary = Some(self.approval_summary(args));
+        let binding_hash = compute_approval_binding_hash(
+            self.name(),
+            None,
+            target_summary.as_deref(),
+            None,
+        );
+        ActionRiskAssessment {
+            risk: self.action_risk(),
+            phase: ActionPhase::ReadOnly,
+            target_app: None,
+            target_summary,
+            text_payload: None,
+            high_risk_sink: false,
+            approval_binding_hash: Some(binding_hash),
+            target_rect: None,
+        }
+    }
+
+    fn taints_context(&self) -> bool {
+        false
+    }
+
+    fn approval_summary(&self, _args: &Value) -> String {
+        "在屏幕上高亮指认目标区域（只读穿透提示，不点击也不抢占焦点）".to_owned()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+        Box::pin(async move {
+            if ctx.cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+
+            let element_id = args
+                .get("element_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let snapshot_id_arg = args
+                .get("snapshot_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(|raw| sanitize_ax_text(raw, MAX_HIGHLIGHT_LABEL_CHARS))
+                .filter(|s| !s.is_empty());
+            let duration_ms = clamp_highlight_duration_ms(&args);
+
+            let (rect, resolved_label, resolved_element_id, resolved_snapshot_id) =
+                if let Some(elem_id) = element_id {
+                    if let Some(ref policy) = self.desktop_policy
+                        && !policy.snapshot().ax_read_enabled
+                    {
+                        return Ok(ToolOutput::ok(json!({
+                            "ok": false,
+                            "status": "disabled_in_app_settings",
+                            "message": "Furifuri 应用设置中的「界面读取（辅助功能 / Accessibility）」开关处于关闭状态，无法按 element_id 查询界面元素（可在设置中开启或直接提供显式 rect）。"
+                        })));
+                    }
+
+                    let (snap_id, elem) = match self
+                        .snapshot_cache
+                        .lookup_element(elem_id, snapshot_id_arg)
+                    {
+                        Ok(found) => found,
+                        Err((status, message)) => {
+                            return Ok(ToolOutput::ok(json!({
+                                "ok": false,
+                                "status": status,
+                                "element_id": elem_id,
+                                "message": message,
+                            })));
+                        }
+                    };
+
+                    let Some(frame) = elem.frame else {
+                        return Ok(ToolOutput::ok(json!({
+                            "ok": false,
+                            "status": "invalid_element_frame",
+                            "element_id": elem.element_id,
+                            "snapshot_id": snap_id,
+                            "message": format!("Element `{}` does not have screen frame coordinates.", elem.element_id),
+                        })));
+                    };
+
+                    let Some(overlay_rect) = OverlayRect::from_screen_rect(&frame) else {
+                        return Ok(ToolOutput::ok(json!({
+                            "ok": false,
+                            "status": "invalid_element_frame",
+                            "element_id": elem.element_id,
+                            "snapshot_id": snap_id,
+                            "message": format!("Element `{}` has an invalid or out-of-bounds frame.", elem.element_id),
+                        })));
+                    };
+
+                    let fallback_label = elem
+                        .label
+                        .as_deref()
+                        .or(elem.placeholder.as_deref())
+                        .or(Some(elem.role.as_str()))
+                        .map(|s| sanitize_ax_text(s, MAX_HIGHLIGHT_LABEL_CHARS))
+                        .filter(|s| !s.is_empty());
+
+                    (
+                        overlay_rect,
+                        explicit_label.or(fallback_label),
+                        Some(elem.element_id),
+                        Some(snap_id),
+                    )
+                } else if let Some(raw_rect) = args.get("rect") {
+                    let Some(overlay_rect) = parse_explicit_overlay_rect(raw_rect) else {
+                        return Ok(ToolOutput::ok(json!({
+                            "ok": false,
+                            "status": "invalid_rect",
+                            "message": "Provided `rect` must have finite numeric x, y, width > 0, and height > 0 within valid screen bounds."
+                        })));
+                    };
+                    (overlay_rect, explicit_label, None, None)
+                } else {
+                    return Ok(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": "missing_target",
+                        "message": "Provide either `element_id` (from read_ui) or an explicit `rect` { x, y, width, height }."
+                    })));
+                };
+
+            let state = (self.on_show)(
+                OverlayHighlightKind::Pointer,
+                rect,
+                resolved_label,
+                None,
+                Duration::from_millis(duration_ms),
+            );
+
+            Ok(ToolOutput::ok(json!({
+                "ok": true,
+                "status": "highlighted",
+                "token": state.token,
+                "kind": state.kind.as_str(),
+                "rect": state.rect,
+                "label": state.label,
+                "duration_ms": duration_ms,
+                "expires_at_ms": state.expires_at_ms,
+                "element_id": resolved_element_id,
+                "snapshot_id": resolved_snapshot_id,
+            })))
+        })
+    }
+}
+
 /// Registers the read-only Accessibility semantic UI tree tool (`read_ui`) into `registry`.
 pub fn register_read_ui_tool(
     registry: &mut ToolRegistry,
@@ -1451,6 +1887,33 @@ pub fn register_read_ui_tool(
     sensitive_policy: Arc<SensitiveAppPolicy>,
 ) {
     registry.register(Arc::new(ReadUiTool::new(executor, sensitive_policy)));
+}
+
+/// Registers [`ReadUiTool`] wired with live [`SharedDesktopPolicy`] and [`SharedAxSnapshotCache`].
+pub fn register_read_ui_tool_with_policy_and_cache(
+    registry: &mut ToolRegistry,
+    executor: Arc<dyn AxReaderExecutor>,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
+    policy: SharedDesktopPolicy,
+    snapshot_cache: SharedAxSnapshotCache,
+) {
+    registry.register(Arc::new(
+        ReadUiTool::new(executor, sensitive_policy)
+            .with_desktop_policy(policy)
+            .with_snapshot_cache(snapshot_cache),
+    ));
+}
+
+/// Registers the read-only visual pointer tool (`highlight_element`) into `registry`.
+pub fn register_highlight_element_tool(
+    registry: &mut ToolRegistry,
+    snapshot_cache: SharedAxSnapshotCache,
+    policy: SharedDesktopPolicy,
+    on_show: OverlayHighlightShowCallback,
+) {
+    registry.register(Arc::new(
+        HighlightElementTool::new(snapshot_cache, on_show).with_desktop_policy(policy),
+    ));
 }
 
 /// Registers the 4 deterministic desktop action tools (`open_app`, `open_url`, `quit_app`,

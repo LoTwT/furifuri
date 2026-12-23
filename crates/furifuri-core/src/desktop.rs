@@ -29,6 +29,118 @@ impl ScreenRect {
     }
 }
 
+/// Maximum absolute logical Point coordinate accepted by [`OverlayRect::from_screen_rect`].
+pub const MAX_OVERLAY_COORD_ABS: f64 = 100_000.0;
+
+/// Maximum logical Point width or height accepted by [`OverlayRect::from_screen_rect`].
+pub const MAX_OVERLAY_DIMENSION: f64 = 100_000.0;
+
+/// Integer screen rectangle in macOS CoreGraphics / NSH global logical Point coordinates.
+///
+/// Unlike [`ScreenRect`] (which uses `f64`), `OverlayRect` derives `Eq` and `Hash` so it can be
+/// carried directly inside [`crate::ActionRiskAssessment`], [`crate::BlockMeta`], and
+/// [`crate::AgentEvent`]. Negative `x` / `y` coordinates are supported for secondary displays
+/// positioned left of or above the primary display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OverlayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl OverlayRect {
+    /// Constructs a validated [`OverlayRect`], rejecting zero dimensions or extreme out-of-bounds
+    /// coordinates.
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
+        let max_coord = MAX_OVERLAY_COORD_ABS as i32;
+        let max_dim = MAX_OVERLAY_DIMENSION as u32;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return None;
+        }
+        if x.abs() > max_coord || y.abs() > max_coord {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// Converts a floating-point [`ScreenRect`] into an [`OverlayRect`], rejecting NaN, infinity,
+    /// non-positive width/height, or extreme out-of-bounds coordinates while rounding to logical
+    /// Points and guaranteeing `width >= 1` and `height >= 1`.
+    pub fn from_screen_rect(rect: &ScreenRect) -> Option<Self> {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return None;
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        if rect.x.abs() > MAX_OVERLAY_COORD_ABS
+            || rect.y.abs() > MAX_OVERLAY_COORD_ABS
+            || rect.width > MAX_OVERLAY_DIMENSION
+            || rect.height > MAX_OVERLAY_DIMENSION
+        {
+            return None;
+        }
+        let x = rect.x.round() as i32;
+        let y = rect.y.round() as i32;
+        let width = (rect.width.round() as u32).max(1);
+        let height = (rect.height.round() as u32).max(1);
+        Self::new(x, y, width, height)
+    }
+}
+
+/// Visual classification for a non-interactive click-through highlight rendered by the
+/// NSH `kind="overlay"` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayHighlightKind {
+    /// Previews the exact screen target of an awaiting approval action (amber gold).
+    ApprovalPreview,
+    /// Read-only visual pointer triggered by `highlight_element` (sky cyan).
+    Pointer,
+}
+
+impl OverlayHighlightKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovalPreview => "approval_preview",
+            Self::Pointer => "pointer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "approval_preview" => Some(Self::ApprovalPreview),
+            "pointer" => Some(Self::Pointer),
+            _ => None,
+        }
+    }
+}
+
+/// Shared overlay highlight state synchronized from Rust (`OverlayHighlightManager`) to the
+/// NSH `kind="overlay"` window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayHighlightState {
+    pub token: u64,
+    pub kind: OverlayHighlightKind,
+    pub rect: OverlayRect,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+}
+
 /// Capture geometry and provenance metadata attached to a screenshot [`BlobAttachment`].
 ///
 /// Records both the logical `capture_rect` (global Point space) and the exact encoded pixel
@@ -147,5 +259,76 @@ mod tests {
         }"#;
         let meta: ScreenCaptureMeta = serde_json::from_str(meta_json).unwrap();
         assert_eq!(meta.target_window_id, None);
+    }
+
+    #[test]
+    fn overlay_rect_from_screen_rect_validates_rounding_negative_coords_and_bounds() {
+        // Supports negative coordinates for left/top secondary displays and rounds cleanly.
+        let secondary = ScreenRect::new(-1200.4, -80.6, 200.4, 32.6);
+        let parsed = OverlayRect::from_screen_rect(&secondary).unwrap();
+        assert_eq!(
+            parsed,
+            OverlayRect {
+                x: -1200,
+                y: -81,
+                width: 200,
+                height: 33,
+            }
+        );
+
+        // Sub-pixel positive width/height clamps up to >= 1.
+        let tiny = OverlayRect::from_screen_rect(&ScreenRect::new(10.0, 20.0, 0.2, 0.4)).unwrap();
+        assert_eq!(tiny.width, 1);
+        assert_eq!(tiny.height, 1);
+
+        // Rejects NaN, Inf, non-positive size, and extreme out-of-bounds coordinates.
+        assert_eq!(
+            OverlayRect::from_screen_rect(&ScreenRect::new(f64::NAN, 0.0, 100.0, 40.0)),
+            None
+        );
+        assert_eq!(
+            OverlayRect::from_screen_rect(&ScreenRect::new(0.0, f64::INFINITY, 100.0, 40.0)),
+            None
+        );
+        assert_eq!(
+            OverlayRect::from_screen_rect(&ScreenRect::new(0.0, 0.0, 0.0, 40.0)),
+            None
+        );
+        assert_eq!(
+            OverlayRect::from_screen_rect(&ScreenRect::new(0.0, 0.0, 100.0, -5.0)),
+            None
+        );
+        assert_eq!(
+            OverlayRect::from_screen_rect(&ScreenRect::new(200_000.0, 0.0, 100.0, 40.0)),
+            None
+        );
+        assert_eq!(
+            OverlayRect::from_screen_rect(&ScreenRect::new(0.0, 0.0, 150_000.0, 40.0)),
+            None
+        );
+        assert_eq!(OverlayRect::new(0, 0, 0, 10), None);
+        assert_eq!(OverlayRect::new(0, 0, 10, 0), None);
+
+        // OverlayHighlightState roundtrips cleanly with Eq + serde.
+        let state = OverlayHighlightState {
+            token: 7,
+            kind: OverlayHighlightKind::ApprovalPreview,
+            rect: parsed,
+            label: Some("Send button".into()),
+            request_id: Some("req-7".into()),
+            expires_at_ms: Some(1_700_000_065_000),
+        };
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded: OverlayHighlightState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(
+            OverlayHighlightKind::parse("approval_preview"),
+            Some(OverlayHighlightKind::ApprovalPreview)
+        );
+        assert_eq!(
+            OverlayHighlightKind::parse("pointer"),
+            Some(OverlayHighlightKind::Pointer)
+        );
+        assert_eq!(OverlayHighlightKind::parse("unknown"), None);
     }
 }

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::desktop::OverlayRect;
 use crate::foreground::ForegroundContext;
 
 /// Origin of a user/system input entering the core substrate (`docs/architecture.md` §2.1).
@@ -296,6 +297,9 @@ pub struct ActionRiskAssessment {
     /// Deterministic binding hash over `(tool_name, target_app, target_summary, text_payload)`
     /// preventing target or text drift between approval and execution.
     pub approval_binding_hash: Option<String>,
+    /// Optional target screen rectangle in global logical Points for `kind="overlay"` preview.
+    #[serde(default)]
+    pub target_rect: Option<OverlayRect>,
 }
 
 fn clean_ascii_lower(raw: &str) -> String {
