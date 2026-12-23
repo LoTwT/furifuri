@@ -9,9 +9,11 @@ pub enum DesktopActionError {
     InvalidArgument(String),
     #[error("blocked by security policy: {0}")]
     SecurityBlocked(String),
+    #[error("sensitive application blocked: {0}")]
+    SensitiveAppBlocked(String),
     #[error("disabled by user privacy setting: {0}")]
     DisabledByUser(String),
-    #[error("screen recording permission required: {0}")]
+    #[error("permission required: {0}")]
     PermissionRequired(String),
     #[error("unsupported OS version: {0}")]
     UnsupportedOs(String),

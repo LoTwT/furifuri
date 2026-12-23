@@ -7,21 +7,36 @@
 //! deprecated selectors and zero warnings on non-macOS targets).
 
 pub mod app_index;
+pub mod ax;
 pub mod error;
 pub mod executor;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
+pub mod macos_ax;
+#[cfg(target_os = "macos")]
 pub mod macos_screen_capture;
 pub mod path_guard;
 pub mod screen_capture;
+pub mod sensitive_app;
 #[cfg(not(target_os = "macos"))]
 pub mod stub;
+pub mod stub_ax;
 pub mod tools;
 pub mod url_guard;
 
 pub use app_index::{
     AppCandidate, AppEntry, AppResolution, MAX_AMBIGUOUS_CANDIDATES, resolve_app_query,
+};
+pub use ax::{
+    AX_MANUAL_WAKEUP_RETRY_DELAYS_MS, AX_SPARSE_INTERACTIVE_THRESHOLD, AxElementSnapshot,
+    AxPermissionStatus, AxReadBudget, AxReaderExecutor, AxWindowSnapshot, CancelCheck,
+    DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_DURATION, DEFAULT_AX_MAX_NODES,
+    DEFAULT_AX_MESSAGING_TIMEOUT_SECS, MAX_AX_APP_NAME_CHARS, MAX_AX_LABEL_CHARS,
+    MAX_AX_PLACEHOLDER_CHARS, MAX_AX_VALUE_CHARS, MAX_AX_WINDOW_TITLE_CHARS, MockAxReaderExecutor,
+    REDACTED_SECURE_VALUE, default_ax_reader_executor, is_chromium_or_electron_app,
+    is_interactive_ax_role, is_secure_ax_role, sanitize_ax_element, sanitize_ax_snapshot,
+    sanitize_ax_text, should_retain_ax_node,
 };
 pub use error::{DesktopActionError, DesktopError};
 pub use executor::{
@@ -33,6 +48,12 @@ pub use executor::{
 };
 #[cfg(target_os = "macos")]
 pub use macos::{MacOsDesktopExecutor, collect_ancestor_pids};
+#[cfg(target_os = "macos")]
+pub use macos_ax::{
+    AXCopyMultipleAttributeOptions, AXError, AXValueType, K_AX_ERROR_API_DISABLED,
+    K_AX_ERROR_SUCCESS, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE, MacOsAxReaderExecutor,
+    OwnedAxElement, OwnedCfRef, is_accessibility_trusted, request_accessibility_permission,
+};
 #[cfg(target_os = "macos")]
 pub use macos_screen_capture::{
     MacOsScreenCaptureExecutor, is_macos_14_or_newer, macos_os_version,
@@ -49,11 +70,18 @@ pub use screen_capture::{
     compute_scaled_dimensions, default_screen_capture_executor, is_valid_jpeg_magic,
     make_synthetic_jpeg_bytes, select_target_display_and_window,
 };
+pub use sensitive_app::{
+    DEFAULT_PRIVACY_PANEL_TITLE_KEYWORDS, DEFAULT_SENSITIVE_APP_EXACT_NAMES,
+    DEFAULT_SENSITIVE_APP_NAME_KEYWORDS, DEFAULT_SENSITIVE_BUNDLE_IDS, ForegroundAppInfo,
+    SYSTEM_SETTINGS_BUNDLE_IDS, SensitiveAppMatch, SensitiveAppPolicy,
+};
 #[cfg(not(target_os = "macos"))]
 pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
+pub use stub_ax::StubAxReaderExecutor;
 pub use tools::{
-    CaptureScreenTool, OpenAppTool, OpenUrlTool, QuitAppTool, RevealPathTool, SharedDesktopPolicy,
-    register_all_desktop_tools, register_desktop_tools, register_screen_capture_tool,
+    CaptureScreenTool, DEFAULT_READ_UI_TIMEOUT, OpenAppTool, OpenUrlTool, QuitAppTool, ReadUiTool,
+    RevealPathTool, SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
+    register_read_ui_tool, register_screen_capture_tool,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -853,11 +881,13 @@ mod tests {
         assert_eq!(recorded_notices[0].source, "capture_screen_tool");
         assert_eq!(recorded_notices[0].width_px, 1568);
 
-        // 5. ObservationSource bridge roundtrips cleanly into BlobStore + ScreenCaptureMeta.
+        // 5. ObservationSource bridge roundtrips cleanly into BlobStore + ScreenCaptureMeta
+        //    when enabled via SharedDesktopPolicy.
         let obs_source = ScreenCaptureObservationSource::new(
             Arc::clone(&executor) as Arc<dyn ScreenCaptureExecutor>,
             Arc::clone(&blobs),
-        );
+        )
+        .with_desktop_policy(policy.clone());
         assert_eq!(obs_source.source_id(), "desktop.screen_capture");
         let obs = obs_source.capture_frame().unwrap();
         assert_eq!(obs.attachment.mime, "image/jpeg");
@@ -1256,5 +1286,525 @@ mod tests {
             "macOS ancestor PID chain should contain at least the parent process"
         );
         assert!(!ancestors.contains(&1), "PID 1 should stop traversal");
+    }
+
+    #[test]
+    fn ax_secure_text_field_redaction_bidi_stripping_length_caps_and_pruning() {
+        use furifuri_core::contains_bidi_control;
+
+        // 1. AXSecureTextField by role AND by subrole MUST ALWAYS redact value to `[REDACTED]`.
+        let by_role = sanitize_ax_element(AxElementSnapshot {
+            element_id: "#1".to_owned(),
+            role: "AXSecureTextField".to_owned(),
+            subrole: None,
+            label: Some("Password\u{202E}Field\n\t".to_owned()),
+            value: Some("SuperSecretPassword!123".to_owned()),
+            placeholder: Some("Enter\u{2066}password\u{2069}".to_owned()),
+            frame: Some(furifuri_core::ScreenRect::new(10.0, 20.0, 200.0, 28.0)),
+            enabled: true,
+            focused: true,
+            is_secure: false, // Even if caller forgot to set is_secure, sanitizer enforces it!
+            is_editable: true,
+            actions: vec!["AXConfirm\u{202E}".to_owned()],
+        });
+        assert!(by_role.is_secure);
+        assert_eq!(by_role.value.as_deref(), Some(REDACTED_SECURE_VALUE));
+        assert!(!contains_bidi_control(by_role.label.as_deref().unwrap()));
+        assert!(!contains_bidi_control(
+            by_role.placeholder.as_deref().unwrap()
+        ));
+        assert!(!contains_bidi_control(&by_role.actions[0]));
+        assert_eq!(by_role.label.as_deref(), Some("PasswordField"));
+
+        let by_subrole = sanitize_ax_element(AxElementSnapshot {
+            element_id: "#2".to_owned(),
+            role: "AXTextField".to_owned(),
+            subrole: Some("AXSecureTextField".to_owned()),
+            label: Some("Master Passphrase".to_owned()),
+            value: Some("top-secret-vault-key".to_owned()),
+            placeholder: None,
+            frame: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            is_editable: true,
+            actions: Vec::new(),
+        });
+        assert!(by_subrole.is_secure);
+        assert_eq!(by_subrole.value.as_deref(), Some(REDACTED_SECURE_VALUE));
+
+        // 2. BiDi control stripping, control-char folding, and strict character ceiling.
+        let overlong_value = format!("abc\u{202E}\x07\n{}", "x".repeat(MAX_AX_VALUE_CHARS + 200));
+        let cleaned_val = sanitize_ax_text(&overlong_value, MAX_AX_VALUE_CHARS);
+        assert!(!contains_bidi_control(&cleaned_val));
+        assert!(!cleaned_val.chars().any(char::is_control));
+        assert_eq!(cleaned_val.chars().count(), MAX_AX_VALUE_CHARS);
+        assert!(cleaned_val.ends_with('…'));
+
+        let overlong_title = format!("Title\u{2066}{}\u{2069}", "中".repeat(MAX_AX_WINDOW_TITLE_CHARS + 50));
+        let cleaned_title = sanitize_ax_text(&overlong_title, MAX_AX_WINDOW_TITLE_CHARS);
+        assert!(!contains_bidi_control(&cleaned_title));
+        assert_eq!(cleaned_title.chars().count(), MAX_AX_WINDOW_TITLE_CHARS);
+        assert!(cleaned_title.ends_with('…'));
+
+        // 3. Pruning rules drop empty structural layout containers but keep interactive,
+        //    secure, editable, non-empty text, and clickable labeled containers.
+        assert!(!should_retain_ax_node(
+            "AXGroup", None, None, None, None, false, false, false
+        ));
+        assert!(!should_retain_ax_node(
+            "AXScrollArea", None, None, None, None, false, false, false
+        ));
+        assert!(!should_retain_ax_node(
+            "AXWindow",
+            None,
+            Some("Main"),
+            None,
+            None,
+            false,
+            false,
+            false
+        ));
+        assert!(should_retain_ax_node(
+            "AXGroup",
+            None,
+            Some("Deploy Card"),
+            None,
+            None,
+            false,
+            false,
+            true
+        ));
+        assert!(should_retain_ax_node(
+            "AXButton",
+            None,
+            Some("Submit"),
+            None,
+            None,
+            false,
+            false,
+            true
+        ));
+        assert!(should_retain_ax_node(
+            "AXSecureTextField",
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            false
+        ));
+        assert!(should_retain_ax_node(
+            "AXStaticText",
+            None,
+            None,
+            Some("Build succeeded"),
+            None,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_retain_ax_node(
+            "AXStaticText",
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false
+        ));
+
+        // 4. Chromium / Electron wake-up heuristic matches browsers & Electron apps, not Finder.
+        assert!(is_chromium_or_electron_app(
+            Some("com.google.Chrome"),
+            Some("Google Chrome")
+        ));
+        assert!(is_chromium_or_electron_app(
+            Some("com.microsoft.VSCode"),
+            Some("Code")
+        ));
+        assert!(is_chromium_or_electron_app(
+            Some("com.electron.lark"),
+            Some("Feishu")
+        ));
+        assert!(!is_chromium_or_electron_app(
+            Some("com.apple.finder"),
+            Some("Finder")
+        ));
+    }
+
+    #[tokio::test]
+    async fn sensitive_app_policy_blocks_both_ax_read_ui_and_screen_capture_observation_source_m3_f01() {
+        use std::sync::Mutex;
+
+        use furifuri_core::{BlobStore, ObservationSource};
+
+        let shared_sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        // 1. Direct policy matrix: password managers + sensitive app names + System Settings privacy panel.
+        for (bundle, name, title, should_block) in [
+            (Some("com.1password.1password"), Some("1Password"), Some("Vault"), true),
+            (Some("com.agilebits.onepassword7"), Some("1Password 7"), Some("Vault"), true),
+            (Some("com.bitwarden.desktop"), Some("Bitwarden"), Some("Bitwarden"), true),
+            (Some("org.keepassxc.keepassxc"), Some("KeePassXC"), Some("db.kdbx"), true),
+            (Some("com.apple.keychainaccess"), Some("Keychain Access"), Some("login"), true),
+            (Some("com.apple.Passwords"), Some("Passwords"), Some("All"), true),
+            (Some("com.unknown.vault"), Some("My 1Password Helper"), Some("Main"), true),
+            (Some("com.unknown.vault"), Some("Bitwarden CLI UI"), Some("Main"), true),
+            (Some("com.unknown.vault"), Some("KeePass Manager"), Some("Main"), true),
+            (Some("com.unknown.vault"), Some("Keychain Inspector"), Some("Main"), true),
+            (
+                Some("com.apple.systempreferences"),
+                Some("System Settings"),
+                Some("Privacy & Security"),
+                true,
+            ),
+            (
+                Some("com.apple.systempreferences"),
+                Some("系统设置"),
+                Some("隐私与安全性"),
+                true,
+            ),
+            // Non-privacy System Settings panel & ordinary apps must NOT be falsely blocked.
+            (
+                Some("com.apple.systempreferences"),
+                Some("System Settings"),
+                Some("Appearance"),
+                false,
+            ),
+            (Some("com.apple.Safari"), Some("Safari"), Some("Rust Docs"), false),
+        ] {
+            let matched = shared_sensitive.check_fields(bundle, name, title);
+            assert_eq!(
+                matched.is_some(),
+                should_block,
+                "unexpected SensitiveAppPolicy decision for ({bundle:?}, {name:?}, {title:?}): {matched:?}"
+            );
+        }
+
+        // 2. Shared policy blocks ReadUiTool on password manager & System Settings privacy panel.
+        let ax_exec = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted));
+        ax_exec.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-1p".to_owned(),
+            pid: 9001,
+            app_name: "1Password".to_owned(),
+            bundle_id: Some("com.1password.1password".to_owned()),
+            window_title: "Personal Vault".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 4,
+            elements: Vec::new(),
+        });
+        let read_ui = ReadUiTool::new(
+            Arc::clone(&ax_exec) as Arc<dyn AxReaderExecutor>,
+            Arc::clone(&shared_sensitive),
+        );
+        let blocked_ax = read_ui.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!blocked_ax.is_error);
+        assert_eq!(blocked_ax.response["status"], json!("sensitive_app_blocked"));
+
+        ax_exec.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-syspriv".to_owned(),
+            pid: 9002,
+            app_name: "System Settings".to_owned(),
+            bundle_id: Some("com.apple.systempreferences".to_owned()),
+            window_title: "Privacy & Security".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 4,
+            elements: Vec::new(),
+        });
+        let blocked_sys = read_ui.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(blocked_sys.response["status"], json!("sensitive_app_blocked"));
+
+        // 3. M3-F01: Same SensitiveAppPolicy + SharedDesktopPolicy + ScreenCaptureNoticeCallback
+        //    all enforced uniformly on ScreenCaptureObservationSource AND CaptureScreenTool!
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let blob_dir = std::env::temp_dir().join(format!(
+            "furifuri-desktop-m3f01-{}-{nonce}",
+            std::process::id()
+        ));
+        let blobs = Arc::new(BlobStore::open(blob_dir.clone()).unwrap());
+        let cap_exec = Arc::new(MockScreenCaptureExecutor::new(
+            ScreenCapturePermissionStatus::Granted,
+        ));
+        let desktop_policy = SharedDesktopPolicy::default(); // screen_capture_enabled == false
+        let notices: Arc<Mutex<Vec<ScreenCapturePrivacyEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let notices_cb = Arc::clone(&notices);
+
+        let obs_source = ScreenCaptureObservationSource::new(
+            Arc::clone(&cap_exec) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+        )
+        .with_desktop_policy(desktop_policy.clone())
+        .with_sensitive_app_policy(Arc::clone(&shared_sensitive))
+        .with_privacy_callback(Arc::new(move |ev| {
+            notices_cb.lock().unwrap().push(ev);
+        }))
+        .with_notice_source("m3_f01_test");
+
+        // (a) screen_capture_enabled == false blocks BEFORE calling capture_single_frame!
+        let disabled_err = obs_source.capture_observation().unwrap_err();
+        assert!(
+            matches!(disabled_err, DesktopError::DisabledByUser(_)),
+            "expected DisabledByUser, got {disabled_err:?}"
+        );
+        assert!(obs_source.capture_frame().is_err());
+        assert_eq!(cap_exec.capture_call_count(), 0);
+        assert!(notices.lock().unwrap().is_empty());
+
+        // (b) Enable screen capture, but foreground app is 1Password -> SensitiveAppBlocked (0 captures, 0 notices)!
+        desktop_policy.update(DesktopSettings {
+            screen_capture_enabled: true,
+            ..DesktopSettings::default()
+        });
+        cap_exec.set_frontmost_app(Some(ForegroundAppInfo::new(
+            Some(9001),
+            Some("1Password"),
+            Some("com.1password.1password"),
+            Some("Vault"),
+        )));
+        let sensitive_err = obs_source.capture_observation().unwrap_err();
+        assert!(
+            matches!(sensitive_err, DesktopError::SensitiveAppBlocked(_)),
+            "expected SensitiveAppBlocked, got {sensitive_err:?}"
+        );
+        assert_eq!(cap_exec.capture_call_count(), 0);
+        assert!(notices.lock().unwrap().is_empty());
+
+        // CaptureScreenTool also blocks the same sensitive app cleanly.
+        let cap_tool = CaptureScreenTool::new(
+            Arc::clone(&cap_exec) as Arc<dyn ScreenCaptureExecutor>,
+            Arc::clone(&blobs),
+            desktop_policy.clone(),
+        )
+        .with_sensitive_app_policy(Arc::clone(&shared_sensitive));
+        let cap_tool_blocked = cap_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!cap_tool_blocked.is_error);
+        assert_eq!(
+            cap_tool_blocked.response["status"],
+            json!("sensitive_app_blocked")
+        );
+        assert_eq!(cap_exec.capture_call_count(), 0);
+
+        // (c) Normal foreground app (Safari) -> succeeds, persists blob, emits notice callback & foreground context!
+        cap_exec.set_frontmost_app(Some(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Safari"),
+            Some("com.apple.Safari"),
+            Some("Rust Book"),
+        )));
+        let obs = obs_source.capture_frame().unwrap();
+        assert_eq!(cap_exec.capture_call_count(), 1);
+        assert_eq!(obs.attachment.mime, "image/jpeg");
+        assert!(blobs.get(&obs.attachment.blob_id).is_some());
+        let fg = obs.foreground.expect("foreground context should be attached");
+        assert_eq!(fg.app_name, "Safari");
+        assert_eq!(fg.window_title, "Rust Book");
+        assert_eq!(fg.bundle_id.as_deref(), Some("com.apple.Safari"));
+
+        let fired = notices.lock().unwrap().clone();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].source, "m3_f01_test");
+        assert_eq!(fired[0].width_px, 1568);
+
+        let _ = fs::remove_dir_all(&blob_dir);
+    }
+
+    #[tokio::test]
+    async fn read_ui_tool_contract_permissions_truncation_redaction_timeout_and_abortable_cancel() {
+        use std::time::{Duration, Instant};
+
+        use furifuri_agent::AgentError;
+        use furifuri_core::contains_bidi_control;
+
+        let executor = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Denied));
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+        let tool = ReadUiTool::new(
+            Arc::clone(&executor) as Arc<dyn AxReaderExecutor>,
+            Arc::clone(&sensitive),
+        );
+
+        // 1. Contract invariants: read_ui, Abortable, Never, taints_context() == true.
+        assert_eq!(tool.name(), "read_ui");
+        assert_eq!(tool.cancel_policy(), CancelPolicy::Abortable);
+        assert_eq!(tool.approval_policy(), ApprovalPolicy::Never);
+        assert!(tool.taints_context());
+
+        let mut reg = ToolRegistry::new();
+        register_read_ui_tool(
+            &mut reg,
+            Arc::clone(&executor) as Arc<dyn AxReaderExecutor>,
+            Arc::clone(&sensitive),
+        );
+        assert_eq!(reg.list_names(), vec!["read_ui"]);
+
+        // 2. Denied permission returns `os_permission_required` without invoking read IPC.
+        let denied = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!denied.is_error);
+        assert_eq!(denied.response["status"], json!("os_permission_required"));
+        assert_eq!(denied.response["os_permission"], json!("denied"));
+        assert_eq!(executor.read_call_count(), 0);
+
+        // 3. Unsupported platform returns `unsupported` without invoking read IPC.
+        executor.set_permission(AxPermissionStatus::Unsupported);
+        let unsupported = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!unsupported.is_error);
+        assert_eq!(unsupported.response["status"], json!("unsupported"));
+        assert_eq!(unsupported.response["os_permission"], json!("unsupported"));
+        assert_eq!(executor.read_call_count(), 0);
+
+        // 4. Granted: enforces AXSecureTextField `[REDACTED]`, BiDi stripping, and max_nodes truncation.
+        executor.set_permission(AxPermissionStatus::Granted);
+        let mut many_elements = vec![AxElementSnapshot {
+            element_id: "#1".to_owned(),
+            role: "AXSecureTextField".to_owned(),
+            subrole: None,
+            label: Some("Password\u{202E}".to_owned()),
+            value: Some("plaintext-must-never-leak".to_owned()),
+            placeholder: None,
+            frame: Some(furifuri_core::ScreenRect::new(40.0, 80.0, 240.0, 30.0)),
+            enabled: true,
+            focused: true,
+            is_secure: false,
+            is_editable: true,
+            actions: Vec::new(),
+        }];
+        for idx in 2..=30 {
+            many_elements.push(AxElementSnapshot {
+                element_id: format!("#{idx}"),
+                role: "AXButton".to_owned(),
+                subrole: None,
+                label: Some(format!("Action {idx}")),
+                value: None,
+                placeholder: None,
+                frame: Some(furifuri_core::ScreenRect::new(
+                    (idx as f64) * 10.0,
+                    120.0,
+                    80.0,
+                    24.0,
+                )),
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                is_editable: false,
+                actions: vec!["AXPress".to_owned()],
+            });
+        }
+        executor.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-big".to_owned(),
+            pid: 7777,
+            app_name: "Notes\u{202E}".to_owned(),
+            bundle_id: Some("com.apple.Notes".to_owned()),
+            window_title: "Daily\u{2066}Note\u{2069}".to_owned(),
+            window_frame: Some(furifuri_core::ScreenRect::new(-1200.0, 40.0, 900.0, 700.0)),
+            truncated: false,
+            elapsed_ms: 18,
+            elements: many_elements,
+        });
+
+        let ok = tool
+            .execute(json!({ "max_nodes": 5 }), make_ctx())
+            .await
+            .unwrap();
+        assert!(!ok.is_error);
+        assert_eq!(ok.response["status"], json!("ok"));
+        assert_eq!(ok.response["truncated"], json!(true));
+        assert_eq!(ok.response["element_count"], json!(5));
+        assert_eq!(ok.response["elements"].as_array().unwrap().len(), 5);
+        assert!(!contains_bidi_control(
+            ok.response["app_name"].as_str().unwrap()
+        ));
+        assert!(!contains_bidi_control(
+            ok.response["window_title"].as_str().unwrap()
+        ));
+        assert_eq!(ok.response["window_frame"]["x"], json!(-1200.0));
+
+        let first = &ok.response["elements"][0];
+        assert_eq!(first["is_secure"], json!(true));
+        assert_eq!(first["value"], json!("[REDACTED]"));
+        assert!(!ok.response.to_string().contains("plaintext-must-never-leak"));
+
+        // 5. Millisecond Abortable cancel resolves < 150ms against a 500ms slow AX executor.
+        executor.set_simulated_delay(Duration::from_millis(500));
+        let slow_tool = ReadUiTool::new(
+            Arc::clone(&executor) as Arc<dyn AxReaderExecutor>,
+            Arc::clone(&sensitive),
+        )
+        .with_budget(AxReadBudget {
+            max_duration: Duration::from_secs(2),
+            ..AxReadBudget::default()
+        });
+
+        let cancel_token = CancellationToken::new();
+        let trigger = cancel_token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let err = slow_tool
+            .execute(
+                json!({}),
+                ToolContext {
+                    conversation_id: "conv-ax-cancel".into(),
+                    turn_id: "turn-ax-cancel".into(),
+                    call_id: "call-ax-cancel".into(),
+                    cancel_token,
+                    is_context_tainted: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "Abortable read_ui cancel must resolve < 150ms, took {:?}",
+            started.elapsed()
+        );
+
+        // 6. Total async timeout bound returns structured timeout error cleanly.
+        let short_timeout_tool = ReadUiTool::new(
+            Arc::clone(&executor) as Arc<dyn AxReaderExecutor>,
+            Arc::clone(&sensitive),
+        )
+        .with_budget(AxReadBudget {
+            max_duration: Duration::from_secs(2),
+            ..AxReadBudget::default()
+        })
+        .with_timeout(Duration::from_millis(60));
+        let timed_out = short_timeout_tool
+            .execute(json!({}), make_ctx())
+            .await
+            .unwrap();
+        assert!(timed_out.is_error);
+        assert!(
+            timed_out.response.to_string().contains("timed out"),
+            "expected timeout message, got: {}",
+            timed_out.response
+        );
+    }
+
+    #[tokio::test]
+    async fn stub_ax_reader_executor_reports_unsupported_cleanly() {
+        let stub = Arc::new(StubAxReaderExecutor);
+        assert_eq!(stub.permission_status(), AxPermissionStatus::Unsupported);
+        assert!(!stub.request_permission());
+
+        let err = stub
+            .read_frontmost_window_tree(&AxReadBudget::default(), None)
+            .unwrap_err();
+        assert!(matches!(err, DesktopError::UnsupportedPlatform(_)));
+
+        let tool = ReadUiTool::new(
+            stub as Arc<dyn AxReaderExecutor>,
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let out = tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.response["status"], json!("unsupported"));
+        assert_eq!(out.response["os_permission"], json!("unsupported"));
     }
 }

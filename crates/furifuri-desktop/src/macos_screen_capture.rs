@@ -41,6 +41,7 @@ use crate::screen_capture::{
     ScreenCaptureExecutor, ScreenCapturePermissionStatus, WindowCandidate,
     compute_scaled_dimensions, is_valid_jpeg_magic, now_unix_ms, select_target_display_and_window,
 };
+use crate::sensitive_app::ForegroundAppInfo;
 
 /// Returns the host macOS `(major, minor, patch)` version via `NSProcessInfo`.
 pub fn macos_os_version() -> (isize, isize, isize) {
@@ -84,6 +85,28 @@ impl ScreenCaptureExecutor for MacOsScreenCaptureExecutor {
             return false;
         }
         CGRequestScreenCaptureAccess()
+    }
+
+    fn frontmost_app_info(&self) -> Option<ForegroundAppInfo> {
+        autoreleasepool(|_| {
+            let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            let pid = app.processIdentifier();
+            let app_name = app
+                .localizedName()
+                .map(|s| s.to_string().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let bundle_id = app
+                .bundleIdentifier()
+                .map(|s| s.to_string().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let window_title = crate::macos_ax::read_frontmost_window_title_if_trusted(pid);
+            Some(ForegroundAppInfo {
+                pid: Some(pid),
+                app_name,
+                bundle_id,
+                window_title,
+            })
+        })
     }
 
     fn capture_single_frame(&self, timeout: Duration) -> Result<CapturedFrame, DesktopError> {
