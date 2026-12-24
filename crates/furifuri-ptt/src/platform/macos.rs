@@ -66,6 +66,18 @@ struct EventHotKeyID {
     id: u32,
 }
 
+#[repr(C)]
+struct RawCGEvent {
+    _private: [u8; 0],
+}
+
+// SAFETY: Matches macOS CoreGraphics `CGEventRef` (`const struct __CGEvent *`),
+// whose Objective-C runtime return encoding on `-[NSEvent CGEvent]` is `^{__CGEvent=}`.
+unsafe impl objc2::encode::RefEncode for RawCGEvent {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("__CGEvent", &[]));
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
@@ -346,6 +358,24 @@ fn modifier_is_pressed_in_flags(modifier: SingleModifier, raw_flags: u64) -> boo
     }
 }
 
+fn run_ffi_callback<F: FnOnce()>(callback_name: &str, f: F) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        #[cfg(debug_assertions)]
+        {
+            let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+                *msg
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                msg.as_str()
+            } else {
+                "non-string panic payload"
+            };
+            eprintln!("[furifuri-ptt] panic in macOS monitor callback ({callback_name}): {detail}");
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (callback_name, payload);
+    }
+}
+
 fn handle_flags_changed_event(
     event: &NSEvent,
     modifier: SingleModifier,
@@ -354,10 +384,14 @@ fn handle_flags_changed_event(
 ) {
     // Defense layer 2: immediately drop any synthetic `.flagsChanged` event carrying
     // Furifuri's `FURIFURI_SYNTH_EVENT_MAGIC` user-data tag so UI automation never self-triggers PTT.
-    let cg_event: *const c_void = unsafe { objc2::msg_send![event, CGEvent] };
+    let cg_event: *const RawCGEvent = unsafe { objc2::msg_send![event, CGEvent] };
     if !cg_event.is_null() {
-        let user_data =
-            unsafe { CGEventGetIntegerValueField(cg_event, K_CG_EVENT_SOURCE_USER_DATA_FIELD) };
+        let user_data = unsafe {
+            CGEventGetIntegerValueField(
+                cg_event.cast::<c_void>(),
+                K_CG_EVENT_SOURCE_USER_DATA_FIELD,
+            )
+        };
         if crate::should_ignore_synthetic_flags_event(user_data) {
             return;
         }
@@ -386,30 +420,30 @@ fn start_single_modifier(
     let global_cb = on_event.clone();
     let global_pressed = was_pressed.clone();
     let global_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_ffi_callback("global_flags_changed", || {
             let event = unsafe { event_ptr.as_ref() };
             handle_flags_changed_event(event, modifier, &global_pressed, &global_cb);
-        }));
+        });
     });
 
     let local_cb = on_event.clone();
     let local_pressed = was_pressed.clone();
     let local_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_ffi_callback("local_flags_changed", || {
             let event = unsafe { event_ptr.as_ref() };
             handle_flags_changed_event(event, modifier, &local_pressed, &local_cb);
-        }));
+        });
         event_ptr.as_ptr()
     });
 
     let escape_cb = on_event.clone();
     let local_escape_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_ffi_callback("local_escape", || {
             let event = unsafe { event_ptr.as_ref() };
             if event.keyCode() == K_VK_ESCAPE {
                 escape_cb(RawBackendEvent::Cancel(CancelReason::UserEscape));
             }
-        }));
+        });
         event_ptr.as_ptr()
     });
 
@@ -509,15 +543,15 @@ unsafe extern "C" fn carbon_hotkey_handler(
     let kind = unsafe { GetEventKind(event) };
     match kind {
         K_EVENT_HOT_KEY_PRESSED => {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_ffi_callback("carbon_hotkey_pressed", || {
                 (ctx.on_event)(RawBackendEvent::KeyDown);
-            }));
+            });
             NO_ERR
         }
         K_EVENT_HOT_KEY_RELEASED => {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_ffi_callback("carbon_hotkey_released", || {
                 (ctx.on_event)(RawBackendEvent::KeyUp);
-            }));
+            });
             NO_ERR
         }
         _ => EVENT_NOT_HANDLED_ERR,
@@ -714,12 +748,12 @@ fn start_carbon_combo(
 
     let escape_cb = on_event;
     let local_escape_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_ffi_callback("carbon_local_escape", || {
             let event = unsafe { event_ptr.as_ref() };
             if event.keyCode() == K_VK_ESCAPE {
                 escape_cb(RawBackendEvent::Cancel(CancelReason::UserEscape));
             }
-        }));
+        });
         event_ptr.as_ptr()
     });
     let local_escape_monitor = unsafe {
@@ -803,5 +837,115 @@ mod tests {
         ));
         assert!(!crate::should_ignore_synthetic_flags_event(0));
         assert!(!crate::should_ignore_synthetic_flags_event(0x4655_5249));
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetType(event: *mut c_void, event_type: u32);
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct OwnedCgEvent(*mut c_void);
+
+    impl Drop for OwnedCgEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0.cast_const()) };
+            }
+        }
+    }
+
+    fn make_real_flags_changed_nsevent(
+        key_code: u16,
+        flags: u64,
+        user_data: i64,
+    ) -> Retained<NSEvent> {
+        use objc2::ClassType;
+
+        const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+        let raw = unsafe { CGEventCreateKeyboardEvent(ptr::null(), key_code, true) };
+        assert!(!raw.is_null(), "CGEventCreateKeyboardEvent returned null");
+        let _guard = OwnedCgEvent(raw);
+        unsafe {
+            CGEventSetType(raw, K_CG_EVENT_FLAGS_CHANGED);
+            CGEventSetFlags(raw, flags);
+            CGEventSetIntegerValueField(raw, K_CG_EVENT_SOURCE_USER_DATA_FIELD, user_data);
+        }
+        let cg_ptr: *const RawCGEvent = raw.cast();
+        let ns_event: Option<Retained<NSEvent>> =
+            unsafe { objc2::msg_send![NSEvent::class(), eventWithCGEvent: cg_ptr] };
+        ns_event.expect("NSEvent::eventWithCGEvent returned nil")
+    }
+
+    #[test]
+    fn macos_real_nsevent_physical_right_option_triggers_key_down_and_up_without_panic() {
+        use std::sync::Mutex;
+
+        let modifier = SingleModifier::RightAltOption;
+        let was_pressed = AtomicBool::new(false);
+        let received = Arc::new(Mutex::new(Vec::<RawBackendEvent>::new()));
+        let received_cb = received.clone();
+        let on_event: RawEventCallback = Arc::new(move |ev| {
+            received_cb.lock().unwrap().push(ev);
+        });
+
+        let down_flags = modifier.macos_independent_flag_mask()
+            | modifier.macos_device_flag_mask()
+            | NX_NONCOALSESCEDMASK;
+        let down_event = make_real_flags_changed_nsevent(modifier.macos_key_code(), down_flags, 0);
+        handle_flags_changed_event(&down_event, modifier, &was_pressed, &on_event);
+
+        let up_event =
+            make_real_flags_changed_nsevent(modifier.macos_key_code(), NX_NONCOALSESCEDMASK, 0);
+        handle_flags_changed_event(&up_event, modifier, &was_pressed, &on_event);
+
+        let events = received.lock().unwrap();
+        assert_eq!(
+            events.as_slice(),
+            &[RawBackendEvent::KeyDown, RawBackendEvent::KeyUp]
+        );
+        assert!(!was_pressed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn macos_real_nsevent_synthetic_magic_right_option_is_dropped_without_panic() {
+        use std::sync::Mutex;
+
+        let modifier = SingleModifier::RightAltOption;
+        let was_pressed = AtomicBool::new(false);
+        let received = Arc::new(Mutex::new(Vec::<RawBackendEvent>::new()));
+        let received_cb = received.clone();
+        let on_event: RawEventCallback = Arc::new(move |ev| {
+            received_cb.lock().unwrap().push(ev);
+        });
+
+        let down_flags = modifier.macos_independent_flag_mask()
+            | modifier.macos_device_flag_mask()
+            | NX_NONCOALSESCEDMASK;
+        let synth_event = make_real_flags_changed_nsevent(
+            modifier.macos_key_code(),
+            down_flags,
+            crate::FURIFURI_SYNTH_EVENT_MAGIC,
+        );
+        handle_flags_changed_event(&synth_event, modifier, &was_pressed, &on_event);
+
+        let events = received.lock().unwrap();
+        assert!(
+            events.is_empty(),
+            "synthetic Furifuri flagsChanged event must be ignored, got: {:?}",
+            *events
+        );
+        assert!(!was_pressed.load(Ordering::Acquire));
     }
 }
