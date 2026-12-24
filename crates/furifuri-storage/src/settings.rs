@@ -283,6 +283,7 @@ struct BackwardCompatibleVoiceSettings {
     first_sentence_min_chars: usize,
     speech_budget_chars: usize,
     hotwords_enabled: bool,
+    status_hints_enabled: bool,
 }
 
 impl Default for BackwardCompatibleVoiceSettings {
@@ -303,6 +304,7 @@ impl Default for BackwardCompatibleVoiceSettings {
             first_sentence_min_chars: d.first_sentence_min_chars,
             speech_budget_chars: d.speech_budget_chars,
             hotwords_enabled: d.hotwords_enabled,
+            status_hints_enabled: d.status_hints_enabled,
         }
     }
 }
@@ -329,6 +331,7 @@ impl BackwardCompatibleVoiceSettings {
             first_sentence_min_chars: self.first_sentence_min_chars,
             speech_budget_chars: self.speech_budget_chars,
             hotwords_enabled: self.hotwords_enabled,
+            status_hints_enabled: self.status_hints_enabled,
         }
         .normalized()
     }
@@ -865,5 +868,43 @@ mod tests {
         .expect_err("should fail immediately on NotFound");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(attempts_other, 1);
+    }
+
+    #[test]
+    fn m4_polish_4_legacy_settings_without_status_hints_enabled_defaults_true_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-settings-status-hints-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy JSON missing `voice.status_hints_enabled`.
+        let legacy_json = r#"{
+            "voice": {
+                "stt_model": "gemini-transcribe-live-1",
+                "tts_model": "gemini-3.8-flash-lite-tts",
+                "tts_voice": "Kore",
+                "tts_backend": "gemini",
+                "hotwords_enabled": true
+            }
+        }"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let store = JsonSettingsStore::new(path);
+        let loaded = store.load_settings().unwrap();
+        assert!(
+            loaded.voice.status_hints_enabled,
+            "legacy settings.json omitting status_hints_enabled must default to true"
+        );
+
+        let mut updated = loaded;
+        updated.voice.status_hints_enabled = false;
+        store.save_settings(&updated).unwrap();
+        let reloaded = store.load_settings().unwrap();
+        assert!(!reloaded.voice.status_hints_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

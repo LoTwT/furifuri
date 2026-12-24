@@ -286,6 +286,27 @@ fn flush_pending_tool_responses(
     pending_model_calls.clear();
 }
 
+/// Inserts a closing synthetic `role: "model"` turn when the preceding `Content` is a
+/// `role: "user"` packet containing `functionResponse` parts (e.g., after an interrupted or
+/// superseded tool turn without a model response), preventing Gemini from receiving
+/// `[functionResponse, text]` merged into a single `"role": "user"` Content.
+fn ensure_turn_closed_after_tool_response(contents: &mut Vec<GeminiContentBuilder>) {
+    if contents.last().is_some_and(|c| {
+        c.role == "user"
+            && c.parts
+                .iter()
+                .any(|p| p.get("functionResponse").is_some())
+    }) {
+        push_content_part(
+            contents,
+            "model",
+            json!({
+                "text": "[Previous turn was interrupted before the model responded.]"
+            }),
+        );
+    }
+}
+
 /// Ensures any tool response payload is serialized as a JSON Object (`Value::Object`),
 /// as required by the Gemini REST `functionResponse.response` schema.
 pub fn ensure_json_object_response(value: Value, is_error: bool) -> Value {
@@ -340,9 +361,11 @@ pub fn build_gemini_request_body(
                 let decoded = item.decode_content()?;
                 match decoded {
                     ItemContent::Text { markdown, .. } => {
+                        ensure_turn_closed_after_tool_response(&mut contents);
                         push_content_part(&mut contents, "user", json!({ "text": markdown }));
                     }
                     ItemContent::AudioTranscript { transcript, .. } => {
+                        ensure_turn_closed_after_tool_response(&mut contents);
                         push_content_part(&mut contents, "user", json!({ "text": transcript }));
                     }
                     ItemContent::ImageRef {
@@ -356,6 +379,7 @@ pub fn build_gemini_request_body(
                             attachment_index: None,
                         };
                         if !kept_images.contains(&slot) {
+                            ensure_turn_closed_after_tool_response(&mut contents);
                             push_content_part(
                                 &mut contents,
                                 "user",
@@ -393,6 +417,7 @@ pub fn build_gemini_request_body(
                         total_inline_image_bytes = actual_total;
 
                         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        ensure_turn_closed_after_tool_response(&mut contents);
                         push_content_part(
                             &mut contents,
                             "user",
@@ -2443,8 +2468,10 @@ mod tests {
         let body = build_gemini_request_body(&req, None).unwrap();
         let contents = body["contents"].as_array().unwrap();
 
-        // 0: user(img-1 omitted) -> 1: model(fc-1) -> 2: user(fr-1 omitted + img-3 kept)
-        // -> 3: model(fc-2) -> 4: user(fr-2 kept + img-5 kept)
+        // 0: user(img-1 omitted) -> 1: model(fc-1) -> 2: user(fr-1 omitted)
+        // -> 3: model(interrupted ack) -> 4: user(img-3 kept) -> 5: model(fc-2)
+        // -> 6: user(fr-2 kept) -> 7: model(interrupted ack) -> 8: user(img-5 kept)
+        assert_eq!(contents.len(), 9);
         assert_eq!(
             contents[0]["parts"][0],
             json!({ "text": "[historical image omitted]" })
@@ -2456,19 +2483,148 @@ mod tests {
             fr1_wire["response"],
             json!({ "shot": 2, "_omitted_media": "historical screenshot omitted" })
         );
+        assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(contents[3]["role"], "model");
 
-        let img3_wire = &contents[2]["parts"][1];
+        let img3_wire = &contents[4]["parts"][0];
+        assert_eq!(contents[4]["role"], "user");
         assert_eq!(img3_wire["inlineData"]["data"], b64_3);
 
-        let fr2_wire = &contents[4]["parts"][0]["functionResponse"];
+        let fr2_wire = &contents[6]["parts"][0]["functionResponse"];
         assert_eq!(fr2_wire["parts"][0]["inlineData"]["data"], b64_4);
         assert!(fr2_wire["response"].get("_omitted_media").is_none());
+        assert_eq!(contents[6]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(contents[7]["role"], "model");
 
-        let img5_wire = &contents[4]["parts"][1];
+        let img5_wire = &contents[8]["parts"][0];
+        assert_eq!(contents[8]["role"], "user");
         assert_eq!(img5_wire["inlineData"]["data"], b64_5);
 
         // Source ConversationItem remains untouched (in-memory degradation only).
         assert_eq!(items[2], original_fr1_snapshot);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_polish_1_interrupted_tool_turn_inserts_model_ack_and_preserves_multimodal_user_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "furifuri-agent-interrupted-ack-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+        let img = blobs.put(&[0x55u8; 24], "image/png").unwrap();
+
+        let items = vec![
+            ConversationItem::from_content(
+                "fc-1",
+                "t1",
+                0,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: "call-1".into(),
+                    name: "press_element".into(),
+                    args_json: r##"{"element_id":"#1"}"##.into(),
+                    cancel_policy: furifuri_core::CancelPolicy::MustComplete,
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "fr-1",
+                "t1",
+                1,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: "call-1".into(),
+                    name: "press_element".into(),
+                    response: json!({
+                        "denied": true,
+                        "reason": "superseded_by_new_voice_instruction"
+                    }),
+                    is_error: true,
+                    cancelled: true,
+                    attachments: Vec::new(),
+                    tainted_context: false,
+                },
+                None,
+                None,
+                2,
+            )
+            .unwrap(),
+            // Next turn's multimodal User input (text + image) MUST stay in a single `role: "user"`
+            // Content, separated from the prior `functionResponse` by a synthetic `role: "model"` ack.
+            ConversationItem::from_content(
+                "u-2-text",
+                "t2",
+                0,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: "继续执行".into(),
+                    tainted_context: false,
+                },
+                None,
+                None,
+                3,
+            )
+            .unwrap(),
+            ConversationItem::from_content(
+                "u-2-img",
+                "t2",
+                1,
+                ItemRole::User,
+                &ItemContent::ImageRef {
+                    blob_id: img.blob_id.clone(),
+                    mime: "image/png".into(),
+                    width: Some(10),
+                    height: Some(10),
+                    byte_len: img.byte_len,
+                    caption: None,
+                },
+                None,
+                None,
+                4,
+            )
+            .unwrap(),
+        ];
+
+        let req = LlmTurnRequest {
+            conversation_id: "c-int".into(),
+            turn_id: "t2".into(),
+            model: None,
+            system_instruction: None,
+            items,
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: Some(blobs),
+            max_inline_history_images: 3,
+        };
+
+        let body = build_gemini_request_body(&req, None).unwrap();
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 4, "expected strict 4-segment alternating roles");
+        assert_eq!(contents[0]["role"], "model");
+        assert!(contents[0]["parts"][0].get("functionCall").is_some());
+
+        assert_eq!(contents[1]["role"], "user");
+        assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 1);
+        assert!(contents[1]["parts"][0].get("functionResponse").is_some());
+
+        assert_eq!(contents[2]["role"], "model");
+        assert_eq!(
+            contents[2]["parts"][0],
+            json!({ "text": "[Previous turn was interrupted before the model responded.]" })
+        );
+
+        assert_eq!(contents[3]["role"], "user");
+        let user_parts = contents[3]["parts"].as_array().unwrap();
+        assert_eq!(user_parts.len(), 2, "normal same-turn [text, image] must stay merged");
+        assert_eq!(user_parts[0], json!({ "text": "继续执行" }));
+        assert!(user_parts[1].get("inlineData").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

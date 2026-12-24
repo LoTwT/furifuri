@@ -3156,4 +3156,201 @@ mod tests {
         assert_eq!(post_sec.response["status"], json!("secure_field_blocked"));
         assert!(exec.recorded_actions().is_empty());
     }
+
+    #[test]
+    fn m4_polish_2_and_3_ui_tools_preflight_before_approval_and_open_app_assess_call() {
+        use furifuri_core::is_eligible_for_app_for_turn_lease;
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: false,
+            ..DesktopSettings::default()
+        });
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+
+        // 1. Disabled in app settings -> preflight short-circuits before approval for all 3 tools.
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("disabled_in_app_settings")
+        );
+        assert_eq!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "hello" }))
+                .unwrap()
+                .response["status"],
+            json!("disabled_in_app_settings")
+        );
+        assert_eq!(
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .unwrap()
+                .response["status"],
+            json!("disabled_in_app_settings")
+        );
+
+        // Enable UI control, check invalid text & missing snapshot preflight.
+        policy.update(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        assert!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "" }))
+                .unwrap()
+                .is_error
+        );
+        assert!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "a\0b" }))
+                .unwrap()
+                .is_error
+        );
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("snapshot_not_found")
+        );
+        assert_eq!(
+            submit_tool
+                .preflight_before_approval(&json!({}))
+                .unwrap()
+                .response["status"],
+            json!("snapshot_not_found")
+        );
+
+        // 2. Stale (>60s) snapshot -> all 3 tools return stale_snapshot in preflight before approval.
+        let stale_snap = sample_ui_control_snapshot(
+            "ax-stale",
+            "Calculator",
+            "com.apple.calculator",
+            "Calculator",
+        );
+        cache.store_with_captured_at(stale_snap, 1); // epoch + 1ms -> guaranteed > 60s old
+        for out in [
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap(),
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "1+1" }))
+                .unwrap(),
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .unwrap(),
+            submit_tool.preflight_before_approval(&json!({})).unwrap(),
+        ] {
+            assert_eq!(out.response["ok"], json!(false));
+            assert_eq!(out.response["status"], json!("stale_snapshot"));
+        }
+
+        // 3. Fresh snapshot: unknown element -> element_not_found; self PID -> self_process_blocked;
+        //    valid element -> None (proceeds to approval/execution).
+        let mut self_snap = sample_ui_control_snapshot(
+            "ax-self",
+            "Furifuri",
+            "com.furifuri.app",
+            "Furifuri",
+        );
+        self_snap.pid = std::process::id() as i32;
+        cache.store(self_snap);
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("self_process_blocked")
+        );
+
+        cache.store(sample_ui_control_snapshot(
+            "ax-fresh",
+            "Calculator",
+            "com.apple.calculator",
+            "Calculator",
+        ));
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#999" }))
+                .unwrap()
+                .response["status"],
+            json!("element_not_found")
+        );
+        assert!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .is_none()
+        );
+        assert!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "1+1" }))
+                .is_none()
+        );
+        assert!(
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .is_none()
+        );
+
+        // 4. OpenAppTool::assess_call fills target_app and enforces high-risk sink boundary.
+        use furifuri_agent::ToolAssessmentContext;
+        let mock_desktop = Arc::new(MockDesktopExecutor::new(vec![
+            AppEntry {
+                display_name: "Calculator".into(),
+                bundle_name: Some("Calculator".into()),
+                bundle_id: "com.apple.calculator".into(),
+                app_path: PathBuf::from("/System/Applications/Calculator.app"),
+                aliases: vec!["计算器".into()],
+            },
+            AppEntry {
+                display_name: "Terminal".into(),
+                bundle_name: Some("Terminal".into()),
+                bundle_id: "com.apple.Terminal".into(),
+                app_path: PathBuf::from("/System/Applications/Utilities/Terminal.app"),
+                aliases: vec!["终端".into()],
+            },
+        ]));
+        let open_app = OpenAppTool::new(mock_desktop, policy);
+        let calc_assess = open_app.assess_call(
+            &json!({ "app_query": "Calculator" }),
+            &ToolAssessmentContext::default(),
+        );
+        assert_eq!(
+            calc_assess.target_app.as_deref(),
+            Some("Calculator (com.apple.calculator)")
+        );
+        assert!(!calc_assess.high_risk_sink);
+        assert!(is_eligible_for_app_for_turn_lease(&calc_assess));
+
+        let term_assess = open_app.assess_call(
+            &json!({ "app_query": "Terminal" }),
+            &ToolAssessmentContext::default(),
+        );
+        assert_eq!(
+            term_assess.target_app.as_deref(),
+            Some("Terminal (com.apple.Terminal)")
+        );
+        assert!(term_assess.high_risk_sink);
+        assert!(!is_eligible_for_app_for_turn_lease(&term_assess));
+    }
 }

@@ -13,19 +13,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
     ActionEgress, ActionPhase, ActionReversibility, ActionRiskAssessment, AgentEvent,
-    ApprovalPolicy, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind, BlockMeta, BlockRole,
-    CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction, ConversationAgentEvent,
-    ConversationItem, ConversationStore, DEFAULT_MEMORY_CATEGORY, ForegroundContext,
-    InFlightTurnState, InputAxis, InputProvenance, InterruptReason, InterruptedTurnClosure,
-    InterruptedTurnInfo, ItemContent, ItemRole, MAX_MEMORY_CATEGORY_CHARS,
+    ApprovalGrantScope, ApprovalPolicy, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind,
+    BlockMeta, BlockRole, CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction,
+    ConversationAgentEvent, ConversationItem, ConversationStore, DEFAULT_MEMORY_CATEGORY,
+    ForegroundContext, InFlightTurnState, InputAxis, InputProvenance, InterruptReason,
+    InterruptedTurnClosure, InterruptedTurnInfo, ItemContent, ItemRole, MAX_MEMORY_CATEGORY_CHARS,
     MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MemoryRecord, MemoryStore, ModelTier,
     OutputSafetyMode, OverlayAxis, OverlayRect, PendingApproval, PendingToolCall, PersonaSettings,
-    RunAxis,
-    SecretKey, SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError, TaskSource,
-    TaskStatus, TaskSummary, TurnFailureKind, TurnInput, TurnIntent, TurnRecord, TurnStatus,
-    TurnStatusUpdate, UsageStats, close_interrupted_turn, compute_approval_binding_hash,
-    floor_char_boundary, is_bidi_control, is_high_risk_sink_app, is_user_utterance_substring,
-    sanitize_multiline_text, sanitize_single_line_text,
+    RunAxis, SecretKey, SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError,
+    TaskSource, TaskStatus, TaskSummary, TurnFailureKind, TurnInput, TurnIntent, TurnRecord,
+    TurnStatus, TurnStatusUpdate, UsageStats, close_interrupted_turn,
+    compute_approval_binding_hash, extract_app_display_label, floor_char_boundary,
+    is_bidi_control, is_eligible_for_app_for_turn_lease, is_high_risk_sink_app,
+    is_user_utterance_substring, normalize_app_lease_key, sanitize_multiline_text,
+    sanitize_single_line_text,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -756,6 +757,10 @@ pub struct PendingApprovalInfo {
     pub tool_name: String,
     pub summary: String,
     pub is_background: bool,
+    #[serde(default)]
+    pub allow_app_for_turn: bool,
+    #[serde(default)]
+    pub target_app_label: Option<String>,
 }
 
 /// Result returned by [`AgentRuntime::resolve_approval`].
@@ -770,6 +775,7 @@ struct ApprovalDecisionPayload {
     approved: bool,
     reason: Option<String>,
     cancel_after_deny: bool,
+    scope: ApprovalGrantScope,
 }
 
 struct PendingApprovalChannel {
@@ -1846,12 +1852,25 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Resolves a suspended `NeedsUserConfirm` approval request.
+    /// Resolves a suspended `NeedsUserConfirm` approval request with single-action scope (`Once`).
     pub fn resolve_approval(
         &self,
         request_id: &str,
         approved: bool,
         reason: Option<String>,
+    ) -> Result<ApprovalResolution, AgentError> {
+        self.resolve_approval_with_scope(request_id, approved, reason, ApprovalGrantScope::Once)
+    }
+
+    /// Resolves a suspended approval request with an explicit [`ApprovalGrantScope`] (`Once` or
+    /// `AppForTurn`). Ineligible high-risk, irreversible, or external calls automatically
+    /// downgrade `AppForTurn` to `Once` inside the approval gate.
+    pub fn resolve_approval_with_scope(
+        &self,
+        request_id: &str,
+        approved: bool,
+        reason: Option<String>,
+        scope: ApprovalGrantScope,
     ) -> Result<ApprovalResolution, AgentError> {
         let status = if approved {
             ApprovalStatus::Approved
@@ -1879,6 +1898,11 @@ impl AgentRuntime {
                     approved,
                     reason,
                     cancel_after_deny: false,
+                    scope: if approved {
+                        scope
+                    } else {
+                        ApprovalGrantScope::Once
+                    },
                 })
                 .is_ok(),
             None => false,
@@ -1919,6 +1943,7 @@ impl AgentRuntime {
                     approved: false,
                     reason,
                     cancel_after_deny: true,
+                    scope: ApprovalGrantScope::Once,
                 })
                 .is_ok(),
             None => false,
@@ -2577,6 +2602,8 @@ struct TrackedApproval {
     tainted_triggered: bool,
     approval_binding_hash: Option<String>,
     target_rect: Option<OverlayRect>,
+    allow_app_for_turn: bool,
+    target_app_label: Option<String>,
     resolved: bool,
 }
 
@@ -2604,6 +2631,10 @@ struct TurnExecutionTracker {
     /// Number of mutating UI control actions (`counts_as_ui_action() == true`) already executed
     /// in this turn (bounded by `AgentRuntimeConfig::max_ui_actions_per_turn`, default 8).
     executed_ui_actions: usize,
+    /// Canonical normalized lowercase keys of ordinary non-high-risk apps granted an
+    /// `ApprovalGrantScope::AppForTurn` lease for this turn only (automatically destroyed
+    /// when the turn completes, fails, or is interrupted).
+    approved_apps_for_turn: HashSet<String>,
     /// Per-call progress snapshot from the immediately preceding tool step for the
     /// consecutive 3-step identical-call no-progress circuit breaker.
     prev_step_calls: HashMap<(String, String), CallProgressEntry>,
@@ -2632,6 +2663,7 @@ impl TurnExecutionTracker {
             user_utterance: initial_user_utterance,
             tainted_auto_staged_text_count: 0,
             executed_ui_actions: 0,
+            approved_apps_for_turn: HashSet::new(),
             prev_step_calls: HashMap::new(),
             next_item_ord: 0,
             generated_text: String::new(),
@@ -2849,6 +2881,22 @@ fn maybe_escalate_repeated_tainted_stage_text(
     }
 }
 
+/// Returns `true` when `eval` is eligible for a per-turn ordinary-app lease AND its
+/// normalized `target_app` matches a lease already granted in `approved_apps_for_turn`.
+fn is_covered_by_app_for_turn_lease(
+    eval: &ApprovalEvaluation,
+    approved_apps_for_turn: &HashSet<String>,
+) -> bool {
+    if !is_eligible_for_app_for_turn_lease(&eval.assessment) {
+        return false;
+    }
+    eval.assessment
+        .target_app
+        .as_deref()
+        .and_then(normalize_app_lease_key)
+        .is_some_and(|key| approved_apps_for_turn.contains(&key))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tool_approval_gate(
     inner: &RuntimeInner,
@@ -2875,6 +2923,12 @@ async fn run_tool_approval_gate(
         let tainted_triggered = current_eval.tainted_triggered;
         let approved_binding_hash = current_eval.binding_hash.clone();
         let target_rect = current_eval.assessment.target_rect;
+        let allow_app_for_turn = is_eligible_for_app_for_turn_lease(&current_eval.assessment);
+        let target_app_label = current_eval
+            .assessment
+            .target_app
+            .as_deref()
+            .and_then(extract_app_display_label);
         let ord = tracker.alloc_ord();
 
         let ap_req_item = ConversationItem::from_content(
@@ -2892,6 +2946,8 @@ async fn run_tool_approval_gate(
                 tainted_triggered,
                 approval_binding_hash: Some(approved_binding_hash.clone()),
                 target_rect,
+                allow_app_for_turn,
+                target_app_label: target_app_label.clone(),
             },
             None,
             None,
@@ -2909,6 +2965,8 @@ async fn run_tool_approval_gate(
             tainted_triggered,
             approval_binding_hash: Some(approved_binding_hash.clone()),
             target_rect,
+            allow_app_for_turn,
+            target_app_label: target_app_label.clone(),
             resolved: false,
         });
 
@@ -2934,6 +2992,8 @@ async fn run_tool_approval_gate(
                         tool_name: fc.name.clone(),
                         summary: summary.clone(),
                         is_background: tracker.is_background,
+                        allow_app_for_turn,
+                        target_app_label: target_app_label.clone(),
                     },
                     sender: tx,
                     prompt_finished_tx,
@@ -2968,6 +3028,8 @@ async fn run_tool_approval_gate(
             tainted_triggered,
             approval_binding_hash: Some(approved_binding_hash.clone()),
             target_rect,
+            allow_app_for_turn,
+            target_app_label: target_app_label.clone(),
         });
 
         if tracker.is_background {
@@ -3094,6 +3156,8 @@ async fn run_tool_approval_gate(
                         tainted_triggered,
                         approval_binding_hash: Some(approved_binding_hash),
                         target_rect,
+                        allow_app_for_turn,
+                        target_app_label,
                     }
                 });
                 if tracker.is_background {
@@ -3117,6 +3181,7 @@ async fn run_tool_approval_gate(
                 Ok(ApprovalDecisionPayload {
                     approved: true,
                     reason,
+                    scope,
                     ..
                 }) => {
                     remove_pending(&request_id);
@@ -3154,6 +3219,8 @@ async fn run_tool_approval_gate(
                             tainted_triggered,
                             approval_binding_hash: Some(approved_binding_hash.clone()),
                             target_rect,
+                            allow_app_for_turn,
+                            target_app_label,
                         }
                     });
                     if tracker.is_background {
@@ -3176,6 +3243,16 @@ async fn run_tool_approval_gate(
                         &tracker.user_utterance,
                     );
                     if recheck_eval.binding_hash == approved_binding_hash {
+                        if scope == ApprovalGrantScope::AppForTurn
+                            && is_eligible_for_app_for_turn_lease(&recheck_eval.assessment)
+                            && let Some(app_key) = recheck_eval
+                                .assessment
+                                .target_app
+                                .as_deref()
+                                .and_then(normalize_app_lease_key)
+                        {
+                            tracker.approved_apps_for_turn.insert(app_key);
+                        }
                         return Ok(ApprovalGateOutcome::Approved(approved_binding_hash));
                     }
 
@@ -3203,6 +3280,7 @@ async fn run_tool_approval_gate(
                     approved: false,
                     reason,
                     cancel_after_deny,
+                    ..
                 }) => {
                     remove_pending(&request_id);
                     tracker.mark_approval_resolved(&request_id);
@@ -3239,6 +3317,8 @@ async fn run_tool_approval_gate(
                             tainted_triggered,
                             approval_binding_hash: Some(approved_binding_hash),
                             target_rect,
+                            allow_app_for_turn,
+                            target_app_label,
                         }
                     });
                     if tracker.is_background {
@@ -3800,6 +3880,17 @@ async fn run_turn_body(
                 continue;
             };
 
+            // Fast preflight validation runs BEFORE UI action quota accounting and approval
+            // gating so stale/missing AX snapshots or invalid parameters fail fast without
+            // surfacing empty approval cards or consuming the per-turn 8-action budget.
+            if let Some(preflight_output) = tool.preflight_before_approval(&fc.args) {
+                slot_results[idx] = Some(SlotToolResult::Immediate {
+                    output: preflight_output,
+                    tainted_context: false,
+                });
+                continue;
+            }
+
             if !effective_tainted && tool.taints_context() {
                 phase1_taint_producers.push((idx, tool));
             } else {
@@ -3854,7 +3945,9 @@ async fn run_turn_body(
                 &tracker.user_utterance,
             );
             maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
-            if !eval.requires_approval {
+            let covered_by_lease = eval.requires_approval
+                && is_covered_by_app_for_turn_lease(&eval, &tracker.approved_apps_for_turn);
+            if !eval.requires_approval || covered_by_lease {
                 if tool.taints_context() {
                     effective_tainted = true;
                 }
@@ -3862,7 +3955,8 @@ async fn run_turn_body(
                     step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
-                ready_to_run.push((idx, tool, None));
+                let bound_hash = covered_by_lease.then_some(eval.binding_hash);
+                ready_to_run.push((idx, tool, bound_hash));
             } else {
                 any_approval_awaited = true;
                 match run_tool_approval_gate(
@@ -3928,7 +4022,9 @@ async fn run_turn_body(
                 &tracker.user_utterance,
             );
             maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
-            if eval.requires_approval {
+            let covered_by_lease = eval.requires_approval
+                && is_covered_by_app_for_turn_lease(&eval, &tracker.approved_apps_for_turn);
+            if eval.requires_approval && !covered_by_lease {
                 any_approval_awaited = true;
                 match run_tool_approval_gate(
                     inner,
@@ -3969,7 +4065,8 @@ async fn run_turn_body(
                     step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
-                ready_to_run.push((idx, tool, None));
+                let bound_hash = covered_by_lease.then_some(eval.binding_hash);
+                ready_to_run.push((idx, tool, bound_hash));
             }
         }
 
@@ -3998,7 +4095,12 @@ async fn run_turn_body(
                                 Some((pos, Some(expected_hash.to_owned()), recheck_eval));
                             break;
                         }
-                        None if recheck_eval.requires_approval => {
+                        None if recheck_eval.requires_approval
+                            && !is_covered_by_app_for_turn_lease(
+                                &recheck_eval,
+                                &tracker.approved_apps_for_turn,
+                            ) =>
+                        {
                             drifted = Some((pos, None, recheck_eval));
                             break;
                         }
@@ -4828,6 +4930,8 @@ fn finalize_interrupted_best_effort(
                     tainted_triggered: tracked.tainted_triggered,
                     approval_binding_hash: tracked.approval_binding_hash.clone(),
                     target_rect: tracked.target_rect,
+                    allow_app_for_turn: tracked.allow_app_for_turn,
+                    target_app_label: tracked.target_app_label.clone(),
                 }
             });
         }

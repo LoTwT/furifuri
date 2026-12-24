@@ -455,6 +455,10 @@ pub enum ItemContent {
         approval_binding_hash: Option<String>,
         #[serde(default)]
         target_rect: Option<OverlayRect>,
+        #[serde(default)]
+        allow_app_for_turn: bool,
+        #[serde(default)]
+        target_app_label: Option<String>,
     },
     ApprovalDecision {
         request_id: String,
@@ -747,6 +751,8 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                 tainted_triggered,
                 approval_binding_hash,
                 target_rect,
+                allow_app_for_turn,
+                target_app_label,
             } => {
                 let idx = blocks.len();
                 approval_index.insert((item.turn_id.clone(), request_id.clone()), idx);
@@ -767,6 +773,8 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                         tainted_triggered,
                         approval_binding_hash,
                         target_rect,
+                        allow_app_for_turn,
+                        target_app_label,
                     }),
                     completed: false,
                     last_seq: seq,
@@ -811,6 +819,8 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
                             tainted_triggered: false,
                             approval_binding_hash: None,
                             target_rect: None,
+                            allow_app_for_turn: false,
+                            target_app_label: None,
                         }),
                         completed: true,
                         last_seq: seq,
@@ -1307,6 +1317,10 @@ impl TtsBackendKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Non-secret voice pipeline configuration persisted inside [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1328,6 +1342,9 @@ pub struct VoiceSettings {
     pub first_sentence_min_chars: usize,
     pub speech_budget_chars: usize,
     pub hotwords_enabled: bool,
+    /// Enables a lightweight spoken status hint when model response takes >= 3.5s (max 1 per turn).
+    #[serde(default = "default_true")]
+    pub status_hints_enabled: bool,
 }
 
 impl VoiceSettings {
@@ -1453,6 +1470,7 @@ impl Default for VoiceSettings {
             first_sentence_min_chars: DEFAULT_FIRST_SENTENCE_MIN_CHARS,
             speech_budget_chars: DEFAULT_SPEECH_BUDGET_CHARS,
             hotwords_enabled: true,
+            status_hints_enabled: true,
         }
     }
 }
@@ -1773,6 +1791,8 @@ mod tests {
                     tainted_triggered: false,
                     approval_binding_hash: None,
                     target_rect: None,
+                    allow_app_for_turn: false,
+                    target_app_label: None,
                 },
             ),
             (
@@ -1948,6 +1968,8 @@ mod tests {
                     tainted_triggered: false,
                     approval_binding_hash: Some("hash-1".into()),
                     target_rect: OverlayRect::new(-120, 40, 200, 30),
+                    allow_app_for_turn: false,
+                    target_app_label: None,
                 },
                 None,
                 None,

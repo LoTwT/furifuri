@@ -31,6 +31,9 @@ pub enum VoiceApprovalInputSource {
 pub enum VoiceApprovalDecision {
     /// Explicit short affirmative confirmation via `PhysicalPtt` only.
     Approve,
+    /// Explicit batch confirmation granting a per-turn lease for the current ordinary app
+    /// (`PhysicalPtt` only; downgraded to `Once` by the host if the pending action is ineligible).
+    ApproveAppForTurn,
     /// Explicit cancellation or denial.
     Deny,
     /// Complete new instruction (`> 12` cleaned chars, `PhysicalPtt` only) superseding the approval.
@@ -41,6 +44,8 @@ pub enum VoiceApprovalDecision {
 
 /// Maximum cleaned Unicode character length eligible for `Approve`.
 const MAX_APPROVE_CHARS: usize = 10;
+/// Maximum cleaned Unicode character length eligible for `ApproveAppForTurn`.
+const MAX_APPROVE_APP_FOR_TURN_CHARS: usize = 24;
 /// Minimum cleaned Unicode character length (exclusive) for `SupersedeNewTurn` over `PhysicalPtt`.
 const SUPERSEDE_MIN_EXCLUSIVE_CHARS: usize = 12;
 
@@ -156,7 +161,7 @@ const STRONG_DENY_TOKENS_ASCII: &[&str] = &[
 
 /// Chinese characters / phrases that forbid `Approve` (negation, hesitation, or adversative pivot).
 const FORBIDDEN_APPROVE_CJK: &[&str] = &[
-    "不", "别", "算", "慢", "等", "错", "换", "但", "不过", "停",
+    "不", "别", "算了", "慢", "等", "错", "换", "但", "不过", "停",
 ];
 
 /// ASCII words that forbid `Approve` (matched on token boundaries so e.g. `"no"` never rejects
@@ -295,6 +300,57 @@ fn contains_pivot_marker(norm: &NormalizedTranscript) -> bool {
         .any(|tok| PIVOT_TOKENS_ASCII.contains(&tok.as_str()))
 }
 
+/// Exact or substring CJK batch-confirmation markers eligible for `ApproveAppForTurn`
+/// (strictly under `PhysicalPtt`, `<= 24` cleaned chars, with zero forbidden/pivot markers).
+const BATCH_APPROVE_CJK_MARKERS: &[&str] = &[
+    "后续操作都确认",
+    "后续都确认",
+    "后面都确认",
+    "全部确认",
+    "全都确认",
+    "都确认",
+    "全部允许",
+    "全都允许",
+    "都允许",
+    "全部同意",
+    "全都同意",
+    "都同意",
+    "全部批准",
+    "全都批准",
+    "都批准",
+    "本轮免确认",
+    "后续免确认",
+    "都免确认",
+];
+
+/// Consecutive ASCII token sequences eligible for `ApproveAppForTurn` (word-boundary safe).
+const BATCH_APPROVE_ASCII_SEQUENCES: &[&[&str]] = &[
+    &["approve", "all"],
+    &["allow", "all"],
+    &["confirm", "all"],
+];
+
+fn contains_ascii_token_sequence(tokens: &[String], seq: &[&str]) -> bool {
+    if seq.is_empty() || tokens.len() < seq.len() {
+        return false;
+    }
+    tokens
+        .windows(seq.len())
+        .any(|win| win.iter().zip(seq.iter()).all(|(t, s)| t == s))
+}
+
+fn is_batch_approve_for_turn(norm: &NormalizedTranscript) -> bool {
+    if BATCH_APPROVE_CJK_MARKERS
+        .iter()
+        .any(|marker| norm.compact.contains(marker))
+    {
+        return true;
+    }
+    BATCH_APPROVE_ASCII_SEQUENCES
+        .iter()
+        .any(|seq| contains_ascii_token_sequence(&norm.tokens, seq))
+}
+
 fn is_exact_deny(norm: &NormalizedTranscript) -> bool {
     DENY_EXACT.contains(&norm.spaced.as_str()) || DENY_EXACT.contains(&norm.compact.as_str())
 }
@@ -345,25 +401,38 @@ pub fn classify_voice_approval(
     // 1. Exact affirmative whitelist (PhysicalPtt only, <= 10 chars, zero negation/hesitation/pivot).
     if compact_len <= MAX_APPROVE_CHARS
         && !contains_forbidden_approve_marker(&norm)
+        && !contains_pivot_marker(&norm)
         && (APPROVE_EXACT.contains(&norm.spaced.as_str())
             || APPROVE_EXACT.contains(&norm.compact.as_str()))
     {
         return VoiceApprovalDecision::Approve;
     }
 
-    // 2. Pure denial / cancellation expressions (evaluated BEFORE SupersedeNewTurn so medium
+    // 2. Explicit batch confirmation for the current ordinary app (PhysicalPtt only, <= 24 chars,
+    //    zero negation/hesitation/pivot markers). Evaluated BEFORE `SupersedeNewTurn` so natural
+    //    13..=24-char batch confirmations (e.g. "计算器中的操作我都确认了继续吧") grant the
+    //    per-turn lease instead of superseding the turn.
+    if compact_len <= MAX_APPROVE_APP_FOR_TURN_CHARS
+        && !contains_forbidden_approve_marker(&norm)
+        && !contains_pivot_marker(&norm)
+        && is_batch_approve_for_turn(&norm)
+    {
+        return VoiceApprovalDecision::ApproveAppForTurn;
+    }
+
+    // 3. Pure denial / cancellation expressions (evaluated BEFORE SupersedeNewTurn so medium
     //    11..=12 char refusals and longer polite refusals never fall into AmbiguousOrNoise or
     //    SupersedeNewTurn).
     if is_pure_deny(&norm) {
         return VoiceApprovalDecision::Deny;
     }
 
-    // 3. Long complete new instructions (> 12 cleaned chars over PhysicalPtt) supersede the approval.
+    // 4. Long complete new instructions (> 12 cleaned chars over PhysicalPtt) supersede the approval.
     if compact_len > SUPERSEDE_MIN_EXCLUSIVE_CHARS {
         return VoiceApprovalDecision::SupersedeNewTurn;
     }
 
-    // 4. Fail-closed fallback: keep approval pending without killing the turn.
+    // 5. Fail-closed fallback: keep approval pending without killing the turn.
     VoiceApprovalDecision::AmbiguousOrNoise
 }
 
@@ -614,5 +683,65 @@ mod tests {
             ),
             VoiceApprovalDecision::AmbiguousOrNoise
         );
+    }
+
+    #[test]
+    fn m4_polish_3_batch_approve_app_for_turn_requires_ptt_and_rejects_negation_and_pivots() {
+        let batch_phrases = [
+            "都确认",
+            "全部确认",
+            "后续都确认",
+            "后续操作都确认",
+            "后面都确认",
+            "都允许",
+            "全部允许",
+            "都同意",
+            "全部同意",
+            "这个应用都确认",
+            "计算器中的操作我都确认",
+            "计算器里的后续操作我都确认了",
+            "本轮免确认",
+            "approve all",
+            "Allow all!",
+            "confirm all for this app",
+        ];
+
+        for phrase in batch_phrases {
+            assert_eq!(
+                classify_voice_approval(phrase, VoiceApprovalInputSource::PhysicalPtt),
+                VoiceApprovalDecision::ApproveAppForTurn,
+                "expected ApproveAppForTurn for PhysicalPtt `{phrase}`"
+            );
+            assert_eq!(
+                classify_voice_approval(phrase, VoiceApprovalInputSource::FollowUpVad),
+                VoiceApprovalDecision::AmbiguousOrNoise,
+                "FollowUpVad must NEVER return ApproveAppForTurn for `{phrase}`"
+            );
+        }
+
+        // Negation, hesitation, and adversative pivot traps must NEVER return ApproveAppForTurn.
+        let traps = [
+            "不要全部确认",
+            "别都确认",
+            "全部确认，不过换成 Safari",
+            "都确认等一下",
+            "都允许但是先慢点",
+            "don't approve all",
+            "allow all but wait",
+            "no confirm all",
+        ];
+        for trap in traps {
+            let decision = classify_voice_approval(trap, VoiceApprovalInputSource::PhysicalPtt);
+            assert_ne!(
+                decision,
+                VoiceApprovalDecision::ApproveAppForTurn,
+                "trap `{trap}` must NEVER classify as ApproveAppForTurn"
+            );
+            assert_ne!(
+                decision,
+                VoiceApprovalDecision::Approve,
+                "trap `{trap}` must NEVER classify as Approve"
+            );
+        }
     }
 }

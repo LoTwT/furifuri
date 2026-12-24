@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
-    AppSettings, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy,
-    ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopSettings, ForegroundContext,
-    InputAxis, InputProvenance, InterruptReason, MemoryRecord, ModelTier, OutputSafetyMode,
-    OverlayAxis, OverlayHighlightState, OverlayRect, PersonaSettings, ProviderConfig,
-    PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis, StateAxesSnapshot,
-    TaskSource, TaskStatus, TaskSummary, ToolCallStatus, TurnFailureKind, TurnInput, TurnIntent,
-    VoiceSettings, derive_companion_phase,
+    AppSettings, ApprovalGrantScope, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy,
+    ConcurrencyPolicy, ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopSettings,
+    ForegroundContext, InputAxis, InputProvenance, InterruptReason, MemoryRecord, ModelTier,
+    OutputSafetyMode, OverlayAxis, OverlayHighlightState, OverlayRect, PersonaSettings,
+    ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis,
+    StateAxesSnapshot, TaskSource, TaskStatus, TaskSummary, ToolCallStatus, TurnFailureKind,
+    TurnInput, TurnIntent, VoiceSettings, derive_companion_phase,
 };
 #[cfg(any(debug_assertions, test))]
 use furifuri_core::OverlayHighlightKind;
@@ -338,6 +338,8 @@ pub struct JsBlockMeta {
     pub tainted_triggered: Option<bool>,
     pub approval_binding_hash: Option<String>,
     pub target_rect: Option<JsOverlayRect>,
+    pub allow_app_for_turn: Option<bool>,
+    pub target_app_label: Option<String>,
     pub blob_id: Option<String>,
     pub mime: Option<String>,
     pub width: Option<u32>,
@@ -388,6 +390,8 @@ impl From<BlockMeta> for JsBlockMeta {
                 tainted_triggered,
                 approval_binding_hash,
                 target_rect,
+                allow_app_for_turn,
+                target_app_label,
             } => Self {
                 meta_type: "approval".to_owned(),
                 request_id: Some(request_id),
@@ -400,6 +404,8 @@ impl From<BlockMeta> for JsBlockMeta {
                 tainted_triggered: Some(tainted_triggered),
                 approval_binding_hash,
                 target_rect: target_rect.map(Into::into),
+                allow_app_for_turn: Some(allow_app_for_turn),
+                target_app_label,
                 ..Self::default()
             },
             BlockMeta::Image {
@@ -495,6 +501,8 @@ impl JsBlockMeta {
                     .target_rect
                     .map(OverlayRect::try_from)
                     .transpose()?,
+                allow_app_for_turn: self.allow_app_for_turn.unwrap_or(false),
+                target_app_label: self.target_app_label,
             }),
             "image" => Ok(BlockMeta::Image {
                 blob_id: self.blob_id.unwrap_or_default(),
@@ -986,6 +994,8 @@ pub struct JsApprovalDecisionInput {
     pub request_id: String,
     pub approved: bool,
     pub reason: Option<String>,
+    /// Optional grant scope: `"once"` (default) or `"app_for_turn"`.
+    pub scope: Option<String>,
 }
 
 /// Result returned by `AgentBridge.resolveApproval(...)`.
@@ -1956,16 +1966,30 @@ impl AgentBridge {
         }
     }
 
-    /// Resolves a pending approval request (`approved` or `denied`).
+    /// Resolves a pending approval request (`approved` or `denied`), with optional grant scope
+    /// (`"once"` | `"app_for_turn"`).
     pub(crate) fn resolve_approval(
         input: JsApprovalDecisionInput,
     ) -> Result<JsApprovalDecisionResult, JsError> {
         if input.request_id.trim().is_empty() {
             return Err(JsError::Type("requestId must not be empty".to_owned()));
         }
+        let scope = match input
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => ApprovalGrantScope::Once,
+            Some(raw) => ApprovalGrantScope::parse(raw).ok_or_else(|| {
+                JsError::Type(format!(
+                    "unknown approval scope `{raw}` (expected `once` or `app_for_turn`)"
+                ))
+            })?,
+        };
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
         let resolution = host
-            .resolve_approval(&input.request_id, input.approved, input.reason)
+            .resolve_approval_with_scope(&input.request_id, input.approved, input.reason, scope)
             .map_err(|err| JsError::Error(err.to_string()))?;
         Ok(JsApprovalDecisionResult {
             request_id: resolution.request_id,
@@ -2313,6 +2337,8 @@ mod tests {
             tainted_triggered: true,
             approval_binding_hash: Some("a".repeat(64)),
             target_rect: OverlayRect::new(-200, 120, 180, 36),
+            allow_app_for_turn: true,
+            target_app_label: Some("Calculator".into()),
         };
         let js_apr: JsBlockMeta = approval_meta.clone().into();
         assert_eq!(js_apr.meta_type, "approval");
@@ -2553,6 +2579,7 @@ mod tests {
             request_id: req_id,
             approved: true,
             reason: Some("looks safe".to_owned()),
+            scope: None,
         })
         .unwrap();
         assert!(resolved.applied);
@@ -2640,6 +2667,7 @@ mod tests {
             request_id: deny_req_id.unwrap(),
             approved: false,
             reason: Some("no thanks".to_owned()),
+            scope: None,
         })
         .unwrap();
         assert!(denied.applied);
@@ -2854,6 +2882,8 @@ mod tests {
                 tainted_triggered: false,
                 approval_binding_hash: None,
                 target_rect: None,
+                allow_app_for_turn: false,
+                target_app_label: None,
             },
             None,
             None,
@@ -4067,6 +4097,7 @@ mod tests {
             request_id: req_id.unwrap(),
             approved: true,
             reason: None,
+            scope: None,
         })
         .unwrap();
         assert!(resolved.applied);

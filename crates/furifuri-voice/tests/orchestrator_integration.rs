@@ -713,9 +713,9 @@ async fn scenario_2_barge_in_via_ptt_and_stop_speech_reports_conservative_spoken
     }))
     .await;
 
-    // Advance virtual clock by 600ms so the status hint fires deterministically.
+    // Advance virtual clock by 3500ms (new default threshold) so the status hint fires deterministically.
     yield_rounds(5).await;
-    clock.advance_ms(600);
+    clock.advance_ms(3_500);
     let writes_before = playback.write_count();
     playback.wait_writes_at_least(writes_before + 1).await;
 
@@ -1404,6 +1404,8 @@ async fn scenario_6_safety_interrupts_stream_lagged_and_tail_handoff() {
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
 
@@ -2489,10 +2491,10 @@ async fn r4b_cursor_polling_updates_l1_captions_before_turn_completed() {
 }
 
 /// `[R5a]` Status hint ticker starting at `MockVoiceClock::new(0)` with `TurnStarted` arriving
-/// at `t = 200ms`: MUST NOT break prematurely at `t = 600ms`, MUST emit hint #1 at `t = 800ms`,
-/// and MUST still emit hint #2 after `3000ms` (`t = 3800ms`).
+/// at `t = 200ms`: MUST NOT break prematurely at `t = 3500ms`, MUST emit hint #1 at `t = 3700ms`,
+/// and MUST NOT emit a 2nd hint under the new default (`max_status_hints = 1`).
 #[tokio::test]
-async fn r5a_status_hint_ticker_survives_zero_clock_origin_and_emits_second_hint() {
+async fn r5a_status_hint_ticker_survives_zero_clock_origin_and_respects_single_hint_default() {
     let clock = Arc::new(MockVoiceClock::new(0));
     let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
     let playback = Arc::new(MockPlaybackSink::new());
@@ -2533,12 +2535,12 @@ async fn r5a_status_hint_ticker_survives_zero_clock_origin_and_emits_second_hint
     }))
     .await;
 
-    // Advance to t = 600ms: router isn't due yet (needs 200 + 600 = 800ms); ticker MUST NOT break!
-    clock.advance_ms(400);
+    // Advance to t = 3500ms: router isn't due yet (needs 200 + 3500 = 3700ms); ticker MUST NOT break!
+    clock.advance_ms(3_300);
     yield_rounds(10).await;
     assert_eq!(tts.enqueued_segments().len(), 0);
 
-    // Advance to t = 800ms: hint #1 MUST fire!
+    // Advance to t = 3700ms: hint #1 MUST fire!
     clock.advance_ms(200);
     for _ in 0..100 {
         if !tts.enqueued_segments().is_empty() {
@@ -2551,19 +2553,111 @@ async fn r5a_status_hint_ticker_survives_zero_clock_origin_and_emits_second_hint
     assert_eq!(segs_after_first[0].kind, SegmentKind::StatusHint);
     assert_eq!(segs_after_first[0].spoken_text, "我想一下…");
 
-    // Advance by 3000ms (to t = 3800ms): hint #2 MUST fire!
+    // Advance by 10_000ms: default max_status_hints = 1, so NO 2nd hint may fire!
     yield_rounds(5).await;
-    clock.advance_ms(3_000);
+    clock.advance_ms(10_000);
+    yield_rounds(20).await;
+    assert_eq!(
+        tts.enqueued_segments().len(),
+        1,
+        "default max_status_hints = 1 must never emit a 2nd status hint"
+    );
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
+/// `[M4-Polish 4]` When `VoiceSettings::status_hints_enabled` is `false`, `VoiceOrchestrator`
+/// does not spawn a status hint timer and emits 0 status hints even after long waits;
+/// hot-updating `status_hints_enabled` via `update_settings` takes effect immediately.
+#[tokio::test]
+async fn m4_polish_4_status_hints_disabled_emits_zero_hints_and_hot_updates() {
+    let clock = Arc::new(MockVoiceClock::new(1_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(MockPlaybackSink::new());
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+
+    let mut cfg = VoiceOrchestratorConfig::default();
+    cfg.voice_settings.status_hints_enabled = false;
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        cfg,
+    );
+
+    // Turn 1 with status_hints_enabled = false: even after 30s, 0 status hints!
+    orch.begin_voice_turn("turn-hints-off".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-hints-off".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-hints-off".into(),
+        seq: 2,
+        block_id: "r-off".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Reasoning,
+        initial_text: "thinking...".into(),
+        meta: None,
+    }))
+    .await;
+    clock.advance_ms(30_000);
+    yield_rounds(20).await;
+    assert_eq!(tts.enqueued_segments().len(), 0);
+
+    orch.on_conversation_event(conv_event(AgentEvent::TurnCompleted {
+        turn_id: "turn-hints-off".into(),
+        seq: 3,
+        usage: None,
+    }))
+    .await;
+
+    // Hot-enable status_hints_enabled = true via update_settings -> Turn 2 emits 1 hint at 3.5s!
+    let updated = VoiceSettings {
+        status_hints_enabled: true,
+        ..VoiceSettings::default()
+    };
+    orch.update_settings(updated);
+
+    orch.begin_voice_turn("turn-hints-on".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-hints-on".into(),
+        seq: 4,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-hints-on".into(),
+        seq: 5,
+        block_id: "r-on".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Reasoning,
+        initial_text: "thinking again...".into(),
+        meta: None,
+    }))
+    .await;
+    yield_rounds(5).await;
+    clock.advance_ms(3_499);
+    yield_rounds(10).await;
+    assert_eq!(tts.enqueued_segments().len(), 0);
+
+    clock.advance_ms(1);
     for _ in 0..100 {
-        if tts.enqueued_segments().len() >= 2 {
+        if !tts.enqueued_segments().is_empty() {
             break;
         }
         tokio::task::yield_now().await;
     }
-    let segs_after_second = tts.enqueued_segments();
-    assert_eq!(segs_after_second.len(), 2);
-    assert_eq!(segs_after_second[1].kind, SegmentKind::StatusHint);
-    assert_eq!(segs_after_second[1].spoken_text, "马上就好，再等我一下…");
+    let segs = tts.enqueued_segments();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].kind, SegmentKind::StatusHint);
 
     orch.shutdown(Duration::from_millis(50)).await;
 }
@@ -2890,6 +2984,8 @@ async fn m3_approval_requested_speaks_isolated_prompt_emits_finished_and_blocks_
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
 
@@ -2949,6 +3045,8 @@ async fn m3_approval_requested_speaks_isolated_prompt_emits_finished_and_blocks_
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
     let silent_finished = recv_until(&mut rx, &mut events, |e| {
@@ -3043,6 +3141,8 @@ async fn m3_approval_resolved_approved_and_denied_resumes_speech_without_repeati
             tainted_triggered: false,
             approval_binding_hash: None,
             target_rect: None,
+            allow_app_for_turn: false,
+            target_app_label: None,
         }))
         .await;
         playback.wait_writes_at_least(writes_before_prompt + 1).await;
@@ -3072,6 +3172,8 @@ async fn m3_approval_resolved_approved_and_denied_resumes_speech_without_repeati
             tainted_triggered: false,
             approval_binding_hash: None,
             target_rect: None,
+            allow_app_for_turn: false,
+            target_app_label: None,
         }))
         .await;
 
@@ -3208,6 +3310,8 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
     playback.wait_writes_at_least(writes_before_prompt + 1).await;
@@ -3232,6 +3336,8 @@ async fn m3_post_approval_barge_in_aligns_spoken_until_with_prefix_byte_offset()
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
 
@@ -3368,6 +3474,8 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
     orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
@@ -3384,6 +3492,8 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
 
@@ -3400,6 +3510,8 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
     orch.on_conversation_event(conv_event(AgentEvent::ApprovalResolved {
@@ -3416,6 +3528,8 @@ async fn m3_f1_f2_nested_approval_preserves_prefix_and_terminal_event_stops_appr
         tainted_triggered: false,
         approval_binding_hash: None,
         target_rect: None,
+        allow_app_for_turn: false,
+        target_app_label: None,
     }))
     .await;
 

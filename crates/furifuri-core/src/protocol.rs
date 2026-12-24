@@ -208,6 +208,32 @@ impl ApprovalPolicy {
     }
 }
 
+/// Scope of a user-granted tool approval decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGrantScope {
+    #[default]
+    Once,
+    AppForTurn,
+}
+
+impl ApprovalGrantScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::AppForTurn => "app_for_turn",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "once" => Some(Self::Once),
+            "app_for_turn" => Some(Self::AppForTurn),
+            _ => None,
+        }
+    }
+}
+
 /// Reversibility classification for M4 action-risk policy evolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -493,6 +519,84 @@ pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) ->
     }
 
     false
+}
+
+/// Canonicalizes a `target_app` string (e.g. `"计算器 (com.apple.calculator)"`,
+/// `"Calculator (com.apple.calculator)"`, or `"com.apple.calculator"`) into a normalized
+/// lowercase lease key so `open_app` and subsequent AX UI actions on the same app match
+/// deterministically within a turn.
+pub fn normalize_app_lease_key(target_app: &str) -> Option<String> {
+    let cleaned = clean_ascii_lower(target_app);
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Extract trailing parenthesized bundle/package ID when present (e.g. "app (com.example.app)")
+    // so localized display names ("计算器" vs "Calculator") map to the same canonical app key.
+    if cleaned.ends_with(')')
+        && let Some(open_idx) = cleaned.rfind('(')
+    {
+        let inside = cleaned[open_idx + 1..cleaned.len() - 1].trim();
+        if !inside.is_empty()
+            && !inside.chars().any(char::is_whitespace)
+            && (inside.contains('.') || inside.contains(':') || inside.contains('!'))
+        {
+            return Some(inside.to_owned());
+        }
+    }
+    Some(cleaned)
+}
+
+/// Extracts a concise human-readable application display label from `target_app`
+/// (e.g. `"Calculator (com.apple.calculator)"` -> `"Calculator"`).
+pub fn extract_app_display_label(target_app: &str) -> Option<String> {
+    let trimmed = target_app.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.ends_with(')')
+        && let Some(open_idx) = trimmed.rfind('(')
+    {
+        let prefix = trimmed[..open_idx].trim();
+        if !prefix.is_empty() {
+            prefix
+        } else {
+            trimmed[open_idx + 1..trimmed.len() - 1].trim()
+        }
+    } else {
+        trimmed
+    };
+    let clean = crate::sanitize_single_line_text(candidate, 40);
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Single source of truth determining whether a tool call assessment is eligible to grant
+/// or consume a per-turn ordinary-app approval lease (`ApprovalGrantScope::AppForTurn`).
+///
+/// Safety invariants:
+/// - `target_app` must be non-empty;
+/// - High-risk sink apps (terminals, password managers, system settings) are NEVER eligible;
+/// - Irreversible actions (`quit_app`, `submit_element`, `focus_and_type(submit=true)`,
+///   commit/destructive `press_element`) are NEVER eligible;
+/// - External egress actions (`open_url`, external submits) are NEVER eligible.
+pub fn is_eligible_for_app_for_turn_lease(assessment: &ActionRiskAssessment) -> bool {
+    let Some(target_app) = assessment
+        .target_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if assessment.high_risk_sink || is_high_risk_sink_app(Some(target_app), Some(target_app)) {
+        return false;
+    }
+    if assessment.risk.reversibility == ActionReversibility::Irreversible {
+        return false;
+    }
+    if assessment.risk.egress == ActionEgress::External {
+        return false;
+    }
+    true
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -1188,5 +1292,86 @@ mod tests {
         for p in [ActionPhase::ReadOnly, ActionPhase::Stage, ActionPhase::Commit] {
             assert_eq!(ActionPhase::parse(p.as_str()), Some(p));
         }
+    }
+
+    #[test]
+    fn m4_polish_3_app_for_turn_lease_eligibility_and_key_normalization() {
+        // Scope string roundtrip.
+        assert_eq!(ApprovalGrantScope::default(), ApprovalGrantScope::Once);
+        assert_eq!(ApprovalGrantScope::parse("once"), Some(ApprovalGrantScope::Once));
+        assert_eq!(
+            ApprovalGrantScope::parse("app_for_turn"),
+            Some(ApprovalGrantScope::AppForTurn)
+        );
+        assert_eq!(ApprovalGrantScope::parse("invalid"), None);
+
+        // Localized app names with the same bundle ID normalize to the exact same lease key.
+        assert_eq!(
+            normalize_app_lease_key("Calculator (com.apple.calculator)").as_deref(),
+            Some("com.apple.calculator")
+        );
+        assert_eq!(
+            normalize_app_lease_key("计算器 (com.apple.calculator)").as_deref(),
+            Some("com.apple.calculator")
+        );
+        assert_eq!(
+            normalize_app_lease_key("com.apple.calculator").as_deref(),
+            Some("com.apple.calculator")
+        );
+        assert_eq!(
+            extract_app_display_label("计算器 (com.apple.calculator)").as_deref(),
+            Some("计算器")
+        );
+        assert_eq!(
+            extract_app_display_label("Calculator (com.apple.calculator)").as_deref(),
+            Some("Calculator")
+        );
+
+        let ordinary_calc = ActionRiskAssessment {
+            risk: ActionRisk {
+                reversibility: ActionReversibility::Reversible,
+                egress: ActionEgress::Local,
+                scope: ActionScope::App,
+            },
+            phase: ActionPhase::Commit,
+            target_app: Some("Calculator (com.apple.calculator)".into()),
+            target_summary: Some("点击 1".into()),
+            text_payload: None,
+            high_risk_sink: false,
+            approval_binding_hash: None,
+            target_rect: None,
+        };
+        assert!(is_eligible_for_app_for_turn_lease(&ordinary_calc));
+
+        // Missing target_app -> ineligible.
+        let mut missing_app = ordinary_calc.clone();
+        missing_app.target_app = None;
+        assert!(!is_eligible_for_app_for_turn_lease(&missing_app));
+
+        // High-risk sink apps -> NEVER eligible even if flag is false.
+        for sink in [
+            "Terminal (com.apple.Terminal)",
+            "iTerm2 (com.googlecode.iterm2)",
+            "System Settings (com.apple.systempreferences)",
+            "1Password (com.1password.1password)",
+        ] {
+            let mut a = ordinary_calc.clone();
+            a.target_app = Some(sink.into());
+            a.high_risk_sink = false;
+            assert!(
+                !is_eligible_for_app_for_turn_lease(&a),
+                "high-risk sink `{sink}` must NEVER be eligible for AppForTurn lease"
+            );
+        }
+
+        // Irreversible actions (quit_app, submit_element, destructive press_element) -> NEVER eligible.
+        let mut irreversible = ordinary_calc.clone();
+        irreversible.risk.reversibility = ActionReversibility::Irreversible;
+        assert!(!is_eligible_for_app_for_turn_lease(&irreversible));
+
+        // External egress actions (open_url, external submit) -> NEVER eligible.
+        let mut external = ordinary_calc.clone();
+        external.risk.egress = ActionEgress::External;
+        assert!(!is_eligible_for_app_for_turn_lease(&external));
     }
 }

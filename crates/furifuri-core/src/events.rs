@@ -183,6 +183,10 @@ pub enum BlockMeta {
         approval_binding_hash: Option<String>,
         #[serde(default)]
         target_rect: Option<OverlayRect>,
+        #[serde(default)]
+        allow_app_for_turn: bool,
+        #[serde(default)]
+        target_app_label: Option<String>,
     },
     Image {
         blob_id: String,
@@ -327,6 +331,10 @@ pub enum AgentEvent {
         approval_binding_hash: Option<String>,
         #[serde(default)]
         target_rect: Option<OverlayRect>,
+        #[serde(default)]
+        allow_app_for_turn: bool,
+        #[serde(default)]
+        target_app_label: Option<String>,
     },
     ApprovalResolved {
         turn_id: String,
@@ -346,6 +354,10 @@ pub enum AgentEvent {
         approval_binding_hash: Option<String>,
         #[serde(default)]
         target_rect: Option<OverlayRect>,
+        #[serde(default)]
+        allow_app_for_turn: bool,
+        #[serde(default)]
+        target_app_label: Option<String>,
     },
     StateAxesChanged {
         turn_id: String,
@@ -690,6 +702,8 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             tainted_triggered,
             approval_binding_hash,
             target_rect,
+            allow_app_for_turn,
+            target_app_label,
         } => vec![StreamEvent::RichBlockStarted {
             turn_id: turn_id.clone(),
             seq: projected_seq_base(seq_cursor, *seq),
@@ -708,6 +722,8 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                 tainted_triggered: *tainted_triggered,
                 approval_binding_hash: approval_binding_hash.clone(),
                 target_rect: *target_rect,
+                allow_app_for_turn: *allow_app_for_turn,
+                target_app_label: target_app_label.clone(),
             }),
         }],
         AgentEvent::ApprovalResolved {
@@ -724,6 +740,8 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             tainted_triggered,
             approval_binding_hash,
             target_rect,
+            allow_app_for_turn,
+            target_app_label,
         } => {
             let base = projected_seq_base(seq_cursor, *seq);
             let s1 = projected_seq_step(base, 0);
@@ -744,6 +762,8 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                         tainted_triggered: *tainted_triggered,
                         approval_binding_hash: approval_binding_hash.clone(),
                         target_rect: *target_rect,
+                        allow_app_for_turn: *allow_app_for_turn,
+                        target_app_label: target_app_label.clone(),
                     },
                 },
                 StreamEvent::BlockCompleted {
@@ -940,6 +960,8 @@ mod tests {
                 tainted_triggered: false,
                 approval_binding_hash: Some("hash-1".into()),
                 target_rect: OverlayRect::new(120, 80, 240, 32),
+                allow_app_for_turn: false,
+                target_app_label: None,
             },
             // Multi-step (2 events): seq 5 -> 17, 18
             AgentEvent::ApprovalResolved {
@@ -956,6 +978,8 @@ mod tests {
                 tainted_triggered: false,
                 approval_binding_hash: Some("hash-1".into()),
                 target_rect: OverlayRect::new(120, 80, 240, 32),
+                allow_app_for_turn: false,
+                target_app_label: None,
             },
             // Multi-step (3 events): seq 6 -> 21, 22, 23
             AgentEvent::TurnFailed {

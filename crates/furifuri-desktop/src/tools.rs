@@ -13,6 +13,7 @@ use furifuri_core::{
     ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment, ActionScope,
     ApprovalPolicy, BlobAttachment, BlobStore, CancelPolicy, DesktopSettings, OverlayHighlightKind,
     OverlayHighlightState, OverlayRect, ScreenRect, compute_approval_binding_hash,
+    is_high_risk_sink_app,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -474,6 +475,89 @@ impl AgentTool for OpenAppTool {
 
     fn taints_context(&self) -> bool {
         false
+    }
+
+    fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
+        let (target_app, high_risk_sink, summary) =
+            match args.get("app_query").and_then(Value::as_str) {
+                Some(query) => match run_sync_io(|| self.executor.list_indexed_apps()) {
+                    Ok(apps) => match resolve_app_query(&apps, query) {
+                        AppResolution::Matched(entry) => {
+                            let name = sanitize_summary_text(&entry.display_name, 64);
+                            let bundle = sanitize_summary_text(&entry.bundle_id, 96);
+                            let target_app = if !bundle.is_empty() && !name.is_empty() {
+                                Some(format!("{name} ({bundle})"))
+                            } else if !bundle.is_empty() {
+                                Some(bundle.clone())
+                            } else if !name.is_empty() {
+                                Some(name.clone())
+                            } else {
+                                None
+                            };
+                            let high_risk = is_high_risk_sink_app(
+                                (!bundle.is_empty()).then_some(bundle.as_str()),
+                                (!name.is_empty()).then_some(name.as_str()),
+                            );
+                            let summary = if bundle.is_empty() {
+                                format!("打开应用 {name}")
+                            } else {
+                                format!("打开应用 {name}（{bundle}）")
+                            };
+                            (target_app, high_risk, summary)
+                        }
+                        AppResolution::Ambiguous(candidates) => {
+                            let names = candidates
+                                .iter()
+                                .take(3)
+                                .map(|c| sanitize_summary_text(&c.display_name, 32))
+                                .collect::<Vec<_>>()
+                                .join(" / ");
+                            (
+                                None,
+                                false,
+                                format!(
+                                    "解析应用名称（存在 {} 个候选项：{}，不会直接启动）",
+                                    candidates.len(),
+                                    names
+                                ),
+                            )
+                        }
+                        AppResolution::NotFound => (
+                            None,
+                            false,
+                            "解析应用名称（未在本地应用索引中找到匹配项，不会启动程序）"
+                                .to_owned(),
+                        ),
+                    },
+                    Err(_) => (
+                        None,
+                        false,
+                        "解析应用名称（本机应用索引暂时不可用，不会启动未知程序）".to_owned(),
+                    ),
+                },
+                None => (
+                    None,
+                    false,
+                    "解析应用名称（缺少 app_query 参数，不会启动程序）".to_owned(),
+                ),
+            };
+
+        let binding_hash = compute_approval_binding_hash(
+            self.name(),
+            target_app.as_deref(),
+            Some(summary.as_str()),
+            None,
+        );
+        ActionRiskAssessment {
+            risk: self.action_risk(),
+            phase: ActionPhase::Commit,
+            target_app,
+            target_summary: Some(summary),
+            text_payload: None,
+            high_risk_sink,
+            approval_binding_hash: Some(binding_hash),
+            target_rect: None,
+        }
     }
 
     fn approval_summary(&self, args: &Value) -> String {

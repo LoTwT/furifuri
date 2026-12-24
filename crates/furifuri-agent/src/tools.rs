@@ -255,6 +255,15 @@ pub trait AgentTool: Send + Sync {
         false
     }
 
+    /// Optional fast preflight check run BEFORE UI action quota accounting and approval gating.
+    ///
+    /// Returning `Some(output)` short-circuits immediately and returns `output` as the tool's
+    /// `FunctionResponse` without emitting `ApprovalRequested`, surfacing an approval card, or
+    /// consuming the per-turn UI action circuit-breaker quota.
+    fn preflight_before_approval(&self, _args: &Value) -> Option<ToolOutput> {
+        None
+    }
+
     /// Human-readable approval card summary used when approval is required.
     fn approval_summary(&self, _args: &Value) -> String {
         format!("Allow tool `{}` to run", self.name())

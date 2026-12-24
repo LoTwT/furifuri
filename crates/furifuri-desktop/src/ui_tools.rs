@@ -454,6 +454,66 @@ impl AgentTool for FocusAndTypeTool {
         }
     }
 
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let Some(element_id) = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(ToolOutput::err(
+                "missing required string parameter `element_id`",
+            ));
+        };
+        let snapshot_id = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(text) = args.get("text").and_then(Value::as_str) else {
+            return Some(ToolOutput::err("missing required string parameter `text`"));
+        };
+        if let Err(err) = validate_type_text(text) {
+            return Some(ToolOutput::err(err));
+        }
+
+        if !self.desktop_policy.snapshot().ui_control_enabled {
+            return Some(disabled_in_app_settings_output(
+                self.executor.permission_status(),
+            ));
+        }
+        if let Some(out) = permission_gate_output(self.executor.permission_status()) {
+            return Some(out);
+        }
+
+        let (snapshot, elem) = match self.snapshot_cache.lookup_fresh_element(
+            element_id,
+            snapshot_id,
+            self.snapshot_max_age_ms,
+        ) {
+            Ok(found) => found,
+            Err((status, message)) => {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": status,
+                    "element_id": element_id,
+                    "message": message,
+                })));
+            }
+        };
+
+        if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+            return Some(ToolOutput::ok(json!({
+                "ok": false,
+                "status": "self_process_blocked",
+                "element_id": elem.element_id,
+                "message": "Refusing focus_and_type targeting Furifuri's own process.",
+            })));
+        }
+
+        None
+    }
+
     fn approval_summary(&self, args: &Value) -> String {
         let (_, _, _, summary, _) =
             self.resolve_for_assessment(args, &ToolAssessmentContext::default());
@@ -815,6 +875,60 @@ impl AgentTool for PressElementTool {
         }
     }
 
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let Some(element_id) = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(ToolOutput::err(
+                "missing required string parameter `element_id`",
+            ));
+        };
+        let snapshot_id = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if !self.desktop_policy.snapshot().ui_control_enabled {
+            return Some(disabled_in_app_settings_output(
+                self.executor.permission_status(),
+            ));
+        }
+        if let Some(out) = permission_gate_output(self.executor.permission_status()) {
+            return Some(out);
+        }
+
+        let (snapshot, elem) = match self.snapshot_cache.lookup_fresh_element(
+            element_id,
+            snapshot_id,
+            self.snapshot_max_age_ms,
+        ) {
+            Ok(found) => found,
+            Err((status, message)) => {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": status,
+                    "element_id": element_id,
+                    "message": message,
+                })));
+            }
+        };
+
+        if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+            return Some(ToolOutput::ok(json!({
+                "ok": false,
+                "status": "self_process_blocked",
+                "element_id": elem.element_id,
+                "message": "Refusing press_element targeting Furifuri's own process.",
+            })));
+        }
+
+        None
+    }
+
     fn approval_summary(&self, args: &Value) -> String {
         let (_, _, _, _, summary) =
             self.resolve_for_assessment(args, &ToolAssessmentContext::default());
@@ -1147,6 +1261,77 @@ impl AgentTool for SubmitElementTool {
             approval_binding_hash: Some(binding_hash),
             target_rect,
         }
+    }
+
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let element_id = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let snapshot_id = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if !self.desktop_policy.snapshot().ui_control_enabled {
+            return Some(disabled_in_app_settings_output(
+                self.executor.permission_status(),
+            ));
+        }
+        if let Some(out) = permission_gate_output(self.executor.permission_status()) {
+            return Some(out);
+        }
+
+        if let Some(elem_id) = element_id {
+            let (snapshot, elem) = match self.snapshot_cache.lookup_fresh_element(
+                elem_id,
+                snapshot_id,
+                self.snapshot_max_age_ms,
+            ) {
+                Ok(found) => found,
+                Err((status, message)) => {
+                    return Some(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": status,
+                        "element_id": elem_id,
+                        "message": message,
+                    })));
+                }
+            };
+            if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "self_process_blocked",
+                    "element_id": elem.element_id,
+                    "message": "Refusing submit_element targeting Furifuri's own process.",
+                })));
+            }
+        } else {
+            let snapshot = match self
+                .snapshot_cache
+                .lookup_fresh_snapshot(snapshot_id, self.snapshot_max_age_ms)
+            {
+                Ok(snap) => snap,
+                Err((status, message)) => {
+                    return Some(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": status,
+                        "message": message,
+                    })));
+                }
+            };
+            if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "self_process_blocked",
+                    "message": "Refusing submit_element targeting Furifuri's own process.",
+                })));
+            }
+        }
+
+        None
     }
 
     fn approval_summary(&self, args: &Value) -> String {

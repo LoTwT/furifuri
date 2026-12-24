@@ -107,14 +107,18 @@ export function ApprovalCard(props: ApprovalCardProps) {
 
   const rootTestID = () => props.testID ?? `approval-card-${displayRequestId()}`;
 
-  const submitDecision = (approved: boolean) => {
+  const submitDecision = (approved: boolean, scope?: "once" | "app_for_turn") => {
     const reqId = rawRequestId();
     if (!reqId || statusInfo().status !== "pending" || isBusy()) return;
     if (!props.onResolve) return;
 
     submitted.set(true);
     try {
-      const maybePromise = props.onResolve({ requestId: reqId, approved });
+      const payload: JsApprovalDecisionInput =
+        scope !== undefined
+          ? { requestId: reqId, approved, scope }
+          : { requestId: reqId, approved };
+      const maybePromise = props.onResolve(payload);
       if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
         void (maybePromise as Promise<void>).catch(() => {
           if (rawRequestId() === reqId && statusInfo().status === "pending") {
@@ -210,10 +214,16 @@ export function ApprovalCard(props: ApprovalCardProps) {
 
       {() => {
         const info = statusInfo();
-        const reason = readBlock().meta?.reason;
+        const meta = readBlock().meta;
+        const reason = meta?.reason;
         if (info.status === "pending") {
+          const allowAppForTurn = Boolean(meta?.allowAppForTurn);
+          const appLabel = meta?.targetAppLabel?.trim() || "";
+          const leaseLabel = appLabel
+            ? `本轮对 ${appLabel} 免确认`
+            : "本轮对该应用免确认";
           return (
-            <View class="flex-row items-center gap-2 pt-1">
+            <View class="flex-row flex-wrap items-center gap-2 pt-1">
               <View
                 testID={`${rootTestID()}-approve`}
                 class={
@@ -227,6 +237,21 @@ export function ApprovalCard(props: ApprovalCardProps) {
                   {isBusy() ? "Working…" : "Approve"}
                 </Text>
               </View>
+              {allowAppForTurn ? (
+                <View
+                  testID={`${rootTestID()}-approve-app-for-turn`}
+                  class={
+                    canSubmit()
+                      ? "px-2.5 py-1.5 rounded-md border border-primary/40 bg-primary/10"
+                      : "px-2.5 py-1.5 rounded-md border border-primary/20 bg-primary/5"
+                  }
+                  onPress={() => submitDecision(true, "app_for_turn")}
+                >
+                  <Text class="text-primary text-xs font-medium">
+                    {isBusy() ? "Working…" : leaseLabel}
+                  </Text>
+                </View>
+              ) : null}
               <View
                 testID={`${rootTestID()}-deny`}
                 class={

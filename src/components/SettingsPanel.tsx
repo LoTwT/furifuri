@@ -293,6 +293,7 @@ export function defaultVoiceSettingsView(): JsVoiceSettingsView {
     firstSentenceMinChars: 12,
     speechBudgetChars: 120,
     hotwordsEnabled: true,
+    statusHintsEnabled: true,
   };
 }
 
@@ -319,6 +320,7 @@ export function normalizeVoiceSettings(
       voice.firstSentenceMinChars ?? base.firstSentenceMinChars,
     speechBudgetChars: voice.speechBudgetChars ?? base.speechBudgetChars,
     hotwordsEnabled: voice.hotwordsEnabled ?? base.hotwordsEnabled,
+    statusHintsEnabled: voice.statusHintsEnabled ?? base.statusHintsEnabled,
   };
 }
 
@@ -588,6 +590,7 @@ export interface SettingsPanelProps {
 interface InstantSettingsSlice {
   outputSafetyMode: string;
   showL0Badge: boolean;
+  statusHintsEnabled: boolean;
   openAppApproval: string;
   openUrlApproval: string;
   quitAppApproval: string;
@@ -598,11 +601,13 @@ interface InstantSettingsSlice {
 }
 
 function extractInstantSlice(settings: JsSettingsView): InstantSettingsSlice {
+  const voice = normalizeVoiceSettings(settings.voice);
   const desktop = normalizeDesktopSettings(settings.desktop);
   const persona = normalizePersonaSettings(settings.persona);
   return {
     outputSafetyMode: settings.outputSafetyMode,
     showL0Badge: Boolean(settings.showL0Badge),
+    statusHintsEnabled: Boolean(voice.statusHintsEnabled ?? true),
     openAppApproval: desktop.openAppApproval,
     openUrlApproval: desktop.openUrlApproval,
     quitAppApproval: desktop.quitAppApproval ?? "always",
@@ -623,6 +628,11 @@ function applyInstantSlice(
   }
   if (patch.showL0Badge !== undefined) {
     next.showL0Badge = patch.showL0Badge;
+  }
+  if (patch.statusHintsEnabled !== undefined) {
+    const voice = normalizeVoiceSettings(next.voice);
+    voice.statusHintsEnabled = patch.statusHintsEnabled;
+    next.voice = voice;
   }
   const desktop = normalizeDesktopSettings(next.desktop);
   if (patch.openAppApproval !== undefined) {
@@ -654,7 +664,8 @@ function applyInstantSlice(
 }
 
 function serializeFormFields(settings: JsSettingsView): string {
-  const voice = normalizeVoiceSettings(settings.voice);
+  const { statusHintsEnabled: _instantStatusHints, ...manualVoice } =
+    normalizeVoiceSettings(settings.voice);
   const persona = normalizePersonaSettings(settings.persona);
   return JSON.stringify({
     provider: {
@@ -674,7 +685,7 @@ function serializeFormFields(settings: JsSettingsView): string {
       key: settings.pttBinding.key ?? null,
     },
     quickAskShortcut: settings.quickAskShortcut,
-    voice,
+    voice: manualVoice,
     persona: {
       companionName: persona.companionName,
       userNickname: persona.userNickname,
@@ -2201,6 +2212,44 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         {currentVoice().hotwordsEnabled ? "On" : "Off"}
                       </Text>
                     </View>
+                  </View>
+                </View>
+
+                {/* Instant-save slow-response spoken status hint toggle */}
+                <View
+                  testID="settings-voice-status-hints-row"
+                  class="flex-row items-center justify-between gap-2 p-2 rounded-md bg-card border border-border/60"
+                >
+                  <View class="gap-0.5 flex-1">
+                    <Text class="text-foreground text-xs font-medium">
+                      慢响应语音提示（等待 ≥3.5 秒轻提示 1 句）
+                    </Text>
+                    <Text class="text-muted-foreground text-[10px]">
+                      切换即时保存；关闭后语音对话将不再播报「我查一下…」等等待提示。
+                    </Text>
+                  </View>
+                  <View
+                    testID="settings-voice-status-hints-toggle"
+                    class={
+                      effectiveInstant().statusHintsEnabled
+                        ? "px-2.5 py-1 rounded-full bg-primary"
+                        : "px-2.5 py-1 rounded-full bg-secondary"
+                    }
+                    onPress={() =>
+                      persistInstantPatch({
+                        statusHintsEnabled: !effectiveInstant().statusHintsEnabled,
+                      })
+                    }
+                  >
+                    <Text
+                      class={
+                        effectiveInstant().statusHintsEnabled
+                          ? "text-primary-foreground text-[11px] font-medium"
+                          : "text-secondary-foreground text-[11px] font-medium"
+                      }
+                    >
+                      {effectiveInstant().statusHintsEnabled ? "已开启" : "已关闭"}
+                    </Text>
                   </View>
                 </View>
               </View>
