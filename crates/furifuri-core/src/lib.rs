@@ -47,8 +47,8 @@ pub use protocol::{
     ApprovalGrantScope, ApprovalPolicy, CancelPolicy, ConcurrencyPolicy, ContentPart,
     ControlAction, DraftTurn, InputProvenance, OutputSafetyMode, SensitivityLevel, TurnInput,
     TurnIntent, compute_approval_binding_hash, extract_app_display_label,
-    is_eligible_for_app_for_turn_lease, is_high_risk_sink_app, is_user_utterance_substring,
-    normalize_app_lease_key,
+    is_eligible_for_app_for_turn_lease, is_high_risk_sink_app, is_terminal_like_text,
+    is_user_utterance_substring, normalize_app_lease_key, resolve_app_lease_key,
 };
 pub use state_axes::{
     CompanionPhase, InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSource,

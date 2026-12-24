@@ -233,6 +233,7 @@ pub trait AgentTool: Send + Sync {
         ActionRiskAssessment {
             risk,
             phase,
+            target_app_id: None,
             target_app: None,
             target_summary,
             text_payload: None,

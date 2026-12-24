@@ -1,6 +1,6 @@
 //! Progressive Speech Router (Plan B + A-lite unified pipeline), Tail Handoff,
-//! 600ms rate-limited status cues, broadcast lag protection, and conservative
-//! barge-in `spoken_until` snapshot computation.
+//! 3.5s+ rate-limited status cues (max 1 by default, 0 disables), broadcast lag
+//! protection, and conservative barge-in `spoken_until` snapshot computation.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -275,6 +275,12 @@ impl ProgressiveSpeechRouter {
         self.config.safety_mode = safety_mode;
     }
 
+    /// Updates `max_status_hints` live on an active router (`0..=2`; `0` immediately suppresses
+    /// further status hints for the current turn).
+    pub fn set_max_status_hints(&mut self, max_status_hints: usize) {
+        self.config.max_status_hints = max_status_hints.min(2);
+    }
+
     pub fn lane(&self) -> SpeechLane {
         self.lane
     }
@@ -428,8 +434,9 @@ impl ProgressiveSpeechRouter {
         ]
     }
 
-    /// Checks the injected [`VoiceClock`] and emits a rate-limited (~600ms, max 1–2 per turn)
-    /// lightweight [`SegmentKind::StatusHint`] if no primary verbatim speech has started yet.
+    /// Checks the injected [`VoiceClock`] and emits a rate-limited (default >=3.5s, max 1 per
+    /// turn; configurable up to 2 or 0 to disable) lightweight [`SegmentKind::StatusHint`] if no
+    /// primary verbatim speech has started yet.
     pub fn poll_status_hint(&mut self) -> Option<RouterAction> {
         if self.lane == SpeechLane::Silent
             || self.silenced_by_lag

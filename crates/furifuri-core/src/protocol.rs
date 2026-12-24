@@ -312,7 +312,12 @@ impl ActionPhase {
 pub struct ActionRiskAssessment {
     pub risk: ActionRisk,
     pub phase: ActionPhase,
-    /// Target application bundle ID or display name.
+    /// Structured authoritative OS bundle/package identifier when available (e.g.
+    /// `"com.apple.calculator"`). Used by [`resolve_app_lease_key`] to avoid heuristic parsing of
+    /// display names.
+    #[serde(default)]
+    pub target_app_id: Option<String>,
+    /// Target application display name (optionally formatted with bundle ID for human context).
     pub target_app: Option<String>,
     /// Human-readable control or target description.
     pub target_summary: Option<String>,
@@ -383,6 +388,14 @@ fn matches_high_risk_bundle_id(bid: &str) -> bool {
         "com.apple.systempreferences",
         "com.apple.systemsettings",
         "windows.immersivecontrolpanel",
+        // Mainstream IDEs with integrated terminals / command execution sinks
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.vscodium",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.exafunction.windsurf",
+        "dev.zed.zed",
+        "dev.zed.zed-preview",
     ];
 
     if bid.is_empty() {
@@ -397,6 +410,7 @@ fn matches_high_risk_bundle_id(bid: &str) -> bool {
         || bid.starts_with("org.keepassxc.")
         || bid.starts_with("dev.warp.warp")
         || bid.starts_with("com.apple.systempreferences")
+        || bid.starts_with("com.jetbrains.")
         || bid.starts_with("ms-settings:")
         || bid.ends_with(".terminal")
 }
@@ -443,6 +457,26 @@ fn matches_high_risk_app_name(name: &str) -> bool {
         "系统偏好设置",
         "control panel",
         "控制面板",
+        // Mainstream IDEs with integrated terminals
+        "visual studio code",
+        "vscode",
+        "vs code",
+        "code",
+        "code - insiders",
+        "vscodium",
+        "cursor",
+        "windsurf",
+        "zed",
+        "intellij idea",
+        "rustrover",
+        "pycharm",
+        "webstorm",
+        "clion",
+        "goland",
+        "phpstorm",
+        "rubymine",
+        "rider",
+        "android studio",
     ];
 
     if name.is_empty() {
@@ -521,29 +555,65 @@ pub fn is_high_risk_sink_app(bundle_id: Option<&str>, app_name: Option<&str>) ->
     false
 }
 
-/// Canonicalizes a `target_app` string (e.g. `"计算器 (com.apple.calculator)"`,
-/// `"Calculator (com.apple.calculator)"`, or `"com.apple.calculator"`) into a normalized
-/// lowercase lease key so `open_app` and subsequent AX UI actions on the same app match
-/// deterministically within a turn.
-pub fn normalize_app_lease_key(target_app: &str) -> Option<String> {
-    let cleaned = clean_ascii_lower(target_app);
+/// Returns `true` when `text` (such as a window title or AX element role/label/placeholder)
+/// exhibits terminal/shell indicators (e.g., `"Terminal"`, `"终端"`, `"zsh"`, `"bash"`,
+/// `"PowerShell"`, `"Debug Console"`), marking the target as a high-risk sink.
+pub fn is_terminal_like_text(text: &str) -> bool {
+    let cleaned = clean_ascii_lower(text);
     if cleaned.is_empty() {
-        return None;
+        return false;
     }
-    // Extract trailing parenthesized bundle/package ID when present (e.g. "app (com.example.app)")
-    // so localized display names ("计算器" vs "Calculator") map to the same canonical app key.
-    if cleaned.ends_with(')')
-        && let Some(open_idx) = cleaned.rfind('(')
-    {
-        let inside = cleaned[open_idx + 1..cleaned.len() - 1].trim();
-        if !inside.is_empty()
-            && !inside.chars().any(char::is_whitespace)
-            && (inside.contains('.') || inside.contains(':') || inside.contains('!'))
-        {
-            return Some(inside.to_owned());
-        }
+    const CJK_MARKERS: &[&str] = &["终端", "命令行", "命令提示符"];
+    if CJK_MARKERS.iter().any(|m| cleaned.contains(m)) {
+        return true;
     }
-    Some(cleaned)
+    const ASCII_TOKENS: &[&str] = &[
+        "terminal",
+        "shell",
+        "zsh",
+        "bash",
+        "fish",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "console",
+        "tmux",
+        "iterm",
+        "iterm2",
+    ];
+    cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| ASCII_TOKENS.contains(&tok))
+}
+
+/// Produces a structured, collision-proof canonical per-turn lease key from an optional
+/// authoritative OS `bundle_id` (`target_app_id`) and optional `target_app` display name:
+/// - Authoritative `target_app_id` present -> `Some("bundle:<cleaned_lower>")`;
+/// - Otherwise `target_app` present -> `Some("name:<cleaned_lower>")`.
+///
+/// Never guesses or extracts a bundle ID from parenthesized suffixes inside `target_app`,
+/// preventing display-name spoofing (`"Helper (com.apple.calculator)"`) and collisions
+/// (`"App A (v1.0)"` vs `"App B (v1.0)"`).
+pub fn normalize_app_lease_key(
+    target_app_id: Option<&str>,
+    target_app: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = target_app_id.map(clean_ascii_lower).filter(|s| !s.is_empty()) {
+        return Some(format!("bundle:{id}"));
+    }
+    target_app
+        .map(clean_ascii_lower)
+        .filter(|s| !s.is_empty())
+        .map(|name| format!("name:{name}"))
+}
+
+/// Derives the structured canonical per-turn lease key directly from an [`ActionRiskAssessment`].
+pub fn resolve_app_lease_key(assessment: &ActionRiskAssessment) -> Option<String> {
+    normalize_app_lease_key(
+        assessment.target_app_id.as_deref(),
+        assessment.target_app.as_deref(),
+    )
 }
 
 /// Extracts a concise human-readable application display label from `target_app`
@@ -573,21 +643,22 @@ pub fn extract_app_display_label(target_app: &str) -> Option<String> {
 /// or consume a per-turn ordinary-app approval lease (`ApprovalGrantScope::AppForTurn`).
 ///
 /// Safety invariants:
-/// - `target_app` must be non-empty;
-/// - High-risk sink apps (terminals, password managers, system settings) are NEVER eligible;
-/// - Irreversible actions (`quit_app`, `submit_element`, `focus_and_type(submit=true)`,
-///   commit/destructive `press_element`) are NEVER eligible;
+/// - A structured target app key (`target_app_id` or `target_app`) must be present and non-empty;
+/// - High-risk sink apps (terminals, IDEs with integrated terminals, password managers, system
+///   settings) are NEVER eligible;
+/// - Irreversible actions (`quit_app`, `submit_element`, `focus_and_type(submit=true)` or
+///   control/newline payload, commit/destructive `press_element`) are NEVER eligible;
 /// - External egress actions (`open_url`, external submits) are NEVER eligible.
 pub fn is_eligible_for_app_for_turn_lease(assessment: &ActionRiskAssessment) -> bool {
-    let Some(target_app) = assessment
-        .target_app
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    if resolve_app_lease_key(assessment).is_none() {
         return false;
-    };
-    if assessment.high_risk_sink || is_high_risk_sink_app(Some(target_app), Some(target_app)) {
+    }
+    if assessment.high_risk_sink
+        || is_high_risk_sink_app(
+            assessment.target_app_id.as_deref(),
+            assessment.target_app.as_deref(),
+        )
+    {
         return false;
     }
     if assessment.risk.reversibility == ActionReversibility::Irreversible {
@@ -1305,19 +1376,36 @@ mod tests {
         );
         assert_eq!(ApprovalGrantScope::parse("invalid"), None);
 
-        // Localized app names with the same bundle ID normalize to the exact same lease key.
+        // Structured lease key: authoritative bundle ID uses `bundle:<id>`; localized names
+        // sharing the same bundle ID match identically.
         assert_eq!(
-            normalize_app_lease_key("Calculator (com.apple.calculator)").as_deref(),
-            Some("com.apple.calculator")
+            normalize_app_lease_key(
+                Some("com.apple.calculator"),
+                Some("Calculator (com.apple.calculator)"),
+            )
+            .as_deref(),
+            Some("bundle:com.apple.calculator")
         );
         assert_eq!(
-            normalize_app_lease_key("计算器 (com.apple.calculator)").as_deref(),
-            Some("com.apple.calculator")
+            normalize_app_lease_key(
+                Some("com.apple.calculator"),
+                Some("计算器 (com.apple.calculator)"),
+            )
+            .as_deref(),
+            Some("bundle:com.apple.calculator")
         );
-        assert_eq!(
-            normalize_app_lease_key("com.apple.calculator").as_deref(),
-            Some("com.apple.calculator")
+        // [MEDIUM-3] Without authoritative `target_app_id`, NEVER extract trailing parentheses:
+        // prevents `"Helper (com.apple.calculator)"` spoofing AND `"App A (v1.0)"` collisions!
+        let spoofed = normalize_app_lease_key(None, Some("Helper (com.apple.calculator)"));
+        assert_eq!(spoofed.as_deref(), Some("name:helper (com.apple.calculator)"));
+        assert_ne!(
+            spoofed,
+            normalize_app_lease_key(Some("com.apple.calculator"), Some("Calculator")),
         );
+        let app_a = normalize_app_lease_key(None, Some("App A (v1.0)"));
+        let app_b = normalize_app_lease_key(None, Some("App B (v1.0)"));
+        assert_ne!(app_a, app_b);
+
         assert_eq!(
             extract_app_display_label("计算器 (com.apple.calculator)").as_deref(),
             Some("计算器")
@@ -1334,6 +1422,7 @@ mod tests {
                 scope: ActionScope::App,
             },
             phase: ActionPhase::Commit,
+            target_app_id: Some("com.apple.calculator".into()),
             target_app: Some("Calculator (com.apple.calculator)".into()),
             target_summary: Some("点击 1".into()),
             text_payload: None,
@@ -1343,26 +1432,46 @@ mod tests {
         };
         assert!(is_eligible_for_app_for_turn_lease(&ordinary_calc));
 
-        // Missing target_app -> ineligible.
+        // Missing both target_app_id and target_app -> ineligible.
         let mut missing_app = ordinary_calc.clone();
+        missing_app.target_app_id = None;
         missing_app.target_app = None;
         assert!(!is_eligible_for_app_for_turn_lease(&missing_app));
 
-        // High-risk sink apps -> NEVER eligible even if flag is false.
-        for sink in [
-            "Terminal (com.apple.Terminal)",
-            "iTerm2 (com.googlecode.iterm2)",
-            "System Settings (com.apple.systempreferences)",
-            "1Password (com.1password.1password)",
+        // High-risk sink apps (terminals, password managers, system settings, AND IDEs with
+        // integrated terminals) -> NEVER eligible even if `high_risk_sink` flag is false.
+        for (bid, name) in [
+            (Some("com.apple.Terminal"), "Terminal (com.apple.Terminal)"),
+            (Some("com.googlecode.iterm2"), "iTerm2 (com.googlecode.iterm2)"),
+            (
+                Some("com.apple.systempreferences"),
+                "System Settings (com.apple.systempreferences)",
+            ),
+            (Some("com.1password.1password"), "1Password (com.1password.1password)"),
+            (Some("com.microsoft.VSCode"), "Visual Studio Code"),
+            (Some("com.todesktop.230313mzl4w4u92"), "Cursor"),
+            (Some("dev.zed.Zed"), "Zed"),
+            (Some("com.jetbrains.rustrover"), "RustRover"),
+            (None, "VS Code"),
+            (None, "Cursor"),
         ] {
             let mut a = ordinary_calc.clone();
-            a.target_app = Some(sink.into());
+            a.target_app_id = bid.map(ToOwned::to_owned);
+            a.target_app = Some(name.into());
             a.high_risk_sink = false;
             assert!(
                 !is_eligible_for_app_for_turn_lease(&a),
-                "high-risk sink `{sink}` must NEVER be eligible for AppForTurn lease"
+                "high-risk sink `({bid:?}, {name})` must NEVER be eligible for AppForTurn lease"
             );
         }
+
+        // Terminal-like text detector catches CJK & ASCII terminal/shell labels without false hits.
+        assert!(is_terminal_like_text("zsh — ~/codes/furifuri"));
+        assert!(is_terminal_like_text("集成终端"));
+        assert!(is_terminal_like_text("Debug Console"));
+        assert!(is_terminal_like_text("bash shell"));
+        assert!(!is_terminal_like_text("Dashboard Overview"));
+        assert!(!is_terminal_like_text("Calculator"));
 
         // Irreversible actions (quit_app, submit_element, destructive press_element) -> NEVER eligible.
         let mut irreversible = ordinary_calc.clone();

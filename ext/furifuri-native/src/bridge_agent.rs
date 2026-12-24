@@ -1563,6 +1563,10 @@ impl AgentBridge {
     /// of overwriting with defaults.
     pub(crate) fn save_settings(settings: JsSettingsView) -> Result<JsSettingsView, JsError> {
         let voice_omitted = settings.voice.is_none();
+        let status_hints_omitted = settings
+            .voice
+            .as_ref()
+            .is_some_and(|v| v.status_hints_enabled.is_none());
         let desktop_omitted = settings.desktop.is_none();
         let persona_omitted = settings.persona.is_none();
         let screen_capture_omitted = settings
@@ -1584,6 +1588,7 @@ impl AgentBridge {
         let mut parsed = AppSettings::try_from(settings)?;
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
         if voice_omitted
+            || status_hints_omitted
             || desktop_omitted
             || screen_capture_omitted
             || ax_read_omitted
@@ -1594,6 +1599,8 @@ impl AgentBridge {
             let current = host.get_settings();
             if voice_omitted {
                 parsed.voice = current.voice;
+            } else if status_hints_omitted {
+                parsed.voice.status_hints_enabled = current.voice.status_hints_enabled;
             }
             if desktop_omitted {
                 parsed.desktop = current.desktop;
@@ -4522,5 +4529,379 @@ mod tests {
         );
 
         assert!(AgentBridge::reset_test_runtime());
+    }
+
+    #[test]
+    fn m4_polish_r2_low1_save_settings_preserves_status_hints_enabled_when_omitted() {
+        let _lock = test_bridge_lock();
+        let dir = TempDataDir::new("m4-polish-r2-low1-hints-preserve");
+
+        let cfg = json!({
+            "data_dir": dir.path.to_string_lossy(),
+            "steps": []
+        });
+        assert!(AgentBridge::configure_test_mock_runtime(cfg.to_string()).unwrap());
+
+        // 1. Explicitly disable status_hints_enabled and verify persistence.
+        let mut settings = AgentBridge::get_settings();
+        assert_eq!(
+            settings.voice.as_ref().and_then(|v| v.status_hints_enabled),
+            Some(true)
+        );
+        settings.voice.as_mut().unwrap().status_hints_enabled = Some(false);
+        let saved = AgentBridge::save_settings(settings).unwrap();
+        assert_eq!(
+            saved.voice.as_ref().and_then(|v| v.status_hints_enabled),
+            Some(false)
+        );
+
+        // 2. Save a partial voice DTO where status_hints_enabled is omitted (None) -> MUST preserve false!
+        let mut partial = AgentBridge::get_settings();
+        partial.voice.as_mut().unwrap().status_hints_enabled = None;
+        partial.voice.as_mut().unwrap().follow_up_window_ms = 6000;
+        let saved_partial = AgentBridge::save_settings(partial).unwrap();
+        assert_eq!(
+            saved_partial.voice.as_ref().and_then(|v| v.status_hints_enabled),
+            Some(false),
+            "omitting status_hints_enabled in partial save_settings must preserve persisted false"
+        );
+        assert_eq!(
+            saved_partial.voice.as_ref().map(|v| v.follow_up_window_ms),
+            Some(6000)
+        );
+        assert_eq!(
+            AgentBridge::get_settings()
+                .voice
+                .as_ref()
+                .and_then(|v| v.status_hints_enabled),
+            Some(false)
+        );
+
+        assert!(AgentBridge::reset_test_runtime());
+    }
+
+    /// `[M4-Polish R2 HIGH-2 & MEDIUM-2]` Full `AgentRuntime` + real `FocusAndTypeTool` /
+    /// `PressElementTool` / `SubmitElementTool` end-to-end adversarial check:
+    /// 1. `AXSecureTextField` (`#sec`) on ordinary `Safari` login page short-circuits in
+    ///    `preflight_before_approval` for all 3 UI tools with `secure_field_blocked`, 0 approval
+    ///    cards, 0 UI quota consumed, and NO `Safari` lease minted;
+    /// 2. After granting `AppForTurn` on `Safari` (`#2`), `focus_and_type` with `\n` or `\r`
+    ///    (`submit: false`) MUST still force approval with `allow_app_for_turn == false`!
+    #[test]
+    fn m4_polish_r2_high2_medium2_real_ui_tools_in_runtime_secure_preflight_and_newline_lease_bypass()
+    {
+        use furifuri_agent::{AgentRuntime, AgentRuntimeConfig, TurnOutcome};
+        use furifuri_core::{
+            AgentEvent, ApprovalGrantScope, BlobStore, DesktopSettings, InputProvenance,
+            ScreenRect, TurnInput,
+        };
+        use furifuri_desktop::{
+            AxElementSnapshot, AxWindowSnapshot, FocusAndTypeTool, MockUiActionExecutor,
+            PressElementTool, SensitiveAppPolicy, SharedAxSnapshotCache, SharedDesktopPolicy,
+            SubmitElementTool, UiActionExecutor,
+        };
+        use furifuri_storage::JsonSettingsStore;
+
+        let dir = TempDataDir::new("m4-polish-r2-high2-med2");
+        let blobs = Arc::new(BlobStore::open(dir.path.join("blobs")).unwrap());
+        let conv_store =
+            Arc::new(SqliteConversationStore::open(dir.path.join("conv.sqlite")).unwrap());
+        let conv = conv_store
+            .create_conversation("conv-r2-adv", "R2 Adversarial", 1_000)
+            .unwrap();
+        // Pre-seed a prior tainted assistant item so the turn starts tainted and
+        // `focus_and_type("hello safe", submit=false)` prompts with `allow_app_for_turn = true`.
+        conv_store
+            .start_turn(&TurnRecord {
+                id: "turn-prior-taint".into(),
+                conversation_id: conv.id.clone(),
+                ord: 1,
+                status: TurnStatus::Completed,
+                started_at_ms: 1_000,
+                finished_at_ms: Some(1_100),
+                interrupted: None,
+                usage: None,
+                failure_kind: None,
+                failure_message: None,
+            })
+            .unwrap();
+        conv_store
+            .append_item(
+                &ConversationItem::from_content(
+                    "item-prior-taint",
+                    "turn-prior-taint",
+                    1,
+                    ItemRole::Model,
+                    &ItemContent::Text {
+                        markdown: "Observed screen content".into(),
+                        tainted_context: true,
+                    },
+                    None,
+                    None,
+                    1_050,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let settings_store = Arc::new(JsonSettingsStore::new(dir.path.join("settings.json")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let ui_exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        cache.store(AxWindowSnapshot {
+            snapshot_id: "ax-safari-r2".to_owned(),
+            pid: 4242,
+            app_name: "Safari".to_owned(),
+            bundle_id: Some("com.apple.Safari".to_owned()),
+            window_title: "Sign In".to_owned(),
+            window_frame: Some(ScreenRect::new(100.0, 60.0, 1200.0, 800.0)),
+            truncated: false,
+            elapsed_ms: 4,
+            elements: vec![
+                AxElementSnapshot {
+                    element_id: "#1".to_owned(),
+                    role: "AXTextField".to_owned(),
+                    subrole: None,
+                    label: Some("Message".to_owned()),
+                    value: Some(String::new()),
+                    placeholder: None,
+                    frame: Some(ScreenRect::new(260.0, 96.0, 480.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: true,
+                    actions: vec!["AXConfirm".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#2".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("Reload".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(ScreenRect::new(760.0, 96.0, 48.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#sec".to_owned(),
+                    role: "AXSecureTextField".to_owned(),
+                    subrole: None,
+                    label: Some("Password".to_owned()),
+                    value: Some("[REDACTED]".to_owned()),
+                    placeholder: None,
+                    frame: Some(ScreenRect::new(260.0, 140.0, 320.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: true,
+                    is_editable: true,
+                    actions: Vec::new(),
+                },
+            ],
+        });
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(FocusAndTypeTool::new(
+            Arc::clone(&ui_exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        )));
+        reg.register(Arc::new(PressElementTool::new(
+            Arc::clone(&ui_exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        )));
+        reg.register(Arc::new(SubmitElementTool::new(
+            Arc::clone(&ui_exec) as Arc<dyn UiActionExecutor>,
+            cache,
+            policy,
+            sensitive,
+        )));
+
+        let mock = MockLlmProvider::new();
+        // Step 1: 3 calls targeting AXSecureTextField (#sec) -> all 3 MUST preflight-fail with
+        //         secure_field_blocked, 0 approvals, 0 UI quota!
+        mock.push_step(MockStep::new(vec![
+            MockStreamChunk::function_call(
+                "c-sec-type",
+                "focus_and_type",
+                json!({ "element_id": "#sec", "text": "pw", "submit": false }),
+                None,
+            ),
+            MockStreamChunk::function_call(
+                "c-sec-press",
+                "press_element",
+                json!({ "element_id": "#sec" }),
+                None,
+            ),
+            MockStreamChunk::function_call(
+                "c-sec-submit",
+                "submit_element",
+                json!({ "element_id": "#sec" }),
+                None,
+            ),
+        ]));
+        // Step 2: Press #2 Reload on Safari (tainted or Commit+Local+Reversible -> prompts because
+        //         no Safari lease exists; we use is_commit=false? Wait: on clean turn, Reload press
+        //         is Commit+Local+Reversible+Tainted -> let's pass a second Reload after marking
+        //         tainted? Simpler: press #2 with label "Reload" on a tainted turn or use a clean
+        //         press on an approval-requiring action? Wait: PressElementTool is ApprovalPolicy::Tainted,
+        //         so on a clean turn non-destructive Reload auto-runs. Let's make turn tainted? No,
+        //         focus_and_type with non-user-utterance text on Safari prompts with allow_app_for_turn=true!)
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-safari-lease",
+            "focus_and_type",
+            json!({ "element_id": "#1", "text": "hello safe", "submit": false }),
+            None,
+        )]));
+        // Step 3: Even AFTER Safari has an active AppForTurn lease, focus_and_type with \n and \r
+        //         (submit: false) MUST force approval with allow_app_for_turn == false!
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-safari-nl",
+            "focus_and_type",
+            json!({ "element_id": "#1", "text": "hello\n", "submit": false }),
+            None,
+        )]));
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-safari-cr",
+            "focus_and_type",
+            json!({ "element_id": "#1", "text": "hello\r", "submit": false }),
+            None,
+        )]));
+        mock.push_text_reply("Finished.");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // max_ui_actions_per_turn = 2 proves the 3 secure_field_blocked calls consumed 0 quota!
+            let runtime = AgentRuntime::new(
+                Arc::clone(&conv_store) as Arc<dyn ConversationStore>,
+                settings_store as Arc<dyn furifuri_core::SettingsStore>,
+                secrets as Arc<dyn furifuri_core::SecretStore>,
+                blobs,
+                Arc::new(mock),
+                Arc::new(reg),
+                AgentRuntimeConfig {
+                    max_ui_actions_per_turn: 2,
+                    ..AgentRuntimeConfig::default()
+                },
+            );
+            let mut rx = runtime.subscribe_events();
+
+            let handle = runtime
+                .send_turn(
+                    &conv.id,
+                    TurnInput::text("请帮我操作 Safari", InputProvenance::UserTyped),
+                )
+                .await
+                .unwrap();
+
+            // 1. All 3 #sec calls MUST complete with secure_field_blocked and ZERO ApprovalRequested!
+            let mut sec_done = 0usize;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while sec_done < 3 {
+                    match rx.recv().await.unwrap() {
+                        AgentEvent::ApprovalRequested { summary, .. } => {
+                            panic!("AXSecureTextField preflight must NEVER emit ApprovalRequested: {summary}");
+                        }
+                        AgentEvent::ToolCallCompleted {
+                            call_id,
+                            result_json,
+                            ..
+                        } if call_id.starts_with("c-sec-") => {
+                            assert!(
+                                result_json.contains("secure_field_blocked"),
+                                "expected secure_field_blocked for {call_id}, got {result_json}"
+                            );
+                            sec_done += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("expected 3 secure_field_blocked completions");
+
+            // 2. Next approval MUST be c-safari-lease with allow_app_for_turn=true -> grant AppForTurn!
+            let req_lease = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(AgentEvent::ApprovalRequested {
+                        request_id,
+                        allow_app_for_turn,
+                        target_app_label,
+                        ..
+                    }) = rx.recv().await
+                    {
+                        assert!(allow_app_for_turn);
+                        assert_eq!(target_app_label.as_deref(), Some("Safari"));
+                        return request_id;
+                    }
+                }
+            })
+            .await
+            .expect("expected Safari lease approval");
+            runtime
+                .resolve_approval_with_scope(&req_lease, true, None, ApprovalGrantScope::AppForTurn)
+                .unwrap();
+
+            // 3. Even with active Safari AppForTurn lease, "hello\n" MUST prompt with allow_app_for_turn=false!
+            let req_nl = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(AgentEvent::ApprovalRequested {
+                        request_id,
+                        allow_app_for_turn,
+                        ..
+                    }) = rx.recv().await
+                    {
+                        assert!(
+                            !allow_app_for_turn,
+                            "newline in focus_and_type(submit=false) must NOT allow AppForTurn"
+                        );
+                        return request_id;
+                    }
+                }
+            })
+            .await
+            .expect("expected approval for hello\\n even under Safari AppForTurn lease");
+            runtime.resolve_approval(&req_nl, false, None).unwrap();
+
+            // 4. "hello\r" MUST ALSO prompt with allow_app_for_turn=false!
+            let req_cr = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(AgentEvent::ApprovalRequested {
+                        request_id,
+                        allow_app_for_turn,
+                        ..
+                    }) = rx.recv().await
+                    {
+                        assert!(
+                            !allow_app_for_turn,
+                            "carriage return in focus_and_type(submit=false) must NOT allow AppForTurn"
+                        );
+                        return request_id;
+                    }
+                }
+            })
+            .await
+            .expect("expected approval for hello\\r even under Safari AppForTurn lease");
+            runtime.resolve_approval(&req_cr, false, None).unwrap();
+
+            let outcome = handle.wait().await.unwrap();
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            // Only the 1 safe "hello safe" executed; 0 #sec and 0 newline/CR payloads executed!
+            assert_eq!(ui_exec.recorded_actions().len(), 1);
+        });
     }
 }

@@ -2662,6 +2662,79 @@ async fn m4_polish_4_status_hints_disabled_emits_zero_hints_and_hot_updates() {
     orch.shutdown(Duration::from_millis(50)).await;
 }
 
+/// `[M4-Polish R2 LOW-2]` Disabling `VoiceSettings::status_hints_enabled` mid-turn via
+/// `update_settings` MUST immediately sync the active `ProgressiveSpeechRouter` so neither
+/// the background hint timer nor inline `poll_status_hint` on subsequent events emits a hint.
+#[tokio::test]
+async fn m4_polish_r2_low2_mid_turn_update_settings_disables_active_router_status_hints() {
+    let clock = Arc::new(MockVoiceClock::new(2_000));
+    let media = Arc::new(ConfigurableMediaProbe::new(MediaActivity::Inactive));
+    let playback = Arc::new(MockPlaybackSink::new());
+    let tts = Arc::new(MockTtsProvider::new().with_samples_per_segment(2_400));
+
+    let mut cfg = VoiceOrchestratorConfig::default();
+    cfg.voice_settings.status_hints_enabled = true;
+
+    let orch = VoiceOrchestrator::new(
+        VoiceOrchestratorDeps {
+            stt: Arc::new(MockSttProvider::default()),
+            primary_tts: Arc::clone(&tts) as Arc<dyn TtsProvider>,
+            fallback_tts: None,
+            playback: Arc::clone(&playback) as Arc<dyn PlaybackSink>,
+            tail_summarizer: Arc::new(NoopTailSummarizer),
+            media_probe: Arc::clone(&media) as Arc<dyn MediaActivityProbe>,
+            clock: Arc::clone(&clock) as Arc<dyn VoiceClock>,
+        },
+        cfg,
+    );
+
+    orch.begin_voice_turn("turn-mid-disable".into(), None);
+    orch.on_conversation_event(conv_event(AgentEvent::TurnStarted {
+        turn_id: "turn-mid-disable".into(),
+        seq: 1,
+    }))
+    .await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockStarted {
+        turn_id: "turn-mid-disable".into(),
+        seq: 2,
+        block_id: "r-mid".into(),
+        role: BlockRole::Assistant,
+        kind: BlockKind::Reasoning,
+        initial_text: "thinking...".into(),
+        meta: None,
+    }))
+    .await;
+    yield_rounds(5).await;
+
+    // Advance 2s (before 3.5s threshold), then disable status hints mid-turn!
+    clock.advance_ms(2_000);
+    orch.update_settings(VoiceSettings {
+        status_hints_enabled: false,
+        ..VoiceSettings::default()
+    });
+
+    // Advance well past 3.5s and also feed another Reasoning delta (exercises inline poll_status_hint).
+    clock.advance_ms(5_000);
+    yield_rounds(20).await;
+    orch.on_conversation_event(conv_event(AgentEvent::BlockDelta {
+        turn_id: "turn-mid-disable".into(),
+        seq: 3,
+        block_id: "r-mid".into(),
+        delta: " still thinking...".into(),
+    }))
+    .await;
+    clock.advance_ms(5_000);
+    yield_rounds(20).await;
+
+    assert_eq!(
+        tts.enqueued_segments().len(),
+        0,
+        "mid-turn disabling status_hints_enabled must suppress both timer and inline status hints"
+    );
+
+    orch.shutdown(Duration::from_millis(50)).await;
+}
+
 /// `[R5b]` Follow-up batched PCM framing (40ms = 640 samples/call): MUST trigger `StartSttCapture`
 /// after 300ms (inside the 8th 40ms batch at the 30th 10ms frame) with zero pre-buffer overflow
 /// or lost opening samples, and forward remaining samples from the same batch into STT.

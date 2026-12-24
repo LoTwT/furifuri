@@ -140,7 +140,7 @@ flowchart LR
   2. **输入侧形态预判 + 前瞻承诺闸门（`ProgressiveSpeechRouter`）**：
      - 纯闲聊短问走 `SpeechLane::FastTrack`，首句短句完整即可开口；
      - 含代码/图片/报错特征或挂载重工具集时走 `SpeechLane::Guarded`，默认缓冲前瞻 60 字（可配 40–80 字）确认无代码块/表格/工具调用后再放行 `Verbatim`；
-     - 若 ~600ms 仍无首句可念文本（深度思考/调用工具），播一句限频轻状态提示（`SegmentKind::StatusHint`，每轮最多 2 次）。
+     - 若等待 `>= 3.5s`（`DEFAULT_STATUS_HINT_DELAY_MS = 3500ms`）仍无首句可念文本（深度思考/调用工具），播一句限频轻状态提示（`SegmentKind::StatusHint`，默认每轮最多 `1` 次；由 `VoiceSettings::status_hints_enabled` 开关控制，关闭时 `max_status_hints = 0` 完全静音且支持轮次中热关闭）。
   3. **已开口后的 `Tail Handoff` + 播报预算**：
      - 单轮语音播报设软预算（`VoiceSettings::speech_budget_chars` 默认 120 字，约 20–25 秒）；
      - 若首句已按 `Verbatim` 念出，后续流中才撞上代码块/表格/超预算：**严禁从头复读总结**——代码块/表格直接播零延迟衔接语（`SegmentKind::Bridge`，如“具体代码我放面板里了”），复杂长文经 `TailSummarizer`（`AgentRuntime::summarize_tail` 调 `lite_model`）提炼收尾时**必须传入 `already_spoken_text`**，仅用 1–2 句自然接续并引导看面板（不可用时降级至默认桥接语）。
@@ -198,7 +198,7 @@ flowchart LR
 
 - **连接预热**：PTT `keyDown` 瞬间即预热 STT/TTS/LLM 的 WebSocket/TLS 连接并启用 Prompt Caching；
 - **真流式 STT**：边说边推 16kHz PCM，松手定稿 ~150–250ms；
-- **LLM 首字 + 渐进短切**：闲聊快模型 TTFT ~300–500ms（重推理/工具任务先以 600ms 轻状态语垫场）+ 首句 6–12 字即送 TTS；
+- **LLM 首字 + 渐进短切**：闲聊快模型 TTFT ~300–500ms（重推理/工具任务默认等待 `>= 3.5s` 轻提示最多 1 句，可于设置关闭）+ 首句 6–12 字即送 TTS；
 - **流式 TTS 首包**：~200–350ms 写入播放缓冲。
 
 ---
@@ -277,9 +277,12 @@ M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-
 ### 8.1 动态逐次调用风险矩阵、防漂移绑定、粘性污染与双档模型路由（`M4-PR1`）
 
 1. **逐次调用风险评估（`AgentTool::assess_call` + `evaluate_tool_approval_requirement`）**：
-   - 将工具风险细化为 `ActionPhase::{ReadOnly, Stage, Commit}` 与 `ActionRisk { reversibility, egress, scope }`，结合实时 `target_app`、`target_summary`、`target_rect`、`text_payload` 与 `high_risk_sink`（终端、密码管理器、系统设置）动态决策；
-   - **高危汇点与不可逆/外部提交强审**：`high_risk_sink == true`、`ActionReversibility::Irreversible` 或 `ActionPhase::Commit + ActionEgress::External` 无论干净或污染轮次一律强制审批；
+   - 将工具风险细化为 `ActionPhase::{ReadOnly, Stage, Commit}` 与 `ActionRisk { reversibility, egress, scope }`，结合结构化 `target_app_id`（真实 OS `bundle_id`）、`target_app`、`target_summary`、`target_rect`、`text_payload` 与 `high_risk_sink`（终端、密码管理器、系统设置、内置终端主流 IDE 如 VS Code / Cursor / Zed / JetBrains，以及窗口标题或控件标签/占位符含终端特征的目标）动态决策；
+   - **高危汇点与不可逆/外部提交强审**：`high_risk_sink == true`、`ActionReversibility::Irreversible`（含 `quit_app`、`submit_element`、破坏/外发类 `press_element`，以及 `focus_and_type(submit=false)` 中夹带 `\n`/`\r` 或控制字符的载荷自动升级）或 `ActionPhase::Commit + ActionEgress::External` 无论干净或污染轮次一律强制审批；
    - **受污染 `Stage` 防疲劳与防拼接**：受污染轮次下非高危应用的 `Stage` 填字仅在 `text_payload` 为本轮可信用户原话的安全子串（`is_user_utterance_substring`，拒绝换行/控制符/BiDi、强制最小长度与 ASCII 词边界）且为该轮第 1 次自动放行时免审，非原话或第 2+ 次填字一律升级强审。
+   - **审批前快速预检（`AgentTool::preflight_before_approval`）**：在单轮 UI 动作配额计数与审批门之前执行纯内存/只读快速预检，并在用户批准后与单步并行 TOCTOU 同步重检阶段复跑；针对关闭开关、无权限、非法文本、过期/缺失快照（`> 60s` `stale_snapshot`）、未命中元素、自身 PID、`AXSecureTextField`（`secure_field_blocked`）及 `SensitiveAppPolicy`（`sensitive_app_blocked`）立即返回结构化错误，零空壳审批卡、零配额消耗、零错误租约签发。
+   - **本轮单应用免确认租约（`ApprovalGrantScope::{Once, AppForTurn}`）与语音批量确认（`VoiceApprovalDecision::ApproveAppForTurn`）**：仅对满足单一真源 `is_eligible_for_app_for_turn_lease`（非空规范化租约键 `resolve_app_lease_key` 优先按结构化 `bundle:<id>` 隔离、非 `high_risk_sink`、非 `Irreversible`、非 `External`）的普通应用生效，且仅限当前轮次内存持有、轮次结束或中断即刻销毁，执行前全部 6 道运行时门禁与 TOCTOU 漂移重检仍 100% 强制生效；语音侧 `ApproveAppForTurn` 严格限定 `PhysicalPtt` 源、先于批量判定执行纯拒绝拦截（`is_pure_deny`）、阻断疑问/逐次/例外/转折语，并在命中不合格高危审批时安全降级为单次 `Once`。
+   - **中断/被替代工具轮次协议闭合**：`build_gemini_request_body` 在向 `contents` 追加新轮次 `ItemRole::User` 前，若上一项是以 `functionResponse` 结尾的 `role: "user"`，自动插入独立 `role: "model"` 闭合过渡项，严防 `[functionResponse, text]` 同包合并导致 Gemini `output_tokens: 0` 静默。
 2. **SHA-256 审批防漂移绑定（`approval_binding_hash`）**：
    - 使用零依赖纯 Rust FIPS 180-4 SHA-256 对 `(tool_name, target_app, target_summary, text_payload)` 做长度前缀哈希绑定，批准后与并行等待后进入 `execute()` 前同步重验 `assess_call`，检测到目标或文本漂移时强制重新确认（最多 2 次，超限拒绝）。
 3. **粘性污染修复（Sticky Taint）与多维轮次熔断**：
@@ -306,8 +309,8 @@ M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-
 
 ### 8.4 受控语义输入与点击执行器、安全 `quit_app`、三重防自触发锁与 `400ms` 人类让渡（`M4-PR0` & `M4-PR4`）
 
-1. **温和退出 `quit_app`（`M4-PR0` + `F2` 收口）**：
-   - 默认 `ApprovalPolicy::Always`（可调为 `Tainted`，严禁 `Never`），硬编码不可绕过保护名单（Furifuri 自身、`proc_pidinfo` 向上追溯的全部宿主/终端祖先 PID、macOS 系统核心包与 `/System/Library/CoreServices/`），仅调用温和 `NSRunningApplication::terminate()` 并轮询 `400ms`（`50ms × 8`）区分 `terminated` 与 `quit_requested_pending_app`，尾部复核 `cancel_token` 防竞态泄漏。
+1. **温和退出 `quit_app`（`M4-PR0` + `F2` / `M4-Polish` 收口）**：
+   - 默认 `ApprovalPolicy::Always`（严禁 `Never`），`action_risk().reversibility == ActionReversibility::Irreversible`（动态风控矩阵下恒强制逐次确认且不可签发/消费 `AppForTurn` 租约，即便策略配置为 `Tainted` 亦维持强审兜底）；硬编码不可绕过保护名单（Furifuri 自身、`proc_pidinfo` 向上追溯的全部宿主/终端祖先 PID、macOS 系统核心包与 `/System/Library/CoreServices/`），仅调用温和 `NSRunningApplication::terminate()` 并轮询 `400ms`（`50ms × 8`）区分 `terminated` 与 `quit_requested_pending_app`，尾部复核 `cancel_token` 防竞态泄漏。
 2. **受控语义操控工具（`focus_and_type` / `press_element` / `submit_element`）**：
    - **6 道不可绕过执行门禁**：① `DesktopSettings.ui_control_enabled`（默认 `false`）→ `disabled_in_app_settings`；② 只读 `AXIsProcessTrusted()` 未授权/不支持 → `os_permission_required` / `unsupported`（零弹窗）；③ 快照与实时前台/PID 双重 `SensitiveAppPolicy` 与 `AXSecureTextField` 硬拦截（即便审批通过也不可绕过）；④ 通过 `UiInputSafetyProbe` 有界等待物理修饰键松开（`<= 1500ms`，可协作取消）→ `physical_modifiers_held`；⑤ **`400ms` 人类活动让渡**：查询 `CGEventSourceSecondsSinceLastEventType(HIDSystemState = 1, kCGAnyInputEventType)`，若距最近物理人工键鼠操作 `< 400ms` 立即让渡返回 `yielded_to_user_activity`（不引入 `CGEventTap` 后台监听线程）；⑥ 单轮 `<= 8` 次 UI 动作熔断（`ui_action_limit_reached`）。
    - **零剪贴板优先输入与回退**：`focus_and_type` 优先激活目标应用并置 `AXFocused = true`（失败时复检让渡后点击元素中心），主路径按 `<= 20` UTF-16 code units 且绝不拆断代理对分片发送 `CGEventKeyboardSetUnicodeString`（零剪贴板、零 macOS 15.4+ 粘贴同意弹窗、零输入法乱码）；`50ms` 回读 `AXValue` 若明确未落入则极少数场景回退至瞬态受保护 `NSPasteboard`（仅写入 `public.utf8-plain-text` + `org.nspasteboard.TransientType` + `org.nspasteboard.AutoGeneratedType`，绝不读取用户原剪贴板，发送 `Cmd+V` 并在 `120ms` 后若 `changeCount` 未变则清理）；
@@ -341,5 +344,5 @@ M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-
 - **M1（Rust Core 底座 + 多模态图文 Agent 闭环 — 已完成，批准进入 M2，详见 [M1 总览报告](references/m1-summary.md)）**：已通过 PR `#9`–`#15` 落地多模态 `TurnInput` / 4 正交状态轴 / Barge-in 事务闭环 / `SessionProjection`、`furifuri-storage`（SQLite `rusqlite` bundled WAL + Keychain/Credential Manager + 原子设置）、`furifuri-agent`（`rustls`/`ring` `GeminiProvider` + 工具审批与 `MockLlmProvider`）、`AgentHost`（统一 `${dataDir}/blobs` + 30Hz `DirtySignal` 合并唤醒 + `<= 150ms` `shutdown()`）及 L0/L1/`QuickAsk`/L2 端到端接线，macOS 与 Windows 双平台自动化及阶段真机回归全绿（Gate C 人工抽测与非阻塞 Follow-ups 见 [m1-summary.md](references/m1-summary.md)）。
 - **M2（音频前端 + Progressive 语音闭环 — 双端收口完成，`main@8d21f85`，详见 [M2 总览报告](references/m2-summary.md)）**：已通过 PR `#18`–`#25` 与 `#27`（`M2-Polish`）落地共享网络层 `furifuri-net`（双目标零 `aws-lc-sys`）、`furifuri-audio` 蓝牙传输分类 / 消费端 `SegmentPlaybackTracker` / 背压写入 / 原子 `play_earcon` / 外部 `probe_external_media`、`furifuri-voice`（HTTP `CONNECT` & `SOCKS5h` WebSocket 隧道、`GeminiLiveSttProvider`、`GeminiTtsProvider`、`OsNativeTtsProvider`、`SpeakableSanitizer`、`ProgressiveChunker`、`ProgressiveSpeechRouter`、`FollowUpController`、`VoiceOrchestrator`）、`furifuri-agent` 语音协同（`spoken_until` 截断、`VOICE_ALITE_SOFT_PROMPT`、`summarize_tail`、`ForegroundContext`、`ConversationAgentEvent`）、统一 `AgentHost` + `VoiceBridge` 及前端语音 UI 与双平台 9 组 `m2-voice-e2e.test.tsx`。macOS 与 `LO-WINDOWS`（Session 3）双端 9 项全量自动化及真机探针已全绿，macOS `nsh dev` 已完成真实云端语音闭环实测。
 - **M3（桌面行动 + 按需看屏 + 语音审批 + 轻量人设与长期记忆 — 5 个 PR 全部合入 `main`，详见 [M3 总览报告](references/m3-summary.md)）**：已通过 `M3-PR0`（`#29`）、`M3-PR1`（`#30`）、`M3-PR2a`（`#31`）、`M3-PR2b`（`#32`）与 `M3-PR3`（`#33`）落地多模态工具附件与 `ApprovalPolicy::Tainted` 闭环传染、语音审批闭环与 Capsule `420×232` 审批卡、`furifuri-desktop`（`open_app` / `open_url` / `reveal_path` + macOS 14+ `ScreenCaptureKit` 按需单帧 `capture_screen`）、轻量 `PersonaSettings` + SQLite v2 `memories` 表 + `remember_fact`/`forget_fact` 与 SettingsPanel 人设记忆管理，以及 M4 兼容性接缝。
-- **M4（动态风险引擎 + macOS `AXUIElement` 语义树 + 点击穿透 Overlay + 受控桌面操控 — 5 个 PR 收口完成，详见 [M4 总览报告](references/m4-summary.md)）**：已通过 `M4-PR0`（`#34`）、`M4-PR2`（`#35`）、`M4-PR1`（`#36`）、`M4-PR3`（`#37`）与 `M4-PR4`（收口 PR）落地即时保存设置与安全 `quit_app`、动态逐次调用风控矩阵与 SHA-256 防漂移绑定、粘性污染修复、20 步 / 3 次同参 / 8 次 UI 动作熔断、`Flash ↔ Pro` 双档切换（`gemini-3.1-pro-preview`）、macOS `AXUIElement` 只读语义树与共享 `SensitiveAppPolicy`、NSH `kind="overlay"` 局部高亮预览与防自污染截屏、受控语义操控执行器（`focus_and_type` / `press_element` / `submit_element`）、三重防自触发锁与 `400ms` 人类活动让渡。全套双平台编译检查与 macOS 全量自动化验证已全绿，零新增 Cargo crate（`Cargo.lock` 零变更）。
+- **M4（动态风险引擎 + macOS `AXUIElement` 语义树 + 点击穿透 Overlay + 受控桌面操控 + `M4-Polish` 实测打磨，详见 [M4 总览报告](references/m4-summary.md)）**：已通过 `M4-PR0`（`#34`）、`M4-PR2`（`#35`）、`M4-PR1`（`#36`）、`M4-PR3`（`#37`）、`M4-PR4`（`#38`）、右 Option PTT 热修（`#39`）与 `M4-Polish`（`#40`）落地即时保存设置与不可逆安全 `quit_app`、动态逐次调用风控矩阵与 SHA-256 防漂移绑定、粘性污染修复、20 步 / 3 次同参 / 8 次 UI 动作熔断、`Flash ↔ Pro` 双档切换（`gemini-3.1-pro-preview`）、macOS `AXUIElement` 只读语义树与共享 `SensitiveAppPolicy`、NSH `kind="overlay"` 局部高亮预览与防自污染截屏、受控语义操控执行器（`focus_and_type` / `press_element` / `submit_element`）、三重防自触发锁与 `400ms` 人类活动让渡，并在 `M4-Polish` 闭合中断工具轮次 Gemini 静默修复、审批前与 TOCTOU 快速预检（`preflight_before_approval`）、本轮单应用免确认租约（`ApprovalGrantScope::AppForTurn` + `ApproveAppForTurn`）及 `>= 3.5s` 单句慢响应语音提示可开关化。全套双平台编译检查与 macOS 全量自动化验证已全绿（`405` Rust / `197` NSH），零新增 Cargo crate（`Cargo.lock` 零变更）。
 - **M5+（后续演进方向）**：外部 Coding Agent 接入（C1）、受控工作区文件写入（C2）、Windows 原生 UI Automation / 按需看屏后端与 `LO-WINDOWS` 集中真机回归、语音并发 `steer_turn`、用量与延迟看板（TTFT / TTFA / 成本）及 MCP 工具生态。

@@ -25,7 +25,7 @@ use furifuri_core::{
     TurnStatus, TurnStatusUpdate, UsageStats, close_interrupted_turn,
     compute_approval_binding_hash, extract_app_display_label, floor_char_boundary,
     is_bidi_control, is_eligible_for_app_for_turn_lease, is_high_risk_sink_app,
-    is_user_utterance_substring, normalize_app_lease_key, sanitize_multiline_text,
+    is_user_utterance_substring, resolve_app_lease_key, sanitize_multiline_text,
     sanitize_single_line_text,
 };
 use futures_util::StreamExt;
@@ -399,7 +399,7 @@ pub fn evaluate_tool_approval_requirement(
 ) -> ApprovalEvaluation {
     let effective_high_risk_sink = assessment.high_risk_sink
         || is_high_risk_sink_app(
-            assessment.target_app.as_deref(),
+            assessment.target_app_id.as_deref().or(assessment.target_app.as_deref()),
             assessment.target_app.as_deref(),
         );
     assessment.high_risk_sink = effective_high_risk_sink;
@@ -2882,7 +2882,7 @@ fn maybe_escalate_repeated_tainted_stage_text(
 }
 
 /// Returns `true` when `eval` is eligible for a per-turn ordinary-app lease AND its
-/// normalized `target_app` matches a lease already granted in `approved_apps_for_turn`.
+/// structured canonical lease key matches a lease already granted in `approved_apps_for_turn`.
 fn is_covered_by_app_for_turn_lease(
     eval: &ApprovalEvaluation,
     approved_apps_for_turn: &HashSet<String>,
@@ -2890,11 +2890,7 @@ fn is_covered_by_app_for_turn_lease(
     if !is_eligible_for_app_for_turn_lease(&eval.assessment) {
         return false;
     }
-    eval.assessment
-        .target_app
-        .as_deref()
-        .and_then(normalize_app_lease_key)
-        .is_some_and(|key| approved_apps_for_turn.contains(&key))
+    resolve_app_lease_key(&eval.assessment).is_some_and(|key| approved_apps_for_turn.contains(&key))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3230,6 +3226,14 @@ async fn run_tool_approval_gate(
                         });
                     }
 
+                    // [MEDIUM-1] Re-run fast preflight immediately after user approval (e.g. AX
+                    // snapshot expired while waiting): short-circuit cleanly with the structured
+                    // preflight output instead of surfacing a doomed empty reconfirmation card or
+                    // minting an AppForTurn lease against a stale target.
+                    if let Some(preflight_out) = tool.preflight_before_approval(&fc.args) {
+                        return Ok(ApprovalGateOutcome::Denied(preflight_out));
+                    }
+
                     // M4-PR1 Approval Target + Text Binding Hash Recheck:
                     // Immediately re-assess before entering `execute`. If target app, target
                     // control summary, or text payload drifted after confirmation, refuse
@@ -3245,11 +3249,7 @@ async fn run_tool_approval_gate(
                     if recheck_eval.binding_hash == approved_binding_hash {
                         if scope == ApprovalGrantScope::AppForTurn
                             && is_eligible_for_app_for_turn_lease(&recheck_eval.assessment)
-                            && let Some(app_key) = recheck_eval
-                                .assessment
-                                .target_app
-                                .as_deref()
-                                .and_then(normalize_app_lease_key)
+                            && let Some(app_key) = resolve_app_lease_key(&recheck_eval.assessment)
                         {
                             tracker.approved_apps_for_turn.insert(app_key);
                         }
@@ -4078,9 +4078,17 @@ async fn run_turn_body(
             let mut parallel_drift_reconfirm_counts: HashMap<usize, usize> = HashMap::new();
             loop {
                 let assessment_ctx = make_assessment_ctx(effective_tainted);
+                let mut preflight_failed: Option<(usize, usize, ToolOutput)> = None;
                 let mut drifted: Option<(usize, Option<String>, ApprovalEvaluation)> = None;
                 for (pos, (idx, tool, approved_hash)) in ready_to_run.iter().enumerate() {
                     let fc = &step_calls[*idx].0;
+                    // [MEDIUM-1] Re-run fast preflight before TOCTOU drift re-check so a sibling
+                    // whose snapshot expired during parallel approval wait fails fast cleanly
+                    // without popping a doomed empty reconfirmation card.
+                    if let Some(preflight_out) = tool.preflight_before_approval(&fc.args) {
+                        preflight_failed = Some((pos, *idx, preflight_out));
+                        break;
+                    }
                     let recheck_assessment = tool.assess_call(&fc.args, &assessment_ctx);
                     let recheck_eval = evaluate_tool_approval_requirement(
                         tool.name(),
@@ -4106,6 +4114,15 @@ async fn run_turn_body(
                         }
                         _ => {}
                     }
+                }
+
+                if let Some((pos, idx, preflight_out)) = preflight_failed {
+                    ready_to_run.remove(pos);
+                    slot_results[idx] = Some(SlotToolResult::Immediate {
+                        output: preflight_out,
+                        tainted_context: false,
+                    });
+                    continue;
                 }
 
                 let Some((pos, expected_hash, mut recheck_eval)) = drifted else {

@@ -1083,6 +1083,17 @@ impl VoiceOrchestrator {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             guard.config.voice_settings = normalized.clone();
+            let live_max_hints = SpeechRouterConfig::from_settings(
+                guard.config.safety_mode,
+                &normalized,
+            )
+            .max_status_hints;
+            if let Some(pending) = guard.pending_router_init.as_mut() {
+                pending.voice_settings = normalized.clone();
+            }
+            if let Ok(mut router) = self.inner.router.try_lock() {
+                router.set_max_status_hints(live_max_hints);
+            }
             if guard
                 .active_speech
                 .as_ref()
@@ -2466,6 +2477,14 @@ impl VoiceOrchestrator {
                 }
                 push_status_if_changed(&mut guard, media_activity, &mut events);
             }
+            // [LOW-2] Keep active router's `max_status_hints` synchronized with live settings
+            // even if `update_settings`'s `try_lock()` contended with an in-flight event.
+            let live_max_hints = SpeechRouterConfig::from_settings(
+                guard.config.safety_mode,
+                &guard.config.voice_settings,
+            )
+            .max_status_hints;
+            router.set_max_status_hints(live_max_hints);
             true
         };
         if !events.is_empty() {
