@@ -23,6 +23,8 @@ export interface CapsulePendingApprovalView {
   taskLabel?: string | null;
   riskReason?: string | null;
   taintedTriggered?: boolean;
+  allowAppForTurn?: boolean;
+  targetAppLabel?: string | null;
 }
 
 export interface CapsuleScreenCaptureNotice {
@@ -475,16 +477,20 @@ export function CapsuleView(props: CapsuleViewProps) {
       !approvalSubmitted(),
   );
 
-  const submitCapsuleApproval = (approved: boolean) => {
+  const submitCapsuleApproval = (
+    approved: boolean,
+    scope?: "once" | "app_for_turn",
+  ) => {
     const reqId = pendingApprovalId();
     if (!reqId || approvalGuarded() || approvalSubmitted()) return;
     if (!props.onResolveApproval) return;
     approvalSubmitted.set(true);
     try {
-      const maybePromise = props.onResolveApproval({
-        requestId: reqId,
-        approved,
-      });
+      const payload: JsApprovalDecisionInput =
+        scope !== undefined
+          ? { requestId: reqId, approved, scope }
+          : { requestId: reqId, approved };
+      const maybePromise = props.onResolveApproval(payload);
       if (
         maybePromise &&
         typeof (maybePromise as Promise<void>).then === "function"
@@ -824,15 +830,17 @@ export function CapsuleView(props: CapsuleViewProps) {
                 class="text-muted-foreground text-[10px] flex-1"
                 style={{ numberOfLines: 1 }}
               >
-                按住说话说「确认」或点击按钮
+                {approval.allowAppForTurn
+                  ? "说「确认」/「都确认」或点击"
+                  : "按住说话说「确认」或点击按钮"}
               </Text>
               <View class="flex-row items-center gap-1.5">
                 <View
                   testID="capsule-approval-approve"
                   class={
                     enabled
-                      ? "px-2.5 py-1 rounded-md bg-primary"
-                      : "px-2.5 py-1 rounded-md bg-primary/40"
+                      ? "px-2 py-1 rounded-md bg-primary"
+                      : "px-2 py-1 rounded-md bg-primary/40"
                   }
                   onPress={() => submitCapsuleApproval(true)}
                 >
@@ -840,12 +848,27 @@ export function CapsuleView(props: CapsuleViewProps) {
                     {submitting ? "处理中…" : "确认"}
                   </Text>
                 </View>
+                {approval.allowAppForTurn ? (
+                  <View
+                    testID="capsule-approval-approve-app-for-turn"
+                    class={
+                      enabled
+                        ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/15"
+                        : "px-2 py-1 rounded-md border border-primary/25 bg-primary/5"
+                    }
+                    onPress={() => submitCapsuleApproval(true, "app_for_turn")}
+                  >
+                    <Text class="text-primary text-[11px] font-medium">
+                      {submitting ? "处理中…" : "本轮免确认"}
+                    </Text>
+                  </View>
+                ) : null}
                 <View
                   testID="capsule-approval-deny"
                   class={
                     enabled
-                      ? "px-2.5 py-1 rounded-md bg-destructive"
-                      : "px-2.5 py-1 rounded-md bg-destructive/40"
+                      ? "px-2 py-1 rounded-md bg-destructive"
+                      : "px-2 py-1 rounded-md bg-destructive/40"
                   }
                   onPress={() => submitCapsuleApproval(false)}
                 >

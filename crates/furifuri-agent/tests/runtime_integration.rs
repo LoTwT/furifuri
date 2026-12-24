@@ -5116,6 +5116,7 @@ async fn m4_pr1_dynamic_risk_matrix_stage_commit_high_risk_sink_and_user_utteran
                 },
                 phase,
                 target_app,
+                target_app_id: None,
                 target_summary,
                 text_payload,
                 high_risk_sink,
@@ -5437,6 +5438,7 @@ async fn m4_pr1_approval_binding_hash_drift_refuses_execution_and_reconfirms() {
                 },
                 phase: ActionPhase::Commit,
                 target_app: Some(app.to_owned()),
+                target_app_id: Some(app.to_owned()),
                 target_summary: Some("Active Input".to_owned()),
                 text_payload: Some(payload.to_owned()),
                 high_risk_sink: app == "com.apple.Terminal",
@@ -5995,6 +5997,7 @@ async fn m4_pr1_r1_adversarial_stage_whitespace_control_micro_and_multi_stitch_b
                 },
                 phase: ActionPhase::Stage,
                 target_app: Some("com.tencent.xinWeChat".to_owned()),
+                target_app_id: Some("com.tencent.xinWeChat".to_owned()),
                 target_summary: Some("Chat Input".to_owned()),
                 text_payload,
                 high_risk_sink: false,
@@ -6279,6 +6282,7 @@ async fn m4_pr1_r2_parallel_multi_approval_toctou_drift_blocks_execution_and_rec
                 },
                 phase: ActionPhase::Commit,
                 target_app: Some(app.clone()),
+                target_app_id: Some(app.clone()),
                 target_summary: Some("Active Input".to_owned()),
                 text_payload: Some(payload),
                 high_risk_sink: app == "com.apple.Terminal",
@@ -6539,6 +6543,7 @@ async fn m4_pr1_f2_default_assess_call_preserves_reversible_external_tainted_too
                 },
                 phase: ActionPhase::Commit,
                 target_app: Some("com.tencent.xinWeChat".to_owned()),
+                target_app_id: Some("com.tencent.xinWeChat".to_owned()),
                 target_summary: Some("Send Message".to_owned()),
                 text_payload: Some("hello".to_owned()),
                 high_risk_sink: false,
@@ -6959,6 +6964,7 @@ async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_b
                     ActionPhase::Stage
                 },
                 target_app: Some("com.apple.Safari".to_owned()),
+                target_app_id: Some("com.apple.Safari".to_owned()),
                 target_summary: Some(summary),
                 text_payload: text,
                 high_risk_sink: false,
@@ -7154,6 +7160,816 @@ async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_b
     runtime_b.resolve_approval(&req_id_2, true, None).unwrap();
     h_tainted.wait().await.unwrap();
     assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m4_polish_1_superseded_approval_turn_builds_strict_alternating_gemini_contents() {
+    use furifuri_agent::{LlmTurnRequest, build_gemini_request_body};
+    use furifuri_core::ProviderConfig;
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m4-polish-1-supersede-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-polish-1");
+    let mock = MockLlmProvider::new();
+
+    // Turn 1 triggers a NeedsUserConfirm tool call and pauses at approval.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "call-superseded-1",
+        "read_environment_summary",
+        json!({ "section": "platform" }),
+        None,
+    )]));
+    // Turn 2 ("继续执行") completes cleanly.
+    mock.push_text_reply("好的，已继续执行。");
+
+    let runtime = AgentRuntime::new(
+        store,
+        InMemoryStore::new_with_conversation("unused-settings"),
+        InMemoryStore::new_with_conversation("unused-secrets"),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    let h1 = runtime
+        .send_turn(
+            "conv-polish-1",
+            TurnInput::text("帮我看一下环境信息", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap();
+
+    let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await {
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("turn 1 must emit ApprovalRequested");
+
+    // Supersede the approval (mirrors voice instruction superseding a pending approval).
+    let res = runtime
+        .supersede_approval(&req_id, Some("superseded_by_new_voice_instruction".into()))
+        .unwrap();
+    assert!(res.applied);
+    let outcome1 = h1.wait().await.unwrap();
+    assert!(matches!(outcome1, TurnOutcome::Interrupted { .. }));
+
+    // Turn 2: send new user turn -> verify Gemini REST request body strictly alternates roles
+    // and NEVER merges `[functionResponse, text]` inside a single `role: "user"` Content.
+    let h2 = runtime
+        .send_turn(
+            "conv-polish-1",
+            TurnInput::text("继续执行", InputProvenance::UserVoice),
+        )
+        .await
+        .unwrap();
+    let outcome2 = h2.wait().await.unwrap();
+    assert!(matches!(outcome2, TurnOutcome::Completed { .. }));
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let wire_req = LlmTurnRequest {
+        conversation_id: reqs[1].conversation_id.clone(),
+        turn_id: reqs[1].turn_id.clone(),
+        model: Some(reqs[1].model.clone()),
+        system_instruction: reqs[1].system_instruction.clone(),
+        items: reqs[1].items.clone(),
+        tools: Vec::new(),
+        config: ProviderConfig::default(),
+        api_key: None,
+        blob_store: None,
+        max_inline_history_images: 3,
+    };
+    let body = build_gemini_request_body(&wire_req, None).unwrap();
+    let contents = body["contents"].as_array().unwrap();
+    assert_eq!(
+        contents.len(),
+        5,
+        "expected [user(t1), model(fc), user(fr), model(interrupted_ack), user(t2)], got: {contents:#?}"
+    );
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(contents[1]["role"], "model");
+    assert!(contents[1]["parts"][0].get("functionCall").is_some());
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 1);
+    assert!(contents[2]["parts"][0].get("functionResponse").is_some());
+    assert_eq!(contents[3]["role"], "model");
+    assert_eq!(
+        contents[3]["parts"][0]["text"],
+        "[Previous turn was interrupted before the model responded.]"
+    );
+    assert_eq!(contents[4]["role"], "user");
+    assert_eq!(contents[4]["parts"][0]["text"], "继续执行");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m4_polish_2_and_3_preflight_skips_approval_and_quota_and_app_for_turn_lease_enforces_boundaries() {
+    use furifuri_agent::ToolAssessmentContext;
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalGrantScope, ApprovalPolicy, CancelPolicy, compute_approval_binding_hash,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PreflightAndLeaseTestTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    impl AgentTool for PreflightAndLeaseTestTool {
+        fn name(&self) -> &str {
+            "calc_press"
+        }
+        fn description(&self) -> &str {
+            "Test UI press tool supporting stale preflight and per-app risk"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::MustComplete
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn counts_as_ui_action(&self) -> bool {
+            true
+        }
+        fn approval_summary(&self, args: &Value) -> String {
+            format!(
+                "Press {}",
+                args.get("element_id").and_then(Value::as_str).unwrap_or("?")
+            )
+        }
+        fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+            if args.get("snapshot").and_then(Value::as_str) == Some("stale") {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "stale_snapshot",
+                    "element_id": args["element_id"],
+                    "message": "Cached read_ui snapshot is stale. Call read_ui first."
+                })));
+            }
+            None
+        }
+        fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
+            let target_app = args
+                .get("app")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let target_app_id = args
+                .get("app_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let irreversible = args
+                .get("irreversible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let external = args
+                .get("external")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let summary = format!(
+                "Press {}",
+                args.get("element_id").and_then(Value::as_str).unwrap_or("?")
+            );
+            let hash = compute_approval_binding_hash(
+                self.name(),
+                target_app.as_deref(),
+                Some(summary.as_str()),
+                None,
+            );
+            ActionRiskAssessment {
+                risk: ActionRisk {
+                    reversibility: if irreversible {
+                        ActionReversibility::Irreversible
+                    } else {
+                        ActionReversibility::Reversible
+                    },
+                    egress: if external {
+                        ActionEgress::External
+                    } else {
+                        ActionEgress::Local
+                    },
+                    scope: ActionScope::App,
+                },
+                phase: ActionPhase::Commit,
+                target_app,
+                target_app_id,
+                target_summary: Some(summary),
+                text_payload: None,
+                high_risk_sink: false,
+                approval_binding_hash: Some(hash),
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::ok(json!({ "ok": true, "pressed": args["element_id"] })))
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m4-polish-2-3-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-polish-23");
+    let mock = MockLlmProvider::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(PreflightAndLeaseTestTool {
+        executions: Arc::clone(&executions),
+    }));
+
+    // Use max_ui_actions_per_turn = 4 so we can also prove preflight failures consume 0 quota!
+    let runtime = AgentRuntime::new(
+        store,
+        InMemoryStore::new_with_conversation("unused-settings"),
+        InMemoryStore::new_with_conversation("unused-secrets"),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(reg),
+        AgentRuntimeConfig {
+            max_ui_actions_per_turn: 4,
+            ..AgentRuntimeConfig::default()
+        },
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // Turn 1:
+    // Step 1: stale snapshot -> preflight fails fast with 0 approvals & 0 quota consumed!
+    // Step 2: fresh snapshot, press #1 on Calculator (localized name + bundle_id) -> prompts with
+    //         allow_app_for_turn=true; user approves with AppForTurn!
+    // Step 3: press #2 and #3 on Calculator -> BOTH skip approval via lease!
+    // Step 4: destructive press #clear on Calculator -> STILL prompts (allow_app_for_turn=false)!
+    // Step 5: press on Notes (different app) -> STILL prompts (allow_app_for_turn=true)!
+    // Step 6: press on Terminal (high-risk sink) -> STILL prompts (allow_app_for_turn=false),
+    //         and attempting AppForTurn downgrades safely to Once!
+    // Step 7: another press on Terminal -> hits 4-action UI quota (3 Calculator + 1 Terminal = 4).
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-stale",
+        "calc_press",
+        json!({ "element_id": "#21", "snapshot": "stale", "app": "Calculator (com.apple.calculator)", "app_id": "com.apple.calculator" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-calc-1",
+        "calc_press",
+        json!({ "element_id": "#1", "snapshot": "fresh", "app": "Calculator (com.apple.calculator)", "app_id": "com.apple.calculator" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::function_call(
+            "c-calc-2",
+            "calc_press",
+            json!({ "element_id": "#plus", "snapshot": "fresh", "app": "计算器 (com.apple.calculator)", "app_id": "com.apple.calculator" }),
+            None,
+        ),
+        MockStreamChunk::function_call(
+            "c-calc-3",
+            "calc_press",
+            json!({ "element_id": "#eq", "snapshot": "fresh", "app": "com.apple.calculator", "app_id": "com.apple.calculator" }),
+            None,
+        ),
+    ]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-calc-clear",
+        "calc_press",
+        json!({
+            "element_id": "#clear",
+            "snapshot": "fresh",
+            "app": "Calculator (com.apple.calculator)",
+            "app_id": "com.apple.calculator",
+            "irreversible": true
+        }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-notes",
+        "calc_press",
+        json!({ "element_id": "#n1", "snapshot": "fresh", "app": "Notes (com.apple.Notes)", "app_id": "com.apple.Notes" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-term-1",
+        "calc_press",
+        json!({ "element_id": "#t1", "snapshot": "fresh", "app": "Terminal (com.apple.Terminal)", "app_id": "com.apple.Terminal" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-term-2",
+        "calc_press",
+        json!({ "element_id": "#t2", "snapshot": "fresh", "app": "Terminal (com.apple.Terminal)", "app_id": "com.apple.Terminal" }),
+        None,
+    )]));
+    mock.push_text_reply("Turn 1 complete.");
+
+    // Turn 2: Calculator lease from Turn 1 MUST be expired -> prompts again!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-t2-calc",
+        "calc_press",
+        json!({ "element_id": "#1", "snapshot": "fresh", "app": "Calculator (com.apple.calculator)", "app_id": "com.apple.calculator" }),
+        None,
+    )]));
+    mock.push_text_reply("Turn 2 complete.");
+
+    let h1 = runtime
+        .send_turn(
+            "conv-polish-23",
+            TurnInput::text("帮我用计算器算 1+1", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    // Wait until Step 1's stale_snapshot ToolCallCompleted arrives (with 0 ApprovalRequested!).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::ApprovalRequested { .. } => {
+                    panic!("stale preflight MUST NOT emit ApprovalRequested");
+                }
+                AgentEvent::ToolCallCompleted {
+                    call_id,
+                    result_json,
+                    ..
+                } if call_id == "c-stale" => {
+                    assert!(result_json.contains("stale_snapshot"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected stale preflight ToolCallCompleted");
+
+    // Step 2: Calculator #1 prompts with allow_app_for_turn = true -> grant AppForTurn!
+    let req_calc_1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                allow_app_for_turn,
+                target_app_label,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(allow_app_for_turn);
+                assert_eq!(target_app_label.as_deref(), Some("Calculator"));
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected Calculator #1 approval");
+    runtime
+        .resolve_approval_with_scope(&req_calc_1, true, None, ApprovalGrantScope::AppForTurn)
+        .unwrap();
+
+    // Step 3 (#plus and #eq) MUST auto-execute with ZERO approvals!
+    // Next ApprovalRequested MUST be Step 4 (#clear, irreversible -> allow_app_for_turn = false)!
+    let mut saw_plus = false;
+    let mut saw_eq = false;
+    let req_clear = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::ToolCallCompleted { call_id, .. } if call_id == "c-calc-2" => {
+                    saw_plus = true;
+                }
+                AgentEvent::ToolCallCompleted { call_id, .. } if call_id == "c-calc-3" => {
+                    saw_eq = true;
+                }
+                AgentEvent::ApprovalRequested {
+                    request_id,
+                    summary,
+                    allow_app_for_turn,
+                    ..
+                } => {
+                    assert!(summary.contains("#clear"), "unexpected approval: {summary}");
+                    assert!(
+                        !allow_app_for_turn,
+                        "irreversible action must NOT allow AppForTurn"
+                    );
+                    return request_id;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected destructive #clear approval");
+    assert!(saw_plus && saw_eq, "leased #plus and #eq must run without approval");
+    // Deny #clear so quota stays at 3 (1+2), leaving 1 slot for Notes & Terminal checks!
+    runtime.resolve_approval(&req_clear, false, None).unwrap();
+
+    // Step 5: Notes (different app) MUST prompt even though Calculator is leased!
+    let req_notes = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                allow_app_for_turn,
+                target_app_label,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(summary.contains("#n1"));
+                assert!(allow_app_for_turn);
+                assert_eq!(target_app_label.as_deref(), Some("Notes"));
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected Notes approval");
+    runtime.resolve_approval(&req_notes, false, None).unwrap();
+
+    // Step 6: Terminal #t1 -> allow_app_for_turn MUST be false; approving with AppForTurn
+    // MUST safely downgrade to Once (does NOT lease Terminal)!
+    let req_term_1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                allow_app_for_turn,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(summary.contains("#t1"));
+                assert!(!allow_app_for_turn, "Terminal must NEVER allow AppForTurn");
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected Terminal #t1 approval");
+    runtime
+        .resolve_approval_with_scope(&req_term_1, true, None, ApprovalGrantScope::AppForTurn)
+        .unwrap();
+
+    // Step 7: Terminal #t2 -> hits 4-action UI quota (3 Calculator + 1 Terminal = 4 executed,
+    // proving Step 1's stale preflight consumed 0 quota!).
+    let outcome1 = h1.wait().await.unwrap();
+    assert!(matches!(outcome1, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        4,
+        "stale preflight must consume 0 UI quota so all 4 real actions execute"
+    );
+
+    // Turn 2: Calculator lease from Turn 1 MUST NOT persist across turns!
+    let h2 = runtime
+        .send_turn(
+            "conv-polish-23",
+            TurnInput::text("下一轮再按 1", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let req_t2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                allow_app_for_turn,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(summary.contains("#1"));
+                assert!(allow_app_for_turn);
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("Turn 2 must require fresh approval after Turn 1 lease expired");
+    runtime.resolve_approval(&req_t2, true, None).unwrap();
+    let outcome2 = h2.wait().await.unwrap();
+    assert!(matches!(outcome2, TurnOutcome::Completed { .. }));
+    assert_eq!(executions.load(Ordering::SeqCst), 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `[M4-Polish R2 MEDIUM-1]` When a snapshot expires while waiting for user approval:
+/// 1. Post-approval preflight short-circuits with `stale_snapshot` immediately;
+/// 2. Zero secondary empty reconfirmation card is emitted;
+/// 3. Zero `AppForTurn` lease is minted for the expired target (`Notes`);
+/// 4. In parallel TOCTOU synchronous recheck, a newly-stale call also short-circuits with
+///    `stale_snapshot` before spawning execution.
+#[tokio::test]
+async fn m4_polish_r2_medium1_post_approval_and_parallel_toctou_preflight_blocks_stale_lease() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use furifuri_agent::ToolAssessmentContext;
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalGrantScope, ApprovalPolicy, compute_approval_binding_hash,
+    };
+
+    struct ExpiringSnapshotTool {
+        stale: Arc<AtomicBool>,
+        stale_on_element: Arc<Mutex<Option<String>>>,
+        executions: Arc<AtomicUsize>,
+    }
+
+    impl AgentTool for ExpiringSnapshotTool {
+        fn name(&self) -> &str {
+            "expiring_press"
+        }
+        fn description(&self) -> &str {
+            "Test UI press whose snapshot can expire mid-approval or mid-parallel-batch."
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn counts_as_ui_action(&self) -> bool {
+            true
+        }
+        fn approval_summary(&self, args: &Value) -> String {
+            format!(
+                "Press {}",
+                args.get("element_id").and_then(Value::as_str).unwrap_or("?")
+            )
+        }
+        fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+            let elem = args.get("element_id").and_then(Value::as_str).unwrap_or("?");
+            let elem_stale = self
+                .stale_on_element
+                .lock()
+                .unwrap()
+                .as_deref()
+                == Some(elem);
+            if self.stale.load(Ordering::SeqCst) || elem_stale {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "stale_snapshot",
+                    "element_id": elem,
+                    "message": "Snapshot expired before execution."
+                })));
+            }
+            None
+        }
+        fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
+            let summary = format!(
+                "Press {}",
+                args.get("element_id").and_then(Value::as_str).unwrap_or("?")
+            );
+            if self.stale.load(Ordering::SeqCst) {
+                return ActionRiskAssessment {
+                    risk: ActionRisk {
+                        reversibility: ActionReversibility::Reversible,
+                        egress: ActionEgress::Local,
+                        scope: ActionScope::App,
+                    },
+                    phase: ActionPhase::Commit,
+                    target_app: None,
+                    target_app_id: None,
+                    target_summary: Some(summary),
+                    text_payload: None,
+                    high_risk_sink: true,
+                    approval_binding_hash: None,
+                    target_rect: None,
+                };
+            }
+            let hash = compute_approval_binding_hash(
+                self.name(),
+                Some("Notes (com.apple.Notes)"),
+                Some(summary.as_str()),
+                None,
+            );
+            ActionRiskAssessment {
+                risk: ActionRisk {
+                    reversibility: ActionReversibility::Reversible,
+                    egress: ActionEgress::Local,
+                    scope: ActionScope::App,
+                },
+                phase: ActionPhase::Commit,
+                target_app: Some("Notes (com.apple.Notes)".to_owned()),
+                target_app_id: Some("com.apple.Notes".to_owned()),
+                target_summary: Some(summary),
+                text_payload: None,
+                high_risk_sink: false,
+                approval_binding_hash: Some(hash),
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::ok(json!({ "ok": true, "pressed": args["element_id"] })))
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m4-polish-r2-med1-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-r2-med1");
+    let mock = MockLlmProvider::new();
+    let stale = Arc::new(AtomicBool::new(false));
+    let stale_on_element = Arc::new(Mutex::new(None));
+    let executions = Arc::new(AtomicUsize::new(0));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(ExpiringSnapshotTool {
+        stale: Arc::clone(&stale),
+        stale_on_element: Arc::clone(&stale_on_element),
+        executions: Arc::clone(&executions),
+    }));
+
+    let runtime = AgentRuntime::new(
+        store,
+        InMemoryStore::new_with_conversation("unused-settings"),
+        InMemoryStore::new_with_conversation("unused-secrets"),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // Step 1: c-exp-1 prompts while fresh -> expires BEFORE user clicks Approve(AppForTurn).
+    //         Must return stale_snapshot, emit ZERO secondary reconfirm card, and NOT mint Notes lease!
+    // Step 2: c-fresh-1 & c-fresh-2 in the same parallel step after snapshot is refreshed:
+    //         Because Notes was NOT leased, c-fresh-1 MUST still prompt!
+    //         While waiting for c-fresh-1 approval, mark `#p2` stale so when c-fresh-1 is approved
+    //         with AppForTurn, c-fresh-2 hits preflight/TOCTOU stale_snapshot without executing!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-exp-1",
+        "expiring_press",
+        json!({ "element_id": "#exp" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![
+        MockStreamChunk::function_call(
+            "c-fresh-1",
+            "expiring_press",
+            json!({ "element_id": "#p1" }),
+            None,
+        ),
+        MockStreamChunk::function_call(
+            "c-fresh-2",
+            "expiring_press",
+            json!({ "element_id": "#p2" }),
+            None,
+        ),
+    ]));
+    mock.push_text_reply("All done.");
+
+    let handle = runtime
+        .send_turn(
+            "conv-r2-med1",
+            TurnInput::text("点击 Notes 按钮", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    // 1. Wait for c-exp-1 approval card, expire `#exp` snapshot BEFORE approving with AppForTurn!
+    let req_exp = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                allow_app_for_turn,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(summary.contains("#exp"));
+                assert!(allow_app_for_turn);
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected c-exp-1 approval");
+
+    *stale_on_element.lock().unwrap() = Some("#exp".to_owned());
+    runtime
+        .resolve_approval_with_scope(&req_exp, true, None, ApprovalGrantScope::AppForTurn)
+        .unwrap();
+
+    // Expect c-exp-1 to complete immediately with stale_snapshot and ZERO secondary ApprovalRequested!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::ApprovalRequested { summary, .. } => {
+                    panic!(
+                        "stale post-approval preflight MUST NOT emit secondary approval card: {summary}"
+                    );
+                }
+                AgentEvent::ToolCallCompleted {
+                    call_id,
+                    result_json,
+                    ..
+                } if call_id == "c-exp-1" => {
+                    assert!(
+                        result_json.contains("stale_snapshot"),
+                        "expected stale_snapshot, got {result_json}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected c-exp-1 stale_snapshot completion");
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+    // Step 2: since Notes was NOT leased during expired #exp approval, c-fresh-1 MUST still prompt!
+    let req_p1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                allow_app_for_turn,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(
+                    summary.contains("#p1"),
+                    "Notes must NOT be leased after stale approval; got {summary}"
+                );
+                assert!(allow_app_for_turn);
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("expected c-fresh-1 approval");
+
+    // Mark `#p2` stale while approving `#p1` with AppForTurn so `#p2` is caught by preflight/TOCTOU!
+    *stale_on_element.lock().unwrap() = Some("#p2".to_owned());
+    runtime
+        .resolve_approval_with_scope(&req_p1, true, None, ApprovalGrantScope::AppForTurn)
+        .unwrap();
+
+    let mut p1_ok = false;
+    let mut p2_stale = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let AgentEvent::ToolCallCompleted {
+                call_id,
+                result_json,
+                ..
+            } = rx.recv().await.unwrap()
+            {
+                if call_id == "c-fresh-1" {
+                    assert!(result_json.contains("\"ok\":true"));
+                    p1_ok = true;
+                } else if call_id == "c-fresh-2" {
+                    assert!(result_json.contains("stale_snapshot"));
+                    p2_stale = true;
+                }
+                if p1_ok && p2_stale {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected c-fresh-1 ok and c-fresh-2 stale_snapshot");
+
+    let outcome = handle.wait().await.unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        1,
+        "only #p1 may execute; expired #exp and #p2 must never execute"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

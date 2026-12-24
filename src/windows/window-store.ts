@@ -82,6 +82,8 @@ export interface PendingCapsuleApproval {
   taskLabel?: string | null;
   riskReason?: string | null;
   taintedTriggered?: boolean;
+  allowAppForTurn?: boolean;
+  targetAppLabel?: string | null;
 }
 
 /** Default QuickAsk global shortcut candidates (never hijacks Alt+Space). */
@@ -480,6 +482,8 @@ export function findPendingCapsuleApproval(
         taskLabel: null,
         riskReason: block?.meta?.riskReason ?? null,
         taintedTriggered: Boolean(block?.meta?.taintedTriggered),
+        allowAppForTurn: Boolean(block?.meta?.allowAppForTurn),
+        targetAppLabel: block?.meta?.targetAppLabel ?? null,
       };
     }
   }
@@ -506,6 +510,8 @@ export function findPendingCapsuleApproval(
           taskLabel: task.label || null,
           riskReason: block?.meta?.riskReason ?? null,
           taintedTriggered: Boolean(block?.meta?.taintedTriggered || task.tainted),
+          allowAppForTurn: Boolean(block?.meta?.allowAppForTurn),
+          targetAppLabel: block?.meta?.targetAppLabel ?? null,
         };
       }
     }
@@ -529,6 +535,8 @@ export function findPendingCapsuleApproval(
         taskLabel: null,
         riskReason: b.meta.riskReason ?? null,
         taintedTriggered: Boolean(b.meta.taintedTriggered),
+        allowAppForTurn: Boolean(b.meta.allowAppForTurn),
+        targetAppLabel: b.meta.targetAppLabel ?? null,
       };
     }
   }

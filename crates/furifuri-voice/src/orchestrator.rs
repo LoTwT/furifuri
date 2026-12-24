@@ -1083,6 +1083,17 @@ impl VoiceOrchestrator {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             guard.config.voice_settings = normalized.clone();
+            let live_max_hints = SpeechRouterConfig::from_settings(
+                guard.config.safety_mode,
+                &normalized,
+            )
+            .max_status_hints;
+            if let Some(pending) = guard.pending_router_init.as_mut() {
+                pending.voice_settings = normalized.clone();
+            }
+            if let Ok(mut router) = self.inner.router.try_lock() {
+                router.set_max_status_hints(live_max_hints);
+            }
             if guard
                 .active_speech
                 .as_ref()
@@ -2466,6 +2477,14 @@ impl VoiceOrchestrator {
                 }
                 push_status_if_changed(&mut guard, media_activity, &mut events);
             }
+            // [LOW-2] Keep active router's `max_status_hints` synchronized with live settings
+            // even if `update_settings`'s `try_lock()` contended with an in-flight event.
+            let live_max_hints = SpeechRouterConfig::from_settings(
+                guard.config.safety_mode,
+                &guard.config.voice_settings,
+            )
+            .max_status_hints;
+            router.set_max_status_hints(live_max_hints);
             true
         };
         if !events.is_empty() {
@@ -3112,26 +3131,29 @@ impl VoiceOrchestrator {
     }
 
     fn spawn_status_hint_task(&self, speech_gen: u64, turn_cancel: CancellationToken) {
+        let (delay_ms, repeat_ms, max_hints, fallback_poll_ms) = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let cfg = SpeechRouterConfig::from_settings(
+                guard.config.safety_mode,
+                &guard.config.voice_settings,
+            );
+            (
+                cfg.status_hint_delay_ms,
+                cfg.status_hint_repeat_ms,
+                cfg.max_status_hints.min(2),
+                guard.config.cursor_poll_interval_ms.max(1),
+            )
+        };
+        if max_hints == 0 {
+            return;
+        }
+
         let orchestrator = self.clone();
         let handle = tokio::spawn(async move {
-            let (delay_ms, repeat_ms, max_hints, fallback_poll_ms) = {
-                let cfg = SpeechRouterConfig::default();
-                let poll_ms = orchestrator
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .config
-                    .cursor_poll_interval_ms
-                    .max(1);
-                (
-                    cfg.status_hint_delay_ms,
-                    cfg.status_hint_repeat_ms,
-                    cfg.max_status_hints.clamp(1, 2),
-                    poll_ms,
-                )
-            };
-
             loop {
                 if turn_cancel.is_cancelled() {
                     break;
@@ -3144,7 +3166,7 @@ impl VoiceOrchestrator {
                         .state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    if guard.shut_down {
+                    if guard.shut_down || !guard.config.voice_settings.status_hints_enabled {
                         None
                     } else if let Some(active) = guard.active_speech.as_ref()
                         && active.generation == speech_gen

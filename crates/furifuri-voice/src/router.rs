@@ -1,6 +1,6 @@
 //! Progressive Speech Router (Plan B + A-lite unified pipeline), Tail Handoff,
-//! 600ms rate-limited status cues, broadcast lag protection, and conservative
-//! barge-in `spoken_until` snapshot computation.
+//! 3.5s+ rate-limited status cues (max 1 by default, 0 disables), broadcast lag
+//! protection, and conservative barge-in `spoken_until` snapshot computation.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,11 +21,11 @@ use crate::types::{PlaybackCursor, TailSummaryRequest};
 /// Default lookahead character count buffered in `Guarded` mode before releasing `Verbatim`.
 pub const DEFAULT_GUARDED_LOOKAHEAD_CHARS: usize = 60;
 /// Default delay before emitting the first lightweight status hint (ms).
-pub const DEFAULT_STATUS_HINT_DELAY_MS: u64 = 600;
+pub const DEFAULT_STATUS_HINT_DELAY_MS: u64 = 3_500;
 /// Default interval before emitting a second status hint (ms).
 pub const DEFAULT_STATUS_HINT_REPEAT_MS: u64 = 3_000;
 /// Default maximum number of status hints permitted per turn.
-pub const DEFAULT_MAX_STATUS_HINTS: usize = 2;
+pub const DEFAULT_MAX_STATUS_HINTS: usize = 1;
 /// Default spoken character budget passed to [`TailSummarizer`].
 pub const DEFAULT_TAIL_SUMMARY_BUDGET_CHARS: usize = 60;
 /// Default fallback speaking duration estimate per spoken character (ms).
@@ -61,7 +61,7 @@ pub struct SpeechRouterConfig {
     pub status_hint_delay_ms: u64,
     /// Elapsed milliseconds after the first hint before an optional second hint fires.
     pub status_hint_repeat_ms: u64,
-    /// Hard upper bound on status hints per turn (clamped to `1..=2`).
+    /// Hard upper bound on status hints per turn (`0..=2`; `0` disables status hints).
     pub max_status_hints: usize,
     /// Soft spoken character budget forwarded to [`TailSummarizer`].
     pub tail_summary_budget_chars: usize,
@@ -94,6 +94,11 @@ impl SpeechRouterConfig {
             safety_mode,
             chunker: ChunkerConfig::from_voice_settings(&normalized),
             speech_budget_chars: normalized.speech_budget_chars,
+            max_status_hints: if normalized.status_hints_enabled {
+                DEFAULT_MAX_STATUS_HINTS
+            } else {
+                0
+            },
             ..Self::default()
         }
     }
@@ -270,6 +275,12 @@ impl ProgressiveSpeechRouter {
         self.config.safety_mode = safety_mode;
     }
 
+    /// Updates `max_status_hints` live on an active router (`0..=2`; `0` immediately suppresses
+    /// further status hints for the current turn).
+    pub fn set_max_status_hints(&mut self, max_status_hints: usize) {
+        self.config.max_status_hints = max_status_hints.min(2);
+    }
+
     pub fn lane(&self) -> SpeechLane {
         self.lane
     }
@@ -423,8 +434,9 @@ impl ProgressiveSpeechRouter {
         ]
     }
 
-    /// Checks the injected [`VoiceClock`] and emits a rate-limited (~600ms, max 1–2 per turn)
-    /// lightweight [`SegmentKind::StatusHint`] if no primary verbatim speech has started yet.
+    /// Checks the injected [`VoiceClock`] and emits a rate-limited (default >=3.5s, max 1 per
+    /// turn; configurable up to 2 or 0 to disable) lightweight [`SegmentKind::StatusHint`] if no
+    /// primary verbatim speech has started yet.
     pub fn poll_status_hint(&mut self) -> Option<RouterAction> {
         if self.lane == SpeechLane::Silent
             || self.silenced_by_lag
@@ -435,7 +447,7 @@ impl ProgressiveSpeechRouter {
             return None;
         }
 
-        let max_hints = self.config.max_status_hints.clamp(1, 2);
+        let max_hints = self.config.max_status_hints.min(2);
         if self.status_hints_emitted >= max_hints {
             return None;
         }

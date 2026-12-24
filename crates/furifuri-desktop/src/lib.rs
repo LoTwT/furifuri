@@ -3156,4 +3156,470 @@ mod tests {
         assert_eq!(post_sec.response["status"], json!("secure_field_blocked"));
         assert!(exec.recorded_actions().is_empty());
     }
+
+    #[test]
+    fn m4_polish_2_and_3_ui_tools_preflight_before_approval_and_open_app_assess_call() {
+        use furifuri_core::is_eligible_for_app_for_turn_lease;
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: false,
+            ..DesktopSettings::default()
+        });
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+
+        // 1. Disabled in app settings -> preflight short-circuits before approval for all 3 tools.
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("disabled_in_app_settings")
+        );
+        assert_eq!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "hello" }))
+                .unwrap()
+                .response["status"],
+            json!("disabled_in_app_settings")
+        );
+        assert_eq!(
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .unwrap()
+                .response["status"],
+            json!("disabled_in_app_settings")
+        );
+
+        // Enable UI control, check invalid text & missing snapshot preflight.
+        policy.update(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        assert!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "" }))
+                .unwrap()
+                .is_error
+        );
+        assert!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "a\0b" }))
+                .unwrap()
+                .is_error
+        );
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("snapshot_not_found")
+        );
+        assert_eq!(
+            submit_tool
+                .preflight_before_approval(&json!({}))
+                .unwrap()
+                .response["status"],
+            json!("snapshot_not_found")
+        );
+
+        // 2. Stale (>60s) snapshot -> all 3 tools return stale_snapshot in preflight before approval.
+        let stale_snap = sample_ui_control_snapshot(
+            "ax-stale",
+            "Calculator",
+            "com.apple.calculator",
+            "Calculator",
+        );
+        cache.store_with_captured_at(stale_snap, 1); // epoch + 1ms -> guaranteed > 60s old
+        for out in [
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap(),
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "1+1" }))
+                .unwrap(),
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .unwrap(),
+            submit_tool.preflight_before_approval(&json!({})).unwrap(),
+        ] {
+            assert_eq!(out.response["ok"], json!(false));
+            assert_eq!(out.response["status"], json!("stale_snapshot"));
+        }
+
+        // 3. Fresh snapshot: unknown element -> element_not_found; self PID -> self_process_blocked;
+        //    valid element -> None (proceeds to approval/execution).
+        let mut self_snap = sample_ui_control_snapshot(
+            "ax-self",
+            "Furifuri",
+            "com.furifuri.app",
+            "Furifuri",
+        );
+        self_snap.pid = std::process::id() as i32;
+        cache.store(self_snap);
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("self_process_blocked")
+        );
+
+        cache.store(sample_ui_control_snapshot(
+            "ax-fresh",
+            "Calculator",
+            "com.apple.calculator",
+            "Calculator",
+        ));
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#999" }))
+                .unwrap()
+                .response["status"],
+            json!("element_not_found")
+        );
+        assert!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .is_none()
+        );
+        assert!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "1+1" }))
+                .is_none()
+        );
+        assert!(
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .is_none()
+        );
+
+        // 4. OpenAppTool::assess_call fills target_app and enforces high-risk sink boundary.
+        use furifuri_agent::ToolAssessmentContext;
+        let mock_desktop = Arc::new(MockDesktopExecutor::new(vec![
+            AppEntry {
+                display_name: "Calculator".into(),
+                bundle_name: Some("Calculator".into()),
+                bundle_id: "com.apple.calculator".into(),
+                app_path: PathBuf::from("/System/Applications/Calculator.app"),
+                aliases: vec!["计算器".into()],
+            },
+            AppEntry {
+                display_name: "Terminal".into(),
+                bundle_name: Some("Terminal".into()),
+                bundle_id: "com.apple.Terminal".into(),
+                app_path: PathBuf::from("/System/Applications/Utilities/Terminal.app"),
+                aliases: vec!["终端".into()],
+            },
+        ]));
+        let open_app = OpenAppTool::new(mock_desktop, policy);
+        let calc_assess = open_app.assess_call(
+            &json!({ "app_query": "Calculator" }),
+            &ToolAssessmentContext::default(),
+        );
+        assert_eq!(
+            calc_assess.target_app.as_deref(),
+            Some("Calculator (com.apple.calculator)")
+        );
+        assert!(!calc_assess.high_risk_sink);
+        assert!(is_eligible_for_app_for_turn_lease(&calc_assess));
+
+        let term_assess = open_app.assess_call(
+            &json!({ "app_query": "Terminal" }),
+            &ToolAssessmentContext::default(),
+        );
+        assert_eq!(
+            term_assess.target_app.as_deref(),
+            Some("Terminal (com.apple.Terminal)")
+        );
+        assert!(term_assess.high_risk_sink);
+        assert!(!is_eligible_for_app_for_turn_lease(&term_assess));
+    }
+
+    #[test]
+    fn m4_polish_r2_high2_medium1_medium2_medium3_low3_security_regressions() {
+        use furifuri_agent::ToolAssessmentContext;
+        use furifuri_core::{
+            ActionEgress, ActionPhase, ActionReversibility,
+            is_eligible_for_app_for_turn_lease, resolve_app_lease_key,
+        };
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+
+        // 1. [HIGH-2] focus_and_type(submit=false) with \n, \r, or control char MUST escalate
+        //    to Commit + Irreversible + External (cannot mint or consume AppForTurn lease!).
+        cache.store(sample_ui_control_snapshot(
+            "ax-wechat-fresh",
+            "WeChat",
+            "com.tencent.xinWeChat",
+            "Chat",
+        ));
+        let clean_ctx = ToolAssessmentContext::default();
+        let safe_stage = type_tool.assess_call(
+            &json!({ "element_id": "#1", "text": "hello world", "submit": false }),
+            &clean_ctx,
+        );
+        assert_eq!(safe_stage.phase, ActionPhase::Stage);
+        assert_eq!(safe_stage.risk.reversibility, ActionReversibility::Reversible);
+        assert_eq!(safe_stage.risk.egress, ActionEgress::Local);
+        assert!(is_eligible_for_app_for_turn_lease(&safe_stage));
+
+        for payload in ["hello\n", "hello\r", "hello\r\n", "hello\u{001B}[A"] {
+            let escalated = type_tool.assess_call(
+                &json!({ "element_id": "#1", "text": payload, "submit": false }),
+                &clean_ctx,
+            );
+            assert_eq!(
+                escalated.phase,
+                ActionPhase::Commit,
+                "payload {payload:?} must escalate to Commit"
+            );
+            assert_eq!(
+                escalated.risk.reversibility,
+                ActionReversibility::Irreversible,
+                "payload {payload:?} must be Irreversible"
+            );
+            assert_eq!(
+                escalated.risk.egress,
+                ActionEgress::External,
+                "payload {payload:?} must be External"
+            );
+            assert!(
+                !is_eligible_for_app_for_turn_lease(&escalated),
+                "payload {payload:?} must NEVER be eligible for AppForTurn lease"
+            );
+        }
+
+        // 2. [HIGH-2] IDE hosts (VS Code, Cursor, Zed, JetBrains) and terminal-labeled elements
+        //    or windows MUST be treated as high_risk_sink and blocked from AppForTurn lease.
+        for (app_name, bundle_id, win_title) in [
+            ("Visual Studio Code", "com.microsoft.VSCode", "workspace"),
+            ("Cursor", "com.todesktop.230313mzl4w4u92", "furifuri"),
+            ("Zed", "dev.zed.Zed", "lib.rs"),
+            ("RustRover", "com.jetbrains.rustrover", "project"),
+            ("Notes", "com.apple.Notes", "zsh - interactive terminal"),
+        ] {
+            cache.store(sample_ui_control_snapshot(
+                "ax-ide-or-term",
+                app_name,
+                bundle_id,
+                win_title,
+            ));
+            let a_type = type_tool.assess_call(
+                &json!({ "element_id": "#1", "text": "ls", "submit": false }),
+                &clean_ctx,
+            );
+            assert!(
+                a_type.high_risk_sink,
+                "{app_name} ({bundle_id} / {win_title}) must be high_risk_sink for focus_and_type"
+            );
+            assert!(!is_eligible_for_app_for_turn_lease(&a_type));
+
+            let a_press = press_tool.assess_call(&json!({ "element_id": "#2" }), &clean_ctx);
+            assert!(
+                a_press.high_risk_sink,
+                "{app_name} ({bundle_id} / {win_title}) must be high_risk_sink for press_element"
+            );
+            assert!(!is_eligible_for_app_for_turn_lease(&a_press));
+        }
+
+        // Terminal-labeled element inside an otherwise ordinary app window.
+        let mut elem_term_snap = sample_ui_control_snapshot(
+            "ax-term-elem",
+            "Notes",
+            "com.apple.Notes",
+            "Scratchpad",
+        );
+        elem_term_snap.elements[0].label = Some("Integrated Terminal".to_owned());
+        cache.store(elem_term_snap);
+        let a_elem_term = type_tool.assess_call(
+            &json!({ "element_id": "#1", "text": "echo hi", "submit": false }),
+            &clean_ctx,
+        );
+        assert!(a_elem_term.high_risk_sink);
+        assert!(!is_eligible_for_app_for_turn_lease(&a_elem_term));
+
+        // 3. [MEDIUM-1] Stale / missing snapshot MUST NOT fall back to ctx.foreground!
+        let notes_fg_ctx = ToolAssessmentContext {
+            foreground: Some(furifuri_core::ForegroundContext {
+                app_name: "Notes".to_owned(),
+                window_title: "Daily".to_owned(),
+                handle_token: "pid:1234".to_owned(),
+                bundle_id: Some("com.apple.Notes".to_owned()),
+                window_id: None,
+                window_frame: None,
+            }),
+            ..ToolAssessmentContext::default()
+        };
+        cache.store_with_captured_at(
+            sample_ui_control_snapshot("ax-stale-med1", "Safari", "com.apple.Safari", "Docs"),
+            1,
+        );
+        let stale_type = type_tool.assess_call(
+            &json!({ "element_id": "#1", "text": "hello", "submit": false }),
+            &notes_fg_ctx,
+        );
+        assert_eq!(stale_type.target_app, None);
+        assert_eq!(stale_type.target_app_id, None);
+        assert!(stale_type.high_risk_sink);
+        assert!(!is_eligible_for_app_for_turn_lease(&stale_type));
+
+        let stale_press = press_tool.assess_call(&json!({ "element_id": "#2" }), &notes_fg_ctx);
+        assert_eq!(stale_press.target_app, None);
+        assert_eq!(stale_press.target_app_id, None);
+        assert!(stale_press.high_risk_sink);
+        assert!(!is_eligible_for_app_for_turn_lease(&stale_press));
+
+        // 4. [MEDIUM-2] AXSecureTextField on ordinary app (Safari) and SensitiveAppPolicy app
+        //    (1Password) MUST short-circuit in preflight_before_approval for all 3 UI tools!
+        let mut safari_sec = sample_ui_control_snapshot(
+            "ax-safari-sec",
+            "Safari",
+            "com.apple.Safari",
+            "Sign In",
+        );
+        safari_sec.elements.push(AxElementSnapshot {
+            element_id: "#sec".to_owned(),
+            role: "AXSecureTextField".to_owned(),
+            subrole: None,
+            label: Some("Password".to_owned()),
+            value: Some("[REDACTED]".to_owned()),
+            placeholder: None,
+            frame: Some(furifuri_core::ScreenRect::new(260.0, 140.0, 320.0, 28.0)),
+            enabled: true,
+            focused: false,
+            is_secure: true,
+            is_editable: true,
+            actions: Vec::new(),
+        });
+        cache.store(safari_sec);
+        assert_eq!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#sec", "text": "pw" }))
+                .unwrap()
+                .response["status"],
+            json!("secure_field_blocked")
+        );
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#sec" }))
+                .unwrap()
+                .response["status"],
+            json!("secure_field_blocked")
+        );
+        assert_eq!(
+            submit_tool
+                .preflight_before_approval(&json!({ "element_id": "#sec" }))
+                .unwrap()
+                .response["status"],
+            json!("secure_field_blocked")
+        );
+
+        cache.store(sample_ui_control_snapshot(
+            "ax-1pass",
+            "1Password",
+            "com.1password.1password",
+            "Vault",
+        ));
+        assert_eq!(
+            type_tool
+                .preflight_before_approval(&json!({ "element_id": "#1", "text": "hi" }))
+                .unwrap()
+                .response["status"],
+            json!("sensitive_app_blocked")
+        );
+        assert_eq!(
+            press_tool
+                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .unwrap()
+                .response["status"],
+            json!("sensitive_app_blocked")
+        );
+        assert_eq!(
+            submit_tool
+                .preflight_before_approval(&json!({}))
+                .unwrap()
+                .response["status"],
+            json!("sensitive_app_blocked")
+        );
+
+        // 5. [MEDIUM-3] >100-char bundle_id produces identical target_app_id and lease key
+        //    across OpenAppTool and PressElementTool / FocusAndTypeTool (unified 160-char limit).
+        let long_bundle = format!("com.example.{}", "a".repeat(120));
+        assert!(long_bundle.len() > 100 && long_bundle.len() < 160);
+        let mock_desktop: Arc<dyn DesktopActionExecutor> = Arc::new(MockDesktopExecutor::new(vec![AppEntry {
+            display_name: "LongBundleApp".into(),
+            bundle_name: Some("LongBundleApp".into()),
+            bundle_id: long_bundle.clone(),
+            app_path: PathBuf::from("/Applications/LongBundleApp.app"),
+            aliases: Vec::new(),
+        }]));
+        let open_app = OpenAppTool::new(Arc::clone(&mock_desktop), policy.clone());
+        let open_assess = open_app.assess_call(
+            &json!({ "app_query": "LongBundleApp" }),
+            &clean_ctx,
+        );
+        cache.store(sample_ui_control_snapshot(
+            "ax-long-bundle",
+            "LongBundleApp",
+            &long_bundle,
+            "Main",
+        ));
+        let press_assess = press_tool.assess_call(&json!({ "element_id": "#2" }), &clean_ctx);
+        assert_eq!(open_assess.target_app_id, Some(long_bundle.clone()));
+        assert_eq!(press_assess.target_app_id, Some(long_bundle));
+        assert_eq!(
+            resolve_app_lease_key(&open_assess),
+            resolve_app_lease_key(&press_assess)
+        );
+
+        // 6. [LOW-3] QuitAppTool::action_risk() MUST report Irreversible.
+        let quit_tool = QuitAppTool::new(mock_desktop, policy);
+        assert_eq!(
+            quit_tool.action_risk().reversibility,
+            ActionReversibility::Irreversible
+        );
+    }
 }

@@ -683,7 +683,15 @@ async fn router_golden_long_prose_exceeding_budget_calls_tail_summarizer_with_al
 #[tokio::test]
 async fn router_golden_guarded_lookahead_and_600ms_status_hint_rate_limit() {
     let clock = Arc::new(MockVoiceClock::new(10_000));
-    let mut router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock.clone(), None);
+    let mut router = ProgressiveSpeechRouter::new(
+        SpeechRouterConfig {
+            status_hint_delay_ms: 600,
+            max_status_hints: 2,
+            ..SpeechRouterConfig::default()
+        },
+        clock.clone(),
+        None,
+    );
     let cancel = CancellationToken::new();
 
     // Prompt mentions error/code + heavy tools -> Guarded lane.
@@ -941,7 +949,15 @@ async fn router_golden_three_safety_modes_and_stream_lagged_silence() {
 #[tokio::test]
 async fn router_golden_barge_in_spoken_until_conservative_floor_status_hint_zero_and_cjk_safety() {
     let clock = Arc::new(MockVoiceClock::new(5_000));
-    let mut router = ProgressiveSpeechRouter::new(SpeechRouterConfig::default(), clock.clone(), None);
+    let mut router = ProgressiveSpeechRouter::new(
+        SpeechRouterConfig {
+            status_hint_delay_ms: 600,
+            max_status_hints: 2,
+            ..SpeechRouterConfig::default()
+        },
+        clock.clone(),
+        None,
+    );
     let cancel = CancellationToken::new();
 
     // Case A: Interrupted during 600ms StatusHint BEFORE any verbatim speech -> spoken_until = Some(0).
@@ -1977,4 +1993,101 @@ async fn r2_required_1_max_chars_minus_one_forced_split_on_separator_never_drops
     assert_eq!(all_segs[1].segment_id, "t-r2-max-sep-seg-2");
     assert_eq!(all_segs[0].spoken_text, part1);
     assert_eq!(all_segs[1].spoken_text, "theta iota kappa lambda");
+}
+
+#[tokio::test]
+async fn m4_polish_4_default_3500ms_single_status_hint_and_zero_disable() {
+    use furifuri_core::VoiceSettings;
+
+    // 1. Default SpeechRouterConfig: delay = 3500ms, max = 1 hint per turn.
+    let clock = Arc::new(MockVoiceClock::new(20_000));
+    let mut router = ProgressiveSpeechRouter::new(
+        SpeechRouterConfig::default(),
+        clock.clone(),
+        None,
+    );
+    let cancel = CancellationToken::new();
+
+    router.begin_turn(TurnSpeechContext {
+        turn_id: "t-default-3500".into(),
+        provenance: InputProvenance::UserVoice,
+        user_prompt_text: "帮我查一下今天的天气".into(),
+        has_attachments: false,
+        has_heavy_tools: false,
+    });
+    let _ = router
+        .on_agent_event(
+            &AgentEvent::BlockStarted {
+                turn_id: "t-default-3500".into(),
+                seq: 1,
+                block_id: "r1".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Reasoning,
+                initial_text: "思考中...".into(),
+                meta: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+
+    // At +3499ms -> still silent.
+    clock.advance_ms(3_499);
+    assert!(router.poll_status_hint().is_none());
+
+    // At +3500ms -> 1st (and only) StatusHint fires.
+    clock.advance_ms(1);
+    let hint = router
+        .poll_status_hint()
+        .expect("default status hint should fire at 3500ms");
+    assert!(matches!(
+        hint,
+        RouterAction::EmitSegment {
+            segment: SpeechSegment {
+                kind: SegmentKind::StatusHint,
+                ..
+            },
+            ..
+        }
+    ));
+
+    // Even after +30_000ms -> NO 2nd hint!
+    clock.advance_ms(30_000);
+    assert!(router.poll_status_hint().is_none());
+
+    // 2. VoiceSettings { status_hints_enabled: false } -> max_status_hints == 0 -> completely silent.
+    let voice_off = VoiceSettings {
+        status_hints_enabled: false,
+        ..VoiceSettings::default()
+    };
+    let cfg_off = SpeechRouterConfig::from_settings(OutputSafetyMode::Auto, &voice_off);
+    assert_eq!(cfg_off.max_status_hints, 0);
+
+    let clock_off = Arc::new(MockVoiceClock::new(30_000));
+    let mut router_off = ProgressiveSpeechRouter::new(cfg_off, clock_off.clone(), None);
+    router_off.begin_turn(TurnSpeechContext {
+        turn_id: "t-hints-off".into(),
+        provenance: InputProvenance::UserVoice,
+        user_prompt_text: "帮我分析一下代码".into(),
+        has_attachments: false,
+        has_heavy_tools: false,
+    });
+    let _ = router_off
+        .on_agent_event(
+            &AgentEvent::BlockStarted {
+                turn_id: "t-hints-off".into(),
+                seq: 1,
+                block_id: "r2".into(),
+                role: BlockRole::Assistant,
+                kind: BlockKind::Reasoning,
+                initial_text: "分析中...".into(),
+                meta: None,
+            },
+            cancel,
+        )
+        .await;
+    clock_off.advance_ms(60_000);
+    assert!(
+        router_off.poll_status_hint().is_none(),
+        "max_status_hints = 0 must never emit any status hint"
+    );
 }

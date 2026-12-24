@@ -13,12 +13,15 @@ use furifuri_agent::{
 use furifuri_core::{
     ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment, ActionScope,
     ApprovalPolicy, CancelPolicy, OverlayRect, compute_approval_binding_hash,
-    is_high_risk_sink_app,
+    is_high_risk_sink_app, is_terminal_like_text,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::ax::{AxElementSnapshot, AxPermissionStatus, AxWindowSnapshot, is_secure_ax_role, sanitize_ax_text};
+use crate::ax::{
+    AxElementSnapshot, AxPermissionStatus, AxWindowSnapshot, MAX_AX_BUNDLE_ID_CHARS,
+    is_secure_ax_role, sanitize_ax_text,
+};
 use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppMatch, SensitiveAppPolicy};
 use crate::tools::{
     DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, SharedAxSnapshotCache, SharedDesktopPolicy,
@@ -183,18 +186,50 @@ fn format_element_label(elem: &AxElementSnapshot) -> String {
         .unwrap_or_else(|| elem.element_id.clone())
 }
 
-fn format_target_app(snapshot: &AxWindowSnapshot) -> String {
-    let app = sanitize_ax_text(&snapshot.app_name, 64);
-    match snapshot
+fn extract_target_app_id(snapshot: &AxWindowSnapshot) -> Option<String> {
+    snapshot
         .bundle_id
         .as_deref()
-        .map(|b| sanitize_ax_text(b, 96))
+        .map(|b| sanitize_ax_text(b, MAX_AX_BUNDLE_ID_CHARS))
         .filter(|b| !b.is_empty())
-    {
+}
+
+fn format_target_app(snapshot: &AxWindowSnapshot) -> String {
+    let app = sanitize_ax_text(&snapshot.app_name, 64);
+    match extract_target_app_id(snapshot) {
         Some(bid) if !app.is_empty() => format!("{app} ({bid})"),
         Some(bid) => bid,
         None => app,
     }
+}
+
+/// Returns `true` when the target snapshot or element represents a high-risk sink:
+/// terminals, IDEs with integrated terminals, password managers, system settings, OR any
+/// window title / element role / label / placeholder exhibiting terminal/shell indicators.
+fn is_high_risk_snapshot_or_element(
+    snapshot: &AxWindowSnapshot,
+    elem: Option<&AxElementSnapshot>,
+) -> bool {
+    if is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name)) {
+        return true;
+    }
+    if is_terminal_like_text(&snapshot.window_title) {
+        return true;
+    }
+    if let Some(e) = elem
+        && (is_terminal_like_text(&e.role)
+            || e.subrole.as_deref().is_some_and(is_terminal_like_text)
+            || e.label.as_deref().is_some_and(is_terminal_like_text)
+            || e.placeholder.as_deref().is_some_and(is_terminal_like_text))
+    {
+        return true;
+    }
+    false
+}
+
+fn has_control_or_newline(text: &str) -> bool {
+    text.chars()
+        .any(|c| c == '\n' || c == '\r' || c.is_control())
 }
 
 fn build_ui_action_target(
@@ -277,8 +312,9 @@ impl FocusAndTypeTool {
     fn resolve_for_assessment(
         &self,
         args: &Value,
-        ctx: &ToolAssessmentContext,
+        _ctx: &ToolAssessmentContext,
     ) -> (
+        Option<String>,
         Option<String>,
         Option<OverlayRect>,
         bool,
@@ -300,6 +336,8 @@ impl FocusAndTypeTool {
             .get("text")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let effective_submit =
+            submit || raw_text.as_deref().is_some_and(has_control_or_newline);
         let text_preview = raw_text
             .as_deref()
             .map(|t| sanitize_ax_text(t, 60))
@@ -313,12 +351,16 @@ impl FocusAndTypeTool {
                 self.snapshot_max_age_ms,
             )
         {
+            let target_app_id = extract_target_app_id(&snapshot);
             let target_app = format_target_app(&snapshot);
             let elem_label = format_element_label(&elem);
             let target_rect = elem.frame.as_ref().and_then(OverlayRect::from_screen_rect);
-            let high_risk =
-                is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name));
-            let verb = if submit { "输入并提交" } else { "输入文本" };
+            let high_risk = is_high_risk_snapshot_or_element(&snapshot, Some(&elem));
+            let verb = if effective_submit {
+                "输入并提交"
+            } else {
+                "输入文本"
+            };
             let summary = format!(
                 "在 {} 的「{}」（{} / {}）中{}：「{}」",
                 sanitize_ax_text(&snapshot.app_name, 48),
@@ -329,6 +371,7 @@ impl FocusAndTypeTool {
                 text_preview
             );
             return (
+                target_app_id,
                 Some(target_app),
                 target_rect,
                 high_risk,
@@ -337,22 +380,16 @@ impl FocusAndTypeTool {
             );
         }
 
-        let fg_app = ctx.foreground.as_ref().map(|f| {
-            let name = sanitize_ax_text(&f.app_name, 64);
-            match f.bundle_id.as_deref() {
-                Some(bid) if !bid.trim().is_empty() => {
-                    format!("{name} ({})", sanitize_ax_text(bid, 96))
-                }
-                _ => name,
-            }
-        });
-        let high_risk = ctx.foreground.as_ref().is_some_and(|f| {
-            is_high_risk_sink_app(f.bundle_id.as_deref(), Some(&f.app_name))
-        });
-        let verb = if submit { "输入并提交" } else { "输入文本" };
+        // [MEDIUM-1] Fail-safe: when snapshot is missing/stale/unresolvable, NEVER fall back to
+        // turn-initial `ctx.foreground` (prevents stale target binding or false AppForTurn leases).
+        let verb = if effective_submit {
+            "输入并提交"
+        } else {
+            "输入文本"
+        };
         let id_str = element_id.unwrap_or("?");
         let summary = format!("对目标元素 {id_str} {verb}：「{text_preview}」");
-        (fg_app, None, high_risk, summary, raw_text)
+        (None, None, None, true, summary, raw_text)
     }
 }
 
@@ -412,10 +449,16 @@ impl AgentTool for FocusAndTypeTool {
 
     fn assess_call(&self, args: &Value, ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
-        let (target_app, target_rect, high_risk_sink, summary, text_payload) =
+        let (target_app_id, target_app, target_rect, high_risk_sink, summary, text_payload) =
             self.resolve_for_assessment(args, ctx);
 
-        let (phase, risk) = if submit {
+        // [HIGH-2] Any `\n`, `\r`, or control character inside `text` can submit a message or
+        // execute a command when typed via CGEvent/paste, so ALWAYS escalate equivalently to
+        // `submit = true` (`Commit + Irreversible + External`), forbidding AppForTurn lease use.
+        let effective_submit =
+            submit || text_payload.as_deref().is_some_and(has_control_or_newline);
+
+        let (phase, risk) = if effective_submit {
             (
                 ActionPhase::Commit,
                 ActionRisk {
@@ -445,6 +488,7 @@ impl AgentTool for FocusAndTypeTool {
         ActionRiskAssessment {
             risk,
             phase,
+            target_app_id,
             target_app,
             target_summary: Some(summary),
             text_payload,
@@ -454,8 +498,85 @@ impl AgentTool for FocusAndTypeTool {
         }
     }
 
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let Some(element_id) = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(ToolOutput::err(
+                "missing required string parameter `element_id`",
+            ));
+        };
+        let snapshot_id = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(text) = args.get("text").and_then(Value::as_str) else {
+            return Some(ToolOutput::err("missing required string parameter `text`"));
+        };
+        if let Err(err) = validate_type_text(text) {
+            return Some(ToolOutput::err(err));
+        }
+
+        if !self.desktop_policy.snapshot().ui_control_enabled {
+            return Some(disabled_in_app_settings_output(
+                self.executor.permission_status(),
+            ));
+        }
+        if let Some(out) = permission_gate_output(self.executor.permission_status()) {
+            return Some(out);
+        }
+
+        let (snapshot, elem) = match self.snapshot_cache.lookup_fresh_element(
+            element_id,
+            snapshot_id,
+            self.snapshot_max_age_ms,
+        ) {
+            Ok(found) => found,
+            Err((status, message)) => {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": status,
+                    "element_id": element_id,
+                    "message": message,
+                })));
+            }
+        };
+
+        if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+            return Some(ToolOutput::ok(json!({
+                "ok": false,
+                "status": "self_process_blocked",
+                "element_id": elem.element_id,
+                "message": "Refusing focus_and_type targeting Furifuri's own process.",
+            })));
+        }
+        if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
+            return Some(ToolOutput::ok(json!({
+                "ok": false,
+                "status": "secure_field_blocked",
+                "element_id": elem.element_id,
+                "message": "Refusing focus_and_type on password/secure input field (AXSecureTextField).",
+            })));
+        }
+        let snap_fg = ForegroundAppInfo {
+            pid: Some(snapshot.pid),
+            app_name: Some(snapshot.app_name.clone()),
+            bundle_id: snapshot.bundle_id.clone(),
+            window_title: Some(snapshot.window_title.clone()),
+        };
+        if let Some(blocked) = self.sensitive_policy.check(&snap_fg) {
+            return Some(sensitive_app_blocked_json(&blocked));
+        }
+
+        None
+    }
+
     fn approval_summary(&self, args: &Value) -> String {
-        let (_, _, _, summary, _) =
+        let (_, _, _, _, summary, _) =
             self.resolve_for_assessment(args, &ToolAssessmentContext::default());
         summary
     }
@@ -663,8 +784,15 @@ impl PressElementTool {
     fn resolve_for_assessment(
         &self,
         args: &Value,
-        ctx: &ToolAssessmentContext,
-    ) -> (Option<String>, Option<OverlayRect>, bool, bool, String) {
+        _ctx: &ToolAssessmentContext,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<OverlayRect>,
+        bool,
+        bool,
+        String,
+    ) {
         let element_id = args
             .get("element_id")
             .and_then(Value::as_str)
@@ -687,11 +815,11 @@ impl PressElementTool {
                 self.snapshot_max_age_ms,
             )
         {
+            let target_app_id = extract_target_app_id(&snapshot);
             let target_app = format_target_app(&snapshot);
             let elem_label = format_element_label(&elem);
             let target_rect = elem.frame.as_ref().and_then(OverlayRect::from_screen_rect);
-            let high_risk =
-                is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name));
+            let high_risk = is_high_risk_snapshot_or_element(&snapshot, Some(&elem));
             let is_commit_like = explicit_commit || is_commit_or_destructive_element(&elem);
             let summary = format!(
                 "点击 {} 中的「{}」（{} / {}）",
@@ -701,6 +829,7 @@ impl PressElementTool {
                 snapshot.snapshot_id
             );
             return (
+                target_app_id,
                 Some(target_app),
                 target_rect,
                 high_risk,
@@ -709,22 +838,11 @@ impl PressElementTool {
             );
         }
 
-        let fg_app = ctx.foreground.as_ref().map(|f| {
-            let name = sanitize_ax_text(&f.app_name, 64);
-            match f.bundle_id.as_deref() {
-                Some(bid) if !bid.trim().is_empty() => {
-                    format!("{name} ({})", sanitize_ax_text(bid, 96))
-                }
-                _ => name,
-            }
-        });
-        let high_risk = ctx.foreground.as_ref().is_some_and(|f| {
-            is_high_risk_sink_app(f.bundle_id.as_deref(), Some(&f.app_name))
-        });
+        // [MEDIUM-1] Fail-safe: unknown/unresolvable target never falls back to turn-initial
+        // `ctx.foreground`, marks high_risk_sink=true, and escalates as commit-like.
         let id_str = element_id.unwrap_or("?");
-        // Fail-safe: unknown/unresolvable target escalates as commit-like.
         let summary = format!("点击目标元素 {id_str}");
-        (fg_app, None, high_risk, true, summary)
+        (None, None, None, true, true, summary)
     }
 }
 
@@ -779,7 +897,7 @@ impl AgentTool for PressElementTool {
     }
 
     fn assess_call(&self, args: &Value, ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
-        let (target_app, target_rect, high_risk_sink, is_commit_like, summary) =
+        let (target_app_id, target_app, target_rect, high_risk_sink, is_commit_like, summary) =
             self.resolve_for_assessment(args, ctx);
 
         let risk = if is_commit_like {
@@ -806,6 +924,7 @@ impl AgentTool for PressElementTool {
         ActionRiskAssessment {
             risk,
             phase: ActionPhase::Commit,
+            target_app_id,
             target_app,
             target_summary: Some(summary),
             text_payload: None,
@@ -815,8 +934,79 @@ impl AgentTool for PressElementTool {
         }
     }
 
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let Some(element_id) = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(ToolOutput::err(
+                "missing required string parameter `element_id`",
+            ));
+        };
+        let snapshot_id = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if !self.desktop_policy.snapshot().ui_control_enabled {
+            return Some(disabled_in_app_settings_output(
+                self.executor.permission_status(),
+            ));
+        }
+        if let Some(out) = permission_gate_output(self.executor.permission_status()) {
+            return Some(out);
+        }
+
+        let (snapshot, elem) = match self.snapshot_cache.lookup_fresh_element(
+            element_id,
+            snapshot_id,
+            self.snapshot_max_age_ms,
+        ) {
+            Ok(found) => found,
+            Err((status, message)) => {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": status,
+                    "element_id": element_id,
+                    "message": message,
+                })));
+            }
+        };
+
+        if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+            return Some(ToolOutput::ok(json!({
+                "ok": false,
+                "status": "self_process_blocked",
+                "element_id": elem.element_id,
+                "message": "Refusing press_element targeting Furifuri's own process.",
+            })));
+        }
+        if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
+            return Some(ToolOutput::ok(json!({
+                "ok": false,
+                "status": "secure_field_blocked",
+                "element_id": elem.element_id,
+                "message": "Refusing press_element on password/secure input field (AXSecureTextField).",
+            })));
+        }
+        let snap_fg = ForegroundAppInfo {
+            pid: Some(snapshot.pid),
+            app_name: Some(snapshot.app_name.clone()),
+            bundle_id: snapshot.bundle_id.clone(),
+            window_title: Some(snapshot.window_title.clone()),
+        };
+        if let Some(blocked) = self.sensitive_policy.check(&snap_fg) {
+            return Some(sensitive_app_blocked_json(&blocked));
+        }
+
+        None
+    }
+
     fn approval_summary(&self, args: &Value) -> String {
-        let (_, _, _, _, summary) =
+        let (_, _, _, _, _, summary) =
             self.resolve_for_assessment(args, &ToolAssessmentContext::default());
         summary
     }
@@ -1004,7 +1194,7 @@ impl SubmitElementTool {
         &self,
         args: &Value,
         _ctx: &ToolAssessmentContext,
-    ) -> (Option<String>, Option<OverlayRect>, bool, String) {
+    ) -> (Option<String>, Option<String>, Option<OverlayRect>, bool, String) {
         let element_id = args
             .get("element_id")
             .and_then(Value::as_str)
@@ -1023,11 +1213,11 @@ impl SubmitElementTool {
                 self.snapshot_max_age_ms,
             )
         {
+            let target_app_id = extract_target_app_id(&snapshot);
             let target_app = format_target_app(&snapshot);
             let elem_label = format_element_label(&elem);
             let target_rect = elem.frame.as_ref().and_then(OverlayRect::from_screen_rect);
-            let high_risk =
-                is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name));
+            let high_risk = is_high_risk_snapshot_or_element(&snapshot, Some(&elem));
             let summary = format!(
                 "在 {}「{}」的「{}」（pid {} / {} / {}）发送回车提交",
                 sanitize_ax_text(&snapshot.app_name, 48),
@@ -1037,7 +1227,7 @@ impl SubmitElementTool {
                 elem.element_id,
                 snapshot.snapshot_id
             );
-            return (Some(target_app), target_rect, high_risk, summary);
+            return (target_app_id, Some(target_app), target_rect, high_risk, summary);
         }
 
         // HIGH-3: Even when `element_id` is omitted, bind strictly to the fresh AX snapshot
@@ -1049,6 +1239,7 @@ impl SubmitElementTool {
                 .snapshot_cache
                 .lookup_fresh_snapshot(snapshot_id, self.snapshot_max_age_ms)
         {
+            let target_app_id = extract_target_app_id(&snapshot);
             let target_app = format_target_app(&snapshot);
             let target_rect = snapshot
                 .window_frame
@@ -1059,7 +1250,7 @@ impl SubmitElementTool {
             let is_self_pid = snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32;
             let high_risk = is_self_pid
                 || pid_drifted
-                || is_high_risk_sink_app(snapshot.bundle_id.as_deref(), Some(&snapshot.app_name));
+                || is_high_risk_snapshot_or_element(&snapshot, None);
             let drift_note = match live_front_pid {
                 Some(p) if p != snapshot.pid => format!(" [前台已切换至 pid {p}]"),
                 _ => String::new(),
@@ -1071,7 +1262,7 @@ impl SubmitElementTool {
                 snapshot.pid,
                 snapshot.snapshot_id
             );
-            return (Some(target_app), target_rect, high_risk, summary);
+            return (target_app_id, Some(target_app), target_rect, high_risk, summary);
         }
 
         // Fail-safe: missing/stale snapshot marks high_risk_sink=true and cannot blind-submit.
@@ -1079,7 +1270,7 @@ impl SubmitElementTool {
             Some(id) => format!("无有效前沿窗口快照，无法定位目标元素 {id}（需先调用 read_ui）"),
             None => "无有效前台窗口快照（需先调用 read_ui，不会盲发回车）".to_owned(),
         };
-        (None, None, true, summary)
+        (None, None, None, true, summary)
     }
 }
 
@@ -1129,7 +1320,7 @@ impl AgentTool for SubmitElementTool {
     }
 
     fn assess_call(&self, args: &Value, ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
-        let (target_app, target_rect, high_risk_sink, summary) =
+        let (target_app_id, target_app, target_rect, high_risk_sink, summary) =
             self.resolve_for_assessment(args, ctx);
         let binding_hash = compute_approval_binding_hash(
             self.name(),
@@ -1140,6 +1331,7 @@ impl AgentTool for SubmitElementTool {
         ActionRiskAssessment {
             risk: self.action_risk(),
             phase: ActionPhase::Commit,
+            target_app_id,
             target_app,
             target_summary: Some(summary),
             text_payload: None,
@@ -1149,8 +1341,105 @@ impl AgentTool for SubmitElementTool {
         }
     }
 
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let element_id = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let snapshot_id = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if !self.desktop_policy.snapshot().ui_control_enabled {
+            return Some(disabled_in_app_settings_output(
+                self.executor.permission_status(),
+            ));
+        }
+        if let Some(out) = permission_gate_output(self.executor.permission_status()) {
+            return Some(out);
+        }
+
+        if let Some(elem_id) = element_id {
+            let (snapshot, elem) = match self.snapshot_cache.lookup_fresh_element(
+                elem_id,
+                snapshot_id,
+                self.snapshot_max_age_ms,
+            ) {
+                Ok(found) => found,
+                Err((status, message)) => {
+                    return Some(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": status,
+                        "element_id": elem_id,
+                        "message": message,
+                    })));
+                }
+            };
+            if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "self_process_blocked",
+                    "element_id": elem.element_id,
+                    "message": "Refusing submit_element targeting Furifuri's own process.",
+                })));
+            }
+            if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "secure_field_blocked",
+                    "element_id": elem.element_id,
+                    "message": "Refusing submit_element on password/secure input field (AXSecureTextField).",
+                })));
+            }
+            let snap_fg = ForegroundAppInfo {
+                pid: Some(snapshot.pid),
+                app_name: Some(snapshot.app_name.clone()),
+                bundle_id: snapshot.bundle_id.clone(),
+                window_title: Some(snapshot.window_title.clone()),
+            };
+            if let Some(blocked) = self.sensitive_policy.check(&snap_fg) {
+                return Some(sensitive_app_blocked_json(&blocked));
+            }
+        } else {
+            let snapshot = match self
+                .snapshot_cache
+                .lookup_fresh_snapshot(snapshot_id, self.snapshot_max_age_ms)
+            {
+                Ok(snap) => snap,
+                Err((status, message)) => {
+                    return Some(ToolOutput::ok(json!({
+                        "ok": false,
+                        "status": status,
+                        "message": message,
+                    })));
+                }
+            };
+            if snapshot.pid <= 0 || snapshot.pid == std::process::id() as i32 {
+                return Some(ToolOutput::ok(json!({
+                    "ok": false,
+                    "status": "self_process_blocked",
+                    "message": "Refusing submit_element targeting Furifuri's own process.",
+                })));
+            }
+            let snap_fg = ForegroundAppInfo {
+                pid: Some(snapshot.pid),
+                app_name: Some(snapshot.app_name.clone()),
+                bundle_id: snapshot.bundle_id.clone(),
+                window_title: Some(snapshot.window_title.clone()),
+            };
+            if let Some(blocked) = self.sensitive_policy.check(&snap_fg) {
+                return Some(sensitive_app_blocked_json(&blocked));
+            }
+        }
+
+        None
+    }
+
     fn approval_summary(&self, args: &Value) -> String {
-        let (_, _, _, summary) =
+        let (_, _, _, _, summary) =
             self.resolve_for_assessment(args, &ToolAssessmentContext::default());
         summary
     }

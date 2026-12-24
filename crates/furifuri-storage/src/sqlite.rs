@@ -2939,6 +2939,8 @@ mod tests {
                         tainted_triggered: false,
                         approval_binding_hash: None,
                         target_rect: None,
+                        allow_app_for_turn: false,
+                        target_app_label: None,
                     },
                     None,
                     None,

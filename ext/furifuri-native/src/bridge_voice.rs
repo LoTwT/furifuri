@@ -36,6 +36,8 @@ pub struct JsVoiceSettingsView {
     pub first_sentence_min_chars: u32,
     pub speech_budget_chars: u32,
     pub hotwords_enabled: bool,
+    /// Enables lightweight spoken status hint when model response takes >= 3.5s (default `true`).
+    pub status_hints_enabled: Option<bool>,
 }
 
 impl Default for JsVoiceSettingsView {
@@ -61,6 +63,7 @@ impl From<VoiceSettings> for JsVoiceSettingsView {
             first_sentence_min_chars: value.first_sentence_min_chars.min(u32::MAX as usize) as u32,
             speech_budget_chars: value.speech_budget_chars.min(u32::MAX as usize) as u32,
             hotwords_enabled: value.hotwords_enabled,
+            status_hints_enabled: Some(value.status_hints_enabled),
         }
     }
 }
@@ -109,6 +112,7 @@ impl TryFrom<JsVoiceSettingsView> for VoiceSettings {
             first_sentence_min_chars: value.first_sentence_min_chars as usize,
             speech_budget_chars: value.speech_budget_chars as usize,
             hotwords_enabled: value.hotwords_enabled,
+            status_hints_enabled: value.status_hints_enabled.unwrap_or(true),
         };
         parsed.validate().map_err(JsError::Type)?;
         Ok(parsed)
@@ -2147,6 +2151,7 @@ mod tests {
                 request_id: req1_id.clone(),
                 approved: false,
                 reason: Some("ui_denied_before_ptt_commit".to_owned()),
+                scope: None,
             })
             .unwrap();
             assert!(ui_deny.applied);
@@ -2196,6 +2201,7 @@ mod tests {
                 request_id: req2_id,
                 approved: false,
                 reason: Some("cleanup".to_owned()),
+                scope: None,
             });
             assert!(AgentBridge::reset_test_runtime());
         }
@@ -2314,6 +2320,7 @@ mod tests {
                 request_id: bg_req_id,
                 approved: false,
                 reason: Some("cleanup".to_owned()),
+                scope: None,
             });
             assert!(AgentBridge::reset_test_runtime());
         }
@@ -2544,6 +2551,7 @@ mod tests {
                 request_id: bg_req_id,
                 approved: false,
                 reason: Some("cleanup".to_owned()),
+                scope: None,
             });
             let _ = VoiceBridge::finish_test_voice_playback();
             assert!(AgentBridge::reset_test_runtime());
@@ -2648,7 +2656,123 @@ mod tests {
                 request_id: bg_req_id,
                 approved: false,
                 reason: Some("cleanup".to_owned()),
+                scope: None,
             });
+            assert!(AgentBridge::reset_test_runtime());
+        }
+
+        /// [M4-Polish 3] Spoken batch confirmation (`"全部确认"` / `"计算器中的操作我都确认"`)
+        /// via Physical PTT safely downgrades to `Once` when the pending tool is ineligible
+        /// (`allow_app_for_turn == false`), recording `voice_ptt_confirmed_once_downgraded`.
+        #[test]
+        fn m4_polish_3_voice_batch_approve_safely_downgrades_when_pending_approval_ineligible() {
+            let _lock = test_bridge_lock();
+            let dir = TempVoiceDir::new("m4-polish-voice-downgrade");
+            let mock_llm = Arc::new(MockLlmProvider::new());
+            // Step 1: read_environment_summary (NeedsUserConfirm, no target_app -> allow_app_for_turn = false)
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-ineligible-1",
+                "read_environment_summary",
+                json!({ "section": "platform" }),
+                None,
+            )]));
+            // Step 2: second call to read_environment_summary -> MUST STILL prompt (not leased!)
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "call-ineligible-2",
+                "read_environment_summary",
+                json!({ "section": "runtime" }),
+                None,
+            )]));
+            mock_llm.push_text_reply("两次环境检查完成。");
+
+            let _host = install_test_host(
+                dir.path.clone(),
+                Arc::new(InMemorySecretStore::new()),
+                Arc::clone(&mock_llm) as Arc<dyn furifuri_agent::AgentLlmProvider>,
+                ToolRegistry::with_builtin_tools(),
+                None,
+                Some(20),
+                BLOB_GC_STAGING_GRACE,
+            )
+            .unwrap();
+
+            assert!(
+                VoiceBridge::configure_test_voice_runtime(JsTestVoiceRuntimeConfig {
+                    stt_finals: Some(vec!["后续操作都确认".to_owned()]),
+                    stt_language_code: Some("zh-CN".to_owned()),
+                    tts_chunk_duration_ms: Some(60),
+                    auto_finish_playback: Some(true),
+                    ..JsTestVoiceRuntimeConfig::default()
+                })
+                .accepted
+            );
+
+            let _ack = AgentBridge::send_turn(JsSendTurnInput {
+                text: "帮我检查一下环境".to_owned(),
+                provenance: Some("user_voice".to_owned()),
+                ..JsSendTurnInput::default()
+            })
+            .unwrap();
+
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot()
+                        .axes
+                        .as_ref()
+                        .is_some_and(|a| a.awaiting_approval_id.is_some())
+                }),
+                "expected first ineligible approval to pause"
+            );
+            let req1 = UiBridge::get_snapshot()
+                .axes
+                .unwrap()
+                .awaiting_approval_id
+                .unwrap();
+
+            // Speak batch confirmation via Physical PTT -> downgrades safely to Once!
+            ptt_hold_and_release(0.35, 120, || {});
+
+            // Second call MUST still prompt (proving no lease was granted for ineligible tool).
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot()
+                        .axes
+                        .as_ref()
+                        .and_then(|a| a.awaiting_approval_id.as_deref())
+                        .is_some_and(|id| id != req1)
+                }),
+                "second ineligible call must still require approval after downgraded batch voice confirm"
+            );
+
+            let snap = UiBridge::get_snapshot();
+            assert!(
+                snap.blocks.iter().any(|b| {
+                    b.meta.as_ref().is_some_and(|m| {
+                        m.request_id.as_deref() == Some(req1.as_str())
+                            && m.status.as_deref() == Some("approved")
+                            && m.reason.as_deref() == Some("voice_ptt_confirmed_once_downgraded")
+                    })
+                }),
+                "expected downgraded approval reason on first ineligible approval"
+            );
+
+            let req2 = snap.axes.unwrap().awaiting_approval_id.unwrap();
+            let _ = AgentBridge::resolve_approval(JsApprovalDecisionInput {
+                request_id: req2,
+                approved: true,
+                reason: Some("confirm_second".to_owned()),
+                scope: None,
+            });
+
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    UiBridge::get_snapshot()
+                        .blocks
+                        .iter()
+                        .any(|b| b.content.contains("两次环境检查完成") && b.completed)
+                }),
+                "turn should complete cleanly after resolving second approval"
+            );
             assert!(AgentBridge::reset_test_runtime());
         }
     }

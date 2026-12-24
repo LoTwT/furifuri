@@ -67,7 +67,7 @@ src/
 │   ├── m3-persona-memory-e2e.test.tsx # M3 双平台轻量人设保存与显式长期记忆 CRUD 无头 E2E 测试
 │   ├── m4-risk-and-tier-e2e.test.tsx # M4-PR1 双平台 Flash↔Pro 切换、风险原因徽标与即时保存回滚无头 E2E 测试
 │   ├── m4-overlay-ax-e2e.test.tsx # M4-PR3 双平台辅助功能三态开关、read_ui/highlight_element 与 Overlay 审批预览无头 E2E 测试
-│   └── m4-ui-control-e2e.test.tsx # M4-PR4 双平台“桌面操控”即时开关与受控 UI 动作 Overlay 审批闭环无头 E2E 测试
+│   └── m4-ui-control-e2e.test.tsx # M4-PR4 & M4-Polish 双平台“桌面操控”/“慢响应语音提示”即时开关、受控 UI 动作 Overlay 审批及“本轮免确认”按钮边界无头 E2E 测试
 └── dev/
     ├── PttPanel.tsx        # PTT 诊断面板槽位
     └── AudioPanel.tsx      # 音频诊断面板槽位
@@ -180,10 +180,10 @@ cargo run -p furifuri-desktop --example ax_tree_probe -- --request-permission
 2. **Ad-hoc 重编导致 `cdhash` 失效**：未加正式 Developer ID 签名的本地开发构建（ad-hoc signature）在重新编译二进制后 `cdhash` 会变化，可能导致系统设置里“已勾选但实际仍返回 `denied`”。此时可在「系统设置 → 隐私与安全性 → 录屏与系统录音 / 辅助功能」中关闭再重新勾选（或移除后重新添加），必要时执行 `tccutil reset ScreenCapture` 或 `tccutil reset Accessibility` 清理旧条目后重新授权。
 3. **零自动弹窗原则与 macOS 15+ 周期性再确认**：所有启动路径与 `read_ui` / `focus_and_type` / `press_element` / `submit_element` / `capture_screen` 在未开启应用内开关或未授权时均严格使用只读预检（`AXIsProcessTrusted()` / `CGPreflightScreenCaptureAccess()`），绝不静默弹窗；仅当用户显式点击 Settings 中的权限请求按钮或 CLI 附加 `--request-permission` 时才触发系统引导。macOS 15（Sequoia）起系统会按月/周期对屏幕录制权限弹出再确认提示，属系统隐私机制正常行为。
 
-### M4 收口实测单测基线（macOS `aarch64`）
+### M4 & M4-Polish 实测单测基线（macOS `aarch64`）
 
-- **Rust Workspace（`cargo test --workspace --locked`）**：**`388 / 388 passed`**（`furifuri-core` `56` / `furifuri-net` `8` / `furifuri-storage` `26` / `furifuri-agent` `72` [`27` lib + `45` integration] / `furifuri-voice` `73` [`27` lib + `19` orchestrator + `9` providers + `18` router_golden] / `furifuri-ptt` `19` / `furifuri-audio` `30` / `furifuri-desktop` `33` / `furifuri-native` `71`）。
-- **NSH 无头测试（`nsh test`）**：**`190 / 190 passed`**（`71` 原生 + `119` TSX，含全套双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
+- **Rust Workspace（`cargo test --workspace --locked`）**：**`405 / 405 passed`**（`furifuri-core` `57` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `76` [`28` lib + `48` integration] / `furifuri-voice` `77` [`28` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `30` / `furifuri-desktop` `35` / `furifuri-native` `74`）。
+- **NSH 无头测试（`nsh test`）**：**`197 / 197 passed`**（`74` 原生 + `123` TSX，含全套双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
 - **依赖与跨平台门禁**：`Cargo.lock` 零新增 crate 漂移、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
 
 ### M2 架构与开发约束（后续迭代须保持）

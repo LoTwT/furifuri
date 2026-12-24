@@ -39,13 +39,14 @@ use furifuri_audio::{AudioDeviceKind, AudioEngine, CaptureConfig, CaptureFrame, 
 #[cfg(debug_assertions)]
 use furifuri_core::MediaActivity;
 use furifuri_core::{
-    AgentEvent, AppSettings, AudioTransport, BlobStore, ConcurrencyPolicy, ContentPart,
-    ConversationAgentEvent, ConversationStore, ConversationSummary, DEFAULT_MAX_BLOB_BYTES,
-    IngestResult, InputAxis, InputProvenance, InterruptReason, MemoryRecord, MemoryStore,
-    ModelTier, OutputSafetyMode, OverlayHighlightKind, OverlayHighlightState, OverlayRect, RunAxis,
-    SecretKey, SecretStatus, SecretStore, SensitivityLevel, SessionProjection, SettingsStore,
-    SpeechAxis, SpeechMode, SpeechSegment, StateAxesSnapshot, TurnFailureKind, TurnInput,
-    TurnIntent, UiPatchCoalescer, project_agent_event, project_items_to_blocks,
+    AgentEvent, AppSettings, ApprovalGrantScope, AudioTransport, BlobStore, ConcurrencyPolicy,
+    ContentPart, ConversationAgentEvent, ConversationStore, ConversationSummary,
+    DEFAULT_MAX_BLOB_BYTES, IngestResult, InputAxis, InputProvenance, InterruptReason,
+    MemoryRecord, MemoryStore, ModelTier, OutputSafetyMode, OverlayHighlightKind,
+    OverlayHighlightState, OverlayRect, RunAxis, SecretKey, SecretStatus, SecretStore,
+    SensitivityLevel, SessionProjection, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment,
+    StateAxesSnapshot, TurnFailureKind, TurnInput, TurnIntent, UiPatchCoalescer,
+    project_agent_event, project_items_to_blocks,
 };
 use furifuri_desktop::{
     AxPermissionStatus, AxReaderExecutor, DEFAULT_SCREEN_CAPTURE_TIMEOUT, DesktopActionExecutor,
@@ -3177,18 +3178,30 @@ impl AgentHost {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_approval(
         &self,
         request_id: &str,
         approved: bool,
         reason: Option<String>,
     ) -> Result<ApprovalResolution, AgentError> {
+        self.resolve_approval_with_scope(request_id, approved, reason, ApprovalGrantScope::Once)
+    }
+
+    pub(crate) fn resolve_approval_with_scope(
+        &self,
+        request_id: &str,
+        approved: bool,
+        reason: Option<String>,
+        scope: ApprovalGrantScope,
+    ) -> Result<ApprovalResolution, AgentError> {
         // HIGH-1: Record explicit approval timestamp BEFORE waking `tool.execute()` so
         // GUI click approval enters the bounded post-approval quiet-settle window.
         if approved {
             self.last_approval_ts.record_now();
         }
-        self.runtime.resolve_approval(request_id, approved, reason)
+        self.runtime
+            .resolve_approval_with_scope(request_id, approved, reason, scope)
     }
 
     /// Unified emergency stop (`ControlAction::EmergencyStop`): immediately halts active speech
@@ -4296,7 +4309,9 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
 
                         // Verify exact `request_id` bound at keyDown is STILL pending so a
                         // timeout/UI resolution/swapped request can NEVER be cross-approved.
-                        if ctx.runtime.pending_approval_info(&bound.request_id).is_none() {
+                        let Some(pending_info) =
+                            ctx.runtime.pending_approval_info(&bound.request_id)
+                        else {
                             push_redacted_voice_notice(
                                 &ctx.voice_notices,
                                 &ctx.settings,
@@ -4309,15 +4324,37 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 ),
                             );
                             continue;
-                        }
+                        };
 
                         match classify_voice_approval(&text, approval_source) {
                             VoiceApprovalDecision::Approve => {
                                 ctx.last_approval_ts.record_now();
-                                let _ = ctx.runtime.resolve_approval(
+                                let _ = ctx.runtime.resolve_approval_with_scope(
                                     &bound.request_id,
                                     true,
                                     Some("voice_ptt_confirmed".to_owned()),
+                                    ApprovalGrantScope::Once,
+                                );
+                                continue;
+                            }
+                            VoiceApprovalDecision::ApproveAppForTurn => {
+                                ctx.last_approval_ts.record_now();
+                                let (scope, reason) = if pending_info.allow_app_for_turn {
+                                    (
+                                        ApprovalGrantScope::AppForTurn,
+                                        Some("voice_ptt_confirmed_app_for_turn".to_owned()),
+                                    )
+                                } else {
+                                    (
+                                        ApprovalGrantScope::Once,
+                                        Some("voice_ptt_confirmed_once_downgraded".to_owned()),
+                                    )
+                                };
+                                let _ = ctx.runtime.resolve_approval_with_scope(
+                                    &bound.request_id,
+                                    true,
+                                    reason,
+                                    scope,
                                 );
                                 continue;
                             }
@@ -5047,6 +5084,7 @@ impl furifuri_agent::AgentTool for DebugApprovalPreviewTool {
         furifuri_core::ActionRiskAssessment {
             risk: self.action_risk(),
             phase: furifuri_core::ActionPhase::Commit,
+            target_app_id: Some("com.apple.Safari".to_owned()),
             target_app: Some("Safari".to_owned()),
             target_summary: Some(summary.clone()),
             text_payload: None,
@@ -7221,7 +7259,10 @@ mod tests {
             [RecordedDesktopAction::QuitApp(r)] if r.entry.bundle_id == "com.example.mole"
         ));
 
-        // Turn 2: Switch `quit_app_approval` to `Tainted` live -> clean turn executes without prompt.
+        // Turn 2: Switch `quit_app_approval` to `Tainted` live -> policy syncs to `DesktopPolicy`,
+        // AND because `QuitAppTool::action_risk()` is `ActionReversibility::Irreversible`
+        // (`[M4-Polish R2 LOW-3]`), M4's dynamic risk matrix still requires explicit per-action
+        // confirmation (`allow_app_for_turn == false`) rather than silently bypassing approval!
         desktop_executor.clear_recorded();
         let mut settings = host.get_settings();
         settings.desktop = DesktopSettings {
@@ -7229,6 +7270,10 @@ mod tests {
             ..settings.desktop
         };
         host.save_settings(settings).unwrap();
+        assert_eq!(
+            host.get_settings().desktop.quit_app_approval,
+            ApprovalPolicy::Tainted
+        );
 
         let (_, turn2_id, _) = host
             .send_turn(
@@ -7236,6 +7281,24 @@ mod tests {
                 TurnInput::text("再帮我关掉 Safari", InputProvenance::UserTyped),
             )
             .unwrap();
+        let mut pending2 = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            pending2 = host
+                .runtime
+                .pending_approval_ids()
+                .into_iter()
+                .filter_map(|id| host.runtime.pending_approval_info(&id))
+                .find(|info| info.turn_id == turn2_id);
+            pending2.is_some()
+        }));
+        let apr2 = pending2.unwrap();
+        assert_eq!(apr2.tool_name, "quit_app");
+        assert!(
+            !apr2.allow_app_for_turn,
+            "irreversible quit_app must NEVER allow AppForTurn lease"
+        );
+        host.resolve_approval(&apr2.request_id, true, None).unwrap();
+
         assert!(wait_until(Duration::from_secs(3), || {
             host.store()
                 .get_turn(&turn2_id)

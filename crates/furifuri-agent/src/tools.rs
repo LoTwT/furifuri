@@ -233,6 +233,7 @@ pub trait AgentTool: Send + Sync {
         ActionRiskAssessment {
             risk,
             phase,
+            target_app_id: None,
             target_app: None,
             target_summary,
             text_payload: None,
@@ -253,6 +254,15 @@ pub trait AgentTool: Send + Sync {
     /// UI action circuit breaker (`DEFAULT_MAX_UI_ACTIONS_PER_TURN`).
     fn counts_as_ui_action(&self) -> bool {
         false
+    }
+
+    /// Optional fast preflight check run BEFORE UI action quota accounting and approval gating.
+    ///
+    /// Returning `Some(output)` short-circuits immediately and returns `output` as the tool's
+    /// `FunctionResponse` without emitting `ApprovalRequested`, surfacing an approval card, or
+    /// consuming the per-turn UI action circuit-breaker quota.
+    fn preflight_before_approval(&self, _args: &Value) -> Option<ToolOutput> {
+        None
     }
 
     /// Human-readable approval card summary used when approval is required.
