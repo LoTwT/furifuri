@@ -17,6 +17,7 @@ import {
   type JsApprovalDecisionResult,
   type JsAttachmentPartInput,
   type JsAudioTransportInfo,
+  type JsBackgroundTaskSnapshot,
   type JsBlockSnapshot,
   type JsComposerScreenCaptureResult,
   type JsConnectivityResult,
@@ -219,7 +220,38 @@ export function emptyProjection(maxBlocks = 2048): JsSessionProjection {
     axes: defaultStateAxes(),
     companionPhase: "idle",
     speechCaption: null,
+    backgroundTasks: [],
   };
+}
+
+const DEFAULT_MAX_BACKGROUND_TASKS = 20;
+
+function isTerminalBackgroundTaskStatus(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function upsertClientBackgroundTask(
+  tasks: JsBackgroundTaskSnapshot[],
+  incoming: JsBackgroundTaskSnapshot,
+  maxEntries = DEFAULT_MAX_BACKGROUND_TASKS,
+): void {
+  const cap = Math.max(1, maxEntries);
+  const idx = tasks.findIndex((t) => t.taskId === incoming.taskId);
+  if (idx !== -1) {
+    tasks[idx] = { ...incoming };
+  } else {
+    tasks.push({ ...incoming });
+  }
+  while (tasks.length > cap) {
+    const terminalIdx = tasks.findIndex((t) =>
+      isTerminalBackgroundTaskStatus(t.status),
+    );
+    if (terminalIdx !== -1) {
+      tasks.splice(terminalIdx, 1);
+    } else {
+      tasks.shift();
+    }
+  }
 }
 
 /**
@@ -257,6 +289,9 @@ export function applyClientPatchBatch(
   let axes = current.axes ?? null;
   let companionPhase = current.companionPhase ?? axes?.companionPhase ?? "idle";
   let speechCaption: JsSpeechCaptionSnapshot | null = current.speechCaption ?? null;
+  let backgroundTasks: JsBackgroundTaskSnapshot[] | null = current.backgroundTasks
+    ? current.backgroundTasks.slice()
+    : null;
   const maxBlocks = Math.max(1, batch.maxBlocks || current.maxBlocks || 2048);
 
   // Shallow array copy only; copy individual blocks on write so untouched frozen blocks
@@ -409,6 +444,15 @@ export function applyClientPatchBatch(
           speechCaption = null;
         }
         break;
+
+      case "background_task_updated":
+        if (op.backgroundTask) {
+          if (!backgroundTasks) {
+            backgroundTasks = [];
+          }
+          upsertClientBackgroundTask(backgroundTasks, op.backgroundTask);
+        }
+        break;
     }
   }
 
@@ -427,6 +471,7 @@ export function applyClientPatchBatch(
     axes,
     companionPhase,
     speechCaption,
+    backgroundTasks: backgroundTasks ?? [],
   };
 }
 

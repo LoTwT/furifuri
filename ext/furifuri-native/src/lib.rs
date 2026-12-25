@@ -10,6 +10,7 @@ mod bridge_ptt;
 mod bridge_ui;
 mod bridge_voice;
 mod live_coordinator;
+mod live_task_bus;
 mod voice_adapters;
 
 use nsh_core::prelude::*;

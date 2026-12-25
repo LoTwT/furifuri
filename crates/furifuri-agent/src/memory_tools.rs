@@ -623,6 +623,7 @@ mod tests {
             call_id: "call-1".into(),
             cancel_token: CancellationToken::new(),
             is_context_tainted: false,
+            gui_lease_held: false,
         };
         let out = remember
             .execute(json!({"key": "k", "content": "v"}), ctx_disabled.clone())
@@ -663,6 +664,7 @@ mod tests {
                     call_id: "call-2".into(),
                     cancel_token: cancel_insert,
                     is_context_tainted: true,
+                    gui_lease_held: false,
                 },
             )
             .await
@@ -686,6 +688,7 @@ mod tests {
                     call_id: "call-3".into(),
                     cancel_token: cancel_overwrite,
                     is_context_tainted: true,
+                    gui_lease_held: false,
                 },
             )
             .await
@@ -709,6 +712,7 @@ mod tests {
                     call_id: "call-4".into(),
                     cancel_token: cancel_forget,
                     is_context_tainted: false,
+                    gui_lease_held: false,
                 },
             )
             .await
@@ -771,6 +775,7 @@ mod tests {
             call_id: "call-drop-1".into(),
             cancel_token: turn_cancel_1.child_token(),
             is_context_tainted: false,
+            gui_lease_held: false,
         };
         let dropped_1 = tokio::select! {
             biased;
@@ -787,6 +792,7 @@ mod tests {
             call_id: "call-drop-2".into(),
             cancel_token: CancellationToken::new(),
             is_context_tainted: true,
+            gui_lease_held: false,
         };
         let timed_out_2 = tokio::time::timeout(
             Duration::from_millis(20),
@@ -809,6 +815,7 @@ mod tests {
             call_id: "call-drop-3".into(),
             cancel_token: turn_cancel_3.child_token(),
             is_context_tainted: false,
+            gui_lease_held: false,
         };
         let dropped_3 = tokio::select! {
             biased;

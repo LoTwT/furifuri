@@ -288,6 +288,10 @@ impl AgentTool for OpenAppTool {
         "open_app"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Opens a locally installed desktop application by name or bundle identifier. If multiple applications match closely, returns candidate choices for clarification instead of guessing."
     }
@@ -653,6 +657,10 @@ impl AgentTool for OpenUrlTool {
         "open_url"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Opens a standard http:// or https:// web URL in the user's default browser."
     }
@@ -935,6 +943,10 @@ impl CaptureScreenTool {
 impl AgentTool for CaptureScreenTool {
     fn name(&self) -> &str {
         "capture_screen"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -1226,6 +1238,10 @@ impl QuitAppTool {
 impl AgentTool for QuitAppTool {
     fn name(&self) -> &str {
         "quit_app"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -1563,6 +1579,10 @@ impl ReadUiTool {
 impl AgentTool for ReadUiTool {
     fn name(&self) -> &str {
         "read_ui"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {

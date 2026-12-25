@@ -566,6 +566,10 @@ impl AgentTool for FocusAndTypeTool {
         "focus_and_type"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Focuses a UI input element from the current turn's read_ui snapshot and types Unicode text (optionally clearing first or pressing Return when submit=true). Requires snapshot_id from read_ui and enforces dynamic two-tier approval, password-field blocking, modifier-release waiting, and 400ms human-activity yield."
     }
@@ -1084,6 +1088,10 @@ impl AgentTool for PressElementTool {
         "press_element"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Clicks or presses a UI control from the current turn's read_ui snapshot via semantic AXPress (with safe tagged center-click fallback). Requires snapshot_id from read_ui; commit/destructive buttons always require confirmation."
     }
@@ -1598,6 +1606,10 @@ impl SubmitElementTool {
 impl AgentTool for SubmitElementTool {
     fn name(&self) -> &str {
         "submit_element"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -2571,6 +2583,10 @@ impl RunUiSequenceTool {
 impl AgentTool for RunUiSequenceTool {
     fn name(&self) -> &str {
         "run_ui_sequence"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {

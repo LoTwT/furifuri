@@ -12,7 +12,7 @@ use furifuri_core::{
 use nsh_core::prelude::{JsError, JsObject, Registry, module};
 
 use crate::agent_host;
-use crate::bridge_agent::{JsBlockMeta, JsStateAxesSnapshot};
+use crate::bridge_agent::{JsBackgroundTaskSnapshot, JsBlockMeta, JsStateAxesSnapshot};
 use crate::bridge_voice::JsSpeechCaptionSnapshot;
 
 fn coalescer() -> Arc<Mutex<UiPatchCoalescer>> {
@@ -165,6 +165,7 @@ pub struct JsSessionProjection {
     pub axes: Option<JsStateAxesSnapshot>,
     pub companion_phase: Option<String>,
     pub speech_caption: Option<JsSpeechCaptionSnapshot>,
+    pub background_tasks: Option<Vec<JsBackgroundTaskSnapshot>>,
 }
 
 impl From<SessionProjection> for JsSessionProjection {
@@ -182,6 +183,7 @@ impl From<SessionProjection> for JsSessionProjection {
             axes: Some(value.axes.into()),
             companion_phase: Some(value.companion_phase.as_str().to_owned()),
             speech_caption: value.speech_caption.map(Into::into),
+            background_tasks: Some(value.background_tasks.into_iter().map(Into::into).collect()),
         }
     }
 }
@@ -204,6 +206,7 @@ pub struct JsStreamEvent {
     pub meta: Option<JsBlockMeta>,
     pub axes: Option<JsStateAxesSnapshot>,
     pub speech_caption: Option<JsSpeechCaptionSnapshot>,
+    pub background_task: Option<JsBackgroundTaskSnapshot>,
 }
 
 impl JsStreamEvent {
@@ -333,6 +336,19 @@ impl JsStreamEvent {
                 turn_id: self.turn_id,
                 seq: self.seq,
             }),
+            "background_task_updated" => {
+                let task = self
+                    .background_task
+                    .ok_or_else(|| {
+                        JsError::Type("background_task_updated requires backgroundTask".into())
+                    })?
+                    .try_into()?;
+                Ok(StreamEvent::BackgroundTaskUpdated {
+                    turn_id: self.turn_id,
+                    seq: self.seq,
+                    task,
+                })
+            }
             other => Err(JsError::Type(format!("unknown stream eventType `{other}`"))),
         }
     }
@@ -361,6 +377,7 @@ pub struct JsUiPatchOp {
     pub axes: Option<JsStateAxesSnapshot>,
     pub companion_phase: Option<String>,
     pub speech_caption: Option<JsSpeechCaptionSnapshot>,
+    pub background_task: Option<JsBackgroundTaskSnapshot>,
 }
 
 impl From<UiPatchOp> for JsUiPatchOp {
@@ -379,6 +396,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::TurnCompleted { turn_id, last_seq } => Self {
                 op: "turn_completed".into(),
@@ -393,6 +411,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::TurnInterrupted { turn_id, last_seq } => Self {
                 op: "turn_interrupted".into(),
@@ -407,6 +426,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::BlockStarted {
                 turn_id,
@@ -429,6 +449,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::BlockDelta {
                 turn_id,
@@ -448,6 +469,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::BlockMetaUpdated {
                 turn_id,
@@ -467,6 +489,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::BlockCompleted {
                 turn_id,
@@ -485,6 +508,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::DraftUpdated {
                 turn_id,
@@ -503,6 +527,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::DraftCleared { turn_id } => Self {
                 op: "draft_cleared".into(),
@@ -517,6 +542,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::StateAxesUpdated {
                 axes,
@@ -535,6 +561,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: Some(axes.into()),
                 companion_phase: Some(companion_phase.as_str().to_owned()),
                 speech_caption: None,
+                background_task: None,
             },
             UiPatchOp::SpeechCaptionUpdated { caption, last_seq } => Self {
                 op: "speech_caption_updated".into(),
@@ -549,6 +576,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: Some(caption.into()),
+                background_task: None,
             },
             UiPatchOp::SpeechCaptionCleared { turn_id, last_seq } => Self {
                 op: "speech_caption_cleared".into(),
@@ -563,6 +591,22 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 axes: None,
                 companion_phase: None,
                 speech_caption: None,
+                background_task: None,
+            },
+            UiPatchOp::BackgroundTaskUpdated { task, last_seq } => Self {
+                op: "background_task_updated".into(),
+                turn_id: task.task_id.clone(),
+                block_id: None,
+                kind: None,
+                text: None,
+                provisional_text: None,
+                last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
+                speech_caption: None,
+                background_task: Some(task.into()),
             },
         }
     }
@@ -1265,6 +1309,7 @@ mod tests {
                 meta: None,
                 axes: None,
                 speech_caption: None,
+                background_task: None,
             },
             Some(100),
         )
@@ -1285,6 +1330,7 @@ mod tests {
                 meta: None,
                 axes: None,
                 speech_caption: None,
+                background_task: None,
             },
             Some(105),
         )
@@ -1303,6 +1349,7 @@ mod tests {
                 meta: None,
                 axes: None,
                 speech_caption: None,
+                background_task: None,
             },
             Some(110),
         )
