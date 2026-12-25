@@ -309,24 +309,30 @@ fn matches_external_content_bundle_id(bid: &str) -> bool {
         return false;
     }
     const EXACT_OR_PREFIX_BUNDLES: &[&str] = &[
-        // Browsers
+        // Browsers & WebViews
         "com.apple.safari",
         "com.google.chrome",
         "org.chromium.",
-        "company.thebrowser.browser", // Arc
+        "company.thebrowser.", // Arc & Dia
         "com.microsoft.edgemac",
         "org.mozilla.firefox",
         "org.mozilla.nightly",
+        "org.mozilla.floorp",
+        "org.mozilla.librewolf",
+        "net.waterfox.",
+        "org.torproject.torbrowser",
         "app.zen-browser.",
         "com.brave.browser",
         "com.operasoftware.opera",
         "com.vivaldi.vivaldi",
         "com.kagi.kagimacos", // Orion
         "com.duckduckgo.macos.browser",
-        // IM / Social
+        // IM / Social / Collaboration
         "com.tencent.xinwechat",
         "com.tencent.qq",
+        "com.tencent.tim",
         "com.tencent.weworkmac",
+        "com.tencent.meeting",
         "ru.keepcoder.telegram",
         "org.telegram.desktop",
         "com.tinyspeck.slackmacgap",
@@ -340,6 +346,11 @@ fn matches_external_content_bundle_id(bid: &str) -> bool {
         "com.apple.mobilesms", // Messages
         "jp.naver.line.mac",
         "us.zoom.xos",
+        "im.riot.app", // Element
+        "mattermost.desktop",
+        "cisco-systems.spark",
+        "com.cisco.webexmeetingsapp",
+        "com.skype.skype",
         // Mail clients
         "com.apple.mail",
         "com.microsoft.outlook",
@@ -350,6 +361,12 @@ fn matches_external_content_bundle_id(bid: &str) -> bool {
         "it.bloop.airmail",
         "io.canarymail.mac",
         "com.superhuman.electron",
+        "com.tencent.foxmail",
+        "com.netease.macmail",
+        "ch.protonmail.desktop",
+        "com.postbox-inc.postbox",
+        "com.emclient.",
+        "com.hey.app",
         // Electron / Web-hosted shells
         "com.electron.",
         "com.todesktop.",
@@ -365,6 +382,8 @@ fn matches_external_content_bundle_id(bid: &str) -> bool {
         .iter()
         .any(|p| bid == *p || bid.starts_with(p))
         || bid.contains("electron")
+        || bid.contains("webview")
+        || bid.contains("msedgewebview")
 }
 
 fn matches_external_content_app_name(name: &str) -> bool {
@@ -374,16 +393,21 @@ fn matches_external_content_app_name(name: &str) -> bool {
     let no_exe = name.strip_suffix(".exe").unwrap_or(name).trim();
 
     const EXACT_NAMES: &[&str] = &[
-        // Browsers
+        // Browsers & WebViews
         "safari",
         "google chrome",
         "chrome",
         "chromium",
         "arc",
+        "dia",
         "microsoft edge",
         "edge",
         "msedge",
         "firefox",
+        "floorp",
+        "librewolf",
+        "waterfox",
+        "tor browser",
         "brave",
         "brave browser",
         "opera",
@@ -392,12 +416,18 @@ fn matches_external_content_app_name(name: &str) -> bool {
         "zen",
         "zen browser",
         "duckduckgo",
-        // IM / Social
+        "webview",
+        "msedgewebview",
+        // IM / Social / Collaboration
         "wechat",
         "微信",
         "wecom",
         "企业微信",
         "qq",
+        "tim",
+        "腾讯会议",
+        "voov",
+        "voov meeting",
         "telegram",
         "slack",
         "discord",
@@ -415,6 +445,10 @@ fn matches_external_content_app_name(name: &str) -> bool {
         "line",
         "zoom",
         "zoom.us",
+        "element",
+        "mattermost",
+        "webex",
+        "skype",
         // Mail clients
         "mail",
         "邮件",
@@ -427,6 +461,14 @@ fn matches_external_content_app_name(name: &str) -> bool {
         "airmail",
         "canary mail",
         "superhuman",
+        "foxmail",
+        "邮箱大师",
+        "网易邮箱大师",
+        "proton mail",
+        "protonmail",
+        "postbox",
+        "em client",
+        "hey",
         // Electron / web shells
         "notion",
         "obsidian",
@@ -449,9 +491,17 @@ fn matches_external_content_app_name(name: &str) -> bool {
         "chromium",
         "microsoft edge",
         "firefox",
+        "floorp",
+        "librewolf",
+        "waterfox",
+        "tor browser",
         "vivaldi",
+        "webview",
+        "msedgewebview",
         "wechat",
         "微信",
+        "腾讯会议",
+        "voov meeting",
         "telegram",
         "discord",
         "whatsapp",
@@ -459,9 +509,18 @@ fn matches_external_content_app_name(name: &str) -> bool {
         "飞书",
         "dingtalk",
         "钉钉",
+        "mattermost",
+        "webex",
+        "skype",
         "thunderbird",
         "mimestream",
         "outlook",
+        "foxmail",
+        "邮箱大师",
+        "protonmail",
+        "proton mail",
+        "postbox",
+        "em client",
         "electron",
     ];
     if SAFE_SUBSTRINGS.iter().any(|kw| no_exe.contains(kw)) {
@@ -501,9 +560,12 @@ fn matches_external_content_app_name(name: &str) -> bool {
 /// Unified external-content source classifier used by `OpenAppTool` and all controlled UI tools
 /// (`focus_and_type` / `press_element` / `submit_element` / `run_ui_sequence`):
 /// - Returns `true` immediately when `in_web_area == true` (`AXWebArea` subtree);
-/// - Returns `true` for browsers, IM/social apps, mail clients, and common Electron/web hosts;
-/// - Returns `false` for ordinary local native apps (Calculator, Notes, Finder, Calendar,
-///   Clock, Preview, TextEdit, etc.).
+/// - Fails closed (`true`) whenever `bundle_id` is missing or empty after sanitization so
+///   unidentified / custom shells can never slip into the local-native `relaxed` fast path;
+/// - Returns `true` for browsers, WebViews, IM/social/collab apps, mail clients, and common
+///   Electron/web hosts;
+/// - Returns `false` only for identified ordinary local native apps (Calculator, Notes, Finder,
+///   Calendar, Clock, Preview, TextEdit, etc.).
 pub fn is_external_content_app(
     bundle_id: Option<&str>,
     app_name: Option<&str>,
@@ -512,11 +574,15 @@ pub fn is_external_content_app(
     if in_web_area {
         return true;
     }
-    if let Some(raw_bid) = bundle_id {
-        let bid = clean_app_match_text(raw_bid);
-        if matches_external_content_bundle_id(&bid) || matches_external_content_app_name(&bid) {
-            return true;
-        }
+    let Some(raw_bid) = bundle_id else {
+        return true;
+    };
+    let bid = clean_app_match_text(raw_bid);
+    if bid.is_empty() {
+        return true;
+    }
+    if matches_external_content_bundle_id(&bid) || matches_external_content_app_name(&bid) {
+        return true;
     }
     if let Some(raw_name) = app_name {
         let name = clean_app_match_text(raw_name);

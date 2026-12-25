@@ -997,7 +997,8 @@ fn inspect_running_app_info(pid: i32) -> Option<ForegroundAppInfo> {
             .filter(|s| !s.trim().is_empty());
         Some((app_name, bundle_id))
     })?;
-    let window_title = read_frontmost_window_title_if_trusted(pid);
+    let window_title =
+        read_frontmost_window_title_if_trusted(pid).filter(|t| !t.is_empty());
     Some(ForegroundAppInfo {
         pid: Some(pid),
         app_name,
@@ -1022,7 +1023,9 @@ fn inspect_frontmost_app_info() -> ForegroundAppInfo {
             .filter(|s| !s.trim().is_empty());
         (Some(pid), app_name, bundle_id)
     });
-    let window_title = pid.and_then(read_frontmost_window_title_if_trusted);
+    let window_title = pid
+        .and_then(read_frontmost_window_title_if_trusted)
+        .filter(|t| !t.is_empty());
     ForegroundAppInfo {
         pid,
         app_name,

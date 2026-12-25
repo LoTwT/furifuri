@@ -172,8 +172,10 @@ impl ScreenCaptureExecutor for MacOsScreenCaptureExecutor {
                 .bundleIdentifier()
                 .map(|s| s.to_string().trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let window_title = read_cg_window_title_for_pid(pid)
-                .or_else(|| crate::macos_ax::read_frontmost_window_title_if_trusted(pid));
+            let window_title = read_cg_window_title_for_pid(pid).or_else(|| {
+                crate::macos_ax::read_frontmost_window_title_if_trusted(pid)
+                    .filter(|t| !t.is_empty())
+            });
             Some(ForegroundAppInfo {
                 pid: Some(pid),
                 app_name,

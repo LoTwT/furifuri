@@ -309,6 +309,14 @@ pub trait AgentTool: Send + Sync {
         format!("Allow tool `{}` to run", self.name())
     }
 
+    /// Context-aware human-readable approval card summary used when approval is required,
+    /// giving tools access to `ctx.turn_id` for owner-isolated snapshot lookup.
+    ///
+    /// Defaults to delegating to [`Self::approval_summary`].
+    fn approval_summary_with_ctx(&self, args: &Value, _ctx: &ToolAssessmentContext) -> String {
+        self.approval_summary(args)
+    }
+
     fn execute<'a>(
         &'a self,
         args: Value,

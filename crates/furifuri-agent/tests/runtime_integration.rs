@@ -8551,3 +8551,105 @@ async fn m5_pr0_two_tier_matrix_toctou_legacy_convergence_weighted_quota_and_sti
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn m5_pr0_required_1_approval_gate_passes_real_turn_ctx_to_approval_summary_with_ctx() {
+    use furifuri_agent::ToolAssessmentContext;
+    use furifuri_core::ApprovalPolicy;
+
+    struct CtxAwareSummaryTool;
+    impl AgentTool for CtxAwareSummaryTool {
+        fn name(&self) -> &str {
+            "ctx_summary_tool"
+        }
+        fn description(&self) -> &str {
+            "Tool requiring real turn_id context for approval summary"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn approval_summary(&self, _args: &Value) -> String {
+            "快照不可用（无上下文回退）".to_owned()
+        }
+        fn approval_summary_with_ctx(&self, _args: &Value, ctx: &ToolAssessmentContext) -> String {
+            assert!(
+                !ctx.turn_id.trim().is_empty(),
+                "run_tool_approval_gate must pass non-empty turn_id"
+            );
+            format!("在 Safari 中执行真实步骤（turn={}）", ctx.turn_id)
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move { Ok(ToolOutput::ok(json!({ "ok": true }))) })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m5-pr0-r1-summary-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-r1-summary");
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-r1",
+        "ctx_summary_tool",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("done");
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(CtxAwareSummaryTool));
+
+    let runtime = AgentRuntime::new(
+        Arc::clone(&store) as Arc<dyn ConversationStore>,
+        Arc::clone(&store) as Arc<dyn SettingsStore>,
+        Arc::clone(&store) as Arc<dyn SecretStore>,
+        blobs,
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+    let handle = runtime
+        .send_turn(
+            "conv-r1-summary",
+            TurnInput::text("测试真实审批摘要", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    let (req_id, summary) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                ..
+            }) = rx.recv().await
+            {
+                return (request_id, summary);
+            }
+        }
+    })
+    .await
+    .expect("expected ApprovalRequested");
+
+    assert!(
+        summary.contains("在 Safari 中执行真实步骤（turn=") && !summary.contains("快照不可用"),
+        "expected context-aware summary with real turn_id, got: {summary}"
+    );
+    runtime.resolve_approval(&req_id, true, None).unwrap();
+    handle.wait().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

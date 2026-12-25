@@ -254,13 +254,32 @@ impl OpenAppTool {
         });
     }
 
-    fn get_indexed_apps_sync(&self) -> Result<Vec<AppEntry>, DesktopError> {
+    fn invalidate_index_cache(&self) {
+        *self.index_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn get_indexed_apps_sync(&self) -> Result<(Vec<AppEntry>, bool), DesktopError> {
         if let Some(cached) = self.lookup_cached_apps() {
-            return Ok(cached);
+            return Ok((cached, true));
         }
         let apps = run_sync_io(|| self.executor.list_indexed_apps())?;
         self.store_cached_apps(&apps);
-        Ok(apps)
+        Ok((apps, false))
+    }
+
+    /// Resolves `query` against the TTL-cached app index; if a cached snapshot returns
+    /// `NotFound`, invalidates the cache and rescans once to avoid transient false negatives
+    /// for newly installed applications within the 4s window.
+    fn resolve_query_sync(&self, query: &str) -> Result<AppResolution, DesktopError> {
+        let (apps, from_cache) = self.get_indexed_apps_sync()?;
+        let res = resolve_app_query(&apps, query);
+        if from_cache && matches!(res, AppResolution::NotFound) {
+            self.invalidate_index_cache();
+            let refreshed = run_sync_io(|| self.executor.list_indexed_apps())?;
+            self.store_cached_apps(&refreshed);
+            return Ok(resolve_app_query(&refreshed, query));
+        }
+        Ok(res)
     }
 }
 
@@ -318,12 +337,12 @@ impl AgentTool for OpenAppTool {
             ));
         };
 
-        let apps = match self.get_indexed_apps_sync() {
-            Ok(apps) => apps,
+        let resolution = match self.resolve_query_sync(query) {
+            Ok(res) => res,
             Err(err) => return Some(ToolOutput::err(err.to_string())),
         };
 
-        match resolve_app_query(&apps, query) {
+        match resolution {
             AppResolution::Matched(_) => None,
             AppResolution::Ambiguous(candidates) => {
                 let candidate_list: Vec<Value> = candidates
@@ -352,8 +371,8 @@ impl AgentTool for OpenAppTool {
     fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
         let (target_app_id, target_app, high_risk_sink, external_content_app, summary) =
             match args.get("app_query").and_then(Value::as_str) {
-                Some(query) => match self.get_indexed_apps_sync() {
-                    Ok(apps) => match resolve_app_query(&apps, query) {
+                Some(query) => match self.resolve_query_sync(query) {
+                    Ok(resolution) => match resolution {
                         AppResolution::Matched(entry) => {
                             let name = sanitize_summary_text(&entry.display_name, 64);
                             let bundle = sanitize_ax_text(&entry.bundle_id, MAX_AX_BUNDLE_ID_CHARS);
@@ -453,11 +472,11 @@ impl AgentTool for OpenAppTool {
             return "解析应用名称（缺少 app_query 参数，不会启动程序）".to_owned();
         };
 
-        let Ok(apps) = self.get_indexed_apps_sync() else {
+        let Ok(resolution) = self.resolve_query_sync(query) else {
             return "解析应用名称（本机应用索引暂时不可用，不会启动未知程序）".to_owned();
         };
 
-        match resolve_app_query(&apps, query) {
+        match resolution {
             AppResolution::Matched(entry) => {
                 let name = sanitize_summary_text(&entry.display_name, 64);
                 let bundle = sanitize_summary_text(&entry.bundle_id, 96);
@@ -508,8 +527,8 @@ impl AgentTool for OpenAppTool {
                 ));
             };
 
-            let apps = if let Some(cached) = self.lookup_cached_apps() {
-                cached
+            let (apps, from_cache) = if let Some(cached) = self.lookup_cached_apps() {
+                (cached, true)
             } else {
                 let executor = Arc::clone(&self.executor);
                 let list_handle =
@@ -528,14 +547,37 @@ impl AgentTool for OpenAppTool {
                     },
                 };
                 self.store_cached_apps(&scanned);
-                scanned
+                (scanned, false)
             };
 
             if ctx.cancel_token.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
 
-            match resolve_app_query(&apps, &query) {
+            let mut resolution = resolve_app_query(&apps, &query);
+            if from_cache && matches!(resolution, AppResolution::NotFound) {
+                self.invalidate_index_cache();
+                let executor = Arc::clone(&self.executor);
+                let list_handle =
+                    tokio::task::spawn_blocking(move || executor.list_indexed_apps());
+                let refreshed = tokio::select! {
+                    biased;
+                    _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                    res = list_handle => match res {
+                        Ok(Ok(apps)) => apps,
+                        Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
+                        Err(join_err) => {
+                            return Ok(ToolOutput::err(format!(
+                                "desktop app index task failed: {join_err}"
+                            )));
+                        }
+                    },
+                };
+                self.store_cached_apps(&refreshed);
+                resolution = resolve_app_query(&refreshed, &query);
+            }
+
+            match resolution {
                 AppResolution::Matched(entry) => {
                     let executor = Arc::clone(&self.executor);
                     let launch_entry = entry.clone();
@@ -553,7 +595,12 @@ impl AgentTool for OpenAppTool {
                             "bundle_id": entry.bundle_id,
                             "app_path": entry.app_path.to_string_lossy(),
                         }))),
-                        Ok(Err(err)) => Ok(ToolOutput::err(err.to_string())),
+                        Ok(Err(err)) => {
+                            // Invalidate index cache on launch failure so removed/relocated apps
+                            // trigger a fresh scan on the next lookup.
+                            self.invalidate_index_cache();
+                            Ok(ToolOutput::err(err.to_string()))
+                        }
                         Err(join_err) => Ok(ToolOutput::err(format!(
                             "desktop launch task failed: {join_err}"
                         ))),

@@ -282,8 +282,14 @@ fn is_external_content_snapshot_or_element(
 }
 
 fn has_control_or_newline(text: &str) -> bool {
-    text.chars()
-        .any(|c| c == '\n' || c == '\r' || c.is_control())
+    text.chars().any(|c| {
+        c == '\n'
+            || c == '\r'
+            || c == '\u{2028}'
+            || c == '\u{2029}'
+            || c.is_control()
+            || furifuri_core::is_bidi_control(c)
+    })
 }
 
 fn is_navigation_press_element(elem: &AxElementSnapshot, explicit_commit: bool) -> bool {
@@ -382,6 +388,7 @@ fn maybe_renew_snapshot_after_action(
     snapshot: &AxWindowSnapshot,
     obs: Option<&LiveTargetObservation>,
     is_navigation_commit: bool,
+    expected_elem_frame: Option<furifuri_core::ScreenRect>,
     drift_pt: Option<f64>,
     max_age_ms: u64,
     hard_cap_ms: u64,
@@ -389,11 +396,24 @@ fn maybe_renew_snapshot_after_action(
     if is_navigation_commit {
         return false;
     }
-    let observed_pid = obs.and_then(|o| o.frontmost_pid).unwrap_or(snapshot.pid);
-    let observed_title = obs
-        .and_then(|o| o.window_title.as_deref())
-        .filter(|t| !t.is_empty())
-        .unwrap_or(snapshot.window_title.as_str());
+    let Some(obs) = obs else {
+        return false;
+    };
+    let Some(observed_pid) = obs.frontmost_pid else {
+        return false;
+    };
+    let Some(observed_title) = obs.window_title.as_deref() else {
+        return false;
+    };
+    if observed_pid != snapshot.pid || observed_title != snapshot.window_title.as_str() {
+        return false;
+    }
+    if expected_elem_frame.is_some() {
+        match drift_pt {
+            Some(d) if d.is_finite() && d <= MAX_CLICK_FALLBACK_DRIFT_PT => {}
+            _ => return false,
+        }
+    }
     cache.renew_for_owner(
         owner_task_id,
         &snapshot.snapshot_id,
@@ -746,8 +766,11 @@ impl AgentTool for FocusAndTypeTool {
     }
 
     fn approval_summary(&self, args: &Value) -> String {
-        let (_, _, _, _, _, summary, _) =
-            self.resolve_for_assessment(args, &ToolAssessmentContext::default());
+        self.approval_summary_with_ctx(args, &ToolAssessmentContext::default())
+    }
+
+    fn approval_summary_with_ctx(&self, args: &Value, ctx: &ToolAssessmentContext) -> String {
+        let (_, _, _, _, _, summary, _) = self.resolve_for_assessment(args, ctx);
         summary
     }
 
@@ -910,6 +933,7 @@ impl AgentTool for FocusAndTypeTool {
                         &snap_for_renew,
                         obs.as_ref(),
                         is_nav_commit,
+                        elem_frame,
                         drift_pt,
                         self.snapshot_max_age_ms,
                         self.snapshot_hard_cap_ms,
@@ -1233,8 +1257,11 @@ impl AgentTool for PressElementTool {
     }
 
     fn approval_summary(&self, args: &Value) -> String {
-        let (_, _, _, _, _, _, summary) =
-            self.resolve_for_assessment(args, &ToolAssessmentContext::default());
+        self.approval_summary_with_ctx(args, &ToolAssessmentContext::default())
+    }
+
+    fn approval_summary_with_ctx(&self, args: &Value, ctx: &ToolAssessmentContext) -> String {
+        let (_, _, _, _, _, _, summary) = self.resolve_for_assessment(args, ctx);
         summary
     }
 
@@ -1381,6 +1408,7 @@ impl AgentTool for PressElementTool {
                         &snap_for_renew,
                         obs.as_ref(),
                         is_nav_commit,
+                        elem_frame,
                         drift_pt,
                         self.snapshot_max_age_ms,
                         self.snapshot_hard_cap_ms,
@@ -1560,7 +1588,7 @@ impl SubmitElementTool {
 
         // Fail-safe: missing/stale/cross-turn snapshot marks high_risk_sink=true.
         let summary = match element_id {
-            Some(id) => format!("无有效前沿窗口快照，无法定位目标元素 {id}（需先调用 read_ui）"),
+            Some(id) => format!("无有效前台窗口快照，无法定位目标元素 {id}（需先调用 read_ui）"),
             None => "无有效前台窗口快照（需先调用 read_ui，不会盲发回车）".to_owned(),
         };
         (None, None, None, true, true, summary)
@@ -1747,8 +1775,11 @@ impl AgentTool for SubmitElementTool {
     }
 
     fn approval_summary(&self, args: &Value) -> String {
-        let (_, _, _, _, _, summary) =
-            self.resolve_for_assessment(args, &ToolAssessmentContext::default());
+        self.approval_summary_with_ctx(args, &ToolAssessmentContext::default())
+    }
+
+    fn approval_summary_with_ctx(&self, args: &Value, ctx: &ToolAssessmentContext) -> String {
+        let (_, _, _, _, _, summary) = self.resolve_for_assessment(args, ctx);
         summary
     }
 
@@ -2628,17 +2659,16 @@ impl AgentTool for RunUiSequenceTool {
         _assessment: &ActionRiskAssessment,
         _user_utterance: &str,
     ) -> usize {
-        let Some(raw_steps) = args.get("steps").and_then(Value::as_array) else {
+        let Ok((_, steps)) = parse_ui_sequence_args(args) else {
             return 0;
         };
-        raw_steps
+        steps
             .iter()
-            .filter(|item| {
-                item.get("action").and_then(Value::as_str) == Some("focus_and_type")
-                    && item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| !t.is_empty())
+            .filter(|step| {
+                matches!(
+                    step,
+                    ParsedUiSequenceStep::FocusAndType { text, .. } if !text.is_empty()
+                )
             })
             .count()
     }
@@ -2678,7 +2708,11 @@ impl AgentTool for RunUiSequenceTool {
     }
 
     fn approval_summary(&self, args: &Value) -> String {
-        self.build_assessment(args, &ToolAssessmentContext::default())
+        self.approval_summary_with_ctx(args, &ToolAssessmentContext::default())
+    }
+
+    fn approval_summary_with_ctx(&self, args: &Value, ctx: &ToolAssessmentContext) -> String {
+        self.build_assessment(args, ctx)
             .target_summary
             .unwrap_or_else(|| "执行多步界面操作序列".to_owned())
     }
@@ -2800,15 +2834,20 @@ impl AgentTool for RunUiSequenceTool {
                             step_idx + 1
                         )));
                     }
-                    if let Some(ref live_title) = live_obs.window_title
-                        && !live_title.is_empty()
-                        && !snap_title.is_empty()
-                        && live_title != &snap_title
-                    {
-                        return Err(UiActionAbort::TargetDrifted(format!(
-                            "Target window title changed from `{snap_title}` to `{live_title}` before step {}; aborting sequence without retry.",
-                            step_idx + 1
-                        )));
+                    match live_obs.window_title.as_deref() {
+                        Some(live_title) if live_title != snap_title.as_str() => {
+                            return Err(UiActionAbort::TargetDrifted(format!(
+                                "Target window title changed from `{snap_title}` to `{live_title}` before step {}; aborting sequence without retry.",
+                                step_idx + 1
+                            )));
+                        }
+                        None if !snap_title.is_empty() => {
+                            return Err(UiActionAbort::TargetDrifted(format!(
+                                "Target window title became unreadable (expected `{snap_title}`) before step {}; aborting sequence without retry.",
+                                step_idx + 1
+                            )));
+                        }
+                        _ => {}
                     }
                     let drift_pt = compute_live_drift_pt(elem_frame, &live_obs)?;
 
@@ -2920,6 +2959,7 @@ impl AgentTool for RunUiSequenceTool {
                             &snap_for_renew,
                             Some(&live_obs),
                             is_nav_or_l2,
+                            elem_frame,
                             drift_pt,
                             self.snapshot_max_age_ms,
                             self.snapshot_hard_cap_ms,

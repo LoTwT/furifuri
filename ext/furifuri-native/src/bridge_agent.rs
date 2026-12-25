@@ -4890,11 +4890,12 @@ mod tests {
             .await
             .expect("expected 3 secure_field_blocked completions");
 
-            // 2. Next approval MUST be c-safari-lease with allow_app_for_turn=true -> grant AppForTurn!
+            // 2. Next approval MUST be c-safari-lease with allow_app_for_turn=true AND real context-aware summary!
             let req_lease = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     if let Ok(AgentEvent::ApprovalRequested {
                         request_id,
+                        summary,
                         allow_app_for_turn,
                         target_app_label,
                         ..
@@ -4902,6 +4903,14 @@ mod tests {
                     {
                         assert!(allow_app_for_turn);
                         assert_eq!(target_app_label.as_deref(), Some("Safari"));
+                        assert!(
+                            summary.contains("Safari") && summary.contains("Message"),
+                            "expected real Safari/Message approval summary, got: {summary}"
+                        );
+                        assert!(
+                            !summary.contains("快照不可用"),
+                            "approval summary must never degrade to 快照不可用: {summary}"
+                        );
                         return request_id;
                     }
                 }

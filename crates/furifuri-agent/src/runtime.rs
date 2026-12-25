@@ -2999,7 +2999,7 @@ async fn run_tool_approval_gate(
     loop {
         let request_id = format!("{}-apr-{}", turn_id, inner.next_nonce());
         let approval_block_id = format!("{}-apr-card-{}", turn_id, inner.next_nonce());
-        let summary = tool.approval_summary(&fc.args);
+        let summary = tool.approval_summary_with_ctx(&fc.args, assessment_ctx);
         let risk_reason = current_eval.risk_reason.clone();
         let tainted_triggered = current_eval.tainted_triggered;
         let approved_binding_hash = current_eval.binding_hash.clone();

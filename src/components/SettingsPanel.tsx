@@ -2284,7 +2284,6 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   onPress={() =>
                     persistInstantPatch({
                       approvalMode: option.value,
-                      openAppApproval: "tainted",
                     })
                   }
                 >

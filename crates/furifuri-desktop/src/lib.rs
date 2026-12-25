@@ -3876,25 +3876,45 @@ mod tests {
 
     #[test]
     fn m5_pr0_external_content_app_and_web_area_classification() {
-        // Browsers, IM/social, mail, and Electron shells -> true.
+        // Browsers, WebViews, IM/social/collab, mail, and Electron shells -> true.
         for (bundle_id, app_name) in [
             (Some("com.apple.Safari"), Some("Safari")),
             (Some("com.google.Chrome"), Some("Google Chrome")),
             (Some("company.thebrowser.Browser"), Some("Arc")),
+            (Some("company.thebrowser.dia"), Some("Dia")),
             (Some("com.microsoft.edgemac"), Some("Microsoft Edge")),
             (Some("org.mozilla.firefox"), Some("Firefox")),
+            (Some("org.mozilla.floorp"), Some("Floorp")),
+            (Some("org.mozilla.librewolf"), Some("LibreWolf")),
+            (Some("net.waterfox.waterfox"), Some("Waterfox")),
+            (Some("org.torproject.torbrowser"), Some("Tor Browser")),
+            (Some("com.example.msedgewebview2"), Some("Embedded")),
             (Some("com.brave.Browser"), Some("Brave Browser")),
             (Some("com.tencent.xinWeChat"), Some("WeChat")),
             (Some("com.tencent.qq"), Some("QQ")),
+            (Some("com.tencent.tim"), Some("TIM")),
+            (Some("com.tencent.meeting"), Some("腾讯会议")),
             (Some("ru.keepcoder.Telegram"), Some("Telegram")),
             (Some("com.tinyspeck.slackmacgap"), Some("Slack")),
             (Some("com.hnc.Discord"), Some("Discord")),
             (Some("net.whatsapp.WhatsApp"), Some("WhatsApp")),
             (Some("com.electron.lark"), Some("Feishu")),
+            (Some("im.riot.app"), Some("Element")),
+            (Some("Mattermost.Desktop"), Some("Mattermost")),
+            (Some("Cisco-Systems.Spark"), Some("Webex")),
+            (Some("com.cisco.webexmeetingsapp"), Some("Webex")),
+            (Some("com.skype.skype"), Some("Skype")),
             (Some("com.apple.mail"), Some("Mail")),
             (Some("com.microsoft.Outlook"), Some("Microsoft Outlook")),
             (Some("com.readdle.smartemail-Mac"), Some("Spark")),
+            (Some("com.tencent.Foxmail"), Some("Foxmail")),
+            (Some("com.netease.macmail"), Some("网易邮箱大师")),
+            (Some("ch.protonmail.desktop"), Some("Proton Mail")),
+            (Some("com.postbox-inc.postbox"), Some("Postbox")),
+            (Some("com.emclient.mail.client"), Some("eM Client")),
+            (Some("com.hey.app"), Some("HEY")),
             (Some("notion.id"), Some("Notion")),
+            (Some("com.example.host"), Some("邮箱大师")),
             (None, Some("微信")),
             (None, Some("飞书")),
         ] {
@@ -3903,6 +3923,12 @@ mod tests {
                 "expected external_content_app=true for ({bundle_id:?}, {app_name:?})"
             );
         }
+
+        // Fail-closed: missing or whitespace-only bundle_id MUST return true even for unknown/native names!
+        assert!(is_external_content_app(None, Some("CustomShell"), false));
+        assert!(is_external_content_app(None, Some("Calculator"), false));
+        assert!(is_external_content_app(Some("   "), Some("Calculator"), false));
+        assert!(is_external_content_app(Some("\u{202E}"), Some("Notes"), false));
 
         // Local native apps without AXWebArea -> false.
         for (bundle_id, app_name) in [
@@ -4171,17 +4197,46 @@ mod tests {
         assert_eq!(exec_ok.response["status"], json!("launched"));
         assert_eq!(executor.list_indexed_call_count(), 1);
 
-        // 2. Preflight fast-fails `not_found` and `ambiguous` with 0 approval prompts!
-        let nf = tool
-            .preflight_before_approval_with_ctx(&json!({ "app_query": "NoSuchApp999" }), &ctx)
-            .expect("not_found must short-circuit in preflight");
-        assert_eq!(nf.response["status"], json!("not_found"));
-
+        // 2. Preflight fast-fails `ambiguous` from cache (still 1 scan!), while `not_found` on a
+        //    cache hit performs a 1x cache-invalidating rescan so newly installed apps aren't missed.
         let amb = tool
             .preflight_before_approval_with_ctx(&json!({ "app_query": "Mol" }), &ctx)
             .expect("ambiguous must short-circuit in preflight");
         assert_eq!(amb.response["status"], json!("ambiguous"));
         assert_eq!(executor.list_indexed_call_count(), 1);
+
+        let nf = tool
+            .preflight_before_approval_with_ctx(&json!({ "app_query": "NoSuchApp999" }), &ctx)
+            .expect("not_found must short-circuit in preflight");
+        assert_eq!(nf.response["status"], json!("not_found"));
+        assert_eq!(executor.list_indexed_call_count(), 2);
+
+        // 2b. Newly installed app added inside the 4s TTL window is immediately discovered via
+        //     cache-hit NotFound rescan (zero transient false negative!).
+        executor.set_apps(vec![
+            AppEntry::new("Calculator", "com.apple.calculator", "/System/Applications/Calculator.app"),
+            AppEntry::new("Safari", "com.apple.Safari", "/System/Applications/Safari.app"),
+            AppEntry::new("FreshApp", "com.example.freshapp", "/Applications/FreshApp.app"),
+        ]);
+        assert!(
+            tool.preflight_before_approval_with_ctx(&json!({ "app_query": "FreshApp" }), &ctx)
+                .is_none()
+        );
+        assert_eq!(executor.list_indexed_call_count(), 3);
+
+        // 2c. launch_app failure invalidates cache immediately so the next call rescans cleanly.
+        executor.set_launch_failure(Some("application bundle removed".to_owned()));
+        let launch_err = tool
+            .execute(json!({ "app_query": "FreshApp" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(launch_err.is_error);
+        executor.set_launch_failure(None);
+        assert!(
+            tool.preflight_before_approval_with_ctx(&json!({ "app_query": "Safari" }), &ctx)
+                .is_none()
+        );
+        assert_eq!(executor.list_indexed_call_count(), 4);
 
         // 3. After TTL expires, next call refreshes the app index cleanly.
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -4189,7 +4244,7 @@ mod tests {
             tool.preflight_before_approval_with_ctx(&json!({ "app_query": "Safari" }), &ctx)
                 .is_none()
         );
-        assert_eq!(executor.list_indexed_call_count(), 2);
+        assert_eq!(executor.list_indexed_call_count(), 5);
     }
 
     #[tokio::test]
@@ -4494,5 +4549,335 @@ mod tests {
         assert_eq!(aborted_drift.response["completed_steps"].as_array().unwrap().len(), 1);
         assert_eq!(exec.recorded_actions().len(), 1);
         exec.set_after_action_hook(None);
+    }
+
+    #[tokio::test]
+    async fn m5_pr0_review_r1_r2_r5_and_followup1_adversarial_regressions() {
+        use furifuri_agent::ToolAssessmentContext;
+        use furifuri_core::{
+            ActionEgress, ActionPhase, ActionReversibility, is_eligible_for_app_for_turn_lease,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let seq_tool = RunUiSequenceTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+
+        let turn_ctx = ToolAssessmentContext {
+            turn_id: "turn-real-42".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
+        cache.store_for_owner(
+            &turn_ctx.turn_id,
+            sample_ui_control_snapshot("ax-r1", "Safari", "com.apple.Safari", "Docs"),
+        );
+
+        // 1. [Required-1] approval_summary_with_ctx uses real turn_id for all 4 UI tools
+        //    and NEVER degrades to "快照不可用" or "无有效前台窗口快照" or typo "前沿".
+        let s_type = type_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-r1", "element_id": "#1", "text": "hello" }),
+            &turn_ctx,
+        );
+        assert!(s_type.contains("Safari") && s_type.contains("Search Box"), "got: {s_type}");
+        assert!(!s_type.contains("快照不可用"));
+
+        let s_press = press_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-r1", "element_id": "#2" }),
+            &turn_ctx,
+        );
+        assert!(s_press.contains("Safari") && s_press.contains("Reload"), "got: {s_press}");
+        assert!(!s_press.contains("快照不可用"));
+
+        let s_submit = submit_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-r1", "element_id": "#1" }),
+            &turn_ctx,
+        );
+        assert!(s_submit.contains("Safari") && s_submit.contains("Search Box"), "got: {s_submit}");
+        assert!(!s_submit.contains("前沿") && !s_submit.contains("无有效前台"));
+
+        // Verify typo "前沿" -> "前台" even on missing snapshot!
+        let s_submit_missing = submit_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-nonexistent", "element_id": "#1" }),
+            &turn_ctx,
+        );
+        assert!(s_submit_missing.contains("前台"));
+        assert!(!s_submit_missing.contains("前沿"));
+
+        let s_seq = seq_tool.approval_summary_with_ctx(
+            &json!({
+                "snapshot_id": "ax-r1",
+                "steps": [
+                    { "action": "focus_and_type", "element_id": "#1", "text": "hi" },
+                    { "action": "press_element", "element_id": "#2" }
+                ]
+            }),
+            &turn_ctx,
+        );
+        assert!(
+            s_seq.contains("共 2 步") && s_seq.contains("Safari") && s_seq.contains("Reload"),
+            "got: {s_seq}"
+        );
+        assert!(!s_seq.contains("快照不可用"));
+
+        // 2. [Required-2] RunUiSequenceTool::staged_text_write_count trims action identically
+        //    to parse_ui_sequence_args so `"focus_and_type "` CANNOT bypass 1-text-stage ceiling!
+        let padded_seq = json!({
+            "snapshot_id": "ax-r1",
+            "steps": [
+                { "action": "focus_and_type ", "element_id": "#1", "text": "part1" },
+                { "action": " focus_and_type\t", "element_id": "#1", "text": "part2" }
+            ]
+        });
+        let padded_assess = seq_tool.assess_call(&padded_seq, &turn_ctx);
+        assert_eq!(
+            seq_tool.staged_text_write_count(&padded_seq, &padded_assess, "hello"),
+            2
+        );
+
+        // 3. [Follow-up-1] Unicode LS (\u{2028}), PS (\u{2029}), and BiDi RLO (\u{202E})
+        //    MUST escalate focus_and_type(submit=false) to Commit + Irreversible + External
+        //    AND fail middle-step L2 check in run_ui_sequence!
+        for payload in ["line1\u{2028}line2", "para1\u{2029}para2", "safe\u{202E}evil"] {
+            let escalated = type_tool.assess_call(
+                &json!({
+                    "snapshot_id": "ax-r1",
+                    "element_id": "#1",
+                    "text": payload,
+                    "submit": false
+                }),
+                &turn_ctx,
+            );
+            assert_eq!(escalated.phase, ActionPhase::Commit, "payload {payload:?}");
+            assert_eq!(escalated.risk.reversibility, ActionReversibility::Irreversible);
+            assert_eq!(escalated.risk.egress, ActionEgress::External);
+            assert!(!is_eligible_for_app_for_turn_lease(&escalated));
+
+            let mid_l2 = seq_tool
+                .preflight_before_approval_with_ctx(
+                    &json!({
+                        "snapshot_id": "ax-r1",
+                        "steps": [
+                            { "action": "focus_and_type", "element_id": "#1", "text": payload },
+                            { "action": "press_element", "element_id": "#2" }
+                        ]
+                    }),
+                    &turn_ctx,
+                )
+                .expect("middle step with LS/PS/BiDi must fail preflight");
+            assert_eq!(mid_l2.response["status"], json!("l2_step_must_be_last"));
+        }
+
+        // 4. [Required-5] Window title drift:
+        //    (a) empty title "" -> non-empty title "New Tab" MUST abort!
+        let mut empty_title_snap =
+            sample_ui_control_snapshot("ax-empty-title", "Calculator", "com.apple.calculator", "");
+        empty_title_snap.pid = 4242;
+        cache.store_for_owner("turn-1", empty_title_snap);
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some("New Tab"),
+        ));
+        let empty_to_nonempty = seq_tool
+            .execute(
+                json!({
+                    "snapshot_id": "ax-empty-title",
+                    "steps": [{ "action": "press_element", "element_id": "#2" }]
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_to_nonempty.response["ok"], json!(false));
+        assert_eq!(empty_to_nonempty.response["status"], json!("target_drifted"));
+
+        //    (b) non-empty title "Calculator" -> empty title "" MUST abort!
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot(
+                "ax-nonempty-title",
+                "Calculator",
+                "com.apple.calculator",
+                "Calculator",
+            ),
+        );
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some(""),
+        ));
+        let nonempty_to_empty = seq_tool
+            .execute(
+                json!({
+                    "snapshot_id": "ax-nonempty-title",
+                    "steps": [{ "action": "press_element", "element_id": "#2" }]
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nonempty_to_empty.response["ok"], json!(false));
+        assert_eq!(nonempty_to_empty.response["status"], json!("target_drifted"));
+
+        //    (c) non-empty title "Calculator" -> unreadable None MUST abort!
+        exec.set_live_foreground(ForegroundAppInfo {
+            pid: Some(4242),
+            app_name: Some("Calculator".to_owned()),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: None,
+        });
+        let nonempty_to_none = seq_tool
+            .execute(
+                json!({
+                    "snapshot_id": "ax-nonempty-title",
+                    "steps": [{ "action": "press_element", "element_id": "#2" }]
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nonempty_to_none.response["ok"], json!(false));
+        assert_eq!(nonempty_to_none.response["status"], json!("target_drifted"));
+
+        //    (d) Missing live observation (window_title=None or live_element_frame=None) MUST NOT renew TTL!
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let captured_50s_ago = now_ms.saturating_sub(50_000);
+        cache.store_for_owner_with_captured_at(
+            "turn-1",
+            sample_ui_control_snapshot("ax-no-renew", "Calculator", "com.apple.calculator", "Calc"),
+            captured_50s_ago,
+        );
+        // Set unreadable live window title (None) -> PressElementTool succeeds (on mock),
+        // but maybe_renew_snapshot_after_action MUST refuse renewal!
+        exec.set_live_foreground(ForegroundAppInfo {
+            pid: Some(4242),
+            app_name: Some("Calculator".to_owned()),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: None,
+        });
+        let press_ok = press_tool
+            .execute(
+                json!({ "snapshot_id": "ax-no-renew", "element_id": "#2" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(press_ok.response["ok"], json!(true));
+        // If it had renewed at now_ms, it would be fresh at now_ms + 20_000; because renewal was
+        // refused, it MUST be stale at now_ms + 20_000 (70s > 60s)!
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-1",
+                    "ax-no-renew",
+                    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
+                    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+                    now_ms + 20_000,
+                )
+                .unwrap_err()
+                .0,
+            "stale_snapshot"
+        );
+
+        // Also verify missing live_element_frame (None) when snapshot had frame refuses renewal!
+        cache.store_for_owner_with_captured_at(
+            "turn-1",
+            sample_ui_control_snapshot(
+                "ax-no-frame-renew",
+                "Calculator",
+                "com.apple.calculator",
+                "Calc",
+            ),
+            captured_50s_ago,
+        );
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some("Calc"),
+        ));
+        exec.set_live_element_frame("#2", None);
+        let press_ok2 = press_tool
+            .execute(
+                json!({ "snapshot_id": "ax-no-frame-renew", "element_id": "#2" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(press_ok2.response["ok"], json!(true));
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-1",
+                    "ax-no-frame-renew",
+                    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
+                    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+                    now_ms + 20_000,
+                )
+                .unwrap_err()
+                .0,
+            "stale_snapshot"
+        );
+
+        // Contrast: when pid, window_title, AND live_element_frame all match within 80pt, renewal SUCCEEDS!
+        exec.set_live_element_frame(
+            "#2",
+            Some(furifuri_core::ScreenRect::new(765.0, 96.0, 36.0, 28.0)),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _ = calls;
+        let press_ok3 = press_tool
+            .execute(
+                json!({ "snapshot_id": "ax-no-frame-renew", "element_id": "#2" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(press_ok3.response["ok"], json!(true));
+        assert!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-1",
+                    "ax-no-frame-renew",
+                    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
+                    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+                    now_ms + 20_000,
+                )
+                .is_ok()
+        );
     }
 }

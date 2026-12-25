@@ -393,9 +393,13 @@ pub fn request_accessibility_permission() -> bool {
     })
 }
 
-/// Lightweight helper for [`crate::MacOsScreenCaptureExecutor::frontmost_app_info`]: reads only
-/// the focused window title when Accessibility is ALREADY granted (never prompts, bounded by
-/// a 100ms Mach IPC timeout).
+/// Lightweight helper reading only the focused window title when Accessibility is ALREADY
+/// granted (never prompts, bounded by a 100ms Mach IPC timeout).
+///
+/// Distinguishes:
+/// - `Some("")`: successfully inspected a live frontmost window whose `AXTitle` is empty/unset;
+/// - `Some(title)`: successfully read a non-empty sanitized window title;
+/// - `None`: untrusted Accessibility, invalid PID, or unable to resolve a frontmost window.
 pub(crate) fn read_frontmost_window_title_if_trusted(pid: i32) -> Option<String> {
     if pid <= 0 || !is_accessibility_trusted() {
         return None;
@@ -406,10 +410,13 @@ pub(crate) fn read_frontmost_window_title_if_trusted(pid: i32) -> Option<String>
     // `<HIServices/AXUIElement.h>`: per-element messaging timeouts are NOT inherited by children.
     let _ = win_elem.set_messaging_timeout(0.1);
     let attr_title = CFString::from_static_str("AXTitle");
-    let raw_title = win_elem.copy_attribute(&attr_title).ok()?;
-    let title = cf_to_string(raw_title.as_raw())?;
-    let cleaned = sanitize_ax_text(&title, MAX_AX_WINDOW_TITLE_CHARS);
-    (!cleaned.is_empty()).then_some(cleaned)
+    match win_elem.copy_attribute(&attr_title) {
+        Ok(raw_title) => {
+            let title = cf_to_string(raw_title.as_raw())?;
+            Some(sanitize_ax_text(&title, MAX_AX_WINDOW_TITLE_CHARS))
+        }
+        Err(_) => Some(String::new()),
+    }
 }
 
 /// Reads the live `(AXPosition, AXSize)` screen frame in global logical Points for `elem`
