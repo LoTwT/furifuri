@@ -240,15 +240,13 @@ export function getActiveBackgroundTasksForConversation(
   projection: JsSessionProjection,
 ): JsBackgroundTaskSnapshot[] {
   const activeConvId = (projection.conversationId ?? "").trim();
+  if (!activeConvId) return [];
   const tasks = projection.backgroundTasks ?? [];
   return tasks.filter((task) => {
     const status = (task.status ?? "").trim().toLowerCase();
     if (!ACTIVE_BACKGROUND_TASK_STATUSES.has(status)) return false;
     const taskConvId = (task.conversationId ?? "").trim();
-    if (activeConvId.length > 0 && taskConvId !== activeConvId) {
-      return false;
-    }
-    return true;
+    return taskConvId === activeConvId;
   });
 }
 

@@ -750,6 +750,7 @@ export function CapsuleView(props: CapsuleViewProps) {
           <Text
             testID="capsule-status-label"
             class="text-foreground text-xs font-semibold"
+            style={{ numberOfLines: 1 }}
           >
             {`Furifuri · ${visual().label}`}
           </Text>
@@ -844,6 +845,7 @@ export function CapsuleView(props: CapsuleViewProps) {
               <Text
                 testID="capsule-live-state-badge-text"
                 class={badge.textClass}
+                style={{ numberOfLines: 1 }}
               >
                 {badge.label}
               </Text>
@@ -862,6 +864,7 @@ export function CapsuleView(props: CapsuleViewProps) {
               <Text
                 testID="capsule-bg-tasks-badge-text"
                 class="text-violet-600 text-[10px] font-medium"
+                style={{ numberOfLines: 1 }}
               >
                 {bgLabel}
               </Text>
@@ -886,6 +889,7 @@ export function CapsuleView(props: CapsuleViewProps) {
                     ? "text-emerald-600 text-[10px] font-medium"
                     : "text-sky-600 text-[10px] font-medium"
                 }
+                style={{ numberOfLines: 1 }}
               >
                 {display.badge}
               </Text>
@@ -905,7 +909,10 @@ export function CapsuleView(props: CapsuleViewProps) {
               testID="capsule-tts-fallback-badge"
               class="px-1.5 py-0.5 rounded bg-amber-500/15"
             >
-              <Text class="text-amber-600 text-[10px] font-medium">
+              <Text
+                class="text-amber-600 text-[10px] font-medium"
+                style={{ numberOfLines: 1 }}
+              >
                 OS Fallback
               </Text>
             </View>

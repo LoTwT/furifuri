@@ -2262,9 +2262,9 @@ impl AgentBridge {
     /// Debug-only hook that ingests a `JsStreamEvent` into the shared `UiPatchCoalescer` and
     /// immediately wakes active `subscribePatches` subscribers via `DirtySignal` (zero polling).
     ///
-    /// Always returns an error in release builds (`#[cfg(not(debug_assertions))]`).
+    /// Always returns an error in release builds (`#[cfg(not(any(debug_assertions, test)))]`).
     pub(crate) fn emit_test_stream_event(event: JsStreamEvent) -> Result<bool, JsError> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         {
             let core_event = event.into_core()?;
             let c = agent_host::shared_coalescer();
@@ -2284,7 +2284,7 @@ impl AgentBridge {
             }
             Ok(accepted)
         }
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(debug_assertions, test)))]
         {
             let _ = event;
             Err(JsError::Error(

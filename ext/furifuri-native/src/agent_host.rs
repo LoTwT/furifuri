@@ -3115,6 +3115,7 @@ impl AgentHost {
             .create_conversation(&id, &resolved_title, now_ms)
             .map_err(|err| format!("failed to create conversation: {err}"))?;
 
+        self.live_coordinator.on_conversation_reset(false);
         if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
@@ -3162,6 +3163,16 @@ impl AgentHost {
             return Err(format!("conversation not found: {conversation_id}"));
         };
 
+        let switching_conversation = {
+            self.routing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_conversation_id
+                != conversation_id
+        };
+        if switching_conversation {
+            self.live_coordinator.on_conversation_reset(false);
+        }
         if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
@@ -3177,6 +3188,16 @@ impl AgentHost {
     }
 
     pub(crate) fn delete_conversation(&self, conversation_id: &str) -> bool {
+        let deleting_active = {
+            self.routing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_conversation_id
+                == conversation_id
+        };
+        if deleting_active {
+            self.live_coordinator.on_conversation_reset(true);
+        }
         self.runtime.clear_conversation_taint(conversation_id);
         self.runtime.clear_live_app_leases(Some(conversation_id));
         let _ = self
@@ -9681,6 +9702,95 @@ mod tests {
                 && !host.live_coordinator().is_approval_paused()
         }));
 
+        assert!(reset_test_runtime_state());
+        drop(dir);
+    }
+
+    /// M5-PR3 [Required-1] AgentHost full-stack regression: switching or creating a conversation
+    /// while `LiveCoordinator` is active (`Speaking`/`Ready`) synchronously resets Live to
+    /// `Disconnected`, hydrates the new conversation with clean `InputAxis::Off` /
+    /// `SpeechAxis::Silent` / `LiveSessionState::Disconnected`, and keeps SQLite turns isolated.
+    #[test]
+    fn m5_pr3_required_1_agent_host_conversation_switch_and_create_reset_live_state() {
+        use furifuri_agent::MockLlmProvider;
+        use furifuri_voice::gemini_live::test_mock_server::spawn_scripted_live_server;
+
+        let _lock = test_bridge_lock();
+        assert!(reset_test_runtime_state());
+        let dir = TempTestDir::new("m5-pr3-req1-host-conv-switch");
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .set_secret(SecretKey::GeminiApiKey, "AIzaSyM5Pr3HostConvSwitch")
+            .unwrap();
+        let host = install_test_host_with_cleanup(
+            dir.path(),
+            secrets,
+            Arc::new(MockLlmProvider::new()),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(20),
+            BLOB_GC_STAGING_GRACE,
+            false,
+        )
+        .unwrap();
+        let mut settings = host.get_settings();
+        settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+        settings.provider.force_direct = true;
+        host.save_settings(settings).unwrap();
+
+        let (ws_url, server_task) = host
+            .block_on(async { spawn_scripted_live_server(0).await })
+            .unwrap();
+        host.live_coordinator().set_endpoint_override(Some(ws_url));
+        host.live_coordinator().set_timing_overrides(
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(50)),
+        );
+
+        let conv_a = host.create_conversation(Some("Live Conv A".into())).unwrap();
+        let conv_b = host.create_conversation(Some("Live Conv B".into())).unwrap();
+        host.switch_conversation(&conv_a.id).unwrap();
+
+        // Start a Live turn in Conv A so LiveCoordinator connects and finishes a turn into Conv A.
+        host.live_coordinator().on_ptt_started();
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.live_coordinator().state() == LiveSessionState::Listening
+        }));
+        host.live_coordinator().on_ptt_hold_engaged();
+        host.live_coordinator()
+            .push_capture_frame(&[260i16; 640], true, 0.25);
+        host.live_coordinator().on_ptt_ended(false);
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.store.list_turns(&conv_a.id).unwrap().len() == 1
+                && host.live_coordinator().state() == LiveSessionState::Ready
+        }));
+
+        // Switch from Conv A -> Conv B -> LiveCoordinator must reset to Disconnected BEFORE hydration!
+        let proj_b = host.switch_conversation(&conv_b.id).unwrap();
+        assert_eq!(proj_b.conversation_id, conv_b.id);
+        assert_eq!(proj_b.live_session_state, LiveSessionState::Disconnected);
+        assert_eq!(proj_b.axes.input, InputAxis::Off);
+        assert_eq!(proj_b.axes.speech, SpeechAxis::Silent);
+        assert_eq!(host.live_session_state(), LiveSessionState::Disconnected);
+        assert_eq!(host.live_coordinator().resumption_handle(), None);
+        assert_eq!(host.store.list_turns(&conv_b.id).unwrap().len(), 0);
+
+        // Start a Live turn in Conv B, then create Conv C mid-listening -> must reset cleanly!
+        host.live_coordinator().on_ptt_started();
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.live_coordinator().state() == LiveSessionState::Listening
+        }));
+        let conv_c = host.create_conversation(Some("Live Conv C".into())).unwrap();
+        let snap_c = host.coalescer.lock().unwrap().get_snapshot();
+        assert_eq!(snap_c.conversation_id, conv_c.id);
+        assert_eq!(snap_c.live_session_state, LiveSessionState::Disconnected);
+        assert_eq!(snap_c.axes.input, InputAxis::Off);
+        assert_eq!(snap_c.axes.speech, SpeechAxis::Silent);
+        assert_eq!(host.store.list_turns(&conv_c.id).unwrap().len(), 0);
+
+        server_task.abort();
         assert!(reset_test_runtime_state());
         drop(dir);
     }

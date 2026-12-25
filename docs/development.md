@@ -211,8 +211,8 @@ nsh test src/windows/m5-live-settings-e2e.test.tsx src/windows/m5-background-tas
 
 ### M5 实测单测基线（macOS `aarch64`）
 
-- **Rust Workspace（`cargo test --workspace --locked`）**：**`465 / 465 passed`**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `89` [`31` lib + `58` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `34` / `furifuri-desktop` `40` / `furifuri-native` `102`）。
-- **NSH 无头测试（`nsh test`）**：**`242 / 242 passed`**（`102` 原生 + `140` TSX，含全套 M1–M5 双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
+- **Rust Workspace（`cargo test --workspace --locked`）**：**`469 / 469 passed`**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `89` [`31` lib + `58` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `34` / `furifuri-desktop` `40` / `furifuri-native` `106`）。
+- **NSH 无头测试（`nsh test`）**：**`246 / 246 passed`**（`106` 原生 + `140` TSX，含全套 M1–M5 双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
 - **依赖与跨平台门禁**：`Cargo.lock` 全程零新增 crate（0 行改动）、`furifuri-voice` 严格仅依赖 `furifuri-core` + `furifuri-net`、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
 
 ### M2 架构与开发约束（后续迭代须保持）
@@ -276,7 +276,9 @@ nsh run --fps -v -- --auto-bench --mode=both --lines=5000 --rate=200 --coalesce-
 | **日常 PR 与单个阶段迭代** | 全量验证：`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo check --release --workspace --all-targets --locked`、`nsh check`、`nsh build -v`、`nsh test`（含 `[windows]` 无头用例）+ Windows 交叉检查 `cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` + 双目标零 `aws-lc-sys` 核验 | **不高频触发**（避免约 11 分钟的 `nsh test` 墙钟耗时拖慢日常节奏；仅高风险 Windows FFI/驱动问题确需即时排查时按需单跑） |
 | **多阶段 / 多目标整体收口** | `main` 全量验证通过 | **集中全量真机回归**：在 `LO-WINDOWS` 上集中执行一次完整的 9 项真机回归（MSVC 编译、单测、NSH 校验与真机硬件探针），一次性核验累积变更 |
 
-### `LO-WINDOWS` 整阶段 9 项全量回归清单（基线 `main@8d21f85`）
+### `LO-WINDOWS` 整阶段 9 项全量回归清单（M2 历史基线 `main@8d21f85`）
+
+> **M3–M5 集中真机回归指引**：下方为 M2 收口期（`main@8d21f85`）留档的历史基线参考；待 macOS M5 Gate C 真机验收签收后，请直接按 [m5-summary.md 第 5 节「`LO-WINDOWS`（Qingyi）M3–M5 集中真机回归计划清单」](references/m5-summary.md#5-lo-windowsqingyim3m5-集中真机回归计划清单) 执行最新的 10 项全量回归（涵盖 M3–M5 全部累积变更）。
 
 - **会话与工具链要求**：须在**非 Session 0 的活动交互式桌面控制台会话（如 Session 1 / Session 3）**中执行（避免非交互式 SSH / Session 0 导致 WinRT、WASAPI 或 Windows Credential Manager 报错），并保持 `nsh 0.10.1` 工具链版本一致。
 - **当前双端基线计数（`main@8d21f85`）**：

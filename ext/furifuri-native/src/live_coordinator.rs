@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use furifuri_agent::{
-    AgentRuntime, LiveTurnPersistRequest,
+    AgentError, AgentRuntime, LiveTurnPersistRequest,
     build_effective_system_instruction_with_persona_and_memories,
 };
 use furifuri_audio::{AudioEngine, CaptureConfig, DEFAULT_PLAYOUT_JITTER_MS, PlaybackTag};
 use furifuri_core::{
     AgentEvent, AppSettings, InputAxis, InputProvenance, InterruptReason, LiveSessionEvent,
     LiveSessionState, LiveUsageMetadata, MemoryStore, OutputSafetyMode, SecretKey, SecretStore,
-    SegmentKind, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, UsageStats,
+    SegmentKind, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, StorageError, UsageStats,
     VoiceTransportMode,
 };
 use furifuri_voice::gemini_live::{
@@ -87,6 +87,7 @@ enum LiveCommand {
     StopSpeech,
     InterruptTurn,
     EmergencyStop { seq: u64 },
+    ResetForConversationSwitch { seq: u64, discard_active_turn: bool },
     SettingsUpdated(Box<AppSettings>),
 }
 
@@ -141,7 +142,7 @@ pub(crate) struct LiveCoordinator {
     task_bus: LiveTaskBus,
     runtime: AgentRuntime,
     active_conversation_id: Arc<dyn Fn() -> String + Send + Sync>,
-    #[cfg(test)]
+    on_reset_ptt: Arc<dyn Fn() + Send + Sync>,
     resumption_handle: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
     endpoint_override: Arc<Mutex<Option<String>>>,
@@ -190,6 +191,7 @@ impl LiveCoordinator {
         let task_bus = deps.task_bus.clone();
         let runtime = deps.runtime.clone();
         let active_conversation_id = Arc::clone(&deps.active_conversation_id);
+        let on_reset_ptt = Arc::clone(&deps.on_reset_ptt);
         let actor_ctx = LiveActorCtx {
             deps,
             state: Arc::clone(&state),
@@ -221,7 +223,7 @@ impl LiveCoordinator {
             task_bus,
             runtime,
             active_conversation_id,
-            #[cfg(test)]
+            on_reset_ptt,
             resumption_handle,
             #[cfg(test)]
             endpoint_override,
@@ -412,28 +414,17 @@ impl LiveCoordinator {
     }
 
     pub(crate) fn on_emergency_stop(&self) {
-        let (seq, changed) = {
-            let mut state_guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let next_seq = self
-                .emergency_stop_seq
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            let changed = *state_guard != LiveSessionState::Disconnected;
-            *state_guard = LiveSessionState::Disconnected;
-            (next_seq, changed)
-        };
-        if changed {
-            let conv_id = (self.active_conversation_id)();
-            if !conv_id.is_empty() {
-                self.runtime.emit_conversation_event(&conv_id, |ev_seq| {
-                    AgentEvent::LiveSessionStateChanged {
-                        turn_id: String::new(),
-                        seq: ev_seq,
-                        state: LiveSessionState::Disconnected,
-                    }
-                });
-            }
-        }
+        // Required-2: resolve active conversation_id BEFORE locking `self.state` (preserving
+        // lock order `routing -> state -> conversation_seqs`), then atomically bump
+        // `emergency_stop_seq`, write `Disconnected`, and emit `LiveSessionStateChanged` while
+        // holding `self.state` so no concurrent `set_state` can emit a higher seq with stale state.
+        let conv_id = (self.active_conversation_id)();
+        let seq = transition_live_state_force_disconnect(
+            &self.state,
+            &self.emergency_stop_seq,
+            &self.runtime,
+            &conv_id,
+        );
         self.capturing_live.store(false, Ordering::Release);
         self.active_mode.store(MODE_IDLE, Ordering::Release);
         self.approval_paused.store(false, Ordering::Release);
@@ -444,6 +435,57 @@ impl LiveCoordinator {
         self.audio.set_playback_keepalive(false);
         let _ = self.audio.clear_playback();
         let _ = self.cmd_tx.send(LiveCommand::EmergencyStop { seq });
+    }
+
+    /// Synchronously isolates and tears down any active/warm Live session before switching,
+    /// creating, or deleting the active conversation so zero old-conversation audio, captions,
+    /// `resumption_handle`, or SQLite turn writes can leak into the new conversation.
+    ///
+    /// Preserves global `approval_paused` / `live_uplink_blocked_for_approval` flags owned by
+    /// `AgentRuntime`'s approval gate so a foreign conversation's active pending approval never
+    /// loses its full-duplex ironwall on conversation switch.
+    pub(crate) fn on_conversation_reset(&self, discard_active_turn: bool) {
+        let prev_conv_id = (self.active_conversation_id)();
+        let (seq, was_connected) = transition_live_state_force_disconnect_checked(
+            &self.state,
+            &self.emergency_stop_seq,
+            &self.runtime,
+            &prev_conv_id,
+        );
+        let had_resumption = self
+            .resumption_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .is_some();
+        let was_capturing = self.capturing_live.swap(false, Ordering::AcqRel);
+        let was_active_mode = self.active_mode.swap(MODE_IDLE, Ordering::AcqRel) != MODE_IDLE;
+        self.task_bus.reset_live_session_taint();
+
+        let live_was_active =
+            was_connected || was_capturing || was_active_mode || had_resumption;
+        if live_was_active {
+            self.audio.set_playout_jitter_ms(0);
+            self.audio.set_playback_keepalive(false);
+            let _ = self.audio.clear_playback();
+            if was_active_mode {
+                (self.on_reset_ptt)();
+            }
+            if !prev_conv_id.is_empty() {
+                self.runtime.update_input_axis(&prev_conv_id, InputAxis::Off);
+                self.runtime
+                    .update_speech_axis(&prev_conv_id, SpeechAxis::Silent);
+                self.runtime
+                    .emit_conversation_event(&prev_conv_id, |ev_seq| AgentEvent::SpeechStopped {
+                        turn_id: String::new(),
+                        seq: ev_seq,
+                    });
+            }
+        }
+        let _ = self.cmd_tx.send(LiveCommand::ResetForConversationSwitch {
+            seq,
+            discard_active_turn,
+        });
     }
 
     pub(crate) fn on_settings_updated(&self, settings: AppSettings) {
@@ -476,24 +518,76 @@ impl LiveCoordinator {
         {
             handle.abort();
         }
-        let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let changed = *guard != LiveSessionState::Disconnected;
-            *guard = LiveSessionState::Disconnected;
-            changed
-        };
-        if changed {
-            let conv_id = (self.active_conversation_id)();
-            if !conv_id.is_empty() {
-                self.runtime.emit_conversation_event(&conv_id, |ev_seq| {
-                    AgentEvent::LiveSessionStateChanged {
-                        turn_id: String::new(),
-                        seq: ev_seq,
-                        state: LiveSessionState::Disconnected,
-                    }
-                });
-            }
-        }
+        let conv_id = (self.active_conversation_id)();
+        let _ = transition_live_state_force_disconnect(
+            &self.state,
+            &self.emergency_stop_seq,
+            &self.runtime,
+            &conv_id,
+        );
+    }
+}
+
+/// Atomically bumps `emergency_stop_seq`, sets `LiveSessionState::Disconnected`, and emits
+/// `AgentEvent::LiveSessionStateChanged` while holding `state` (with `conv_id` resolved
+/// beforehand so lock order strictly stays `routing -> state -> conversation_seqs`).
+fn transition_live_state_force_disconnect(
+    state: &Mutex<LiveSessionState>,
+    emergency_stop_seq: &AtomicU64,
+    runtime: &AgentRuntime,
+    conv_id: &str,
+) -> u64 {
+    transition_live_state_force_disconnect_checked(state, emergency_stop_seq, runtime, conv_id).0
+}
+
+fn transition_live_state_force_disconnect_checked(
+    state: &Mutex<LiveSessionState>,
+    emergency_stop_seq: &AtomicU64,
+    runtime: &AgentRuntime,
+    conv_id: &str,
+) -> (u64, bool) {
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    let next_seq = emergency_stop_seq
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let changed = *guard != LiveSessionState::Disconnected;
+    *guard = LiveSessionState::Disconnected;
+    if changed && !conv_id.is_empty() {
+        runtime.emit_conversation_event(conv_id, |ev_seq| AgentEvent::LiveSessionStateChanged {
+            turn_id: String::new(),
+            seq: ev_seq,
+            state: LiveSessionState::Disconnected,
+        });
+    }
+    (next_seq, changed)
+}
+
+/// Atomically updates `state` and emits `AgentEvent::LiveSessionStateChanged` under the same
+/// `state` mutex so event `seq` allocation order strictly matches state mutation order.
+fn transition_live_state_guarded(
+    state: &Mutex<LiveSessionState>,
+    emergency_stop_seq: &AtomicU64,
+    processed_estop_seq: u64,
+    next: LiveSessionState,
+    runtime: &AgentRuntime,
+    conv_id: &str,
+) {
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    if next != LiveSessionState::Disconnected
+        && processed_estop_seq < emergency_stop_seq.load(Ordering::Acquire)
+    {
+        return;
+    }
+    if *guard == next {
+        return;
+    }
+    *guard = next;
+    if !conv_id.is_empty() {
+        runtime.emit_conversation_event(conv_id, |ev_seq| AgentEvent::LiveSessionStateChanged {
+            turn_id: String::new(),
+            seq: ev_seq,
+            state: next,
+        });
     }
 }
 
@@ -517,32 +611,22 @@ struct LiveActorCtx {
 
 impl LiveActorCtx {
     fn set_state(&self, processed_estop_seq: u64, next: LiveSessionState) {
-        let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if next != LiveSessionState::Disconnected
-                && processed_estop_seq < self.emergency_stop_seq.load(Ordering::Acquire)
-            {
-                return;
-            }
-            if *guard == next {
-                false
-            } else {
-                *guard = next;
-                true
-            }
-        };
-        if changed {
-            let conv_id = self.active_conv_id();
-            if !conv_id.is_empty() {
-                self.deps.runtime.emit_conversation_event(&conv_id, |seq| {
-                    AgentEvent::LiveSessionStateChanged {
-                        turn_id: String::new(),
-                        seq,
-                        state: next,
-                    }
-                });
-            }
-        }
+        let conv_id = self.active_conv_id();
+        transition_live_state_guarded(
+            &self.state,
+            &self.emergency_stop_seq,
+            processed_estop_seq,
+            next,
+            &self.deps.runtime,
+            &conv_id,
+        );
+    }
+
+    fn confirm_disconnected_state(&self) {
+        self.set_state(
+            self.emergency_stop_seq.load(Ordering::Acquire),
+            LiveSessionState::Disconnected,
+        );
     }
 
     fn get_state(&self) -> LiveSessionState {
@@ -694,6 +778,7 @@ impl LiveActorCtx {
 
 struct LiveTurnAccumulator {
     turn_id: String,
+    conversation_id: String,
     provenance: InputProvenance,
     user_transcript: String,
     assistant_transcript: String,
@@ -702,10 +787,11 @@ struct LiveTurnAccumulator {
 }
 
 impl LiveTurnAccumulator {
-    fn new(provenance: InputProvenance) -> Self {
+    fn new(conversation_id: String, provenance: InputProvenance) -> Self {
         let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
         Self {
             turn_id: format!("live-turn-{nonce}"),
+            conversation_id,
             provenance,
             user_transcript: String::new(),
             assistant_transcript: String::new(),
@@ -1052,16 +1138,46 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
     if st.has_pending_emergency_stop(ctx)
         && !matches!(
             cmd,
-            LiveCommand::EmergencyStop { .. } | LiveCommand::SettingsUpdated(_)
+            LiveCommand::EmergencyStop { .. }
+                | LiveCommand::ResetForConversationSwitch { .. }
+                | LiveCommand::SettingsUpdated(_)
         )
     {
         return;
     }
     match cmd {
         LiveCommand::ApprovalPause => {
-            // Required-2: symmetric idempotency guard against stale queued ApprovalPause
-            // arriving after a rapid approval resolution already cleared `approval_paused`.
+            // Required-2 & M5-PR3 Required-3: symmetric idempotency guard against stale queued
+            // ApprovalPause arriving after a rapid approval resolution already cleared
+            // `approval_paused` — STILL clear any stale `awaiting_playback_drain` so a later
+            // 25ms tick cannot mis-clear the next turn's speech!
             if !ctx.approval_paused.load(Ordering::Acquire) {
+                if st.awaiting_playback_drain {
+                    st.clear_playback_drain_wait();
+                    if !st.server_turn_in_flight && !ctx.deps.audio.playback_cursor().is_playing {
+                        let conv_id = ctx.active_conv_id();
+                        if !conv_id.is_empty() {
+                            ctx.deps
+                                .runtime
+                                .update_speech_axis(&conv_id, SpeechAxis::Silent);
+                            ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
+                                AgentEvent::SpeechStopped {
+                                    turn_id: String::new(),
+                                    seq,
+                                }
+                            });
+                        }
+                        if st.client.is_some() && st.input_mode == MODE_IDLE {
+                            let settings = ctx.load_settings();
+                            ctx.set_state(
+                                st.processed_emergency_stop_seq,
+                                LiveSessionState::Ready,
+                            );
+                            st.idle_sleep_deadline =
+                                Some(Instant::now() + ctx.idle_sleep_duration(&settings));
+                        }
+                    }
+                }
                 return;
             }
             st.approval_paused = true;
@@ -1136,12 +1252,27 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                 return;
             }
             st.approval_paused = false;
+            st.clear_playback_drain_wait();
             release_old_turn_barge_in_gate(st);
             st.turn_epoch = ctx.deps.audio.playback_epoch();
             // Never auto-reopen microphone or hands-free after approval resolves.
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             ctx.capturing_live.store(false, Ordering::Release);
+            if !st.server_turn_in_flight && !ctx.deps.audio.playback_cursor().is_playing {
+                let conv_id = ctx.active_conv_id();
+                if !conv_id.is_empty() {
+                    ctx.deps
+                        .runtime
+                        .update_speech_axis(&conv_id, SpeechAxis::Silent);
+                    ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
+                        AgentEvent::SpeechStopped {
+                            turn_id: String::new(),
+                            seq,
+                        }
+                    });
+                }
+            }
             if st.client.is_some() {
                 let settings = ctx.load_settings();
                 ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Ready);
@@ -1192,7 +1323,10 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     .update_input_axis(&conv_id, InputAxis::PttListening);
             }
 
-            st.active_turn = Some(LiveTurnAccumulator::new(InputProvenance::UserVoice));
+            st.active_turn = Some(LiveTurnAccumulator::new(
+                conv_id,
+                InputProvenance::UserVoice,
+            ));
             st.turn_epoch = ctx.deps.audio.playback_epoch();
 
             if st.client.is_none() {
@@ -1236,10 +1370,12 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.input_mode = MODE_HANDS_FREE;
             st.activity_is_hands_free = true;
             ctx.active_mode.store(MODE_HANDS_FREE, Ordering::Release);
+            let conv_id = ctx.active_conv_id();
             if let Some(turn) = st.active_turn.as_mut() {
                 turn.provenance = InputProvenance::UserVoiceHandsFree;
             } else {
                 st.active_turn = Some(LiveTurnAccumulator::new(
+                    conv_id.clone(),
                     InputProvenance::UserVoiceHandsFree,
                 ));
             }
@@ -1250,7 +1386,6 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             }
             let now = Instant::now();
             st.hands_free_silence_deadline = Some(now + ctx.hands_free_silence_duration(&settings));
-            let conv_id = ctx.active_conv_id();
             if !conv_id.is_empty() {
                 ctx.deps.task_bus.mark_live_session_tainted(&conv_id);
                 ctx.deps
@@ -1366,7 +1501,9 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.clear_playback_drain_wait();
             st.cancel_pending_connect();
             st.uplink_pcm_buf.clear();
-            st.approval_paused = false;
+            // Preserve active global approval ironwall state (e.g. pending approval in another
+            // conversation) rather than clearing it on conversation switch.
+            st.approval_paused = ctx.approval_paused.load(Ordering::Acquire);
             st.pending_hold_ended = false;
             st.hands_free_voice_detected = false;
             st.activity_open = false;
@@ -1396,10 +1533,69 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             if !conv_id.is_empty() {
                 ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
             }
-            ctx.set_state(
-                st.processed_emergency_stop_seq,
-                LiveSessionState::Disconnected,
-            );
+            ctx.confirm_disconnected_state();
+        }
+        LiveCommand::ResetForConversationSwitch {
+            seq,
+            discard_active_turn,
+        } => {
+            st.processed_emergency_stop_seq = st.processed_emergency_stop_seq.max(seq);
+            st.clear_playback_drain_wait();
+            st.cancel_pending_connect();
+            st.uplink_pcm_buf.clear();
+            // Preserve active global approval ironwall state (e.g. pending approval in another
+            // conversation) rather than clearing it on conversation switch.
+            st.approval_paused = ctx.approval_paused.load(Ordering::Acquire);
+            st.pending_hold_ended = false;
+            st.hands_free_voice_detected = false;
+            st.effective_speech_samples_in_activity = 0;
+            st.activity_is_hands_free = false;
+            st.activity_open = false;
+            st.server_turn_in_flight = false;
+            st.awaiting_old_turn_end = false;
+            st.new_turn_uplink_sent_after_barge_in = false;
+            st.old_turn_drain_deadline = None;
+            let was_active_mode = st.input_mode != MODE_IDLE;
+            st.input_mode = MODE_IDLE;
+            ctx.active_mode.store(MODE_IDLE, Ordering::Release);
+            st.hands_free_silence_deadline = None;
+            st.hands_free_last_voice_at = None;
+            st.idle_sleep_deadline = None;
+            *ctx.resumption_handle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            ctx.stop_mic_awaited().await;
+            if was_active_mode {
+                (ctx.deps.on_reset_ptt)();
+            }
+            let _ = ctx.deps.audio.clear_playback();
+            st.turn_epoch = ctx.deps.audio.playback_epoch();
+            ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
+            ctx.deps.task_bus.reset_live_session_taint();
+            if discard_active_turn {
+                if let Some(turn) = st.active_turn.take()
+                    && !turn.conversation_id.is_empty()
+                {
+                    ctx.deps
+                        .runtime
+                        .emit_conversation_event(&turn.conversation_id, |s| {
+                            AgentEvent::DraftCancelled {
+                                turn_id: turn.turn_id,
+                                seq: s,
+                            }
+                        });
+                }
+            } else {
+                // Strictly persists interrupted turn into its bound `turn.conversation_id`
+                // (old conversation A), NEVER into the newly active conversation B.
+                persist_active_turn(ctx, st, true, Some(InterruptReason::UserCancel));
+            }
+            if let Some(mut client) = st.client.take() {
+                client.shutdown().await;
+            }
+            ctx.deps.audio.set_playout_jitter_ms(0);
+            ctx.deps.audio.set_playback_keepalive(false);
+            ctx.confirm_disconnected_state();
         }
         LiveCommand::SettingsUpdated(settings) => {
             if settings.voice.voice_transport_mode != VoiceTransportMode::Live {
@@ -1431,16 +1627,20 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                 ctx.deps.audio.set_playback_keepalive(false);
 
                 let stale_turn = st.active_turn.take();
-                let conv_id = ctx.active_conv_id();
-                if !conv_id.is_empty() {
-                    if let Some(turn) = stale_turn {
-                        ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
+                if let Some(turn) = stale_turn
+                    && !turn.conversation_id.is_empty()
+                {
+                    ctx.deps
+                        .runtime
+                        .emit_conversation_event(&turn.conversation_id, |seq| {
                             AgentEvent::DraftCancelled {
                                 turn_id: turn.turn_id,
                                 seq,
                             }
                         });
-                    }
+                }
+                let conv_id = ctx.active_conv_id();
+                if !conv_id.is_empty() {
                     ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
                     ctx.deps
                         .runtime
@@ -1528,6 +1728,7 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
 
                 if st.active_turn.is_none() {
                     st.active_turn = Some(LiveTurnAccumulator::new(
+                        ctx.active_conv_id(),
                         InputProvenance::UserVoiceHandsFree,
                     ));
                 }
@@ -1621,7 +1822,12 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             );
             if ctx.get_state() != LiveSessionState::Speaking {
                 ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Speaking);
-                let conv_id = ctx.active_conv_id();
+                let conv_id = st
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.conversation_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ctx.active_conv_id());
                 if !conv_id.is_empty() {
                     ctx.deps.runtime.update_speech_axis(
                         &conv_id,
@@ -1657,7 +1863,7 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             ctx.deps.task_bus.observe_input_transcription(&text);
             if let Some(turn) = st.active_turn.as_mut() {
                 append_transcript(&mut turn.user_transcript, &text);
-                let conv_id = ctx.active_conv_id();
+                let conv_id = turn.conversation_id.clone();
                 if !conv_id.is_empty() {
                     let stable = if finished {
                         turn.user_transcript.clone()
@@ -1696,10 +1902,10 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
                 } else {
                     InputProvenance::UserVoice
                 };
-                LiveTurnAccumulator::new(prov)
+                LiveTurnAccumulator::new(ctx.active_conv_id(), prov)
             });
             append_transcript(&mut turn.assistant_transcript, &text);
-            let conv_id = ctx.active_conv_id();
+            let conv_id = turn.conversation_id.clone();
             if !conv_id.is_empty() {
                 let segment = SpeechSegment {
                     segment_id: turn.segment_id.clone(),
@@ -1730,6 +1936,7 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
         }
         LiveSessionEvent::TurnComplete => {
             if st.approval_paused || ctx.approval_paused.load(Ordering::Acquire) {
+                st.clear_playback_drain_wait();
                 st.server_turn_in_flight = false;
                 release_old_turn_barge_in_gate(st);
                 if st.client.is_some() {
@@ -1982,8 +2189,24 @@ async fn exit_hands_free_to_warm_standby(
         ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
     }
     if st.client.is_some() {
-        ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Ready);
-        st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(settings));
+        let still_speaking = st.server_turn_in_flight
+            || st.awaiting_playback_drain
+            || ctx.deps.audio.playback_cursor().is_playing;
+        if still_speaking {
+            // Required-3: stay in `Speaking` while model reply or tail audio is still playing
+            // out; `finish_turn_playback_drain` will transition to `Ready` & arm idle sleep once
+            // the playback ring actually drains.
+            if !st.server_turn_in_flight && !st.awaiting_playback_drain {
+                st.awaiting_playback_drain = true;
+                st.playback_drain_deadline =
+                    Some(Instant::now() + ctx.playback_drain_failsafe_duration());
+            }
+            ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Speaking);
+            st.idle_sleep_deadline = None;
+        } else {
+            ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Ready);
+            st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(settings));
+        }
     }
 }
 
@@ -2052,7 +2275,7 @@ fn persist_active_turn(
     let Some(turn) = st.active_turn.take() else {
         return;
     };
-    let conv_id = ctx.active_conv_id();
+    let conv_id = turn.conversation_id.clone();
     if conv_id.is_empty() {
         return;
     }
@@ -2075,7 +2298,9 @@ fn persist_active_turn(
         interrupt_reason,
         usage: turn.usage,
     };
-    if let Err(err) = ctx.deps.runtime.persist_live_turn(req) {
+    if let Err(err) = ctx.deps.runtime.persist_live_turn(req)
+        && !matches!(err, AgentError::Storage(StorageError::NotFound(_)))
+    {
         (ctx.deps.on_notice)(
             "live_persist_failed".to_owned(),
             format!("Live 对话持久化失败：{err}"),
@@ -2223,16 +2448,18 @@ async fn trigger_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: Strin
     ctx.fallback_active.store(true, Ordering::Release);
     ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Fallback);
 
+    if let Some(turn) = dropped_turn
+        && !turn.conversation_id.is_empty()
+    {
+        ctx.deps
+            .runtime
+            .emit_conversation_event(&turn.conversation_id, |seq| AgentEvent::DraftCancelled {
+                turn_id: turn.turn_id,
+                seq,
+            });
+    }
     let conv_id = ctx.active_conv_id();
     if !conv_id.is_empty() {
-        if let Some(turn) = dropped_turn {
-            ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
-                AgentEvent::DraftCancelled {
-                    turn_id: turn.turn_id,
-                    seq,
-                }
-            });
-        }
         if !still_capturing {
             ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
         }
@@ -4032,6 +4259,424 @@ mod tests {
                 })
                 .await,
                 "bounded failsafe must clear stalled playback ring and return to Silent/Ready"
+            );
+
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
+        });
+    }
+
+    /// M5-PR3 [Required-1]: Switching / creating / deleting the active conversation while Live is
+    /// speaking or awaiting playback drain MUST immediately clear playback, reset `LiveSessionState`
+    /// to `Disconnected`, clear `resumption_handle`, and NEVER write Conversation A's turn into
+    /// Conversation B's SQLite table.
+    #[test]
+    fn m5_pr3_required_1_conversation_reset_isolates_live_turn_and_never_cross_writes_sqlite() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) = spawn_scripted_live_server(0).await;
+            let handle = tokio::runtime::Handle::current();
+            let (audio_engine, virtual_out) =
+                AudioEngine::with_virtual_output_for_test(24_000, 96_000);
+            let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-live-coord-conv-switch-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let store = Arc::new(SqliteConversationStore::open(dir.join("live.sqlite")).unwrap());
+            store.create_conversation("conv-a", "Conv A", 1000).unwrap();
+            store.create_conversation("conv-b", "Conv B", 1001).unwrap();
+            let settings = Arc::new(JsonSettingsStore::new(dir.join("settings.json")));
+            let mut app_settings = AppSettings::default();
+            app_settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+            app_settings.provider.force_direct = true;
+            settings.save_settings(&app_settings).unwrap();
+
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockLiveConvSwitch".into(),
+            ))));
+            let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+            let runtime = AgentRuntime::new(
+                Arc::clone(&store) as Arc<dyn ConversationStore>,
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Arc::clone(&secrets),
+                blobs,
+                Arc::new(MockLlmProvider::new()),
+                Arc::new(ToolRegistry::new()),
+                AgentRuntimeConfig::default(),
+            );
+            let audio = Arc::new(audio_engine);
+            let active_conv = Arc::new(Mutex::new("conv-a".to_owned()));
+            let ptt_resets = Arc::new(AtomicU64::new(0));
+            let notices = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let shutdown = CancellationToken::new();
+
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+                Arc::new(|_, _| {}),
+            );
+            let active_conv_reader = Arc::clone(&active_conv);
+            let ptt_reset_clone = Arc::clone(&ptt_resets);
+            let notice_clone = Arc::clone(&notices);
+            let coordinator = LiveCoordinator::spawn(
+                &handle,
+                LiveCoordinatorDeps {
+                    runtime: runtime.clone(),
+                    task_bus,
+                    audio: Arc::clone(&audio),
+                    settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                    secrets,
+                    memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+                    voice_mock_mode: Arc::new(AtomicBool::new(true)),
+                    active_conversation_id: Arc::new(move || {
+                        active_conv_reader.lock().unwrap().clone()
+                    }),
+                    on_reset_ptt: Arc::new(move || {
+                        ptt_reset_clone.fetch_add(1, Ordering::AcqRel);
+                    }),
+                    on_fallback: Arc::new(|_| {}),
+                    on_notice: Arc::new(move |c, m| {
+                        notice_clone.lock().unwrap().push((c, m));
+                    }),
+                },
+                shutdown.clone(),
+            );
+            coordinator.set_endpoint_override(Some(ws_url));
+            coordinator.set_timing_overrides(
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_millis(50)),
+            );
+
+            // 1. Start Live turn in Conv A -> enters Speaking & awaits playback drain (ring undrained).
+            let flush_before = virtual_out.flush_seq();
+            coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            coordinator.on_ptt_hold_engaged();
+            coordinator.push_capture_frame(&[280i16; 640], true, 0.25);
+            coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    store.list_turns("conv-a").unwrap().len() == 1
+                        && virtual_out.flush_seq() > flush_before
+                        && audio.playback_cursor().is_playing
+                })
+                .await
+            );
+            assert_eq!(coordinator.state(), LiveSessionState::Speaking);
+            assert_eq!(coordinator.resumption_handle().as_deref(), Some("resume-h-1"));
+
+            // 2. Switch conversation Conv A -> Conv B while Conv A is mid-playback drain!
+            coordinator.on_conversation_reset(false);
+            *active_conv.lock().unwrap() = "conv-b".to_owned();
+
+            // Synchronously disconnected, playback cleared, resumption_handle wiped, axes reset.
+            assert_eq!(coordinator.state(), LiveSessionState::Disconnected);
+            assert!(!audio.playback_cursor().is_playing);
+            assert_eq!(coordinator.resumption_handle(), None);
+            assert_eq!(runtime.state_axes().speech, SpeechAxis::Silent);
+            assert_eq!(runtime.state_axes().input, InputAxis::Off);
+
+            // Wait several ticks -> Conv B must remain 100% clean (0 turns, Disconnected).
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(coordinator.state(), LiveSessionState::Disconnected);
+            assert_eq!(
+                store.list_turns("conv-b").unwrap().len(),
+                0,
+                "Conv A turn MUST NEVER leak into Conv B SQLite"
+            );
+            assert_eq!(store.list_turns("conv-a").unwrap().len(), 1);
+
+            // 3. Mid-utterance active turn in Conv B, then delete Conv B -> discard_active_turn = true
+            //    must NOT write into newly active Conv C and must produce 0 live_persist_failed notices.
+            store.create_conversation("conv-c", "Conv C", 1002).unwrap();
+            coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            coordinator.on_ptt_latched();
+            coordinator.push_capture_frame(&[300i16; 640], true, 0.25);
+            coordinator.on_conversation_reset(true);
+            assert!(store.delete_conversation("conv-b").unwrap());
+            *active_conv.lock().unwrap() = "conv-c".to_owned();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(coordinator.state(), LiveSessionState::Disconnected);
+            assert_eq!(store.list_turns("conv-c").unwrap().len(), 0);
+            assert!(
+                !notices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(code, _)| code == "live_persist_failed"),
+                "deleting active conversation must not emit live_persist_failed notice"
+            );
+            assert!(ptt_resets.load(Ordering::Acquire) >= 1);
+
+            coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            shutdown.cancel();
+            server_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// M5-PR3 [Required-2]: Concurrent `transition_live_state_guarded` vs
+    /// `transition_live_state_force_disconnect` + state readers MUST never deadlock and MUST
+    /// preserve strict `seq` ordering so `SessionProjection.live_session_state` ALWAYS converges
+    /// to `Disconnected` after the final emergency stop.
+    #[test]
+    fn m5_pr3_required_2_atomic_state_lock_prevents_seq_reordering_and_stale_projection() {
+        use furifuri_core::{
+            CoalescerConfig, StateAxesSnapshot, UiPatchCoalescer, project_agent_event,
+        };
+
+        let rt = test_rt();
+        rt.block_on(async {
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("atomic-seq", &handle);
+            let mut event_rx = fx.runtime.subscribe_events();
+            let coalescer = Arc::new(Mutex::new(UiPatchCoalescer::new(CoalescerConfig::clamped(
+                16,
+            ))));
+            coalescer.lock().unwrap().hydrate_conversation(
+                "conv-live-1",
+                Vec::new(),
+                StateAxesSnapshot::default(),
+            );
+
+            let state = Arc::new(Mutex::new(LiveSessionState::Disconnected));
+            let estop_seq = Arc::new(AtomicU64::new(0));
+
+            let coal_pump = Arc::clone(&coalescer);
+            let pump = tokio::spawn(async move {
+                let mut seq_cursor = 0u64;
+                let mut ts = 1_000u64;
+                while let Ok(ev) = event_rx.recv().await {
+                    let streams = project_agent_event(&ev, &mut seq_cursor);
+                    let mut c = coal_pump.lock().unwrap();
+                    for se in streams {
+                        ts += 1;
+                        let _ = c.ingest(se, ts);
+                    }
+                }
+            });
+
+            // Hammer guarded state writes concurrently with forced emergency disconnects and
+            // simulated hydration reads (`state.lock()`), then finish with a final force disconnect.
+            let mut workers = Vec::new();
+            for worker_id in 0..4u64 {
+                let st_w = Arc::clone(&state);
+                let es_w = Arc::clone(&estop_seq);
+                let rt_w = fx.runtime.clone();
+                workers.push(std::thread::spawn(move || {
+                    let states = [
+                        LiveSessionState::Connecting,
+                        LiveSessionState::Listening,
+                        LiveSessionState::Speaking,
+                        LiveSessionState::Ready,
+                    ];
+                    for i in 0..150u64 {
+                        let processed = es_w.load(Ordering::Acquire);
+                        let target = states[((worker_id + i) as usize) % states.len()];
+                        transition_live_state_guarded(
+                            &st_w,
+                            &es_w,
+                            processed,
+                            target,
+                            &rt_w,
+                            "conv-live-1",
+                        );
+                        if i % 15 == 0 {
+                            let _ = transition_live_state_force_disconnect(
+                                &st_w,
+                                &es_w,
+                                &rt_w,
+                                "conv-live-1",
+                            );
+                        }
+                    }
+                }));
+            }
+            for w in workers {
+                w.join().expect("worker thread must not panic or deadlock");
+            }
+
+            // Final authoritative emergency stop -> both state AND projection MUST end at Disconnected.
+            let _ = transition_live_state_force_disconnect(
+                &state,
+                &estop_seq,
+                &fx.runtime,
+                "conv-live-1",
+            );
+            assert_eq!(*state.lock().unwrap(), LiveSessionState::Disconnected);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coalescer.lock().unwrap().get_snapshot().live_session_state
+                        == LiveSessionState::Disconnected
+                })
+                .await,
+                "projection live_session_state MUST converge strictly to Disconnected"
+            );
+
+            pump.abort();
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+        });
+    }
+
+    /// M5-PR3 [Required-3]:
+    /// 1. Tapping PTT to exit Hands-Free while model audio is still draining keeps
+    ///    `LiveSessionState::Speaking` (never prematurely jumping to `Ready`) until the ring
+    ///    actually drains, then transitions to `Ready` + `SpeechAxis::Silent`.
+    /// 2. Rapid `enter_approval_pause() -> exit_approval_pause()` during playback drain clears
+    ///    `awaiting_playback_drain` even on the early-return path so subsequent 25ms ticks never
+    ///    mis-clear a newly started speaking turn.
+    #[test]
+    fn m5_pr3_required_3_hands_free_tap_exit_keeps_speaking_and_rapid_approval_clears_drain() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) = spawn_scripted_live_server(0).await;
+            let handle = tokio::runtime::Handle::current();
+            let (audio_engine, virtual_out) =
+                AudioEngine::with_virtual_output_for_test(24_000, 96_000);
+            let fx = TestFixture::new_with_audio("req3-drain-races", &handle, Arc::new(audio_engine));
+            fx.coordinator.set_endpoint_override(Some(ws_url));
+            fx.coordinator.set_timing_overrides(
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_millis(50)),
+            );
+
+            // --- Part A: Tap-to-Latch Hands-Free -> TurnComplete while ring undrained -> tap exit ---
+            let flush_before = virtual_out.flush_seq();
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[260i16; 640], true, 0.25);
+
+            // Wait for VAD hangover (50ms) -> server reply + TurnComplete with ring undrained.
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 1
+                        && virtual_out.flush_seq() > flush_before
+                        && fx.audio.playback_cursor().is_playing
+                })
+                .await
+            );
+            assert_eq!(fx.coordinator.state(), LiveSessionState::Speaking);
+
+            // User taps PTT to exit Hands-Free while tail audio is STILL playing out!
+            fx.coordinator.on_ptt_ended(true);
+            assert!(
+                wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(fx.runtime.state_axes().input, InputAxis::Off);
+            assert_eq!(
+                fx.coordinator.state(),
+                LiveSessionState::Speaking,
+                "exiting hands-free while tail audio is draining MUST preserve LiveSessionState::Speaking"
+            );
+            assert!(matches!(
+                fx.runtime.state_axes().speech,
+                SpeechAxis::Speaking { .. }
+            ));
+
+            // Drain virtual playback ring -> now transitions cleanly to Silent & Ready!
+            assert!(virtual_out.drain_all() > 0);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Ready
+                        && fx.runtime.state_axes().speech == SpeechAxis::Silent
+                })
+                .await
+            );
+
+            // --- Part B: Rapid enter_approval_pause -> exit_approval_pause during playback drain ---
+            let flush_before_t2 = virtual_out.flush_seq();
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[280i16; 640], true, 0.25);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 2
+                        && virtual_out.flush_seq() > flush_before_t2
+                        && fx.audio.playback_cursor().is_playing
+                })
+                .await
+            );
+            assert_eq!(fx.coordinator.state(), LiveSessionState::Speaking);
+
+            // Fire rapid enter + immediate exit BEFORE actor runs ApprovalPause (hits early-return path).
+            fx.coordinator.enter_approval_pause();
+            fx.coordinator.exit_approval_pause();
+
+            // Must converge cleanly to Ready + Silent with zero stuck drain flag.
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Ready
+                        && fx.runtime.state_axes().speech == SpeechAxis::Silent
+                        && !fx.audio.playback_cursor().is_playing
+                })
+                .await
+            );
+
+            // Now start Turn 3 and verify subsequent 25ms ticks NEVER prematurely clear Turn 3's Speaking!
+            let flush_before_t3 = virtual_out.flush_seq();
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[300i16; 640], true, 0.25);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 3
+                        && virtual_out.flush_seq() > flush_before_t3
+                        && fx.audio.playback_cursor().is_playing
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                fx.coordinator.state(),
+                LiveSessionState::Speaking,
+                "stale awaiting_playback_drain from Turn 2 must never kill Turn 3 Speaking"
+            );
+            assert!(virtual_out.drain_all() > 0);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Ready
+                        && fx.runtime.state_axes().speech == SpeechAxis::Silent
+                })
+                .await
             );
 
             fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
