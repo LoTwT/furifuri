@@ -4,7 +4,11 @@ import {
   type JsBackgroundTaskSnapshot,
   type JsSessionProjection,
 } from "furifuri-native";
-import { applyClientPatchBatch, emptyProjection } from "./window-store";
+import {
+  applyClientPatchBatch,
+  emptyProjection,
+  getActiveBackgroundTasksForConversation,
+} from "./window-store";
 
 function makeTask(
   taskId: string,
@@ -136,5 +140,16 @@ for (const platform of ["macos", "windows"] as const) {
     expect(client.backgroundTasks?.some((t) => t.taskId === "bg-b")).toBe(true);
     expect(client.backgroundTasks?.some((t) => t.taskId === "bg-a")).toBe(false);
     expect(client.backgroundTasks?.some((t) => t.taskId === "done-19")).toBe(true);
+
+    // M5-PR3 Follow-up-2: empty active conversationId MUST fail-closed (never leak unattributed/foreign tasks).
+    const emptyConvTasks = getActiveBackgroundTasksForConversation({
+      ...emptyProjection(),
+      conversationId: "",
+      backgroundTasks: [
+        makeTask("bg-empty-conv", "running", { conversationId: "" }),
+        makeTask("bg-foreign-conv", "running", { conversationId: "conv-1" }),
+      ],
+    });
+    expect(emptyConvTasks).toEqual([]);
   });
 }

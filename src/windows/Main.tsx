@@ -44,6 +44,7 @@ import {
   deleteConversation,
   deleteMemory,
   devPanelOpen,
+  getActiveBackgroundTasksForConversation,
   handleWindowEscape,
   interruptActiveTurn,
   isActiveTurnRunning,
@@ -624,6 +625,56 @@ export function MainWindow(props: MainWindowProps) {
               />
             ) : (
               <View class="flex-1 gap-3">
+                {() => {
+                  const activeTasks = getActiveBackgroundTasksForConversation(
+                    sessionProjection(),
+                  );
+                  if (activeTasks.length === 0) return null;
+                  const formatBgStatus = (status: string): string => {
+                    switch (status.toLowerCase()) {
+                      case "queued":
+                        return "排队中";
+                      case "awaiting_approval":
+                        return "待确认";
+                      case "running":
+                      default:
+                        return "执行中";
+                    }
+                  };
+                  return (
+                    <View
+                      testID="main-background-tasks-bar"
+                      class="px-3 py-2 rounded-lg border border-violet-500/30 bg-violet-500/10 flex-row flex-wrap items-center gap-2"
+                    >
+                      <View class="flex-row items-center gap-1.5">
+                        <View class="w-2 h-2 rounded-full bg-violet-500" />
+                        <Text
+                          testID="main-background-tasks-count"
+                          class="text-violet-600 text-xs font-semibold"
+                        >
+                          {`后台任务 · ${activeTasks.length} 项进行中`}
+                        </Text>
+                      </View>
+                      {activeTasks.map((task) => (
+                        <View
+                          testID={`main-bg-task-${task.taskId}`}
+                          class="px-2 py-0.5 rounded-full bg-background/85 border border-violet-500/30 flex-row items-center gap-1.5"
+                        >
+                          <Text
+                            class="text-foreground text-[11px] font-medium"
+                            style={{ numberOfLines: 1 }}
+                          >
+                            {task.label}
+                          </Text>
+                          <Text class="text-violet-600 text-[10px]">
+                            {`${formatBgStatus(task.status)}${task.requiresGui ? " · GUI" : ""}`}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  );
+                }}
+
                 <FrozenMarkdownStream
                   testID="main-markdown-stream"
                   blocks={() => sessionProjection().blocks}

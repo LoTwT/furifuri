@@ -24,7 +24,7 @@ use furifuri_core::OverlayHighlightKind;
 use nsh_core::prelude::{CallCx, Callback, JsError, JsObject, Registry, Spawned, Stop, module, spawn};
 
 use crate::agent_host::{self, DirtySignal};
-use crate::bridge_ui::{JsForegroundContext, JsSessionProjection, JsUiPatchBatch};
+use crate::bridge_ui::{JsForegroundContext, JsSessionProjection, JsStreamEvent, JsUiPatchBatch};
 use crate::bridge_voice::JsVoiceSettingsView;
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -2256,6 +2256,40 @@ impl AgentBridge {
         #[cfg(not(debug_assertions))]
         {
             false
+        }
+    }
+
+    /// Debug-only hook that ingests a `JsStreamEvent` into the shared `UiPatchCoalescer` and
+    /// immediately wakes active `subscribePatches` subscribers via `DirtySignal` (zero polling).
+    ///
+    /// Always returns an error in release builds (`#[cfg(not(any(debug_assertions, test)))]`).
+    pub(crate) fn emit_test_stream_event(event: JsStreamEvent) -> Result<bool, JsError> {
+        #[cfg(any(debug_assertions, test))]
+        {
+            let core_event = event.into_core()?;
+            let c = agent_host::shared_coalescer();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let accepted = {
+                let mut guard = c.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(
+                    guard.ingest(core_event, now_ms),
+                    furifuri_core::IngestResult::Accepted { .. }
+                )
+            };
+            if accepted {
+                agent_host::notify_patch_signal();
+            }
+            Ok(accepted)
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        {
+            let _ = event;
+            Err(JsError::Error(
+                "emit_test_stream_event is disabled in release builds".into(),
+            ))
         }
     }
 }

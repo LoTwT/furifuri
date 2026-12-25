@@ -1,6 +1,6 @@
-# Furifuri 架构设计（v4）
+# Furifuri 架构设计（v5）
 
-> **状态**：定稿（v4，已吸收 M0 / M1 / M2 / M3 / M4 全部实证与代码落地结论，作为 M4 收口与 M5 演进基准架构，详见 [M0 总览报告](references/m0-summary.md)、[M1 总览报告](references/m1-summary.md)、[M2 总览报告](references/m2-summary.md)、[M3 总览报告](references/m3-summary.md) 与 [M4 总览报告](references/m4-summary.md)）  
+> **状态**：定稿（v5，已吸收 M0 / M1 / M2 / M3 / M4 / M5 全部实证与代码落地结论，作为 M5 收口与后续演进基准架构，详见 [M0 总览报告](references/m0-summary.md)、[M1 总览报告](references/m1-summary.md)、[M2 总览报告](references/m2-summary.md)、[M3 总览报告](references/m3-summary.md)、[M4 总览报告](references/m4-summary.md) 与 [M5 总览报告](references/m5-summary.md)）  
 > **应用/仓库命名**：统一使用全称 `furifuri`（避免使用 `furi` 与开源项目混淆）  
 > **技术栈**：`nsh`（Native Shell `0.10.0`，`--template mixed`：TSX 表现层 + Rust 核心/原生扩展 `nshm`）  
 > **目标平台**：macOS（AppKit）+ Windows（Win32 / Direct2D）
@@ -15,8 +15,9 @@
 6. [Provider 抽象与开发期默认栈](#6-provider-抽象与开发期默认栈)
 7. [M3 桌面行动、按需看屏、轻量人设与长期记忆](#7-m3-桌面行动按需看屏轻量人设与长期记忆)
 8. [M4 动态风险引擎、语义树、点击穿透 Overlay 与受控桌面操控](#8-m4-动态风险引擎语义树点击穿透-overlay-与受控桌面操控)
-9. [安全、隐私与离线验证基准](#9-安全隐私与离线验证基准)
-10. [Phase 1–2 演进切片与 M0–M4 落地总览](#10-phase-12-演进切片与-m0m4-落地总览)
+9. [M5 多步加速、Talker/Thinker 全双工 Live、异步后台任务总线与审批铁壁](#9-m5-多步加速talkerthinker-全双工-live异步后台任务总线与审批铁壁)
+10. [安全、隐私与离线验证基准](#10-安全隐私与离线验证基准)
+11. [Phase 1–2 演进切片与 M0–M5 落地总览](#11-phase-12-演进切片与-m0m5-落地总览)
 
 ---
 
@@ -157,9 +158,9 @@ flowchart LR
 | 层级与窗口 | NSH 窗口类型 | 交互职责与默认行为 |
 |---|---|---|
 | **L0 托盘 + 可选微浮标** | 系统托盘 + 可开关小浮标槽位（`CompanionBadge`） | 首版默认仅托盘常驻零遮挡，微浮标设为内置可开关选项；M2 在 `App.tsx` 中以标量签名去重托盘更新，避免 30Hz 纯文本增量补丁触发系统托盘重建；后续悬浮球/桌宠皮肤直接挂载同一状态契约 |
-| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 固定透明外窗 **`420×232`**（M3-PR1 自 `420×168` 扩容以无裁剪容纳审批卡与隐私徽标）、语音状态、按需 25Hz 声纹波（仅可见态订阅）、实时草稿/同步字幕、Follow-up 倒计时、非抢焦点审批卡（500ms 防误触门控）与约 3s 自动消退的“已看屏”隐私微标，**不抢焦点**；**已确认默认位置**：**macOS 顶部居中（灵动岛位，支持刘海 `cutouts` 避让）**、**Windows 右下角托盘上方**；播完自动倒计时收起（悬停/固定保活，手动关闭防闪回直至新语音会话或新审批/新截屏令牌） |
+| **L1 `Capsule`（灵动胶囊/字幕卡）** | `<Window kind="panel" activate={false} workspaces="all" backdrop="hud" />` | 固定透明外窗 **`420×232`**（M3-PR1 自 `420×168` 扩容以无裁剪容纳审批卡与隐私徽标）、语音状态、按需 25Hz 声纹波（仅可见态订阅）、实时草稿/同步字幕、Follow-up 倒计时、Live 状态紧凑徽标（`Live 在线` / `Live 连接中` / `Live 聆听` / `Live 免提` / `Live 播报` / `Live 休眠` / `已回退级联`，由 `UiPatchCoalescer` 实时低频推送零轮询）、当前会话活跃后台任务计数徽标（`后台 N 项`）、非抢焦点审批卡（500ms 防误触门控）与约 3s 自动消退的“已看屏”隐私微标，**不抢焦点**且极端四重同屏组合仍严格守住 `420×232` 安全边界；**已确认默认位置**：**macOS 顶部居中（灵动岛位，支持刘海 `cutouts` 避让）**、**Windows 右下角托盘上方**；播完自动倒计时收起（悬停/固定保活，手动关闭防闪回直至新语音会话或新审批/新截屏令牌） |
 | **L1.5 `QuickAsk`（快输弹窗）** | `<Window kind="popup" />` | 全局快捷键唤起的 Spotlight 式文字/图片快输入口，获得焦点但不激活整个应用，失焦自动收起（解决非抢焦点窗口无法打字的问题）；默认快捷键避开 `Alt+Space`，首版采用 `mod+shift+k` 等可配置组合（冲突时显式提示并支持切换候选键）；macOS 零权限前台采集通过 `NSWorkspace` 稳定获取 `app_name` 与 `pid`，`window_title` 在未授权屏幕录制时静默省略，作为可选增强字段不阻塞焦点归还 |
-| **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、顶栏 `Flash ↔ Pro` 双档切换、长流式 Markdown/代码块/折叠思考与工具卡、助手卡片按需朗读（`VoiceBridge.speakBlock`）与 `Esc` 扩展打断（仅停朗读不污染 `InterruptedTurnInfo`）、历史会话、即时保存的完整语音/桌面安全/辅助功能/桌面操控/人设记忆设置与诊断面板（`SettingsPanel`） |
+| **L2 `Main`（完整对话面板）** | `<Window kind="normal" />` | 富文本/图片粘贴（附件芯片）与文件拖拽（`onPaste` / `onFileDrop` / `RichEditor`）、顶栏 `Flash ↔ Pro` 双档切换、当前会话活跃后台任务紧凑状态条（`queued`/`running`/`awaiting_approval`，按会话严格隔离）与独立 `bg-summary-*` 完成摘要卡、长流式 Markdown/代码块/折叠思考与工具卡、助手卡片按需朗读（`VoiceBridge.speakBlock`）与 `Esc` 扩展打断（仅停朗读不污染 `InterruptedTurnInfo`）、历史会话、即时保存的完整语音（含级联/Live 引擎切换与两档全局确认模式）/桌面安全/辅助功能/桌面操控/人设记忆设置与诊断面板（`SettingsPanel`） |
 | **L1.8 `Overlay`（点击穿透局部高亮窗）** | `<Window kind="overlay" activate={false} />` | M4-PR3 落地：按目标包围盒动态定位的紧凑局部透明穿透窗（永不铺满全屏，零点击拦截、零焦点抢占、支持多屏负坐标与顶边翻转标签）；支持琥珀金 `ApprovalPreview`（`即将操作 · ...`，伴随待审批 `target_rect` 出现并在批准/拒绝/急停时自动熄灭）与天青色 `Pointer`（`这里 · ...`，由只读 `highlight_element` 驱动并带 `500–8000ms` TTL 自动收起） |
 
 - **形变动画原则**：`Capsule` 使用固定尺寸透明大窗 + 内部布局动画 + 透明区点击穿透，避免每帧调整 OS 窗口外框造成卡顿。实测写法注意：`<Window pointerEvents="box-none" />` 为顶层 prop，内部 `<View>` 需写在 `style={{ pointerEvents: "box-none" }}` 中。
@@ -323,7 +324,93 @@ M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-
 
 ---
 
-## 9. 安全、隐私与离线验证基准
+## 9. M5 多步加速、Talker/Thinker 全双工 Live、异步后台任务总线与审批铁壁
+
+M5 在**全程零新增 Cargo crate（`Cargo.lock` 0 行改动）**、严守 `furifuri-voice` 仅依赖 `furifuri-core` + `furifuri-net` 分层红线、双目标 0 `aws-lc-sys` 与单一 `objc2 v0.6.5` 的前提下，通过 5 个垂直切片（`M5-PR0`、`M5-PR1`、`M5-PR2a`、`M5-PR2b`、`M5-PR3`）完成多步桌面加速与 **Talker（`gemini-live-1` `BidiGenerateContent`）/ Thinker（`AgentRuntime`）双轨全双工协同架构** 落地：
+
+```mermaid
+flowchart TB
+    subgraph Audio["本地全双工音频层 (furifuri-audio + furifuri-ptt)"]
+        A1["CaptureFrameSink (100Hz 16kHz PCM)"]
+        A2["live_uplink_blocked_for_approval 无锁原子门"]
+        A3["AudioEngine: AEC3 Keepalive + 70ms Live Jitter + ~2ms De-click + playback_cursor()"]
+    end
+
+    subgraph Talker["Talker 轨道 (LiveCoordinator + GeminiLiveClient)"]
+        T1["gemini-live-1 BidiGenerateContent WS (rustls/ring)"]
+        T2["Hold / Tap-to-Latch (250ms) + 5s Prebuffer + 45s Sleep + Lossless Cascade Fallback"]
+        T3["TurnComplete 播完对齐 (flush_playback -> !playback_cursor().is_playing)"]
+    end
+
+    subgraph Bus["LiveTaskBus (安全白名单 + 防自激 + 双向污染)"]
+        B1["4 工具机器白名单: delegate_task / task_status / cancel_task / recall_user_memories"]
+        B2["user_utterance_seq 防自激 + WHEN_IDLE 主动播报 + bg-summary-* 摘要卡"]
+    end
+
+    subgraph Thinker["Thinker 轨道 (AgentRuntime + SharedGuiLease)"]
+        K1["后台异步任务 (1 GUI + 2 non-GUI = 3 并发) + Semaphore(1) GUI 租约"]
+        K2["严格 1-Card FIFO 审批队列 + LiveAppForTurnLease (120s / 新轮双因子失效)"]
+        K3["Cascade STT 物理 PTT 专属审批路由 + EmergencyStop <= 80ms"]
+    end
+
+    A1 --> A2
+    A2 -->|常规 Live 上行| Talker
+    A2 -->|审批铁壁开启: 物理切上行| K3
+    Talker <-->|AudioChunk / Barge-in| A3
+    Talker <-->|ToolCall / WHEN_IDLE ToolResponse| Bus
+    Bus <-->|LiveDelegation 原话溯源 + 双向粘性污染| Thinker
+    K2 -.->|enter/exit_approval_pause + ApprovalPrompt Earcon| Talker
+```
+
+### 9.1 多步桌面加速、两档全局权限与缓存友好投影（`M5-PR0`）
+
+1. **两档全局权限模型与外部内容来源区分**：
+   - `DesktopSettings.approval_mode` 引入 `DesktopApprovalMode::{Strict, Relaxed}`（默认 `Strict`，`SettingsPanel` 提供即时保存「全局确认模式」并收敛 `max(tier_policy, legacy_setting)` 保持旧配置向后兼容）；
+   - `macos_ax.rs` 通过 BFS 祖先传播计算 `AxElementSnapshot.in_web_area`（识别 `AXWebArea` / `AXWebDialog`），配合 `is_external_content_app(bundle_id, app_name, in_web_area)`（缺失/空白 `bundle_id` 严格 fail-closed，覆盖主流浏览器、WebView、IM/协作与邮件客户端）将应用区分为「可信本地原生应用」与「外部内容应用」；
+   - 轮内采用 `effective_mode = turn_start_mode.stricter(live_mode)` 单向收紧防 TOCTOU：`relaxed` 模式允许受污染轮次对本地原生应用的非破坏性操作免重复弹窗（同时保留单轮单写防拼接上限），而对外部内容应用、`AXWebArea`、所有 L2 动作与 L3 不可降级红线（`AXSecureTextField`、`SensitiveAppPolicy`、`high_risk_sink`、系统/自身 PID）仍严格强审。
+2. **缓存友好 `read_ui` `K = 2` 只读投影压缩**：
+   - `build_gemini_request_body`（`crates/furifuri-agent/src/gemini.rs`）在不改写 SQLite 历史的前提下，对历史已完成轮次的全部 `read_ui` `FunctionResponse` 压缩为确定性单行 JSON 摘要（冻结跨轮前缀字节以保持 Prompt Caching 命中），活跃轮次内仅保留最新 **`K = 2`** 份完整 `read_ui` 语义树并压缩更早快照，全程保留 `wire_id`、`thoughtSignature` 与粘性污染标记。
+3. **`(owner_task_id, snapshot_id)` AX 快照所有权隔离与 `180s` 硬上限**：
+   - `SharedAxSnapshotCache` 升级为 16 项 LRU 按 `(owner_task_id, snapshot_id)` 隔离（所有操控工具强制校验当前轮次持有的非空 `snapshot_id`，跨轮/缺失快照在审批前快速失败且 0 弹窗）；初始 TTL `60s`，仅当非导航同窗操作成功且实测实时 `pid`、`window_title` 与元素坐标漂移 `<= 80pt` 时允许续期 `+60s`，严格封顶初始采集后 **`180s`** 硬上限；`OpenAppTool` 同步引入 `4s` 应用索引缓存并在未命中或启动失败时自动失效重扫。
+4. **`run_ui_sequence` 受控安全展开器（`1..=8` 步、`16` 加权配额）**：
+   - 新增 `RunUiSequenceTool`，在单次模型调用内批量展开 `1..=8` 步（支持 `press_element`、`focus_and_type`［含可选 `clear_first`］及至多 1 步仅可位于序列末尾的 `submit_element`），同窗连续操作一次审批聚合呈现、按步重验漂移与人类活动让渡；`AgentTool::ui_action_weight` 按实际步数加权扣减 `DEFAULT_MAX_UI_ACTIONS_PER_TURN = 16` 配额（封堵多步展开绕过）。
+
+### 9.2 Talker（`gemini-live-1`）全双工通道、音频硬化与播完对齐（`M5-PR1` + `M5-PR3`）
+
+1. **`GeminiLiveClient`（`crates/furifuri-voice/src/gemini_live.rs`）**：
+   - 严格位于 `furifuri-voice`（仅依赖 `furifuri-core` + `furifuri-net`），复用 `ws_proxy::connect_websocket`（直连 / HTTP `CONNECT` / `SOCKS5h` + `rustls/ring` 零 `aws-lc-sys`）与 `x-goog-api-key` 请求头鉴权，自定义脱敏 `Debug` 抹除 API Key 与代理凭据；
+   - 发送完整 `BidiGenerateContent` `setup` 帧（`AUDIO`、`speechConfig`、`systemInstruction`、`inputAudioTranscription`、`outputAudioTranscription`、`automaticActivityDetection.disabled: true`、`sessionResumption`、`contextWindowCompression.slidingWindow`、可选 `tools`），内置轮界 Barge-in 音频门控、`280ms` 有界排空兜底（`LIVE_BARGE_IN_DRAIN_FAILSAFE`）与 `<= 25ms` 硬关闭预算（`LIVE_SHUTDOWN_HARD_BUDGET`）。
+2. **`AudioEngine` 全双工硬化（`crates/furifuri-audio`）**：
+   - **AEC3 保活**：Live 活跃期间启用 `set_playback_keepalive(true)` 保持 `cpal` 输出流与 `sonora` AEC3 渲染参考跨轮收敛，休眠/断开/回退 Cascade 时立即恢复 `false` 与 `3000ms` 空闲释放；
+   - **动态 `70ms` Live 抖动缓冲**：默认 Cascade 保持 `0ms` 零停顿，Live 活跃期动态切换 `set_playout_jitter_ms(70)`，配合 `flush_playback()` 尾音即时释放与无锁 `~120ms` 防饿死兜底；
+   - **无锁 `~2ms` 线性淡出**：`clear_playback()` 推进 `playback_epoch` 时在实时回调线程执行零分配 `~2ms` 线性淡出消爆音，且 `push_playback_pcm_tagged` 严格拒绝过期 epoch 写入。
+3. **独立 `LiveCoordinator`、低频状态实时推送与 `TurnComplete` 播完对齐（`ext/furifuri-native/src/live_coordinator.rs`）**：
+   - `AgentHost` Tokio 池扩容至 `worker_threads(4)`，完全隔离 Live 状态机：复用 `250ms` Hold（松手即关麦、WS 热保持 `45s` 后进入 `Sleeping`）/ Tap-to-Latch（免提连说，本地 Rust VAD 切帧 + AEC3 Barge-in + `18s` 连续静音自动退出并重置 `PttRuntime`），非阻塞握手配 `5s` 16 kHz PCM 预缓冲，`GoAway`/断连按 `150ms`/`400ms` 退避续连，失败则无损转交 Cascade 零丢字；每轮经共享 `turn_alloc_lock` 原子落库 SQLite；
+   - **低频实时状态推送与会话隔离（`M5-PR3` 闭合 `M5-PR1 Follow-up-2`）**：`LiveSessionState` 每次跃迁（`Disconnected` / `Connecting` / `Ready` / `Listening` / `Speaking` / `Sleeping` / `Reconnecting` / `Fallback`）在持有 `state` 锁期间原子写态并发射 `AgentEvent::LiveSessionStateChanged`（先于锁外解析 `conversation_id` 严守 `routing -> state -> conversation_seqs` 锁序，杜绝急停 `seq` 乱序）→ `UiPatchCoalescer` 即时刷新实时推送至 `SessionProjection.live_session_state`，同步驱动 `Capsule`、`SettingsPanel` 与 `window-store.ts`（零轮询、零 `effect-write-signal`）；`LiveTurnAccumulator` 强绑定发起轮次时的 `conversation_id`，且新建/切换/删除活跃会话前同步触发 `on_conversation_reset` 清空播放环、抹除 `resumption_handle` 与污染态并收敛 `Disconnected`，绝不跨会话错写 SQLite；
+   - **`TurnComplete` 扬声器播完对齐（`M5-PR3` 闭合 `M5-PR1 Follow-up-2`）**：收到服务端 `TurnComplete` 且 `playback_cursor().is_playing` 为真时，先调用 `flush_playback()` 并保持 `SpeechAxis::Speaking` 与 `LiveSessionState::Speaking` 直至播放环自然排空（`!playback_cursor().is_playing`）再置 `SpeechAxis::Silent` + `SpeechStopped`，期间触发 Barge-in / 审批暂停 / 急停 / 关闭或到达 `30s` 有界兜底则立刻打断归零。
+
+### 9.3 `LiveTaskBus` 后台异步任务总线与统一 GUI 租约（`M5-PR2a`）
+
+1. **机器校验安全白名单**：`ext/furifuri-native/src/live_task_bus.rs` 在注册期与派发期双层强制校验 `ApprovalPolicy::Never`、`ActionPhase::ReadOnly`（`ActionReversibility::ReadOnly`）、`!taints_context()`、`!counts_as_ui_action()`、`!requires_gui_lease()`、`ActionEgress::None` 与 `ActionScope::Session`，仅向 `gemini-live-1` 暴露 4 个安全工具：`delegate_task`（`NON_BLOCKING`）、`task_status`（`BLOCKING`）、`cancel_task`（`BLOCKING`）与 `recall_user_memories`（`BLOCKING`，受 `PersonaSettings.memory_enabled` 门控）。
+2. **防自激不变量、并发上限与取消联动**：
+   - `user_utterance_seq` 严格绑定本地采集 `utterance_epoch`（每轮最多递增 1 次；Hold 校验非零 PCM 且 RMS `>= 0.005`，Hands-Free 校验 `>= 30ms` / `480` 样本有效语音，过滤静音与瞬态点击）；每次 `WHEN_IDLE` `toolResponse` 推进 `last_delegated_utterance_seq`，阻断模型自我激发 `toolResponse -> delegate_task -> toolResponse` 循环（返回 `SILENT` `self_excitation_blocked`）；
+   - 按 `call_id` 与归一化 `(goal, requires_gui)` 幂等去重，硬限并发 `1` 个 GUI 任务 + `2` 个非 GUI 任务 = 最多 `3` 个活跃任务；响应 `ToolCallCancellation` 即刻取消对应任务 `CancellationToken` 并抑制迟到 `toolResponse`。
+3. **统一 `Semaphore(1)` GUI 租约（`crates/furifuri-agent/src/gui_lease.rs`）**：覆盖全部 GUI/AX 工具（`read_ui`、`capture_screen`、`open_app`、`open_url`、`quit_app`、`reveal_path`、`focus_and_type`、`press_element`、`submit_element`、`run_ui_sequence`），支持协作取消等待与 `tokio::task_local!` 无死锁重入。
+4. **双向粘性污染、`LiveDelegation` 原话溯源与低频投影**：
+   - `ConversationTaintState` 与 `LiveSessionTaint` 双向粘性桥接（后台/级联污染回传锁 Live；Live 污染或免提 `UserVoiceHandsFree` 预污染后台委派轮次并强制 `Strict`）；
+   - `InputProvenance::LiveDelegation` 严格仅将服务端观测的 `raw_user_transcript`（缺失时 fail-closed 传 `""`）传入 `ToolAssessmentContext.user_utterance` / `is_user_utterance_substring`，严禁将 `delegate_task.goal` 伪装为用户原话；
+   - `BackgroundTaskSnapshot`（每会话按 `conversation_id` 严格隔离、最多保留 20 条）经 `AgentEvent::BackgroundTaskUpdated` 低频推送，终态按共享 `turn_alloc_lock` 落盘独立 `bg-summary-*` 摘要卡，主对话水合过滤内部 `live-task-*` 过程气泡，仅在 `ws_session_gen` 未失效且未被取消时回发 `WHEN_IDLE` 主动口语汇报。
+
+### 9.4 全双工审批铁壁、1 卡 FIFO、物理 PTT 级联审批与 `EmergencyStop <= 80ms`（`M5-PR2b`）
+
+1. **跨会话隔离与严格 1 卡 FIFO 队列**：`AgentRuntime` 消除跨会话审批回退并按会话维护严格 1 卡 FIFO 展示队列（`approval_presentation_queues` + RAII 守卫），同屏至多呈现 1 张待确认审批卡与 1 个 `ApprovalPreview` 局部高亮框，前卡解析后零闪烁无缝衔接下一张。
+2. **全双工审批铁壁与物理切上行**：任意审批进入活动态瞬间，由 `approval_gate_lock` 序列化触发 `LiveCoordinator::enter_approval_pause()`——① 无锁原子门 `live_uplink_blocked_for_approval` 在 `CaptureFrameSink` 物理切断 100% 16 kHz Live 上行；② 立即停播清环、推进 `turn_epoch`、静默退出免提（`ScopedBoolFlag` 防重入）、丢弃 Live 下行音频/字幕/在途 ASR 并暂缓 `WHEN_IDLE` 播报；③ 播放确定性本地 `EarconKind::ApprovalPrompt` 提示音且严禁向 `gemini-live-1` 外发任何审批元数据（零 Live 复述）；审批全部清零后仅恢复 `Ready` 热待机（永不自动重开麦或免提）并刷新暂缓的 `WHEN_IDLE` 汇报。
+3. **物理 PTT 级联审批路由与双因子租约**：Live 审批活跃期物理长按 PTT 独家路由至 Cascade STT + `classify_voice_approval(..., PhysicalPtt)`（`ApproveOnce` / `ApproveAppForTurn` / `Deny` / `Cancel`，0 PCM 漏入 Live WS，`< 250ms` 免提锁麦一律拦截）；Live 委派产生的 L1 可逆本地 `LiveAppForTurnLease` 受 **`120s` 硬 TTL** 与 **新轮用户发言（`utterance_epoch` / 键入 `send_turn`）** 双因子约束即时失效。
+4. **`EmergencyStop <= 80ms` 硬截止**：`AgentHost::emergency_stop()` 在单一 `80ms` 硬截止预算内同步触发 `cancel_all_turns_immediate`、清空 Overlay、撤回租约与待审批队列、经 `emergency_stop_seq` 锁死 `LiveCoordinator` 为 `Disconnected`、恢复 `jitter = 0` / `keepalive = false` 并收敛全部四条正交状态轴。
+
+---
+
+## 10. 安全、隐私与离线验证基准
 
 - **密钥与本地持久化**：所有 API Key 存入 macOS Keychain / Windows Credential Manager（`furifuri-storage::OsKeyringSecretStore`，`Zeroizing` 内存缓存，支持 `FURIFURI_GEMINI_API_KEY` / `GEMINI_API_KEY` 环境变量覆盖而不落盘；无头测试统一隔离为 `InMemorySecretStore`），严禁明文写入配置文件或日志；会话、长期记忆与设置分别由 SQLite（`rusqlite` bundled + WAL，单写线程 + 读连接池，Schema v2）与原子写入 `JsonSettingsStore` 持久化。
 - **隐私与权限透明**：首次启动与设置面板提供清晰权限引导（麦克风、按需屏幕录制）；按需看屏默认关闭，截屏、剪贴板读取、长期记忆均提供显式总开关与可视化状态提示（包括 Capsule“已看屏”徽标与受污染记忆“外部来源”标识）。
@@ -331,7 +418,7 @@ M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-
 
 ---
 
-## 10. Phase 1–2 演进切片与 M0–M4 落地总览
+## 11. Phase 1–2 演进切片与 M0–M5 落地总览
 
 - **M0（技术边界验证 Spike — 已收口，批准进入 M1，详见 [M0 总览报告](references/m0-summary.md)）**：已完成 `nsh --template mixed` 骨架初始化与以下 7 项高风险边界验证（其中自动化与双平台核心指标已实证，剩余人工目视/硬件签收项集中记录于 [m0-summary.md](references/m0-summary.md#5-人工实机签收清单manual-sign-off)）：
   1. **Conditional Go**（[m0-window-ui.md](references/m0-window-ui.md)）：`Capsule`（`kind="panel"`, `activate:false`）不抢焦点、固定透明大窗（M0 初版 `420×168`，M3-PR1 已统一扩容至 `420×232`）`pointerEvents:"box-none"` 与主屏基线定位（macOS/Windows 无头验证全绿；透明穿透观感与 Win11 真机待签收）；
@@ -345,4 +432,5 @@ M4 在零新增 Cargo crate（保持 `Cargo.lock` 稳定、双目标零 `aws-lc-
 - **M2（音频前端 + Progressive 语音闭环 — 双端收口完成，`main@8d21f85`，详见 [M2 总览报告](references/m2-summary.md)）**：已通过 PR `#18`–`#25` 与 `#27`（`M2-Polish`）落地共享网络层 `furifuri-net`（双目标零 `aws-lc-sys`）、`furifuri-audio` 蓝牙传输分类 / 消费端 `SegmentPlaybackTracker` / 背压写入 / 原子 `play_earcon` / 外部 `probe_external_media`、`furifuri-voice`（HTTP `CONNECT` & `SOCKS5h` WebSocket 隧道、`GeminiLiveSttProvider`、`GeminiTtsProvider`、`OsNativeTtsProvider`、`SpeakableSanitizer`、`ProgressiveChunker`、`ProgressiveSpeechRouter`、`FollowUpController`、`VoiceOrchestrator`）、`furifuri-agent` 语音协同（`spoken_until` 截断、`VOICE_ALITE_SOFT_PROMPT`、`summarize_tail`、`ForegroundContext`、`ConversationAgentEvent`）、统一 `AgentHost` + `VoiceBridge` 及前端语音 UI 与双平台 9 组 `m2-voice-e2e.test.tsx`。macOS 与 `LO-WINDOWS`（Session 3）双端 9 项全量自动化及真机探针已全绿，macOS `nsh dev` 已完成真实云端语音闭环实测。
 - **M3（桌面行动 + 按需看屏 + 语音审批 + 轻量人设与长期记忆 — 5 个 PR 全部合入 `main`，详见 [M3 总览报告](references/m3-summary.md)）**：已通过 `M3-PR0`（`#29`）、`M3-PR1`（`#30`）、`M3-PR2a`（`#31`）、`M3-PR2b`（`#32`）与 `M3-PR3`（`#33`）落地多模态工具附件与 `ApprovalPolicy::Tainted` 闭环传染、语音审批闭环与 Capsule `420×232` 审批卡、`furifuri-desktop`（`open_app` / `open_url` / `reveal_path` + macOS 14+ `ScreenCaptureKit` 按需单帧 `capture_screen`）、轻量 `PersonaSettings` + SQLite v2 `memories` 表 + `remember_fact`/`forget_fact` 与 SettingsPanel 人设记忆管理，以及 M4 兼容性接缝。
 - **M4（动态风险引擎 + macOS `AXUIElement` 语义树 + 点击穿透 Overlay + 受控桌面操控 + `M4-Polish` 实测打磨，详见 [M4 总览报告](references/m4-summary.md)）**：已通过 `M4-PR0`（`#34`）、`M4-PR2`（`#35`）、`M4-PR1`（`#36`）、`M4-PR3`（`#37`）、`M4-PR4`（`#38`）、右 Option PTT 热修（`#39`）与 `M4-Polish`（`#40`）落地即时保存设置与不可逆安全 `quit_app`、动态逐次调用风控矩阵与 SHA-256 防漂移绑定、粘性污染修复、20 步 / 3 次同参 / 8 次 UI 动作熔断、`Flash ↔ Pro` 双档切换（`gemini-3.1-pro-preview`）、macOS `AXUIElement` 只读语义树与共享 `SensitiveAppPolicy`、NSH `kind="overlay"` 局部高亮预览与防自污染截屏、受控语义操控执行器（`focus_and_type` / `press_element` / `submit_element`）、三重防自触发锁与 `400ms` 人类活动让渡，并在 `M4-Polish` 闭合中断工具轮次 Gemini 静默修复、审批前与 TOCTOU 快速预检（`preflight_before_approval`）、本轮单应用免确认租约（`ApprovalGrantScope::AppForTurn` + `ApproveAppForTurn`）及 `>= 3.5s` 单句慢响应语音提示可开关化。全套双平台编译检查与 macOS 全量自动化验证已全绿（`405` Rust / `197` NSH），零新增 Cargo crate（`Cargo.lock` 零变更）。
-- **M5+（后续演进方向）**：外部 Coding Agent 接入（C1）、受控工作区文件写入（C2）、Windows 原生 UI Automation / 按需看屏后端与 `LO-WINDOWS` 集中真机回归、语音并发 `steer_turn`、用量与延迟看板（TTFT / TTFA / 成本）及 MCP 工具生态。
+- **M5（多步加速 + `gemini-live-1` 全双工 Talker/Thinker 双轨 + 异步后台任务总线 + 全双工审批铁壁 — 5 个 PR 全部完成，详见 [M5 总览报告](references/m5-summary.md)）**：通过 `M5-PR0`（`#41` `274c2ca`）、`M5-PR1`（`#42` `92c681b`）、`M5-PR2a`（`#43` `c9432d1`）、`M5-PR2b`（`#44` `d833a86`）与 `M5-PR3` 落地两档全局确认模式（`strict` / `relaxed` 与外部内容/`AXWebArea` 区分）、缓存友好 `read_ui` `K = 2` 投影压缩、`(owner_task_id, snapshot_id)` 快照隔离与 `180s` 硬上限、`run_ui_sequence`（`1..=8` 步、`16` 加权配额）、`gemini-live-1` 全双工音频与 `AudioEngine` AEC3 保活 / 动态 `70ms` 抖动 / 无锁 `~2ms` 淡出、`LiveTaskBus` 安全白名单 + 防自激 + `Semaphore(1)` GUI 租约 + 双向粘性污染 + `LiveDelegation` 原话溯源、全双工审批铁壁（1 卡 FIFO + 物理切上行 + 物理 PTT 级联审批 + 双因子 `120s`/新轮失效 + `EmergencyStop <= 80ms`）、`LiveSessionState` 实时低频推送与 `TurnComplete` 扬声器播完对齐，以及 `Capsule` Live/后台任务徽标（严守 `420×232`）与 `Main` 后台任务状态条/`bg-summary-*` 摘要卡。全程零新增 Cargo crate（`Cargo.lock` 0 行改动）、双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`，macOS 全量验证 `469` Rust / `246` NSH（`106` 原生 + `140` TSX）全绿。
+- **M6+（后续演进方向）**：外部 Coding Agent 接入（C1）、受控工作区文件写入（C2）、Windows 原生 UI Automation / 按需看屏后端与 `LO-WINDOWS` M3–M5 集中真机回归、语音并发 `steer_turn`、用量与延迟看板（TTFT / TTFA / 成本）及 MCP 工具生态。

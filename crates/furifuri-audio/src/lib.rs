@@ -21,6 +21,8 @@ pub use device_monitor::{
     DefaultDeviceMonitor, DeviceChangeCallback, DeviceEventCallback, DeviceMonitorEvent,
 };
 pub use engine::{AudioEngine, AudioEngineOptions, CaptureFrameSink};
+#[doc(hidden)]
+pub use engine::VirtualPlaybackHandle;
 pub use error::AudioError;
 pub use furifuri_core::{AudioTransport, FollowUpEnvironment, MediaActivity};
 pub use meter::{MeterBus, MeterDownsampler, MeterSubscription};
