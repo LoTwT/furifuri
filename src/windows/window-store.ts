@@ -1477,7 +1477,13 @@ export function classifyEscapeAction(
   if (inputState === "follow_up") {
     return "cancel_follow_up";
   }
-  if (turnActive || speechActive || currentSpeakingBlockId !== null) {
+  if (
+    inputState === "vad_listening" ||
+    inputState === "ptt_listening" ||
+    turnActive ||
+    speechActive ||
+    currentSpeakingBlockId !== null
+  ) {
     return "interrupt_turn_or_speech";
   }
   return "fallback";

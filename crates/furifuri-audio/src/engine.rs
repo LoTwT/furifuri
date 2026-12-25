@@ -38,7 +38,7 @@ use crate::types::{
     AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioMeterSnapshot, CAPTURE_FRAME_SAMPLES,
     CAPTURE_SAMPLE_RATE_HZ, CaptureConfig, CaptureFrame, CaptureStartReport, CaptureStopReport,
     DEFAULT_DECLICK_FADE_MS, DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS,
-    DEFAULT_PLAYOUT_JITTER_MS, PlaybackClearReport, f32_to_i16,
+    PlaybackClearReport, f32_to_i16,
 };
 
 /// Playback ring capacity in mono samples (~5.46 seconds at 48 kHz, rounded to 262,144).
@@ -79,9 +79,10 @@ pub struct AudioEngineOptions {
     /// Idle duration in milliseconds before automatically releasing an open output stream
     /// once playback has drained (`0` disables automatic idle release; default `3_000` ms).
     pub idle_output_release_ms: u64,
-    /// Streaming downlink playout jitter pre-roll watermark in milliseconds (default `70` ms;
-    /// `0` disables pre-roll buffering).
-    pub playout_jitter_ms: u32,
+    /// Streaming downlink playout jitter pre-roll watermark in milliseconds (defaults to `0` ms
+    /// so standard Cascade TTS / short clips never stall; Live sessions explicitly enable
+    /// [`DEFAULT_PLAYOUT_JITTER_MS`] (`70` ms) via [`AudioEngine::set_playout_jitter_ms`]).
+    pub playout_jitter_ms: u64,
     /// Internal test mode: simulate a host with zero audio input/output devices.
     pub(crate) simulate_no_devices: bool,
     /// Internal test hook: provide a deterministic virtual output ring without OS audio I/O.
@@ -114,7 +115,7 @@ impl Default for AudioEngineOptions {
             meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
             enable_device_monitor: true,
             idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
-            playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
+            playout_jitter_ms: 0,
             simulate_no_devices: false,
             #[cfg(test)]
             virtual_output: None,
@@ -215,7 +216,7 @@ struct SharedState {
     /// Lock-free mirror of `playback.epoch` for fast pre-checks; always updated under `playback`.
     playback_epoch: AtomicU64,
     /// Playout jitter pre-roll target in milliseconds (read lock-free in real-time output callback).
-    playout_jitter_ms: AtomicU32,
+    playout_jitter_ms: AtomicU64,
     /// Monotonic flush counter bumped by `flush_playback()` to release sub-watermark tails immediately.
     playout_flush_seq: AtomicU64,
     out_rms_bits: AtomicU32,
@@ -229,14 +230,14 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn new(default_mock_media: Option<MediaActivity>, playout_jitter_ms: u32) -> Self {
+    fn new(default_mock_media: Option<MediaActivity>, playout_jitter_ms: u64) -> Self {
         Self {
             capturing: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             output_stream_open: AtomicBool::new(false),
             playback_keepalive: AtomicBool::new(false),
             playback_epoch: AtomicU64::new(0),
-            playout_jitter_ms: AtomicU32::new(playout_jitter_ms),
+            playout_jitter_ms: AtomicU64::new(playout_jitter_ms.min(500)),
             playout_flush_seq: AtomicU64::new(0),
             out_rms_bits: AtomicU32::new(0),
             output_rate_hz: AtomicU32::new(48_000),
@@ -388,7 +389,7 @@ impl AudioEngine {
             meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
             enable_device_monitor: false,
             idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
-            playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
+            playout_jitter_ms: 0,
             simulate_no_devices: true,
             #[cfg(test)]
             virtual_output: None,
@@ -433,15 +434,15 @@ impl AudioEngine {
     }
 
     /// Configures the streaming downlink playout jitter pre-roll watermark in milliseconds
-    /// (clamped to `0..=500`, default `70` ms).
-    pub fn set_playout_jitter_ms(&self, ms: u32) {
+    /// (clamped to `0..=500`, default `0` ms for Cascade; Live enables `70` ms while active).
+    pub fn set_playout_jitter_ms(&self, ms: u64) {
         self.shared
             .playout_jitter_ms
             .store(ms.min(500), Ordering::Release);
     }
 
     /// Returns the configured streaming playout jitter pre-roll watermark in milliseconds.
-    pub fn playout_jitter_ms(&self) -> u32 {
+    pub fn playout_jitter_ms(&self) -> u64 {
         self.shared.playout_jitter_ms.load(Ordering::Acquire)
     }
 
@@ -1988,8 +1989,14 @@ fn forward_render_ref(mono: &[f32], ref_slot: &Mutex<Option<RingProducer>>) {
     }
 }
 
+/// Lock-free bounded starvation failsafe duration in milliseconds while holding a partial
+/// jitter pre-roll buffer: if queued occupancy (`0 < occ < target`) does not grow for `~120ms`
+/// of output callback time, automatically release playback so short tails can never deadlock.
+const PLAYOUT_JITTER_STAGNATION_FAILSAFE_MS: u64 = 120;
+
 /// Real-time-safe, zero-allocation, lock-free output callback state implementing:
-/// - `~70ms` streaming playout jitter pre-roll watermark with immediate `flush_playback()` bypass;
+/// - configurable `~70ms` streaming playout jitter pre-roll watermark with immediate
+///   `flush_playback()` bypass and `~120ms` lock-free starvation failsafe;
 /// - `~2ms` linear de-click fade-out from the last rendered sample to `0.0` whenever
 ///   `clear_playback()` advances `playback_epoch`.
 struct OutputPlayoutState {
@@ -2001,6 +2008,8 @@ struct OutputPlayoutState {
     fade_remaining: usize,
     buffering: bool,
     seen_flush_seq: u64,
+    buffering_last_occ: usize,
+    buffering_stagnant_samples: usize,
 }
 
 impl OutputPlayoutState {
@@ -2014,6 +2023,8 @@ impl OutputPlayoutState {
             fade_remaining: 0,
             buffering: true,
             seen_flush_seq: 0,
+            buffering_last_occ: 0,
+            buffering_stagnant_samples: 0,
         }
     }
 
@@ -2022,6 +2033,12 @@ impl OutputPlayoutState {
         ((self.native_rate_hz as usize) * (DEFAULT_DECLICK_FADE_MS as usize))
             .div_ceil(1_000)
             .max(1)
+    }
+
+    #[inline]
+    fn starvation_limit_samples(&self) -> usize {
+        ((self.native_rate_hz as u64) * PLAYOUT_JITTER_STAGNATION_FAILSAFE_MS / 1_000)
+            .max(1) as usize
     }
 
     /// Populates `dst` with mono output samples without heap allocations or blocking locks.
@@ -2045,6 +2062,8 @@ impl OutputPlayoutState {
                 self.fade_remaining = 0;
             }
             self.buffering = true;
+            self.buffering_last_occ = 0;
+            self.buffering_stagnant_samples = 0;
             self.seen_flush_seq = shared.playout_flush_seq.load(Ordering::Acquire);
         }
 
@@ -2069,15 +2088,29 @@ impl OutputPlayoutState {
         if offset < dst.len() {
             let tail = &mut dst[offset..];
             let jitter_ms = shared.playout_jitter_ms.load(Ordering::Acquire);
-            let target_samples = ((self.native_rate_hz as u64) * u64::from(jitter_ms) / 1_000)
-                as usize;
+            let target_samples = ((self.native_rate_hz as u64) * jitter_ms / 1_000) as usize;
             let flush_seq = shared.playout_flush_seq.load(Ordering::Acquire);
             let flushed = flush_seq != self.seen_flush_seq;
 
             if self.buffering {
                 let occ = cons.occupied_len();
-                if target_samples == 0 || occ >= target_samples || (flushed && occ > 0) {
+                if occ == 0 {
+                    self.buffering_last_occ = 0;
+                    self.buffering_stagnant_samples = 0;
+                } else if occ != self.buffering_last_occ {
+                    self.buffering_last_occ = occ;
+                    self.buffering_stagnant_samples = 0;
+                } else {
+                    self.buffering_stagnant_samples =
+                        self.buffering_stagnant_samples.saturating_add(tail.len());
+                }
+
+                let starved =
+                    occ > 0 && self.buffering_stagnant_samples >= self.starvation_limit_samples();
+                if target_samples == 0 || occ >= target_samples || (flushed && occ > 0) || starved {
                     self.buffering = false;
+                    self.buffering_last_occ = 0;
+                    self.buffering_stagnant_samples = 0;
                 } else {
                     tail.fill(0.0);
                     self.last_sample = 0.0;
@@ -2095,6 +2128,8 @@ impl OutputPlayoutState {
             if popped < tail.len() && cons.occupied_len() == 0 {
                 // Burst drained cleanly: re-arm jitter pre-roll for the next utterance burst.
                 self.buffering = true;
+                self.buffering_last_occ = 0;
+                self.buffering_stagnant_samples = 0;
                 self.seen_flush_seq = shared.playout_flush_seq.load(Ordering::Acquire);
             }
         }
@@ -2426,6 +2461,7 @@ fn run_capture_dsp_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::DEFAULT_PLAYOUT_JITTER_MS;
 
     fn make_virtual_engine(
         sample_rate_hz: u32,
@@ -2442,7 +2478,7 @@ mod tests {
             meter_interval_ms: 40,
             enable_device_monitor: false,
             idle_output_release_ms,
-            playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
+            playout_jitter_ms: 0,
             simulate_no_devices: true,
             virtual_output: Some(VirtualOutputConfig {
                 sample_rate_hz,
@@ -2611,7 +2647,7 @@ mod tests {
                     meter_interval_ms: 40,
                     enable_device_monitor: false,
                     idle_output_release_ms: 0,
-                    playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
+                    playout_jitter_ms: 0,
                     simulate_no_devices: true,
                     virtual_output: None,
                 },
@@ -2740,7 +2776,7 @@ mod tests {
                     meter_interval_ms: 40,
                     enable_device_monitor: false,
                     idle_output_release_ms: 0,
-                    playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
+                    playout_jitter_ms: 0,
                     simulate_no_devices: true,
                     virtual_output: None,
                 },
@@ -3426,6 +3462,108 @@ mod tests {
             flushed_out.iter().all(|&s| (s - 0.3).abs() < 1e-6),
             "explicit flush must release sub-70ms tail immediately"
         );
+    }
+
+    /// M5-PR1 Required-2 regression: default `playout_jitter_ms == 0` plays `< 70ms` Cascade
+    /// clips immediately through `OutputPlayoutState::render_mono_into` without `flush_playback()`
+    /// and releases the idle output stream; when `70ms` jitter is enabled, `~120ms` starvation
+    /// failsafe prevents permanent deadlock even if `flush_playback()` is omitted.
+    #[test]
+    fn default_zero_jitter_consumes_short_cascade_audio_and_starvation_failsafe_unblocks_live_tail()
+    {
+        assert_eq!(AudioEngineOptions::default().playout_jitter_ms, 0);
+
+        // 1. Default Cascade path (0ms jitter): 30ms clip @ 24kHz (720 samples < 70ms) plays
+        //    immediately without flush_playback() and allows idle release!
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(24_000, 16_384, 40);
+        assert_eq!(engine.playout_jitter_ms(), 0);
+        let epoch = engine.playback_epoch();
+        let written = engine
+            .push_playback_pcm_tagged(
+                &vec![0.35f32; 720],
+                24_000,
+                1,
+                epoch,
+                PlaybackTag::Speech {
+                    segment_id: "short-cascade".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(written, 720);
+
+        let mut cons = consumer_slot.lock().unwrap().take().unwrap();
+        let ref_slot: Mutex<Option<RingProducer>> = Mutex::new(None);
+        let mut playout = OutputPlayoutState::new(24_000, epoch);
+        let mut out = vec![0.0f32; 720];
+        fill_output_f32(&mut out, 1, &mut cons, &engine.shared, &ref_slot, &mut playout);
+        assert!(
+            out.iter().all(|&s| (s - 0.35).abs() < 1e-5),
+            "default 0ms jitter must play short <70ms Cascade clip immediately"
+        );
+        // One more callback renders silence and drops playing=false so idle release fires.
+        let mut silence = vec![1.0f32; 240];
+        fill_output_f32(
+            &mut silence,
+            1,
+            &mut cons,
+            &engine.shared,
+            &ref_slot,
+            &mut playout,
+        );
+        assert!(!engine.is_playing());
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while engine.is_output_stream_open() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !engine.is_output_stream_open(),
+            "short Cascade clip must drain cleanly and release idle output stream"
+        );
+
+        // 2. Live 70ms jitter path WITHOUT flush_playback(): 20ms tail (480 samples) stalls
+        //    initially during pre-roll, then auto-releases after ~120ms starvation failsafe.
+        let shared_live = Arc::new(SharedState::new(
+            Some(MediaActivity::Inactive),
+            DEFAULT_PLAYOUT_JITTER_MS,
+        ));
+        let (mut prod, mut cons_live, ctrl_live) = spsc_ring(8_192);
+        attach_playback_ring_control(&shared_live, ctrl_live);
+        let mut playout_live = OutputPlayoutState::new(24_000, 0);
+        assert_eq!(prod.push_slice(&vec![0.5f32; 480]), 480);
+
+        // First 100ms (10 x 240 samples = 2,400 < 2,880 = 120ms): still buffering silence.
+        let mut chunk = vec![0.0f32; 240];
+        for _ in 0..10 {
+            fill_output_f32(
+                &mut chunk,
+                1,
+                &mut cons_live,
+                &shared_live,
+                &ref_slot,
+                &mut playout_live,
+            );
+            assert!(chunk.iter().all(|&s| s == 0.0));
+        }
+        assert_eq!(cons_live.occupied_len(), 480);
+
+        // Next 40ms crosses 120ms stagnation threshold -> auto-releases without flush_playback()!
+        let mut released_non_zero = 0usize;
+        for _ in 0..4 {
+            fill_output_f32(
+                &mut chunk,
+                1,
+                &mut cons_live,
+                &shared_live,
+                &ref_slot,
+                &mut playout_live,
+            );
+            released_non_zero += chunk.iter().filter(|&&s| (s - 0.5).abs() < 1e-5).count();
+        }
+        assert_eq!(
+            released_non_zero, 480,
+            "120ms starvation failsafe must release stuck <70ms tail without deadlock"
+        );
+        assert_eq!(cons_live.occupied_len(), 0);
     }
 
     /// M5-PR1: Verifies lock-free ~2ms linear de-click fade-out on `clear_playback()` epoch jump

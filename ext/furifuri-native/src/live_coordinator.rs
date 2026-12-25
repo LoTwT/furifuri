@@ -1,31 +1,34 @@
 //! Independent full-duplex Gemini Live coordinator (`M5-PR1`).
 //!
 //! Keeps all Live session orchestration, Hold / Tap-to-Latch hands-free state transitions,
-//! local Rust VAD framing, AEC3 keepalive management, idle sleep (`45s`), `GoAway` /
-//! `SessionResumption` reconnects, automatic Cascade fallback, and per-turn SQLite persistence
-//! strictly isolated from `agent_host.rs`.
+//! non-blocking WebSocket handshake with 5s audio pre-buffering, barge-in turn-boundary
+//! synchronization, local Rust VAD framing, AEC3 keepalive & 70ms jitter buffer scoping,
+//! idle sleep (`45s`), `GoAway` / `SessionResumption` reconnects with backoff, lossless
+//! race-free Cascade fallback, and per-turn SQLite persistence strictly isolated from
+//! `agent_host.rs`.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use furifuri_agent::{
-    AgentRuntime, LiveTurnPersistRequest, build_effective_system_instruction_with_persona_and_memories,
+    AgentRuntime, LiveTurnPersistRequest,
+    build_effective_system_instruction_with_persona_and_memories,
 };
-use furifuri_audio::{AudioEngine, CaptureConfig, PlaybackTag};
+use furifuri_audio::{AudioEngine, CaptureConfig, DEFAULT_PLAYOUT_JITTER_MS, PlaybackTag};
 use furifuri_core::{
     AgentEvent, AppSettings, InputAxis, InputProvenance, InterruptReason, LiveSessionEvent,
     LiveSessionState, LiveUsageMetadata, MemoryStore, OutputSafetyMode, SecretKey, SecretStore,
     SegmentKind, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, UsageStats,
     VoiceTransportMode,
 };
-use furifuri_voice::gemini_live::{
-    GeminiLiveClient, GeminiLiveConfig, LIVE_SHUTDOWN_HARD_BUDGET,
-};
-use tokio::sync::mpsc as tokio_mpsc;
+use furifuri_voice::gemini_live::{GeminiLiveClient, GeminiLiveConfig, LIVE_SHUTDOWN_HARD_BUDGET};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+use crate::voice_adapters::collect_host_secrets;
 
 /// Batch target for 16 kHz uplink frames (~40ms = 640 samples) before sending a WS audio frame.
 const LIVE_UPLINK_BATCH_SAMPLES: usize = 640;
@@ -39,8 +42,8 @@ const DEFAULT_HANDS_FREE_VAD_HANGOVER: Duration = Duration::from_millis(800);
 /// Default cleaned-frame RMS threshold for Hands-Free speech onset & local barge-in.
 const DEFAULT_HANDS_FREE_RMS_THRESHOLD: f32 = 0.035;
 
-/// Maximum automatic reconnect attempts on `GoAway` / transient disconnect before Cascade fallback.
-const MAX_LIVE_RECONNECT_ATTEMPTS: u32 = 2;
+/// Bounded reconnect backoff delays on `GoAway` / transient disconnect before Cascade fallback.
+const LIVE_RECONNECT_BACKOFFS_MS: [u64; 2] = [150, 400];
 
 const MODE_IDLE: u8 = 0;
 const MODE_HOLD: u8 = 1;
@@ -63,8 +66,23 @@ enum LiveCommand {
     PttEnded { was_latch: bool },
     PttCancelled,
     StopSpeech,
+    InterruptTurn,
     EmergencyStop,
     SettingsUpdated(Box<AppSettings>),
+}
+
+/// Lossless handoff payload passed to `AgentHost` when Live falls back to Cascade so
+/// pre-buffered speech is never dropped and capture ownership transfers without races.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveFallbackHandoff {
+    #[allow(dead_code)]
+    pub(crate) reason: String,
+    /// Pre-buffered 16 kHz mono PCM captured before/during the failed Live handshake.
+    pub(crate) buffered_pcm_16k: Vec<i16>,
+    /// `true` when the user already released a Hold utterance before handshake failed.
+    pub(crate) utterance_ended: bool,
+    /// `true` when the user is still holding PTT and the mic remains open for Cascade.
+    pub(crate) still_capturing: bool,
 }
 
 /// Callback dependencies injected by `AgentHost` (or offline test harnesses) into [`LiveCoordinator`].
@@ -77,8 +95,11 @@ pub(crate) struct LiveCoordinatorDeps {
     pub(crate) voice_mock_mode: Arc<AtomicBool>,
     /// Resolves the active conversation ID for persisting Live turns and projecting UI events.
     pub(crate) active_conversation_id: Arc<dyn Fn() -> String + Send + Sync>,
-    /// Invoked when Live encounters a non-recoverable error and falls back to Cascade.
-    pub(crate) on_fallback: Arc<dyn Fn(String) + Send + Sync>,
+    /// Resets `PttRuntime` out of `Latched`/`Active` whenever Live exits hands-free without a
+    /// physical second key press (18s silence, Esc/StopSpeech, interruptTurn, fallback, mode switch).
+    pub(crate) on_reset_ptt: Arc<dyn Fn() + Send + Sync>,
+    /// Invoked when Live encounters a non-recoverable error and hands off cleanly to Cascade.
+    pub(crate) on_fallback: Arc<dyn Fn(LiveFallbackHandoff) + Send + Sync>,
     /// Emits a concise diagnostic/user notice (level code, message).
     pub(crate) on_notice: Arc<dyn Fn(String, String) + Send + Sync>,
 }
@@ -271,9 +292,14 @@ impl LiveCoordinator {
         let _ = self.cmd_tx.send(LiveCommand::StopSpeech);
     }
 
+    pub(crate) fn on_interrupt_turn(&self) {
+        let _ = self.cmd_tx.send(LiveCommand::InterruptTurn);
+    }
+
     pub(crate) fn on_emergency_stop(&self) {
         self.capturing_live.store(false, Ordering::Release);
         self.active_mode.store(MODE_IDLE, Ordering::Release);
+        self.audio.set_playout_jitter_ms(0);
         self.audio.set_playback_keepalive(false);
         let _ = self.audio.clear_playback();
         let _ = self.cmd_tx.send(LiveCommand::EmergencyStop);
@@ -289,11 +315,12 @@ impl LiveCoordinator {
     }
 
     /// Gracefully shuts down the Live session within `budget` (strictly capped at `<= 25ms`),
-    /// releasing `set_playback_keepalive(false)` and closing the WebSocket.
+    /// releasing `set_playout_jitter_ms(0)` / `set_playback_keepalive(false)` and closing the WS.
     pub(crate) async fn shutdown(&self, budget: Duration) {
         let capped = budget.min(LIVE_SHUTDOWN_HARD_BUDGET);
         self.capturing_live.store(false, Ordering::Release);
         self.active_mode.store(MODE_IDLE, Ordering::Release);
+        self.audio.set_playout_jitter_ms(0);
         self.audio.set_playback_keepalive(false);
         let _ = self.audio.clear_playback();
         self.shutdown_token.cancel();
@@ -389,7 +416,9 @@ impl LiveActorCtx {
         });
     }
 
-    fn stop_mic_if_live(&self) {
+    /// Stops microphone capture and awaits completion so subsequent Cascade fallback can never
+    /// race against a detached background `stop_capture()`.
+    async fn stop_mic_awaited(&self) {
         self.capturing_live.store(false, Ordering::Release);
         if self.deps.voice_mock_mode.load(Ordering::Acquire) {
             return;
@@ -398,9 +427,10 @@ impl LiveActorCtx {
             return;
         }
         let audio = Arc::clone(&self.deps.audio);
-        tokio::task::spawn_blocking(move || {
+        let _ = tokio::task::spawn_blocking(move || {
             let _ = audio.stop_capture();
-        });
+        })
+        .await;
     }
 
     fn build_live_config(&self, settings: &AppSettings) -> Result<GeminiLiveConfig, String> {
@@ -413,6 +443,8 @@ impl LiveActorCtx {
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty())
             .ok_or_else(|| "Gemini API Key 未配置，已自动回退标准级联语音模式".to_owned())?;
+
+        let extra_secrets_to_redact = collect_host_secrets(settings, self.deps.secrets.as_ref());
 
         let endpoint_override = self
             .endpoint_override
@@ -447,6 +479,7 @@ impl LiveActorCtx {
                 .to_owned(),
             endpoint_url: endpoint_override,
             api_key,
+            extra_secrets_to_redact,
             model: settings.voice.live_model.clone(),
             voice_name: Some(settings.voice.tts_voice.clone()),
             system_instruction,
@@ -496,10 +529,31 @@ fn convert_live_usage(meta: LiveUsageMetadata) -> UsageStats {
     }
 }
 
+struct PendingConnect {
+    rx: oneshot::Receiver<Result<GeminiLiveClient, String>>,
+    cancel: CancellationToken,
+}
+
 struct ActorState {
     client: Option<GeminiLiveClient>,
+    pending_connect: Option<PendingConnect>,
     input_mode: u8,
+    /// `true` once `PttHoldEngaged` (`>= 250ms`) confirms Hold mode (prevents blind
+    /// `activityStart` during `< 250ms` silent Tap-to-Latch presses).
+    hold_confirmed: bool,
+    /// `true` when a Hold utterance finished (`PttEnded`) before an async `connect()` completed.
+    pending_hold_ended: bool,
+    /// `true` once real speech (VAD / RMS) has been observed in the current Hands-Free turn.
+    hands_free_voice_detected: bool,
     activity_open: bool,
+    /// `true` while the server has an active model response turn that has not yet sent
+    /// `turnComplete` or `interrupted`.
+    server_turn_in_flight: bool,
+    /// `true` after a local barge-in interrupted an in-flight server turn and we are waiting
+    /// for the old turn's `interrupted: true` / `turnComplete: true` boundary to arrive.
+    awaiting_old_turn_end: bool,
+    /// `true` if a new turn already sent `activityEnd` while `awaiting_old_turn_end` was active.
+    pending_server_turn_after_barge_in: bool,
     turn_epoch: u64,
     uplink_pcm_buf: Vec<i16>,
     active_turn: Option<LiveTurnAccumulator>,
@@ -512,14 +566,27 @@ impl ActorState {
     fn new(initial_epoch: u64) -> Self {
         Self {
             client: None,
+            pending_connect: None,
             input_mode: MODE_IDLE,
+            hold_confirmed: false,
+            pending_hold_ended: false,
+            hands_free_voice_detected: false,
             activity_open: false,
+            server_turn_in_flight: false,
+            awaiting_old_turn_end: false,
+            pending_server_turn_after_barge_in: false,
             turn_epoch: initial_epoch,
             uplink_pcm_buf: Vec::with_capacity(LIVE_UPLINK_BATCH_SAMPLES * 2),
             active_turn: None,
             idle_sleep_deadline: None,
             hands_free_silence_deadline: None,
             hands_free_last_voice_at: None,
+        }
+    }
+
+    fn cancel_pending_connect(&mut self) {
+        if let Some(pending) = self.pending_connect.take() {
+            pending.cancel.cancel();
         }
     }
 }
@@ -535,21 +602,33 @@ async fn run_live_actor(
 
     loop {
         tokio::select! {
-            biased;
             _ = ctx.shutdown.cancelled() => {
+                st.cancel_pending_connect();
                 if let Some(mut client) = st.client.take() {
                     client.shutdown().await;
                 }
-                ctx.stop_mic_if_live();
+                ctx.stop_mic_awaited().await;
+                ctx.deps.audio.set_playout_jitter_ms(0);
                 ctx.deps.audio.set_playback_keepalive(false);
                 ctx.set_state(LiveSessionState::Disconnected);
                 break;
             }
             Some(cmd) = cmd_rx.recv() => {
+                // Drain any already-queued capture frames BEFORE handling release/latch commands
+                // so speech captured right before key-up is never dropped by select ordering.
+                if matches!(
+                    cmd,
+                    LiveCommand::PttEnded { .. } | LiveCommand::PttLatched
+                ) {
+                    drain_queued_audio_frames(&ctx, &mut st, &mut audio_rx).await;
+                }
                 handle_command(&ctx, &mut st, cmd).await;
             }
             Some(frame) = audio_rx.recv() => {
                 handle_audio_frame(&ctx, &mut st, frame).await;
+            }
+            connect_res = poll_pending_connect(&mut st.pending_connect) => {
+                handle_connect_result(&ctx, &mut st, connect_res).await;
             }
             Some(ev) = next_live_event(&mut st.client) => {
                 handle_live_event(&ctx, &mut st, ev).await;
@@ -561,10 +640,139 @@ async fn run_live_actor(
     }
 }
 
+async fn drain_queued_audio_frames(
+    ctx: &LiveActorCtx,
+    st: &mut ActorState,
+    audio_rx: &mut tokio_mpsc::Receiver<LiveAudioFrame>,
+) {
+    while let Ok(frame) = audio_rx.try_recv() {
+        handle_audio_frame(ctx, st, frame).await;
+    }
+}
+
+async fn poll_pending_connect(
+    slot: &mut Option<PendingConnect>,
+) -> Result<GeminiLiveClient, String> {
+    match slot.as_mut() {
+        Some(pending) => {
+            let res = (&mut pending.rx).await;
+            *slot = None;
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Err("Live 连接任务被取消".to_owned()),
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn next_live_event(client: &mut Option<GeminiLiveClient>) -> Option<LiveSessionEvent> {
     match client.as_mut() {
         Some(c) => c.next_event().await,
         None => std::future::pending().await,
+    }
+}
+
+fn spawn_nonblocking_connect(
+    ctx: &LiveActorCtx,
+    st: &mut ActorState,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    if st.client.is_some() || st.pending_connect.is_some() {
+        return Ok(());
+    }
+    let live_cfg = ctx.build_live_config(settings)?;
+    ctx.set_state(LiveSessionState::Connecting);
+    let cancel = ctx.shutdown.child_token();
+    let connect_cancel = cancel.clone();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let res = GeminiLiveClient::connect(live_cfg, connect_cancel)
+            .await
+            .map_err(|err| format!("Live 通道连接失败（已自动回退标准级联）：{err}"));
+        let _ = tx.send(res);
+    });
+    st.pending_connect = Some(PendingConnect { rx, cancel });
+    Ok(())
+}
+
+async fn handle_connect_result(
+    ctx: &LiveActorCtx,
+    st: &mut ActorState,
+    result: Result<GeminiLiveClient, String>,
+) {
+    match result {
+        Ok(client) => {
+            st.client = Some(client);
+            let settings = ctx.load_settings();
+
+            if st.pending_hold_ended {
+                // User spoke and released Hold while handshake was in progress: replay buffered
+                // audio verbatim (activityStart -> PCM chunks -> activityEnd) with zero loss!
+                st.pending_hold_ended = false;
+                if !st.uplink_pcm_buf.is_empty() {
+                    if let Some(c) = st.client.as_ref() {
+                        if let Err(err) = c.send_activity_start().await {
+                            trigger_fallback(ctx, st, format!("Live 发送开始语音失败：{err}"))
+                                .await;
+                            return;
+                        }
+                        st.activity_open = true;
+                    }
+                    flush_uplink_pcm(ctx, st).await;
+                    send_activity_end_and_mark_in_flight(st).await;
+                }
+                ctx.set_state(LiveSessionState::Ready);
+                st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
+            } else if st.input_mode == MODE_HOLD {
+                ctx.set_state(LiveSessionState::Listening);
+                if (st.hold_confirmed || st.hands_free_voice_detected) && !st.activity_open {
+                    if let Some(c) = st.client.as_ref() {
+                        if let Err(err) = c.send_activity_start().await {
+                            trigger_fallback(ctx, st, format!("Live 发送开始语音失败：{err}"))
+                                .await;
+                            return;
+                        }
+                        st.activity_open = true;
+                    }
+                    flush_uplink_pcm(ctx, st).await;
+                }
+            } else if st.input_mode == MODE_HANDS_FREE {
+                ctx.set_state(LiveSessionState::Listening);
+                // Only send `activityStart` if real speech was detected during handshake!
+                if st.hands_free_voice_detected && !st.activity_open {
+                    if let Some(c) = st.client.as_ref() {
+                        if let Err(err) = c.send_activity_start().await {
+                            trigger_fallback(ctx, st, format!("Live 发送开始语音失败：{err}"))
+                                .await;
+                            return;
+                        }
+                        st.activity_open = true;
+                    }
+                    flush_uplink_pcm(ctx, st).await;
+                }
+            } else {
+                ctx.set_state(LiveSessionState::Ready);
+                st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
+            }
+        }
+        Err(reason) => {
+            trigger_fallback(ctx, st, reason).await;
+        }
+    }
+}
+
+async fn send_activity_end_and_mark_in_flight(st: &mut ActorState) {
+    if st.activity_open
+        && let Some(client) = st.client.as_ref()
+    {
+        let _ = client.send_activity_end().await;
+        st.activity_open = false;
+        if st.awaiting_old_turn_end {
+            st.pending_server_turn_after_barge_in = true;
+        } else {
+            st.server_turn_in_flight = true;
+        }
     }
 }
 
@@ -576,16 +784,26 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.idle_sleep_deadline = None;
             st.hands_free_silence_deadline = None;
             st.hands_free_last_voice_at = None;
+            st.hold_confirmed = false;
+            st.pending_hold_ended = false;
+            st.hands_free_voice_detected = false;
+            st.uplink_pcm_buf.clear();
             st.input_mode = MODE_HOLD;
             ctx.active_mode.store(MODE_HOLD, Ordering::Release);
 
-            // Local barge-in if model is currently speaking or playback is active.
-            if ctx.get_state() == LiveSessionState::Speaking || ctx.deps.audio.is_playing() {
+            // Local barge-in if model is currently speaking or a server turn is in flight.
+            if ctx.get_state() == LiveSessionState::Speaking
+                || ctx.deps.audio.is_playing()
+                || st.server_turn_in_flight
+            {
                 perform_local_barge_in(ctx, st, InterruptReason::UserBargeIn);
             }
 
-            // Ensure AEC3 keepalive is enabled before capture/playback begins.
+            // Enable AEC3 keepalive + 70ms streaming playout jitter ONLY for active Live sessions.
             ctx.deps.audio.set_playback_keepalive(true);
+            ctx.deps
+                .audio
+                .set_playout_jitter_ms(DEFAULT_PLAYOUT_JITTER_MS);
             ctx.capturing_live.store(true, Ordering::Release);
             ctx.start_mic_if_live(&settings);
 
@@ -596,31 +814,34 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     .update_input_axis(&conv_id, InputAxis::PttListening);
             }
 
-            if st.client.is_none()
-                && let Err(reason) = ensure_connected(ctx, st, &settings).await
-            {
-                trigger_fallback(ctx, st, reason).await;
+            st.active_turn = Some(LiveTurnAccumulator::new(InputProvenance::UserVoice));
+            st.turn_epoch = ctx.deps.audio.playback_epoch();
+
+            if st.client.is_none() {
+                if let Err(reason) = spawn_nonblocking_connect(ctx, st, &settings) {
+                    trigger_fallback(ctx, st, reason).await;
+                }
                 return;
             }
 
-            st.active_turn = Some(LiveTurnAccumulator::new(InputProvenance::UserVoice));
-            st.turn_epoch = ctx.deps.audio.playback_epoch();
             ctx.set_state(LiveSessionState::Listening);
-
-            if let Some(client) = st.client.as_ref() {
-                if let Err(err) = client.send_activity_start().await {
-                    trigger_fallback(ctx, st, format!("Live 发送开始语音失败：{err}")).await;
-                    return;
-                }
-                st.activity_open = true;
-                flush_uplink_pcm(ctx, st).await;
-            }
         }
         LiveCommand::PttHoldEngaged => {
-            if st.input_mode == MODE_HOLD
-                && let Some(turn) = st.active_turn.as_mut()
-            {
-                turn.provenance = InputProvenance::UserVoice;
+            if st.input_mode == MODE_HOLD {
+                st.hold_confirmed = true;
+                if let Some(turn) = st.active_turn.as_mut() {
+                    turn.provenance = InputProvenance::UserVoice;
+                }
+                if !st.activity_open
+                    && let Some(client) = st.client.as_ref()
+                {
+                    if let Err(err) = client.send_activity_start().await {
+                        trigger_fallback(ctx, st, format!("Live 发送开始语音失败：{err}")).await;
+                        return;
+                    }
+                    st.activity_open = true;
+                    flush_uplink_pcm(ctx, st).await;
+                }
             }
         }
         LiveCommand::PttLatched => {
@@ -637,9 +858,13 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     InputProvenance::UserVoiceHandsFree,
                 ));
             }
+            // If zero speech occurred during the <250ms tap window, drop any silence pre-buffer
+            // and keep `activity_open = false` so we never trigger a blind silent turn!
+            if !st.hands_free_voice_detected && !st.activity_open {
+                st.uplink_pcm_buf.clear();
+            }
             let now = Instant::now();
             st.hands_free_silence_deadline = Some(now + ctx.hands_free_silence_duration(&settings));
-            st.hands_free_last_voice_at = Some(now);
             let conv_id = ctx.active_conv_id();
             if !conv_id.is_empty() {
                 ctx.deps
@@ -650,39 +875,52 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
         LiveCommand::PttEnded { was_latch } => {
             let settings = ctx.load_settings();
             if st.input_mode == MODE_HOLD && !was_latch {
-                flush_uplink_pcm(ctx, st).await;
-                if st.activity_open
-                    && let Some(client) = st.client.as_ref()
-                {
-                    let _ = client.send_activity_end().await;
-                    st.activity_open = false;
-                }
                 // Immediately release microphone after Hold release; WS stays warm for 45s.
-                ctx.stop_mic_if_live();
+                ctx.stop_mic_awaited().await;
                 st.input_mode = MODE_IDLE;
                 ctx.active_mode.store(MODE_IDLE, Ordering::Release);
                 let conv_id = ctx.active_conv_id();
                 if !conv_id.is_empty() {
                     ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
                 }
+
+                if st.pending_connect.is_some() {
+                    // Handshake still in progress: preserve buffered PCM & active turn so
+                    // `handle_connect_result` replays them cleanly on setupComplete!
+                    st.pending_hold_ended = true;
+                    return;
+                }
+
+                if !st.activity_open && !st.uplink_pcm_buf.is_empty()
+                    && let Some(client) = st.client.as_ref()
+                    && client.send_activity_start().await.is_ok()
+                {
+                    st.activity_open = true;
+                }
+                flush_uplink_pcm(ctx, st).await;
+                send_activity_end_and_mark_in_flight(st).await;
+
                 if ctx.get_state() == LiveSessionState::Listening {
                     ctx.set_state(LiveSessionState::Ready);
                 }
                 st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
             } else if st.input_mode == MODE_HANDS_FREE || was_latch {
-                exit_hands_free_to_warm_standby(ctx, st, &settings).await;
+                // Physical second tap ended latch -> PttRuntime is already Idle (reset_ptt = false).
+                exit_hands_free_to_warm_standby(ctx, st, &settings, false).await;
             }
         }
         LiveCommand::PttCancelled => {
             let settings = ctx.load_settings();
             st.uplink_pcm_buf.clear();
+            st.pending_hold_ended = false;
+            st.hands_free_voice_detected = false;
             if st.activity_open
                 && let Some(client) = st.client.as_ref()
             {
                 let _ = client.send_activity_end().await;
                 st.activity_open = false;
             }
-            ctx.stop_mic_if_live();
+            ctx.stop_mic_awaited().await;
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             st.hands_free_silence_deadline = None;
@@ -697,27 +935,58 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                 st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
             }
         }
-        LiveCommand::StopSpeech => {
+        LiveCommand::StopSpeech | LiveCommand::InterruptTurn => {
+            let settings = ctx.load_settings();
+            let was_capturing = st.input_mode != MODE_IDLE;
+            if was_capturing {
+                st.uplink_pcm_buf.clear();
+                st.pending_hold_ended = false;
+                st.hands_free_voice_detected = false;
+                if st.activity_open
+                    && let Some(client) = st.client.as_ref()
+                {
+                    let _ = client.send_activity_end().await;
+                    st.activity_open = false;
+                }
+                ctx.stop_mic_awaited().await;
+                st.input_mode = MODE_IDLE;
+                ctx.active_mode.store(MODE_IDLE, Ordering::Release);
+                st.hands_free_silence_deadline = None;
+                st.hands_free_last_voice_at = None;
+                // Sync PttRuntime back to Idle so no latched session lingers.
+                (ctx.deps.on_reset_ptt)();
+                let conv_id = ctx.active_conv_id();
+                if !conv_id.is_empty() {
+                    ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
+                }
+            }
             perform_local_barge_in(ctx, st, InterruptReason::UserCancel);
-            if st.input_mode == MODE_IDLE && st.client.is_some() {
-                let settings = ctx.load_settings();
+            if st.client.is_some() {
                 ctx.set_state(LiveSessionState::Ready);
                 st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
             }
         }
         LiveCommand::EmergencyStop => {
+            st.cancel_pending_connect();
             st.uplink_pcm_buf.clear();
+            st.pending_hold_ended = false;
+            st.hands_free_voice_detected = false;
             st.activity_open = false;
+            st.server_turn_in_flight = false;
+            st.awaiting_old_turn_end = false;
+            st.pending_server_turn_after_barge_in = false;
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             st.hands_free_silence_deadline = None;
             st.hands_free_last_voice_at = None;
             st.idle_sleep_deadline = None;
-            ctx.stop_mic_if_live();
+            ctx.stop_mic_awaited().await;
+            (ctx.deps.on_reset_ptt)();
             perform_local_barge_in(ctx, st, InterruptReason::UserCancel);
             if let Some(mut client) = st.client.take() {
                 client.shutdown().await;
             }
+            ctx.deps.audio.set_playout_jitter_ms(0);
             ctx.deps.audio.set_playback_keepalive(false);
             let conv_id = ctx.active_conv_id();
             if !conv_id.is_empty() {
@@ -727,18 +996,57 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
         }
         LiveCommand::SettingsUpdated(settings) => {
             if settings.voice.voice_transport_mode != VoiceTransportMode::Live {
-                // Immediately release hardware & WS when user switches back to Cascade.
+                // Immediately tear down Live, clear playback/jitter/keepalive, reset PttRuntime,
+                // cancel any active draft/caption, and restore clean Cascade axes.
+                st.cancel_pending_connect();
                 st.uplink_pcm_buf.clear();
+                st.pending_hold_ended = false;
+                st.hands_free_voice_detected = false;
                 st.activity_open = false;
+                st.server_turn_in_flight = false;
+                st.awaiting_old_turn_end = false;
+                st.pending_server_turn_after_barge_in = false;
+                let was_active_mode = st.input_mode != MODE_IDLE;
                 st.input_mode = MODE_IDLE;
                 ctx.active_mode.store(MODE_IDLE, Ordering::Release);
                 st.hands_free_silence_deadline = None;
+                st.hands_free_last_voice_at = None;
                 st.idle_sleep_deadline = None;
-                ctx.stop_mic_if_live();
+                ctx.stop_mic_awaited().await;
+                if was_active_mode {
+                    (ctx.deps.on_reset_ptt)();
+                }
+                let _ = ctx.deps.audio.clear_playback();
+                st.turn_epoch = ctx.deps.audio.playback_epoch();
+                ctx.deps.audio.set_playout_jitter_ms(0);
+                ctx.deps.audio.set_playback_keepalive(false);
+
+                let stale_turn = st.active_turn.take();
+                let conv_id = ctx.active_conv_id();
+                if !conv_id.is_empty() {
+                    if let Some(turn) = stale_turn {
+                        ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
+                            AgentEvent::DraftCancelled {
+                                turn_id: turn.turn_id,
+                                seq,
+                            }
+                        });
+                    }
+                    ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
+                    ctx.deps
+                        .runtime
+                        .update_speech_axis(&conv_id, SpeechAxis::Silent);
+                    ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
+                        AgentEvent::SpeechStopped {
+                            turn_id: String::new(),
+                            seq,
+                        }
+                    });
+                }
+
                 if let Some(mut client) = st.client.take() {
                     client.shutdown().await;
                 }
-                ctx.deps.audio.set_playback_keepalive(false);
                 ctx.set_state(LiveSessionState::Disconnected);
             }
         }
@@ -749,24 +1057,36 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
     if st.input_mode == MODE_IDLE {
         return;
     }
+    let speech_detected = frame.vad_active || frame.rms >= DEFAULT_HANDS_FREE_RMS_THRESHOLD;
 
     match st.input_mode {
         MODE_HOLD => {
+            if speech_detected {
+                st.hands_free_voice_detected = true;
+            }
             st.uplink_pcm_buf.extend_from_slice(&frame.pcm_i16);
             if st.uplink_pcm_buf.len() > LIVE_MAX_PREBUFFER_SAMPLES {
                 let excess = st.uplink_pcm_buf.len() - LIVE_MAX_PREBUFFER_SAMPLES;
                 st.uplink_pcm_buf.drain(..excess);
             }
-            if st.uplink_pcm_buf.len() >= LIVE_UPLINK_BATCH_SAMPLES {
+            if st.client.is_some()
+                && !st.activity_open
+                && (st.hold_confirmed || speech_detected)
+                && let Some(client) = st.client.as_ref()
+                && client.send_activity_start().await.is_ok()
+            {
+                st.activity_open = true;
+            }
+            if st.activity_open && st.uplink_pcm_buf.len() >= LIVE_UPLINK_BATCH_SAMPLES {
                 flush_uplink_pcm(ctx, st).await;
             }
         }
         MODE_HANDS_FREE => {
             let settings = ctx.load_settings();
             let now = Instant::now();
-            let speech_detected = frame.vad_active || frame.rms >= DEFAULT_HANDS_FREE_RMS_THRESHOLD;
 
             if speech_detected {
+                st.hands_free_voice_detected = true;
                 st.hands_free_last_voice_at = Some(now);
                 st.hands_free_silence_deadline =
                     Some(now + ctx.hands_free_silence_duration(&settings));
@@ -776,12 +1096,13 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
                     perform_local_barge_in(ctx, st, InterruptReason::UserBargeIn);
                 }
 
-                if !st.activity_open {
-                    if st.active_turn.is_none() {
-                        st.active_turn = Some(LiveTurnAccumulator::new(
-                            InputProvenance::UserVoiceHandsFree,
-                        ));
-                    }
+                if st.active_turn.is_none() {
+                    st.active_turn = Some(LiveTurnAccumulator::new(
+                        InputProvenance::UserVoiceHandsFree,
+                    ));
+                }
+
+                if st.client.is_some() && !st.activity_open {
                     st.turn_epoch = ctx.deps.audio.playback_epoch();
                     ctx.set_state(LiveSessionState::Listening);
                     if let Some(client) = st.client.as_ref()
@@ -792,9 +1113,13 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
                 }
             }
 
-            if st.activity_open {
+            if st.activity_open || (st.pending_connect.is_some() && st.hands_free_voice_detected) {
                 st.uplink_pcm_buf.extend_from_slice(&frame.pcm_i16);
-                if st.uplink_pcm_buf.len() >= LIVE_UPLINK_BATCH_SAMPLES {
+                if st.uplink_pcm_buf.len() > LIVE_MAX_PREBUFFER_SAMPLES {
+                    let excess = st.uplink_pcm_buf.len() - LIVE_MAX_PREBUFFER_SAMPLES;
+                    st.uplink_pcm_buf.drain(..excess);
+                }
+                if st.activity_open && st.uplink_pcm_buf.len() >= LIVE_UPLINK_BATCH_SAMPLES {
                     flush_uplink_pcm(ctx, st).await;
                 }
             }
@@ -817,9 +1142,10 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             pcm_i16,
             sample_rate_hz,
         } => {
-            if pcm_i16.is_empty() {
+            if pcm_i16.is_empty() || st.awaiting_old_turn_end {
                 return;
             }
+            st.server_turn_in_flight = true;
             st.idle_sleep_deadline = None;
             if st.input_mode == MODE_HANDS_FREE {
                 st.hands_free_silence_deadline =
@@ -886,6 +1212,11 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             }
         }
         LiveSessionEvent::OutputTranscription { text, .. } => {
+            if st.awaiting_old_turn_end {
+                // Drop stale Turn 1 output transcription so it never pollutes Turn 2!
+                return;
+            }
+            st.server_turn_in_flight = true;
             let turn = st.active_turn.get_or_insert_with(|| {
                 let prov = if st.input_mode == MODE_HANDS_FREE {
                     InputProvenance::UserVoiceHandsFree
@@ -917,11 +1248,23 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             }
         }
         LiveSessionEvent::UsageMetadata(meta) => {
+            if st.awaiting_old_turn_end {
+                return;
+            }
             if let Some(turn) = st.active_turn.as_mut() {
                 turn.usage = Some(convert_live_usage(meta));
             }
         }
         LiveSessionEvent::TurnComplete => {
+            if st.awaiting_old_turn_end {
+                // Old turn completed right as we barged in: consume its boundary cleanly
+                // without touching Turn 2's active_turn or playback!
+                st.awaiting_old_turn_end = false;
+                st.server_turn_in_flight = st.pending_server_turn_after_barge_in;
+                st.pending_server_turn_after_barge_in = false;
+                return;
+            }
+            st.server_turn_in_flight = false;
             // Release any sub-70ms playout jitter tail immediately.
             ctx.deps.audio.flush_playback();
             persist_active_turn(ctx, st, false, None);
@@ -941,6 +1284,15 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             }
         }
         LiveSessionEvent::Interrupted => {
+            if st.awaiting_old_turn_end {
+                // Delayed ack for our local barge-in: consume old turn boundary cleanly without
+                // destroying Turn 2's active_turn or clearing Turn 2 playback!
+                st.awaiting_old_turn_end = false;
+                st.server_turn_in_flight = st.pending_server_turn_after_barge_in;
+                st.pending_server_turn_after_barge_in = false;
+                return;
+            }
+            st.server_turn_in_flight = false;
             let _ = ctx.deps.audio.clear_playback();
             st.turn_epoch = ctx.deps.audio.playback_epoch();
             persist_active_turn(ctx, st, true, Some(InterruptReason::UserBargeIn));
@@ -996,23 +1348,21 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
         && now.saturating_duration_since(last_voice) >= ctx.vad_hangover_duration()
     {
         flush_uplink_pcm(ctx, st).await;
-        if let Some(client) = st.client.as_ref() {
-            let _ = client.send_activity_end().await;
-        }
-        st.activity_open = false;
+        send_activity_end_and_mark_in_flight(st).await;
+        st.hands_free_voice_detected = false;
     }
 
-    // 2. Hands-Free continuous silence timeout (default 18s) -> exit latch to warm standby.
+    // 2. Hands-Free continuous silence timeout (default 18s) -> exit latch to warm standby & reset PTT.
     if st.input_mode == MODE_HANDS_FREE
         && ctx.get_state() != LiveSessionState::Speaking
         && !ctx.deps.audio.is_playing()
         && let Some(deadline) = st.hands_free_silence_deadline
         && now >= deadline
     {
-        exit_hands_free_to_warm_standby(ctx, st, &settings).await;
+        exit_hands_free_to_warm_standby(ctx, st, &settings, true).await;
     }
 
-    // 3. Idle warm-standby sleep timeout (default 45s) -> close WS, drop keepalive, enter Sleeping.
+    // 3. Idle warm-standby sleep timeout (default 45s) -> close WS, drop keepalive/jitter, enter Sleeping.
     if st.input_mode == MODE_IDLE
         && st.client.is_some()
         && ctx.get_state() == LiveSessionState::Ready
@@ -1028,19 +1378,19 @@ async fn exit_hands_free_to_warm_standby(
     ctx: &LiveActorCtx,
     st: &mut ActorState,
     settings: &AppSettings,
+    reset_ptt: bool,
 ) {
     flush_uplink_pcm(ctx, st).await;
-    if st.activity_open
-        && let Some(client) = st.client.as_ref()
-    {
-        let _ = client.send_activity_end().await;
-        st.activity_open = false;
-    }
-    ctx.stop_mic_if_live();
+    send_activity_end_and_mark_in_flight(st).await;
+    ctx.stop_mic_awaited().await;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
+    st.hands_free_voice_detected = false;
     st.hands_free_silence_deadline = None;
     st.hands_free_last_voice_at = None;
+    if reset_ptt {
+        (ctx.deps.on_reset_ptt)();
+    }
 
     let conv_id = ctx.active_conv_id();
     if !conv_id.is_empty() {
@@ -1057,14 +1407,20 @@ async fn enter_idle_sleep(ctx: &LiveActorCtx, st: &mut ActorState) {
     st.hands_free_silence_deadline = None;
     st.uplink_pcm_buf.clear();
     st.activity_open = false;
+    st.server_turn_in_flight = false;
+    st.awaiting_old_turn_end = false;
+    st.pending_server_turn_after_barge_in = false;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
-    ctx.stop_mic_if_live();
+    ctx.stop_mic_awaited().await;
 
     if let Some(mut client) = st.client.take() {
         client.shutdown().await;
     }
-    // Release AEC3 keepalive so OS audio hardware idles cleanly (0 mic, 0 output, 0 WS).
+    // Flush any remaining tail, restore default 0ms jitter, and release AEC3 keepalive so OS
+    // audio hardware idles cleanly (0 mic, 0 output, 0 WS).
+    ctx.deps.audio.flush_playback();
+    ctx.deps.audio.set_playout_jitter_ms(0);
     ctx.deps.audio.set_playback_keepalive(false);
     ctx.set_state(LiveSessionState::Sleeping);
 }
@@ -1072,8 +1428,12 @@ async fn enter_idle_sleep(ctx: &LiveActorCtx, st: &mut ActorState) {
 fn perform_local_barge_in(ctx: &LiveActorCtx, st: &mut ActorState, reason: InterruptReason) {
     let _ = ctx.deps.audio.clear_playback();
     st.turn_epoch = ctx.deps.audio.playback_epoch();
-    if let Some(client) = st.client.as_ref() {
-        client.mark_local_barge_in();
+    if st.server_turn_in_flight {
+        if let Some(client) = st.client.as_ref() {
+            client.mark_local_barge_in();
+        }
+        st.awaiting_old_turn_end = true;
+        st.pending_server_turn_after_barge_in = false;
     }
     persist_active_turn(ctx, st, true, Some(reason));
     let conv_id = ctx.active_conv_id();
@@ -1137,49 +1497,56 @@ async fn flush_uplink_pcm(ctx: &LiveActorCtx, st: &mut ActorState) {
     let Some(client) = st.client.as_ref() else {
         return;
     };
-    let chunk = std::mem::take(&mut st.uplink_pcm_buf);
-    if let Err(err) = client.send_audio_chunk_16k(&chunk).await {
-        (ctx.deps.on_notice)(
-            "live_uplink_send_failed".to_owned(),
-            format!("Live 音频上行发送失败：{err}"),
-        );
-    }
-}
-
-async fn ensure_connected(
-    ctx: &LiveActorCtx,
-    st: &mut ActorState,
-    settings: &AppSettings,
-) -> Result<(), String> {
-    ctx.set_state(LiveSessionState::Connecting);
-    let live_cfg = ctx.build_live_config(settings)?;
-    match GeminiLiveClient::connect(live_cfg, ctx.shutdown.clone()).await {
-        Ok(client) => {
-            st.client = Some(client);
-            ctx.set_state(LiveSessionState::Ready);
-            Ok(())
+    let all = std::mem::take(&mut st.uplink_pcm_buf);
+    for chunk in all.chunks(LIVE_UPLINK_BATCH_SAMPLES) {
+        if let Err(err) = client.send_audio_chunk_16k(chunk).await {
+            (ctx.deps.on_notice)(
+                "live_uplink_send_failed".to_owned(),
+                format!("Live 音频上行发送失败：{err}"),
+            );
+            break;
         }
-        Err(err) => Err(format!("Live 通道连接失败（已自动回退标准级联）：{err}")),
     }
 }
 
 async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: &str) {
+    let was_activity_open = st.activity_open;
+    st.activity_open = false;
+    st.server_turn_in_flight = false;
+    st.awaiting_old_turn_end = false;
+    st.pending_server_turn_after_barge_in = false;
+
     if let Some(mut old) = st.client.take() {
         old.shutdown().await;
     }
     ctx.set_state(LiveSessionState::Reconnecting);
     let settings = ctx.load_settings();
 
-    for attempt in 1..=MAX_LIVE_RECONNECT_ATTEMPTS {
-        if ctx.shutdown.is_cancelled() {
-            return;
+    for (idx, &backoff_ms) in LIVE_RECONNECT_BACKOFFS_MS.iter().enumerate() {
+        let attempt = idx + 1;
+        tokio::select! {
+            biased;
+            _ = ctx.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
         }
         let Ok(live_cfg) = ctx.build_live_config(&settings) else {
             break;
         };
         if let Ok(client) = GeminiLiveClient::connect(live_cfg, ctx.shutdown.clone()).await {
             st.client = Some(client);
-            ctx.set_state(LiveSessionState::Ready);
+            if was_activity_open && st.input_mode != MODE_IDLE {
+                if let Some(c) = st.client.as_ref()
+                    && c.send_activity_start().await.is_ok()
+                {
+                    st.activity_open = true;
+                    ctx.set_state(LiveSessionState::Listening);
+                    flush_uplink_pcm(ctx, st).await;
+                } else {
+                    ctx.set_state(LiveSessionState::Ready);
+                }
+            } else {
+                ctx.set_state(LiveSessionState::Ready);
+            }
             (ctx.deps.on_notice)(
                 "live_reconnected".to_owned(),
                 format!("Live 会话已续连（第 {attempt} 次尝试）"),
@@ -1192,32 +1559,66 @@ async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, 
 }
 
 async fn trigger_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: String) {
+    st.cancel_pending_connect();
     if let Some(mut client) = st.client.take() {
         client.shutdown().await;
     }
-    st.uplink_pcm_buf.clear();
+
+    let buffered_pcm_16k = std::mem::take(&mut st.uplink_pcm_buf);
+    let utterance_ended = st.pending_hold_ended;
+    let was_hands_free = st.input_mode == MODE_HANDS_FREE;
+    let still_capturing = st.input_mode == MODE_HOLD;
+
+    st.pending_hold_ended = false;
+    st.hands_free_voice_detected = false;
     st.activity_open = false;
+    st.server_turn_in_flight = false;
+    st.awaiting_old_turn_end = false;
+    st.pending_server_turn_after_barge_in = false;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
     st.hands_free_silence_deadline = None;
+    st.hands_free_last_voice_at = None;
     st.idle_sleep_deadline = None;
-    ctx.stop_mic_if_live();
-    // Immediately release keepalive & playback so Cascade owns the audio path cleanly.
-    ctx.deps.audio.set_playback_keepalive(false);
+    st.active_turn = None;
+
+    // Transfer capture ownership cleanly without async `stop_capture()` races:
+    // - If user is still holding PTT, only flip `capturing_live = false` so the 100Hz audio sink
+    //   immediately routes live frames to Cascade without closing the mic;
+    // - Otherwise, await `stop_capture()` BEFORE invoking `on_fallback` and reset latched PTT.
+    if still_capturing {
+        ctx.capturing_live.store(false, Ordering::Release);
+    } else {
+        ctx.stop_mic_awaited().await;
+        if was_hands_free {
+            (ctx.deps.on_reset_ptt)();
+        }
+    }
+
+    // Immediately release Live jitter & keepalive so Cascade owns the audio path cleanly.
     let _ = ctx.deps.audio.clear_playback();
+    ctx.deps.audio.set_playout_jitter_ms(0);
+    ctx.deps.audio.set_playback_keepalive(false);
     ctx.fallback_active.store(true, Ordering::Release);
     ctx.set_state(LiveSessionState::Fallback);
 
     let conv_id = ctx.active_conv_id();
     if !conv_id.is_empty() {
-        ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
+        if !still_capturing {
+            ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
+        }
         ctx.deps
             .runtime
             .update_speech_axis(&conv_id, SpeechAxis::Silent);
     }
 
     (ctx.deps.on_notice)("live_fallback_cascade".to_owned(), reason.clone());
-    (ctx.deps.on_fallback)(reason);
+    (ctx.deps.on_fallback)(LiveFallbackHandoff {
+        reason,
+        buffered_pcm_16k,
+        utterance_ended: utterance_ended || (was_hands_free && !still_capturing),
+        still_capturing,
+    });
 }
 
 fn append_transcript(acc: &mut String, incoming: &str) {
@@ -1248,7 +1649,10 @@ mod tests {
         TurnInput, TurnStatus,
     };
     use furifuri_storage::{JsonSettingsStore, SqliteConversationStore};
-    use furifuri_voice::gemini_live::test_mock_server::spawn_scripted_live_server;
+    use furifuri_voice::gemini_live::test_mock_server::{
+        spawn_barge_in_interleave_server, spawn_scripted_live_server,
+        spawn_slow_handshake_live_server,
+    };
     use std::path::PathBuf;
 
     struct StaticSecretStore(Mutex<Option<String>>);
@@ -1294,7 +1698,8 @@ mod tests {
         runtime: AgentRuntime,
         audio: Arc<AudioEngine>,
         coordinator: LiveCoordinator,
-        fallbacks: Arc<Mutex<Vec<String>>>,
+        fallbacks: Arc<Mutex<Vec<LiveFallbackHandoff>>>,
+        ptt_resets: Arc<AtomicU64>,
         notices: Arc<Mutex<Vec<(String, String)>>>,
         shutdown: CancellationToken,
     }
@@ -1319,8 +1724,9 @@ mod tests {
             app_settings.provider.force_direct = true;
             settings.save_settings(&app_settings).unwrap();
 
-            let secrets: Arc<dyn SecretStore> =
-                Arc::new(StaticSecretStore(Mutex::new(Some("AIzaMockLiveTestKey123".into()))));
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockLiveTestKey123".into(),
+            ))));
             let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
             let mock_llm = MockLlmProvider::new();
             mock_llm.push_text_reply("Cascade follow-up reply");
@@ -1336,10 +1742,12 @@ mod tests {
             );
             let audio = Arc::new(AudioEngine::with_no_devices_for_test());
             let fallbacks = Arc::new(Mutex::new(Vec::new()));
+            let ptt_resets = Arc::new(AtomicU64::new(0));
             let notices = Arc::new(Mutex::new(Vec::new()));
             let shutdown = CancellationToken::new();
 
             let fb_clone = Arc::clone(&fallbacks);
+            let reset_clone = Arc::clone(&ptt_resets);
             let notice_clone = Arc::clone(&notices);
             let coordinator = LiveCoordinator::spawn(
                 rt_handle,
@@ -1351,8 +1759,11 @@ mod tests {
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
                     voice_mock_mode: Arc::new(AtomicBool::new(true)),
                     active_conversation_id: Arc::new(|| "conv-live-1".to_owned()),
-                    on_fallback: Arc::new(move |reason| {
-                        fb_clone.lock().unwrap().push(reason);
+                    on_reset_ptt: Arc::new(move || {
+                        reset_clone.fetch_add(1, Ordering::AcqRel);
+                    }),
+                    on_fallback: Arc::new(move |handoff| {
+                        fb_clone.lock().unwrap().push(handoff);
                     }),
                     on_notice: Arc::new(move |code, msg| {
                         notice_clone.lock().unwrap().push((code, msg));
@@ -1369,6 +1780,7 @@ mod tests {
                 audio,
                 coordinator,
                 fallbacks,
+                ptt_resets,
                 notices,
                 shutdown,
             }
@@ -1408,229 +1820,535 @@ mod tests {
     fn live_coordinator_hold_hands_free_barge_in_sleep_sqlite_and_fast_shutdown() {
         let rt = test_rt();
         rt.block_on(async {
-        let (ws_url, server_task) = spawn_scripted_live_server(0).await;
+            let (ws_url, server_task) = spawn_scripted_live_server(0).await;
 
-        let handle = tokio::runtime::Handle::current();
-        let fx = TestFixture::new("e2e", &handle);
-        fx.coordinator.set_endpoint_override(Some(ws_url));
-        // Short test timers: 220ms idle sleep, 160ms hands-free silence, 60ms VAD hangover.
-        fx.coordinator.set_timing_overrides(
-            Some(Duration::from_millis(220)),
-            Some(Duration::from_millis(160)),
-            Some(Duration::from_millis(60)),
-        );
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("e2e", &handle);
+            fx.coordinator.set_endpoint_override(Some(ws_url));
+            // Short test timers: 220ms idle sleep, 160ms hands-free silence, 60ms VAD hangover.
+            fx.coordinator.set_timing_overrides(
+                Some(Duration::from_millis(220)),
+                Some(Duration::from_millis(160)),
+                Some(Duration::from_millis(60)),
+            );
 
-        // 1. Hold mode turn: PttStarted -> PCM -> PttEnded(false)
-        fx.coordinator.on_ptt_started();
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.coordinator.state() == LiveSessionState::Listening
-            })
-            .await
-        );
-        assert!(fx.audio.is_playback_keepalive());
-        fx.coordinator.push_capture_frame(&[120i16; 640], true, 0.2);
-        fx.coordinator.on_ptt_ended(false);
-        assert!(
-            wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await,
-            "Hold release must immediately stop capture"
-        );
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.store.list_turns("conv-live-1").unwrap().len() == 1
-            })
-            .await,
-            "Hold Live turn must persist into SQLite"
-        );
-        assert_eq!(
-            fx.coordinator.resumption_handle().as_deref(),
-            Some("resume-h-1")
-        );
+            // 1. Hold mode turn: PttStarted -> HoldEngaged -> PCM -> PttEnded(false)
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            assert!(fx.audio.is_playback_keepalive());
+            assert_eq!(fx.audio.playout_jitter_ms(), DEFAULT_PLAYOUT_JITTER_MS);
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[120i16; 640], true, 0.2);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await,
+                "Hold release must immediately stop capture"
+            );
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 1
+                })
+                .await,
+                "Hold Live turn must persist into SQLite"
+            );
+            assert_eq!(
+                fx.coordinator.resumption_handle().as_deref(),
+                Some("resume-h-1")
+            );
 
-        // 2. Interleaved Cascade turn via AgentRuntime::send_turn -> must allocate ord = 2 with zero conflict!
-        let cascade_handle = fx
-            .runtime
-            .send_turn(
-                "conv-live-1",
-                TurnInput::text("级联插话测试", InputProvenance::UserTyped),
-            )
-            .await
-            .unwrap();
-        cascade_handle.wait().await.unwrap();
-        assert_eq!(fx.store.list_turns("conv-live-1").unwrap().len(), 2);
+            // 2. Interleaved Cascade turn via AgentRuntime::send_turn -> must allocate ord = 2 with zero conflict!
+            let cascade_handle = fx
+                .runtime
+                .send_turn(
+                    "conv-live-1",
+                    TurnInput::text("级联插话测试", InputProvenance::UserTyped),
+                )
+                .await
+                .unwrap();
+            cascade_handle.wait().await.unwrap();
+            assert_eq!(fx.store.list_turns("conv-live-1").unwrap().len(), 2);
 
-        // 3. Tap-to-Latch Hands-Free turn -> VAD speech -> hangover -> silence auto-exit -> SQLite ord = 3 (tainted!)
-        fx.coordinator.on_ptt_started();
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.coordinator.state() == LiveSessionState::Listening
-            })
-            .await
-        );
-        fx.coordinator.on_ptt_latched();
-        fx.coordinator.push_capture_frame(&[250i16; 640], true, 0.25);
+            // 3. Tap-to-Latch Hands-Free turn -> VAD speech -> hangover -> silence auto-exit (resets PTT!)
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_latched();
+            fx.coordinator.push_capture_frame(&[250i16; 640], true, 0.25);
 
-        // Wait for VAD hangover (60ms) -> activityEnd -> server reply -> SQLite turn #3
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.store.list_turns("conv-live-1").unwrap().len() == 3
-            })
-            .await,
-            "Hands-Free Live turn must persist into SQLite"
-        );
+            // Wait for VAD hangover (60ms) -> activityEnd -> server reply -> SQLite turn #3
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 3
+                })
+                .await,
+                "Hands-Free Live turn must persist into SQLite"
+            );
 
-        // Continuous silence (160ms) must exit hands-free cleanly to warm Ready & stop mic.
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                !fx.coordinator.is_capturing_live()
-            })
-            .await,
-            "Hands-free silence timeout must stop capture automatically"
-        );
+            // Continuous silence (160ms) must exit hands-free cleanly to warm Ready, stop mic, AND reset PTT!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    !fx.coordinator.is_capturing_live()
+                        && fx.ptt_resets.load(Ordering::Acquire) >= 1
+                })
+                .await,
+                "Hands-free silence timeout must stop capture AND reset PttRuntime"
+            );
 
-        // 4. Idle sleep (220ms) must close WS, drop keepalive, keep resumption_handle, enter Sleeping!
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.coordinator.state() == LiveSessionState::Sleeping
-            })
-            .await,
-            "Idle timeout must transition Live to Sleeping"
-        );
-        assert!(
-            !fx.audio.is_playback_keepalive(),
-            "Sleeping must disable AEC3 playback keepalive"
-        );
-        assert_eq!(
-            fx.coordinator.resumption_handle().as_deref(),
-            Some("resume-h-2"),
-            "Sleeping must retain resumption handle for fast wake"
-        );
+            // 4. Idle sleep (220ms) must close WS, drop keepalive & jitter, keep resumption_handle, enter Sleeping!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Sleeping
+                })
+                .await,
+                "Idle timeout must transition Live to Sleeping"
+            );
+            assert!(
+                !fx.audio.is_playback_keepalive(),
+                "Sleeping must disable AEC3 playback keepalive"
+            );
+            assert_eq!(
+                fx.audio.playout_jitter_ms(),
+                0,
+                "Sleeping must restore default 0ms jitter"
+            );
+            assert_eq!(
+                fx.coordinator.resumption_handle().as_deref(),
+                Some("resume-h-2"),
+                "Sleeping must retain resumption handle for fast wake"
+            );
 
-        // Verify SQLite turn ordering and hands-free tainted_context invariant.
-        let turns = fx.store.list_turns("conv-live-1").unwrap();
-        assert_eq!(
-            turns.iter().map(|t| t.ord).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        assert_eq!(turns[0].status, TurnStatus::Completed);
-        assert_eq!(turns[2].status, TurnStatus::Completed);
-        let hf_items = fx.store.list_turn_items(&turns[2].id).unwrap();
-        assert_eq!(hf_items.len(), 2);
-        for item in hf_items {
-            match item.decode_content().unwrap() {
-                ItemContent::Text {
-                    tainted_context, ..
-                } => assert!(
-                    tainted_context,
-                    "Hands-Free Live turn items must be persisted with tainted_context = true"
-                ),
-                other => panic!("unexpected item: {other:?}"),
+            // Verify SQLite turn ordering and hands-free tainted_context invariant.
+            let turns = fx.store.list_turns("conv-live-1").unwrap();
+            assert_eq!(
+                turns.iter().map(|t| t.ord).collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert_eq!(turns[0].status, TurnStatus::Completed);
+            assert_eq!(turns[2].status, TurnStatus::Completed);
+            let hf_items = fx.store.list_turn_items(&turns[2].id).unwrap();
+            assert_eq!(hf_items.len(), 2);
+            for item in hf_items {
+                match item.decode_content().unwrap() {
+                    ItemContent::Text {
+                        tainted_context, ..
+                    } => assert!(
+                        tainted_context,
+                        "Hands-Free Live turn items must be persisted with tainted_context = true"
+                    ),
+                    other => panic!("unexpected item: {other:?}"),
+                }
             }
-        }
 
-        // 5. Shutdown strictly <= 25ms.
-        let t0 = Instant::now();
-        fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
-        assert!(
-            t0.elapsed() <= Duration::from_millis(35),
-            "shutdown took too long: {:?}",
-            t0.elapsed()
-        );
-        assert_eq!(fx.coordinator.state(), LiveSessionState::Disconnected);
-        server_task.abort();
+            // 5. Shutdown strictly <= 25ms.
+            let t0 = Instant::now();
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            assert!(
+                t0.elapsed() <= Duration::from_millis(35),
+                "shutdown took too long: {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(fx.coordinator.state(), LiveSessionState::Disconnected);
+            server_task.abort();
         });
     }
 
+    /// [Required-3] Adversarial interleaving regression:
+    /// Turn 1 speaking -> local barge-in + short Turn 2 (< 1 RTT) activityEnd ->
+    /// server sends Turn 1 stale audio/caption + delayed Turn 1 interrupted: true ->
+    /// server sends Turn 2 inputTranscription + Turn 2 audio + outputTranscription + turnComplete.
+    /// Verifies 0 stale Turn 1 contamination, 0 lost Turn 2 transcripts/audio, and exact SQLite
+    /// persistence of Turn 1 (`Interrupted`) and Turn 2 (`Completed`).
     #[test]
-    fn live_coordinator_local_barge_in_advances_epoch_and_persists_interrupted_turn() {
+    fn required3_barge_in_delayed_interrupted_preserves_turn2_and_blocks_turn1_residual() {
         let rt = test_rt();
         rt.block_on(async {
-        let (ws_url, server_task) = spawn_scripted_live_server(500).await;
-        let handle = tokio::runtime::Handle::current();
-        let fx = TestFixture::new("barge-in", &handle);
-        fx.coordinator.set_endpoint_override(Some(ws_url));
+            let (ws_url, server_task) = spawn_barge_in_interleave_server().await;
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("req3-barge-in", &handle);
+            fx.coordinator.set_endpoint_override(Some(ws_url));
 
-        // Start a Hold turn and release -> mock server starts speaking and holds open 500ms.
-        fx.coordinator.on_ptt_started();
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.coordinator.state() == LiveSessionState::Listening
-            })
-            .await
-        );
-        fx.coordinator.push_capture_frame(&[100i16; 640], true, 0.2);
-        fx.coordinator.on_ptt_ended(false);
+            // Turn 1: Hold -> speak -> release -> wait for Turn 1 Speaking.
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[100i16; 640], true, 0.2);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Speaking
+                })
+                .await
+            );
+            let epoch_before = fx.audio.playback_epoch();
 
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.coordinator.state() == LiveSessionState::Speaking
-            })
-            .await,
-            "expected LiveCoordinator to enter Speaking"
-        );
-        let epoch_before = fx.audio.playback_epoch();
+            // Local barge-in + immediate short Turn 2 (< 1 RTT) finishing BEFORE server interrupted!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[220i16; 640], true, 0.25);
+            fx.coordinator.on_ptt_ended(false);
 
-        // User barges in mid-speech via new PTT press!
-        fx.coordinator.on_ptt_started();
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.audio.playback_epoch() > epoch_before
-                    && fx.store.list_turns("conv-live-1").unwrap().len() == 1
-            })
-            .await,
-            "local barge-in must advance playback epoch and persist interrupted turn"
-        );
-        let turns = fx.store.list_turns("conv-live-1").unwrap();
-        assert_eq!(turns[0].status, TurnStatus::Interrupted);
+            // Wait for BOTH Turn 1 (Interrupted) and Turn 2 (Completed) to persist cleanly in SQLite!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 2
+                })
+                .await,
+                "both Turn 1 (Interrupted) and Turn 2 (Completed) must persist"
+            );
+            assert!(fx.audio.playback_epoch() > epoch_before);
 
-        fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
-        server_task.abort();
-        });
-    }
+            let turns = fx.store.list_turns("conv-live-1").unwrap();
+            assert_eq!(turns[0].status, TurnStatus::Interrupted);
+            assert_eq!(turns[1].status, TurnStatus::Completed);
 
-    #[test]
-    fn live_coordinator_connection_failure_falls_back_to_cascade_and_releases_keepalive() {
-        let rt = test_rt();
-        rt.block_on(async {
-        // Bind and immediately drop a std TcpListener so the port refuses connections immediately.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let handle = tokio::runtime::Handle::current();
-        let fx = TestFixture::new("fallback", &handle);
-        fx.coordinator
-            .set_endpoint_override(Some(format!("ws://{closed_addr}/ws/dead")));
-
-        fx.coordinator.on_ptt_started();
-
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                fx.coordinator.state() == LiveSessionState::Fallback
-            })
-            .await,
-            "unreachable endpoint must transition LiveCoordinator into Fallback"
-        );
-        assert!(fx.coordinator.is_in_fallback());
-        assert!(
-            !fx.audio.is_playback_keepalive(),
-            "Fallback must immediately release AEC3 playback keepalive"
-        );
-        assert!(
-            !fx.fallbacks.lock().unwrap().is_empty(),
-            "Fallback must invoke Cascade handoff callback"
-        );
-        assert!(
-            fx.notices
-                .lock()
-                .unwrap()
+            let t2_items = fx.store.list_turn_items(&turns[1].id).unwrap();
+            assert_eq!(t2_items.len(), 2);
+            let texts: Vec<String> = t2_items
                 .iter()
-                .any(|(code, _)| code == "live_fallback_cascade")
-        );
+                .map(|i| match i.decode_content().unwrap() {
+                    ItemContent::Text { markdown, .. } => markdown,
+                    other => panic!("unexpected: {other:?}"),
+                })
+                .collect();
+            assert_eq!(texts[0], "第二轮短促打断");
+            assert_eq!(texts[1], "第二轮完整回答");
+            assert!(
+                !texts[1].contains("旧轮残留垃圾"),
+                "stale Turn 1 residual caption MUST NOT pollute Turn 2"
+            );
 
-        let t0 = Instant::now();
-        fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
-        assert!(t0.elapsed() <= Duration::from_millis(35));
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
+        });
+    }
+
+    /// [Required-4] Adversarial slow-handshake regression:
+    /// 1. Hold utterance spoken AND released during a 250ms `setupComplete` delay must replay
+    ///    `activityStart -> audio -> activityEnd` without losing speech;
+    /// 2. Silent Tap-to-Latch (`< 250ms`, zero VAD) during a slow handshake must NEVER send a
+    ///    blind `activityStart` / `activityEnd`.
+    #[test]
+    fn required4_slow_handshake_preserves_hold_speech_and_skips_blind_silent_tap_activity() {
+        let rt = test_rt();
+        rt.block_on(async {
+            // Case A: Hold completed during 250ms slow handshake -> zero audio lost!
+            let (ws_url_a, frames_a, server_a) = spawn_slow_handshake_live_server(250).await;
+            let handle = tokio::runtime::Handle::current();
+            let fx_a = TestFixture::new("req4-slow-hold", &handle);
+            fx_a.coordinator.set_endpoint_override(Some(ws_url_a));
+
+            fx_a.coordinator.on_ptt_started();
+            // Wait briefly for actor to enter Connecting & arm capturing_live.
+            assert!(
+                wait_until(Duration::from_secs(1), || fx_a.coordinator.is_capturing_live()).await
+            );
+            fx_a.coordinator.push_capture_frame(&[333i16; 640], true, 0.25);
+            fx_a.coordinator.on_ptt_ended(false);
+
+            // Handshake finishes ~250ms later -> must flush buffered audio and persist Turn 1!
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    fx_a.store.list_turns("conv-live-1").unwrap().len() == 1
+                })
+                .await,
+                "Hold speech released during slow 250ms handshake must NOT be dropped"
+            );
+            {
+                let recorded = frames_a.lock().unwrap();
+                let saw_start = recorded
+                    .iter()
+                    .any(|v| v.pointer("/realtimeInput/activityStart").is_some());
+                let saw_audio = recorded
+                    .iter()
+                    .any(|v| v.pointer("/realtimeInput/audio/data").is_some());
+                let saw_end = recorded
+                    .iter()
+                    .any(|v| v.pointer("/realtimeInput/activityEnd").is_some());
+                assert!(saw_start && saw_audio && saw_end);
+            }
+            fx_a.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_a.abort();
+
+            // Case B: Silent Tap-to-Latch during slow 150ms handshake -> ZERO blind activityStart!
+            let (ws_url_b, frames_b, server_b) = spawn_slow_handshake_live_server(150).await;
+            let fx_b = TestFixture::new("req4-silent-tap", &handle);
+            fx_b.coordinator.set_endpoint_override(Some(ws_url_b));
+            fx_b.coordinator.set_timing_overrides(
+                None,
+                Some(Duration::from_millis(200)),
+                Some(Duration::from_millis(60)),
+            );
+
+            fx_b.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(1), || fx_b.coordinator.is_capturing_live()).await
+            );
+            // Push silent frames (vad_active=false, rms=0.001) and tap-latch quickly.
+            fx_b.coordinator
+                .push_capture_frame(&[0i16; 320], false, 0.001);
+            fx_b.coordinator.on_ptt_latched();
+
+            // Wait until handshake finishes AND hands-free silence exits cleanly.
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    !fx_b.coordinator.is_capturing_live()
+                        && fx_b.ptt_resets.load(Ordering::Acquire) >= 1
+                })
+                .await
+            );
+            {
+                let recorded = frames_b.lock().unwrap();
+                assert!(
+                    !recorded
+                        .iter()
+                        .any(|v| v.pointer("/realtimeInput/activityStart").is_some()),
+                    "silent Tap-to-Latch must NEVER send blind activityStart"
+                );
+                assert!(
+                    !recorded
+                        .iter()
+                        .any(|v| v.pointer("/realtimeInput/activityEnd").is_some()),
+                    "silent Tap-to-Latch must NEVER send blind activityEnd"
+                );
+            }
+            assert_eq!(fx_b.store.list_turns("conv-live-1").unwrap().len(), 0);
+            fx_b.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_b.abort();
+        });
+    }
+
+    /// [Required-4 & Required-5] Connection failure hands off buffered speech losslessly to
+    /// Cascade, releases keepalive/jitter, and `StopSpeech` / `InterruptTurn` / `SettingsUpdated(Cascade)`
+    /// cleanly reset `PttRuntime`, clear playback, and restore default audio/axes state.
+    #[test]
+    fn live_coordinator_fallback_handoff_and_mode_switch_reset_ptt_and_audio_state() {
+        let rt = test_rt();
+        rt.block_on(async {
+            // 1. Unreachable endpoint during Hold with buffered PCM -> lossless handoff + 0ms jitter!
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_addr = listener.local_addr().unwrap();
+            drop(listener);
+
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("fallback", &handle);
+            fx.coordinator
+                .set_endpoint_override(Some(format!("ws://{closed_addr}/ws/dead")));
+
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(1), || fx.coordinator.is_capturing_live()
+                    || fx.coordinator.is_in_fallback())
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[444i16; 320], true, 0.2);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Fallback
+                })
+                .await,
+                "unreachable endpoint must transition LiveCoordinator into Fallback"
+            );
+            assert!(fx.coordinator.is_in_fallback());
+            assert!(!fx.audio.is_playback_keepalive());
+            assert_eq!(fx.audio.playout_jitter_ms(), 0);
+            {
+                let fbs = fx.fallbacks.lock().unwrap();
+                assert_eq!(fbs.len(), 1);
+                assert!(fbs[0].still_capturing);
+            }
+            assert!(
+                fx.notices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(code, _)| code == "live_fallback_cascade")
+            );
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+
+            // 2. Active Hands-Free -> `SettingsUpdated(Cascade)` & `InterruptTurn` reset PTT,
+            //    clear playback, reset jitter=0, keepalive=false, and axes -> Off/Silent.
+            let (ws_url, server_task) = spawn_scripted_live_server(500).await;
+            let fx2 = TestFixture::new("req5-sync", &handle);
+            fx2.coordinator.set_endpoint_override(Some(ws_url));
+            fx2.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx2.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx2.coordinator.on_ptt_latched();
+            assert_eq!(fx2.audio.playout_jitter_ms(), DEFAULT_PLAYOUT_JITTER_MS);
+
+            // InterruptTurn exits hands-free & resets PTT!
+            fx2.coordinator.on_interrupt_turn();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    !fx2.coordinator.is_capturing_live()
+                        && fx2.ptt_resets.load(Ordering::Acquire) == 1
+                })
+                .await
+            );
+            assert_eq!(fx2.runtime.state_axes().input, InputAxis::Off);
+
+            // Re-enter hands-free, then switch settings Live -> Cascade -> full cleanup!
+            fx2.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx2.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx2.coordinator.on_ptt_latched();
+            let epoch_before_switch = fx2.audio.playback_epoch();
+            let mut cascade_settings = AppSettings::default();
+            cascade_settings.voice.voice_transport_mode = VoiceTransportMode::Cascade;
+            fx2.coordinator.on_settings_updated(cascade_settings);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx2.coordinator.state() == LiveSessionState::Disconnected
+                        && !fx2.audio.is_playback_keepalive()
+                        && fx2.audio.playout_jitter_ms() == 0
+                        && fx2.audio.playback_epoch() > epoch_before_switch
+                        && fx2.ptt_resets.load(Ordering::Acquire) >= 2
+                })
+                .await,
+                "Live -> Cascade switch must disconnect, clear playback, reset jitter/keepalive/PTT"
+            );
+            assert_eq!(fx2.runtime.state_axes().input, InputAxis::Off);
+            assert_eq!(fx2.runtime.state_axes().speech, SpeechAxis::Silent);
+
+            fx2.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
+        });
+    }
+
+    /// [Required-5] Real `PttRuntime` integration test: after hands-free silence auto-exit,
+    /// `PttRuntime` is cleanly reset to `Idle` and the next physical PTT press emits `Started`
+    /// rather than being swallowed by a stale `Latched` state.
+    #[test]
+    fn required5_hands_free_silence_exit_resets_real_ptt_runtime_for_next_press() {
+        use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime, PttState};
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) = spawn_scripted_live_server(0).await;
+            let ptt = Arc::new(PttRuntime::new(PttConfig::default()));
+            let started_count = Arc::new(AtomicU64::new(0));
+
+            let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-live-coord-ptt-sync-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let store = Arc::new(SqliteConversationStore::open(dir.join("live.sqlite")).unwrap());
+            store.create_conversation("conv-ptt", "PTT", 1000).unwrap();
+            let settings = Arc::new(JsonSettingsStore::new(dir.join("settings.json")));
+            let mut app_settings = AppSettings::default();
+            app_settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+            app_settings.provider.force_direct = true;
+            settings.save_settings(&app_settings).unwrap();
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockPttSyncKey".into(),
+            ))));
+            let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+            let runtime = AgentRuntime::new(
+                Arc::clone(&store) as Arc<dyn ConversationStore>,
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Arc::clone(&secrets),
+                blobs,
+                Arc::new(MockLlmProvider::new()),
+                Arc::new(ToolRegistry::new()),
+                AgentRuntimeConfig::default(),
+            );
+            let audio = Arc::new(AudioEngine::with_no_devices_for_test());
+            let shutdown = CancellationToken::new();
+
+            let ptt_for_reset = Arc::clone(&ptt);
+            let coordinator = Arc::new(LiveCoordinator::spawn(
+                &tokio::runtime::Handle::current(),
+                LiveCoordinatorDeps {
+                    runtime,
+                    audio,
+                    settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                    secrets,
+                    memory_store: None,
+                    voice_mock_mode: Arc::new(AtomicBool::new(true)),
+                    active_conversation_id: Arc::new(|| "conv-ptt".to_owned()),
+                    on_reset_ptt: Arc::new(move || {
+                        let _ = ptt_for_reset.cancel(CancelReason::ExplicitCancel);
+                    }),
+                    on_fallback: Arc::new(|_| {}),
+                    on_notice: Arc::new(|_, _| {}),
+                },
+                shutdown.clone(),
+            ));
+            coordinator.set_endpoint_override(Some(ws_url));
+            coordinator.set_timing_overrides(
+                None,
+                Some(Duration::from_millis(120)),
+                Some(Duration::from_millis(50)),
+            );
+
+            let coord_sub = Arc::clone(&coordinator);
+            let started_sub = Arc::clone(&started_count);
+            let sub_id = ptt.subscribe(Arc::new(move |ev| match ev {
+                PttEvent::Started { .. } => {
+                    started_sub.fetch_add(1, Ordering::AcqRel);
+                    coord_sub.on_ptt_started();
+                }
+                PttEvent::Latched { .. } => coord_sub.on_ptt_latched(),
+                PttEvent::Ended { mode, .. } => {
+                    coord_sub.on_ptt_ended(mode == furifuri_ptt::PttSessionMode::TapToLatch);
+                }
+                PttEvent::Cancelled { .. } => coord_sub.on_ptt_cancelled(),
+                _ => {}
+            }));
+
+            // Short tap (< 250ms) -> enters Latched hands-free!
+            ptt.simulate_key_down();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ptt.simulate_key_up();
+            assert_eq!(ptt.snapshot().state, PttState::Latched);
+            assert_eq!(started_count.load(Ordering::Acquire), 1);
+
+            // Wait for 120ms silence exit -> PttRuntime MUST automatically return to Idle!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    ptt.snapshot().state == PttState::Idle && !coordinator.is_capturing_live()
+                })
+                .await,
+                "18s silence exit must reset PttRuntime from Latched back to Idle"
+            );
+
+            // Next physical PTT press MUST emit a fresh `PttEvent::Started` (#2)!
+            ptt.simulate_key_down();
+            assert_eq!(started_count.load(Ordering::Acquire), 2);
+            let _ = ptt.cancel(CancelReason::ExplicitCancel);
+
+            ptt.unsubscribe(sub_id);
+            coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            shutdown.cancel();
+            server_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

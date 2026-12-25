@@ -33,7 +33,9 @@ use url::Url;
 
 use crate::error::VoiceError;
 use crate::gemini_stt::build_gemini_live_ws_url;
-use crate::ws_proxy::{ProxyWebSocketStream, WsMessage, connect_websocket};
+use crate::ws_proxy::{
+    ProxyWebSocketStream, WsMessage, WsProxyRoute, connect_websocket, parse_proxy_route,
+};
 
 /// Default downlink sample rate emitted by Gemini Live (`audio/pcm;rate=24000`).
 pub const LIVE_OUTPUT_SAMPLE_RATE_HZ: u32 = 24_000;
@@ -54,7 +56,10 @@ const LIVE_CMD_CHANNEL_CAPACITY: usize = 256;
 const LIVE_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Configuration for opening a [`GeminiLiveClient`] session.
-#[derive(Debug, Clone)]
+///
+/// Implements manual [`std::fmt::Debug`] so `api_key`, `extra_secrets_to_redact`, and any
+/// proxy credentials in `provider_config` are never formatted in plaintext.
+#[derive(Clone)]
 pub struct GeminiLiveConfig {
     /// Base HTTP/HTTPS/WS/WSS URL (defaults to `DEFAULT_GEMINI_API_BASE_URL`).
     pub api_base_url: String,
@@ -62,6 +67,8 @@ pub struct GeminiLiveConfig {
     pub endpoint_url: Option<String>,
     /// Gemini API key (passed strictly via `x-goog-api-key` upgrade header).
     pub api_key: String,
+    /// Additional host secrets (e.g. proxy credentials) to scrub from all post-connect diagnostics.
+    pub extra_secrets_to_redact: Vec<String>,
     /// Live model name (e.g. `"gemini-live-1"`, normalized to `"models/{model}"`).
     pub model: String,
     /// Optional prebuilt voice name (mapped from `VoiceSettings::tts_voice`, e.g. `"Kore"`).
@@ -80,12 +87,38 @@ pub struct GeminiLiveConfig {
     pub setup_timeout: Duration,
 }
 
+impl std::fmt::Debug for GeminiLiveConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_key = if self.api_key.trim().is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("GeminiLiveConfig")
+            .field("api_base_url", &self.api_base_url)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("api_key", &redacted_key)
+            .field("extra_secrets_count", &self.extra_secrets_to_redact.len())
+            .field("model", &self.model)
+            .field("voice_name", &self.voice_name)
+            .field("has_system_instruction", &self.system_instruction.is_some())
+            .field("has_resumption_handle", &self.resumption_handle.is_some())
+            .field("tools_count", &self.tools.len())
+            .field("has_proxy", &self.provider_config.proxy_url.is_some())
+            .field("force_direct", &self.provider_config.force_direct)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("setup_timeout", &self.setup_timeout)
+            .finish()
+    }
+}
+
 impl Default for GeminiLiveConfig {
     fn default() -> Self {
         Self {
             api_base_url: DEFAULT_GEMINI_API_BASE_URL.to_owned(),
             endpoint_url: None,
             api_key: String::new(),
+            extra_secrets_to_redact: Vec::new(),
             model: DEFAULT_LIVE_MODEL.to_owned(),
             voice_name: None,
             system_instruction: None,
@@ -112,6 +145,7 @@ enum LiveOutboundCmd {
 pub struct GeminiLiveSender {
     cmd_tx: mpsc::Sender<LiveOutboundCmd>,
     drop_audio_until_next_turn: Arc<AtomicBool>,
+    local_barge_in_pending: Arc<AtomicBool>,
 }
 
 impl GeminiLiveSender {
@@ -224,10 +258,12 @@ impl GeminiLiveSender {
     }
 
     /// Marks a local barge-in so any in-flight downlink audio chunks from the interrupted turn
-    /// are immediately discarded until the next turn starts.
+    /// are immediately discarded until the server closes that interrupted turn (`interrupted: true`
+    /// or `turnComplete: true`), even if the next turn's `activityEnd` is sent in `< 1 RTT`.
     pub fn mark_local_barge_in(&self) {
         self.drop_audio_until_next_turn
             .store(true, Ordering::Release);
+        self.local_barge_in_pending.store(true, Ordering::Release);
     }
 
     /// Returns whether residual downlink audio is currently being dropped after barge-in/interrupt.
@@ -261,6 +297,27 @@ impl GeminiLiveClient {
         let ws_url = resolve_live_ws_url(&config)?;
         let setup_json = build_live_setup_frame(&config)?;
 
+        let mut all_secrets: Vec<String> = Vec::with_capacity(1 + config.extra_secrets_to_redact.len());
+        all_secrets.push(api_key.clone());
+        for s in &config.extra_secrets_to_redact {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !all_secrets.iter().any(|existing| existing == trimmed) {
+                all_secrets.push(trimmed.to_owned());
+            }
+        }
+        if let Some(proxy_url) = config.provider_config.proxy_url.as_deref()
+            && let Ok(WsProxyRoute::HttpConnect(ep) | WsProxyRoute::Socks5h(ep)) =
+                parse_proxy_route(proxy_url)
+        {
+            if let Some(u) = ep.username.filter(|s| !s.is_empty()) {
+                all_secrets.push(u);
+            }
+            if let Some(p) = ep.password.filter(|s| !s.is_empty()) {
+                all_secrets.push(p);
+            }
+        }
+        let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
+
         let headers = vec![("x-goog-api-key".to_owned(), api_key.clone())];
         let mut ws = connect_websocket(
             &ws_url,
@@ -268,7 +325,7 @@ impl GeminiLiveClient {
             &config.provider_config,
             config.connect_timeout,
             None,
-            &[api_key.as_str()],
+            &secret_refs,
             cancel.clone(),
         )
         .await?;
@@ -278,19 +335,21 @@ impl GeminiLiveClient {
             .await
             .map_err(|err| {
                 VoiceError::NetworkError(format!("failed to send Live setup frame: {err}"))
-                    .redacted(&[api_key.as_str()])
+                    .redacted(&secret_refs)
             })?;
 
         // Await `setupComplete` before surfacing a ready session so connection/auth/model errors
         // trigger fast automatic fallback to Cascade.
         let (event_tx, event_rx) = mpsc::channel(LIVE_EVENT_CHANNEL_CAPACITY);
         let drop_audio = Arc::new(AtomicBool::new(false));
+        let local_barge_in_pending = Arc::new(AtomicBool::new(false));
         let pre_events = await_setup_complete(
             &mut ws,
             config.setup_timeout,
             &cancel,
-            &api_key,
+            &secret_refs,
             &drop_audio,
+            &local_barge_in_pending,
         )
         .await?;
 
@@ -302,7 +361,7 @@ impl GeminiLiveClient {
         let task_cancel = cancel.child_token();
         let loop_cancel = task_cancel.clone();
         let loop_drop_audio = Arc::clone(&drop_audio);
-        let loop_api_key = api_key;
+        let loop_barge_in = Arc::clone(&local_barge_in_pending);
 
         let task_handle = tokio::spawn(async move {
             run_live_io_loop(
@@ -310,7 +369,8 @@ impl GeminiLiveClient {
                 cmd_rx,
                 event_tx,
                 loop_drop_audio,
-                loop_api_key,
+                loop_barge_in,
+                all_secrets,
                 loop_cancel,
             )
             .await;
@@ -320,6 +380,7 @@ impl GeminiLiveClient {
             sender: GeminiLiveSender {
                 cmd_tx,
                 drop_audio_until_next_turn: drop_audio,
+                local_barge_in_pending,
             },
             event_rx,
             task_cancel,
@@ -563,8 +624,9 @@ async fn await_setup_complete(
     ws: &mut ProxyWebSocketStream,
     timeout: Duration,
     cancel: &CancellationToken,
-    api_key: &str,
+    secrets: &[&str],
     drop_audio: &AtomicBool,
+    local_barge_in_pending: &AtomicBool,
 ) -> Result<Vec<LiveSessionEvent>, VoiceError> {
     let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -589,7 +651,11 @@ async fn await_setup_complete(
 
         match next {
             Some(Ok(WsMessage::Text(text))) => {
-                let events = parse_server_json_events(text.as_str(), drop_audio);
+                let events = parse_server_json_events_with_barge_in(
+                    text.as_str(),
+                    drop_audio,
+                    local_barge_in_pending,
+                );
                 let got_setup = events
                     .iter()
                     .any(|e| matches!(e, LiveSessionEvent::SetupComplete));
@@ -600,7 +666,11 @@ async fn await_setup_complete(
             }
             Some(Ok(WsMessage::Binary(bin))) => {
                 if let Ok(text) = std::str::from_utf8(&bin) {
-                    let events = parse_server_json_events(text, drop_audio);
+                    let events = parse_server_json_events_with_barge_in(
+                        text,
+                        drop_audio,
+                        local_barge_in_pending,
+                    );
                     let got_setup = events
                         .iter()
                         .any(|e| matches!(e, LiveSessionEvent::SetupComplete));
@@ -621,13 +691,13 @@ async fn await_setup_complete(
                 return Err(VoiceError::NetworkError(format!(
                     "Gemini Live closed before setupComplete ({reason})"
                 ))
-                .redacted(&[api_key]));
+                .redacted(secrets));
             }
             Some(Err(err)) => {
                 return Err(VoiceError::NetworkError(format!(
                     "Gemini Live read error during setup: {err}"
                 ))
-                .redacted(&[api_key]));
+                .redacted(secrets));
             }
             None => {
                 return Err(VoiceError::NetworkError(
@@ -643,9 +713,11 @@ async fn run_live_io_loop(
     mut cmd_rx: mpsc::Receiver<LiveOutboundCmd>,
     event_tx: mpsc::Sender<LiveSessionEvent>,
     drop_audio: Arc<AtomicBool>,
-    api_key: String,
+    local_barge_in_pending: Arc<AtomicBool>,
+    secrets: Vec<String>,
     cancel: CancellationToken,
 ) {
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let mut disconnect_reason: Option<String> = None;
 
     loop {
@@ -665,28 +737,33 @@ async fn run_live_io_loop(
                         if let Err(err) = ws.send(WsMessage::Text(text.into())).await {
                             disconnect_reason = Some(redact_secrets(
                                 &format!("write failed: {err}"),
-                                &[api_key.as_str()],
+                                &secret_refs,
                             ));
                             break;
                         }
                     }
                     Some(LiveOutboundCmd::ActivityEnd(text)) => {
-                        // Next model turn is about to start; stop dropping audio chunks.
-                        drop_audio.store(false, Ordering::Release);
+                        // Only unblock audio on ActivityEnd when no prior local barge-in is still
+                        // awaiting the server's interrupted/turnComplete boundary for the old turn.
+                        if !local_barge_in_pending.load(Ordering::Acquire) {
+                            drop_audio.store(false, Ordering::Release);
+                        }
                         if let Err(err) = ws.send(WsMessage::Text(text.into())).await {
                             disconnect_reason = Some(redact_secrets(
                                 &format!("write activityEnd failed: {err}"),
-                                &[api_key.as_str()],
+                                &secret_refs,
                             ));
                             break;
                         }
                     }
                     Some(LiveOutboundCmd::ClientContentTurnComplete(text)) => {
-                        drop_audio.store(false, Ordering::Release);
+                        if !local_barge_in_pending.load(Ordering::Acquire) {
+                            drop_audio.store(false, Ordering::Release);
+                        }
                         if let Err(err) = ws.send(WsMessage::Text(text.into())).await {
                             disconnect_reason = Some(redact_secrets(
                                 &format!("write clientContent failed: {err}"),
-                                &[api_key.as_str()],
+                                &secret_refs,
                             ));
                             break;
                         }
@@ -704,7 +781,11 @@ async fn run_live_io_loop(
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
-                        let events = parse_server_json_events(text.as_str(), &drop_audio);
+                        let events = parse_server_json_events_with_barge_in(
+                            text.as_str(),
+                            &drop_audio,
+                            &local_barge_in_pending,
+                        );
                         for ev in events {
                             if event_tx.send(ev).await.is_err() {
                                 return;
@@ -713,7 +794,11 @@ async fn run_live_io_loop(
                     }
                     Some(Ok(WsMessage::Binary(bin))) => {
                         if let Ok(text) = std::str::from_utf8(&bin) {
-                            let events = parse_server_json_events(text, &drop_audio);
+                            let events = parse_server_json_events_with_barge_in(
+                                text,
+                                &drop_audio,
+                                &local_barge_in_pending,
+                            );
                             for ev in events {
                                 if event_tx.send(ev).await.is_err() {
                                     return;
@@ -729,13 +814,13 @@ async fn run_live_io_loop(
                         let raw = frame
                             .map(|f| format!("closed: code={} reason={}", f.code, f.reason))
                             .unwrap_or_else(|| "closed by remote peer".to_owned());
-                        disconnect_reason = Some(redact_secrets(&raw, &[api_key.as_str()]));
+                        disconnect_reason = Some(redact_secrets(&raw, &secret_refs));
                         break;
                     }
                     Some(Err(err)) => {
                         disconnect_reason = Some(redact_secrets(
                             &format!("read error: {err}"),
-                            &[api_key.as_str()],
+                            &secret_refs,
                         ));
                         break;
                     }
@@ -759,6 +844,19 @@ pub fn parse_server_json_events(
     raw_json: &str,
     drop_audio_until_next_turn: &AtomicBool,
 ) -> Vec<LiveSessionEvent> {
+    let no_local_barge_in = AtomicBool::new(false);
+    parse_server_json_events_with_barge_in(
+        raw_json,
+        drop_audio_until_next_turn,
+        &no_local_barge_in,
+    )
+}
+
+fn parse_server_json_events_with_barge_in(
+    raw_json: &str,
+    drop_audio_until_next_turn: &AtomicBool,
+    local_barge_in_pending: &AtomicBool,
+) -> Vec<LiveSessionEvent> {
     let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
     };
@@ -778,7 +876,15 @@ pub fn parse_server_json_events(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            drop_audio_until_next_turn.store(true, Ordering::Release);
+            if local_barge_in_pending.swap(false, Ordering::AcqRel) {
+                // Delayed ack for our local barge-in closes the old turn cleanly; immediately
+                // unblock downlink audio for the new turn that follows!
+                drop_audio_until_next_turn.store(false, Ordering::Release);
+            } else {
+                // Server-initiated interruption with no pending local barge-in: drop any residual
+                // trailing audio of this turn until `turnComplete` or next `activityEnd`.
+                drop_audio_until_next_turn.store(true, Ordering::Release);
+            }
             out.push(LiveSessionEvent::Interrupted);
         }
 
@@ -852,6 +958,7 @@ pub fn parse_server_json_events(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
+            local_barge_in_pending.store(false, Ordering::Release);
             drop_audio_until_next_turn.store(false, Ordering::Release);
             out.push(LiveSessionEvent::TurnComplete);
         }
@@ -1079,6 +1186,214 @@ pub mod test_mock_server {
 
         (ws_url, handle)
     }
+
+    /// Spawns a local mock Gemini Live server that delays `setupComplete` by `setup_delay_ms`,
+    /// records every received JSON frame into the returned vector, and responds to each
+    /// `activityEnd` with audio + transcripts + `turnComplete`.
+    pub async fn spawn_slow_handshake_live_server(
+        setup_delay_ms: u64,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow ws");
+        let addr = listener.local_addr().expect("slow ws local addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+        let recorded: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec_clone = std::sync::Arc::clone(&recorded);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let rec = std::sync::Arc::clone(&rec_clone);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(tcp).await else {
+                        return;
+                    };
+                    if let Some(Ok(WsMsg::Text(setup))) = ws.next().await
+                        && let Ok(v) = serde_json::from_str::<Value>(setup.as_str())
+                    {
+                        rec.lock().unwrap().push(v);
+                    }
+                    if setup_delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(setup_delay_ms)).await;
+                    }
+                    if ws
+                        .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    while let Some(Ok(WsMsg::Text(msg))) = ws.next().await {
+                        let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) else {
+                            continue;
+                        };
+                        let is_end = val.pointer("/realtimeInput/activityEnd").is_some();
+                        rec.lock().unwrap().push(val);
+                        if is_end {
+                            let pcm_bytes: Vec<u8> = [300i16, -300, 150, -150]
+                                .iter()
+                                .flat_map(|s| s.to_le_bytes())
+                                .collect();
+                            let b64 =
+                                base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+                            let _ = ws
+                                .send(WsMsg::Text(
+                                    json!({
+                                        "serverContent": {
+                                            "inputTranscription": { "text": "慢握手发言", "finished": true },
+                                            "outputTranscription": { "text": "慢握手回复", "finished": true },
+                                            "modelTurn": {
+                                                "parts": [{
+                                                    "inlineData": {
+                                                        "mimeType": "audio/pcm;rate=24000",
+                                                        "data": b64
+                                                    }
+                                                }]
+                                            },
+                                            "turnComplete": true
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        (ws_url, recorded, handle)
+    }
+
+    /// Spawns an adversarial mock Gemini Live server testing `[Required-3]` barge-in interleaving:
+    /// - Turn 1 `activityEnd` -> emits Turn 1 partial audio & output transcription and holds Turn 1 open;
+    /// - Turn 2 `activityEnd` (short `< 1 RTT` utterance after local barge-in) -> FIRST emits Turn 1
+    ///   stale residual audio (`[9999, -9999]`) + Turn 1 stale output transcription + delayed Turn 1
+    ///   `interrupted: true`, AND THEN emits Turn 2 `inputTranscription` + Turn 2 audio (`[424, -424]`)
+    ///   + Turn 2 `outputTranscription` + Turn 2 `turnComplete`!
+    pub async fn spawn_barge_in_interleave_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind barge-in ws");
+        let addr = listener.local_addr().expect("barge-in ws addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+
+        let handle = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            if ws.next().await.is_none() {
+                return;
+            }
+            let _ = ws
+                .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await;
+
+            let encode_pcm = |samples: &[i16]| -> String {
+                let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            };
+
+            let mut activity_end_count = 0u32;
+            while let Some(Ok(WsMsg::Text(msg))) = ws.next().await {
+                let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) else {
+                    continue;
+                };
+                if val.pointer("/realtimeInput/activityEnd").is_some() {
+                    activity_end_count += 1;
+                    if activity_end_count == 1 {
+                        // Start Turn 1 speaking (intentionally no turnComplete yet).
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第一轮问题", "finished": true },
+                                        "outputTranscription": { "text": "第一轮开场白", "finished": false },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[1000, -1000, 1000, -1000])
+                                                }
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if activity_end_count == 2 {
+                        // 1. Stale residual Turn 1 audio + caption arriving AFTER Turn 2 activityEnd!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "outputTranscription": { "text": "【旧轮残留垃圾】", "finished": false },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[9999, -9999, 9999, -9999])
+                                                }
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+
+                        // 2. Delayed Turn 1 interrupted: true!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "interrupted": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+
+                        // 3. Turn 2 real response (inputTranscription + audio + outputTranscription + turnComplete).
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第二轮短促打断", "finished": true },
+                                        "outputTranscription": { "text": "第二轮完整回答", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[424, -424, 424, -424])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        (ws_url, handle)
+    }
 }
 
 #[cfg(test)]
@@ -1133,6 +1448,99 @@ mod tests {
             setup["tools"][0]["functionDeclarations"][0]["behavior"],
             "NON_BLOCKING"
         );
+    }
+
+    #[test]
+    fn gemini_live_config_debug_redacts_api_key_and_extra_secrets() {
+        let cfg = GeminiLiveConfig {
+            api_key: "AIzaSyTopSecretLiveKey987654321".into(),
+            extra_secrets_to_redact: vec!["proxy-pass-ultra-secret".into()],
+            provider_config: ProviderConfig {
+                proxy_url: Some("http://user:proxy-pass-ultra-secret@127.0.0.1:7890".into()),
+                ..ProviderConfig::default()
+            },
+            ..GeminiLiveConfig::default()
+        };
+        let formatted = format!("{cfg:?}");
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(
+            !formatted.contains("AIzaSyTopSecretLiveKey987654321"),
+            "GeminiLiveConfig Debug must never print plaintext api_key: {formatted}"
+        );
+        assert!(
+            !formatted.contains("proxy-pass-ultra-secret"),
+            "GeminiLiveConfig Debug must never print proxy password: {formatted}"
+        );
+
+        let empty_cfg = GeminiLiveConfig::default();
+        assert!(!format!("{empty_cfg:?}").contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn local_barge_in_short_utterance_blocks_stale_audio_and_unblocks_turn2_on_delayed_interrupted()
+    {
+        let (ws_url, server_task) = test_mock_server::spawn_barge_in_interleave_server().await;
+        let cancel = CancellationToken::new();
+        let mut client = GeminiLiveClient::connect(
+            GeminiLiveConfig {
+                endpoint_url: Some(ws_url),
+                api_key: "AIzaMockBargeInTestKey".into(),
+                provider_config: ProviderConfig {
+                    force_direct: true,
+                    ..ProviderConfig::default()
+                },
+                ..GeminiLiveConfig::default()
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client.next_event().await,
+            Some(LiveSessionEvent::SetupComplete)
+        );
+
+        // Turn 1: send activityStart + activityEnd -> receive Turn 1 speaking audio.
+        client.send_activity_start().await.unwrap();
+        client.send_activity_end().await.unwrap();
+        let mut saw_t1_audio = false;
+        while !saw_t1_audio {
+            if let Some(LiveSessionEvent::AudioChunk { pcm_i16, .. }) = client.next_event().await {
+                assert_eq!(pcm_i16, vec![1000, -1000, 1000, -1000]);
+                saw_t1_audio = true;
+            }
+        }
+
+        // Local barge-in + short Turn 2 (< 1 RTT) completing BEFORE Turn 1's interrupted arrives!
+        client.mark_local_barge_in();
+        client.send_activity_start().await.unwrap();
+        client.send_audio_chunk_16k(&[123, -123]).await.unwrap();
+        client.send_activity_end().await.unwrap();
+
+        let mut received_audio: Vec<Vec<i16>> = Vec::new();
+        let mut saw_delayed_interrupted = false;
+        let mut saw_turn2_complete = false;
+        while !saw_turn2_complete {
+            let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                LiveSessionEvent::AudioChunk { pcm_i16, .. } => {
+                    received_audio.push(pcm_i16);
+                }
+                LiveSessionEvent::Interrupted => saw_delayed_interrupted = true,
+                LiveSessionEvent::TurnComplete => saw_turn2_complete = true,
+                _ => {}
+            }
+        }
+
+        assert!(saw_delayed_interrupted);
+        // Stale Turn 1 chunk [9999, -9999, ...] MUST be dropped, and Turn 2 chunk [424, -424, ...] MUST arrive!
+        assert_eq!(received_audio, vec![vec![424, -424, 424, -424]]);
+
+        client.shutdown().await;
+        server_task.abort();
     }
 
     #[test]

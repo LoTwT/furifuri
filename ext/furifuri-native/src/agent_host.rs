@@ -96,7 +96,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::live_coordinator::{LiveCoordinator, LiveCoordinatorDeps};
+use crate::live_coordinator::{LiveCoordinator, LiveCoordinatorDeps, LiveFallbackHandoff};
 use crate::voice_adapters::{
     AgentTailSummarizer, AudioPlaybackSink, CachedAudioMediaProbe, DynamicTtsProvider,
     build_filtered_hotword_set, collect_host_secrets,
@@ -1894,6 +1894,12 @@ impl AgentHost {
                             .clone()
                     })
                 },
+                on_reset_ptt: {
+                    let ptt_for_reset = Arc::clone(&ptt);
+                    Arc::new(move || {
+                        let _ = ptt_for_reset.cancel(CancelReason::ExplicitCancel);
+                    })
+                },
                 on_fallback: {
                     let ptt_for_fb = Arc::clone(&ptt);
                     let voice_slot_for_fb = Arc::clone(&voice_slot);
@@ -1902,31 +1908,45 @@ impl AgentHost {
                     let hotword_for_fb = Arc::clone(&hotword_cache);
                     let skips_for_fb = Arc::clone(&sync_speech_interrupt_skips);
                     let routing_for_fb = Arc::clone(&routing);
-                    Arc::new(move |_reason: String| {
-                        // If the user is still actively holding/latched on PTT when Live fails,
-                        // seamlessly hand off the active utterance to Cascade VoiceOrchestrator.
-                        if ptt_for_fb.snapshot().mode.is_some() {
-                            let active_voice = voice_slot_for_fb
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone();
-                            let hotwords = hotword_for_fb
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .snapshot_hotwords();
-                            let _enter = rt_for_fb.enter();
-                            let report = ptt_press_sync_dedup(
-                                &active_voice,
-                                &skips_for_fb,
-                                &routing_for_fb,
-                                hotwords,
-                                None,
-                            );
+                    Arc::new(move |handoff: LiveFallbackHandoff| {
+                        let ptt_active = ptt_for_fb.snapshot().mode.is_some();
+                        let should_handoff = handoff.still_capturing
+                            || ptt_active
+                            || (handoff.utterance_ended && !handoff.buffered_pcm_16k.is_empty());
+                        if !should_handoff {
+                            return;
+                        }
+                        let active_voice = voice_slot_for_fb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let hotwords = hotword_for_fb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .snapshot_hotwords();
+                        let _enter = rt_for_fb.enter();
+                        let report = ptt_press_sync_dedup(
+                            &active_voice,
+                            &skips_for_fb,
+                            &routing_for_fb,
+                            hotwords,
+                            None,
+                        );
+                        if let Ok(tx) = cmd_tx_for_fb.lock() {
+                            let _ = tx.send(PttBridgeCmd::Started {
+                                report,
+                                bound_approval: None,
+                            });
+                        }
+                        // Replay any pre-buffered 16 kHz PCM captured during the failed Live
+                        // handshake so Cascade STT receives every syllable losslessly.
+                        for chunk in handoff.buffered_pcm_16k.chunks(160) {
+                            active_voice.push_capture_frame(chunk, true, 0.15);
+                        }
+                        if handoff.utterance_ended && !handoff.still_capturing {
+                            active_voice.on_ptt_release();
                             if let Ok(tx) = cmd_tx_for_fb.lock() {
-                                let _ = tx.send(PttBridgeCmd::Started {
-                                    report,
-                                    bound_approval: None,
-                                });
+                                let _ = tx.send(PttBridgeCmd::Ended);
                             }
                         }
                     })
@@ -3147,6 +3167,7 @@ impl AgentHost {
         requested_turn_id: Option<String>,
         reason: InterruptReason,
     ) -> InterruptSummary {
+        self.live_coordinator.on_interrupt_turn();
         let conv_id = conversation_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -3641,6 +3662,7 @@ impl AgentHost {
             self.ptt.unsubscribe(sub_id);
         }
         self.audio.set_capture_frame_sink(None);
+        self.audio.set_playout_jitter_ms(0);
         self.audio.set_playback_keepalive(false);
         let _ = self.audio.clear_playback();
         self.voice_generation_cancel
