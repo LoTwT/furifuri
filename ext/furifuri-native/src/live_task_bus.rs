@@ -18,7 +18,7 @@
 //!   proactive responses, SQLite completion summary persistence, and `BackgroundTasks`
 //!   projection updates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -35,8 +35,8 @@ use furifuri_core::{
     ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionScope, AgentEvent,
     ApprovalPolicy, BackgroundTaskSnapshot, BackgroundTaskStatus, CancelPolicy,
     DEFAULT_MAX_BACKGROUND_TASKS, InputProvenance, LiveFunctionDeclaration, LiveToolBehavior,
-    LiveToolCall, LiveToolResponse, LiveToolScheduling, MemoryStore, sanitize_multiline_text,
-    sanitize_single_line_text, upsert_background_task,
+    LiveToolCall, LiveToolResponse, LiveToolScheduling, MemoryStore, SettingsStore,
+    sanitize_multiline_text, sanitize_single_line_text, upsert_background_task,
 };
 use furifuri_voice::gemini_live::GeminiLiveSender;
 use serde_json::{Value, json};
@@ -56,6 +56,8 @@ pub(crate) const MAX_CONCURRENT_TOTAL_TASKS: usize =
 /// Default and maximum number of memories returned by `recall_user_memories`.
 const DEFAULT_RECALL_MEMORIES_LIMIT: usize = 10;
 const MAX_RECALL_MEMORIES_LIMIT: usize = 20;
+/// Bounded FIFO capacity for tracking explicitly cancelled `call_id`s (`Follow-up-2`).
+const MAX_CANCELLED_CALL_IDS: usize = 128;
 
 /// Concise system guidance injected into `GeminiLiveConfig::system_instruction` so the Live
 /// voice model delegates all desktop/multi-step work cleanly without fabricating completion.
@@ -530,9 +532,14 @@ struct ActiveTaskEntry {
 
 #[derive(Default)]
 struct CausalUtteranceState {
+    /// Strictly monotonic local voice-capture epoch incremented ONLY by `begin_user_utterance()`.
+    /// Guarantees each physical user utterance can bump `user_utterance_seq` at most once and
+    /// prevents late `InputTranscription` frames after `TurnComplete` / `WHEN_IDLE` `toolResponse`
+    /// from re-unlocking `delegate_task` (`M5-PR2a Required-1`).
+    utterance_epoch: u64,
+    counted_utterance_epoch: u64,
     user_utterance_seq: u64,
     last_delegated_utterance_seq: u64,
-    utterance_counted_for_current_input: bool,
     raw_user_transcript: String,
     causal_clock: u64,
     last_tool_response_clock: u64,
@@ -543,13 +550,37 @@ struct TaskBusState {
     active: HashMap<String, ActiveTaskEntry>,
     /// Bounded snapshot list (active + recent terminal, capped at `DEFAULT_MAX_BACKGROUND_TASKS`).
     snapshots: Vec<BackgroundTaskSnapshot>,
-    /// `call_id`s explicitly cancelled by `toolCallCancellation` (never allowed to emit `toolResponse`).
-    cancelled_call_ids: HashSet<String>,
+    /// Bounded FIFO of `call_id`s explicitly cancelled by `toolCallCancellation` or `cancel_task`
+    /// (never allowed to emit stale `toolResponse`, capped at `MAX_CANCELLED_CALL_IDS`).
+    cancelled_call_ids: VecDeque<String>,
     /// Monotonic causal anti-self-excitation state.
     causal: CausalUtteranceState,
 }
 
 impl TaskBusState {
+    fn record_cancelled_call_id(&mut self, call_id: String) {
+        let trimmed = call_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.cancelled_call_ids.iter().any(|existing| existing == trimmed) {
+            return;
+        }
+        if self.cancelled_call_ids.len() >= MAX_CANCELLED_CALL_IDS {
+            self.cancelled_call_ids.pop_front();
+        }
+        self.cancelled_call_ids.push_back(trimmed.to_owned());
+    }
+
+    fn take_cancelled_call_id(&mut self, call_id: &str) -> bool {
+        if let Some(pos) = self.cancelled_call_ids.iter().position(|id| id == call_id) {
+            self.cancelled_call_ids.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     fn active_gui_count(&self) -> usize {
         self.active.values().filter(|t| t.requires_gui).count()
     }
@@ -590,6 +621,11 @@ impl TaskBusState {
         finished_at_ms: Option<u64>,
     ) -> Option<BackgroundTaskSnapshot> {
         let existing = self.snapshots.iter_mut().find(|s| s.task_id == task_id)?;
+        // Never regress or overwrite an already-terminal snapshot (prevents late `Running` /
+        // `AwaitingApproval` transitions or duplicate `Cancelled` reasons from clobbering state).
+        if existing.status.is_terminal() {
+            return None;
+        }
         existing.status = status;
         if summary.is_some() {
             existing.summary = summary;
@@ -624,6 +660,7 @@ pub(crate) struct LiveTaskBus {
 struct LiveTaskBusInner {
     whitelist: LiveToolWhitelist,
     runtime: AgentRuntime,
+    settings: Arc<dyn SettingsStore>,
     gui_lease: SharedGuiLease,
     conversation_taint: ConversationTaintState,
     live_session_taint: AtomicBool,
@@ -636,6 +673,7 @@ struct LiveTaskBusInner {
 impl LiveTaskBus {
     pub(crate) fn new(
         runtime: AgentRuntime,
+        settings: Arc<dyn SettingsStore>,
         memory_store: Option<Arc<dyn MemoryStore>>,
         on_notice: Arc<dyn Fn(String, String) + Send + Sync>,
     ) -> Self {
@@ -645,6 +683,7 @@ impl LiveTaskBus {
             inner: Arc::new(LiveTaskBusInner {
                 whitelist: LiveToolWhitelist::default_safe_tools(),
                 runtime,
+                settings,
                 gui_lease,
                 conversation_taint,
                 live_session_taint: AtomicBool::new(false),
@@ -687,65 +726,72 @@ impl LiveTaskBus {
         }
     }
 
-    /// Marks the start of a fresh user voice utterance (clears previous raw transcript and
-    /// allows the next observed non-empty audio/transcription to bump `user_utterance_seq` once).
+    /// Marks the start of a fresh local voice capture utterance by advancing `utterance_epoch`
+    /// and clearing `raw_user_transcript`. Only a fresh `utterance_epoch` can bump
+    /// `user_utterance_seq` (at most once per epoch).
     pub(crate) fn begin_user_utterance(&self) {
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.causal.utterance_counted_for_current_input = false;
+        st.causal.utterance_epoch = st.causal.utterance_epoch.saturating_add(1);
         st.causal.raw_user_transcript.clear();
     }
 
     /// Records `activityEnd` for a user voice capture turn. Increments `user_utterance_seq`
-    /// ONLY when `had_non_empty_audio == true` and this utterance has not yet been counted.
-    pub(crate) fn observe_user_activity_end(&self, had_non_empty_audio: bool) -> u64 {
+    /// ONLY when `had_effective_speech == true` and the current `utterance_epoch` has not yet
+    /// been counted.
+    pub(crate) fn observe_user_activity_end(&self, had_effective_speech: bool) -> u64 {
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        if had_non_empty_audio && !st.causal.utterance_counted_for_current_input {
+        if had_effective_speech
+            && st.causal.utterance_epoch > 0
+            && st.causal.counted_utterance_epoch < st.causal.utterance_epoch
+        {
             st.causal.causal_clock = st.causal.causal_clock.saturating_add(1);
             st.causal.user_utterance_seq = st.causal.user_utterance_seq.saturating_add(1);
-            st.causal.utterance_counted_for_current_input = true;
+            st.causal.counted_utterance_epoch = st.causal.utterance_epoch;
         }
         st.causal.user_utterance_seq
     }
 
     /// Records server-observed raw user speech transcription (`LiveSessionEvent::InputTranscription`).
-    /// Increments `user_utterance_seq` when non-empty and not yet counted for the current utterance.
+    /// Increments `user_utterance_seq` at most once per local `utterance_epoch` and ignores
+    /// unsolicited transcriptions when no local capture epoch has started.
     pub(crate) fn observe_input_transcription(&self, text: &str) -> u64 {
         let trimmed = text.trim();
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && st.causal.utterance_epoch > 0 {
             append_raw_transcript(&mut st.causal.raw_user_transcript, trimmed);
-            if !st.causal.utterance_counted_for_current_input {
+            if st.causal.counted_utterance_epoch < st.causal.utterance_epoch {
                 st.causal.causal_clock = st.causal.causal_clock.saturating_add(1);
                 st.causal.user_utterance_seq = st.causal.user_utterance_seq.saturating_add(1);
-                st.causal.utterance_counted_for_current_input = true;
+                st.causal.counted_utterance_epoch = st.causal.utterance_epoch;
             }
         }
         st.causal.user_utterance_seq
     }
 
-    /// Called at server turn boundary (`TurnComplete` / `Interrupted`) so the next fresh
-    /// user input can increment `user_utterance_seq`, without incrementing it now.
-    pub(crate) fn on_server_turn_boundary(&self) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.causal.utterance_counted_for_current_input = false;
-    }
+    /// Server turn boundary (`TurnComplete` / `Interrupted`). Intentionally NEVER resets
+    /// `counted_utterance_epoch` so late `InputTranscription` frames from the same utterance
+    /// can never fabricate a second `user_utterance_seq`.
+    pub(crate) fn on_server_turn_boundary(&self) {}
 
     /// Records that a `toolResponse` frame was sent to Gemini Live. Never increments
-    /// `user_utterance_seq`. When `consume_current_utterance` is `true` (used when an async
-    /// `WHEN_IDLE` `delegate_task` completion wakes the model), advances
-    /// `last_delegated_utterance_seq = max(last_delegated, user_utterance_seq)` so the model
-    /// cannot self-excite a new `delegate_task` in reaction to the `toolResponse` even if an
-    /// unrelated chat utterance happened while the background task was in flight.
+    /// `user_utterance_seq` and NEVER unlocks the current `utterance_epoch` for recounting.
+    /// When `consume_current_utterance` is `true` (used when an async `WHEN_IDLE`
+    /// `delegate_task` completion wakes the model), consumes the current `utterance_epoch` and
+    /// advances `last_delegated_utterance_seq = max(last_delegated, user_utterance_seq)` so
+    /// neither the model reaction nor any late same-epoch `InputTranscription` can self-excite.
     fn record_tool_response_sent(&self, consume_current_utterance: bool) {
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         st.causal.causal_clock = st.causal.causal_clock.saturating_add(1);
         st.causal.last_tool_response_clock = st.causal.causal_clock;
         if consume_current_utterance {
+            st.causal.counted_utterance_epoch = st
+                .causal
+                .counted_utterance_epoch
+                .max(st.causal.utterance_epoch);
             st.causal.last_delegated_utterance_seq = st
                 .causal
                 .last_delegated_utterance_seq
                 .max(st.causal.user_utterance_seq);
-            st.causal.utterance_counted_for_current_input = false;
         }
     }
 
@@ -807,6 +853,73 @@ impl LiveTaskBus {
             .clone()
     }
 
+    /// Returns tracked background task snapshots scoped strictly to `conversation_id`
+    /// (used when hydrating a conversation after switching).
+    pub(crate) fn list_snapshots_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Vec<BackgroundTaskSnapshot> {
+        let trimmed = conversation_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshots
+            .iter()
+            .filter(|s| s.conversation_id == trimmed)
+            .cloned()
+            .collect()
+    }
+
+    /// Cancels all active background tasks belonging to `conversation_id` and purges its
+    /// snapshots (used when deleting a conversation).
+    pub(crate) fn cancel_tasks_for_conversation(
+        &self,
+        conversation_id: &str,
+        reason: &str,
+    ) -> usize {
+        let trimmed = conversation_id.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let now_ms = now_unix_ms();
+        let mut cancelled_count = 0usize;
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let task_ids: Vec<String> = st
+                .active
+                .iter()
+                .filter(|(_, entry)| entry.conversation_id == trimmed)
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in task_ids {
+                let cancelled = if let Some(entry) = st.active.get_mut(&tid) {
+                    entry.suppress_tool_response = true;
+                    entry.cancel_token.cancel();
+                    Some(entry.call_id.clone())
+                } else {
+                    None
+                };
+                if let Some(call_id) = cancelled {
+                    st.record_cancelled_call_id(call_id);
+                    let _ = st.update_snapshot_status(
+                        &tid,
+                        BackgroundTaskStatus::Cancelled,
+                        Some(reason.to_owned()),
+                        None,
+                        Some(now_ms),
+                    );
+                    cancelled_count += 1;
+                }
+            }
+            st.snapshots.retain(|s| s.conversation_id != trimmed);
+        }
+        cancelled_count
+    }
+
     /// Returns the number of currently active (non-terminal) Live-delegated background tasks.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_task_count(&self) -> usize {
@@ -832,11 +945,7 @@ impl LiveTaskBus {
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             for id in ids {
-                let trimmed = id.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                st.cancelled_call_ids.insert(trimmed.to_owned());
+                st.record_cancelled_call_id(id.clone());
             }
 
             let matching_task_ids: Vec<String> = st
@@ -891,7 +1000,7 @@ impl LiveTaskBus {
                     None
                 };
                 if let Some((call_id, conv_id)) = cancelled {
-                    st.cancelled_call_ids.insert(call_id);
+                    st.record_cancelled_call_id(call_id);
                     if let Some(snap) = st.update_snapshot_status(
                         &tid,
                         BackgroundTaskStatus::Cancelled,
@@ -956,8 +1065,8 @@ impl LiveTaskBus {
 
         match call.name.as_str() {
             "delegate_task" => self.handle_delegate_task(call, ctx),
-            "task_status" => Some(self.handle_task_status(call)),
-            "cancel_task" => Some(self.handle_cancel_task(call)),
+            "task_status" => Some(self.handle_task_status(call, &ctx.conversation_id)),
+            "cancel_task" => Some(self.handle_cancel_task(call, &ctx.conversation_id)),
             "recall_user_memories" => Some(self.handle_recall_user_memories(call).await),
             other => Some(LiveToolResponse {
                 id: call.id,
@@ -1120,6 +1229,7 @@ impl LiveTaskBus {
             let snap = BackgroundTaskSnapshot {
                 task_id: task_id.clone(),
                 call_id: call.id.clone(),
+                conversation_id: ctx.conversation_id.clone(),
                 label: label.clone(),
                 goal: goal.clone(),
                 requires_gui,
@@ -1197,12 +1307,70 @@ impl LiveTaskBus {
         hands_free: bool,
         cancel_token: CancellationToken,
     ) {
+        // RAII guard guaranteeing `st.active` concurrency slot release and terminal state
+        // convergence even if this task panics or is aborted mid-flight (`M5-PR2a Required-3`).
+        struct DelegatedTaskDropGuard {
+            bus: LiveTaskBus,
+            task_id: String,
+            call_id: String,
+            conversation_id: String,
+            armed: bool,
+        }
+
+        impl Drop for DelegatedTaskDropGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let now_ms = now_unix_ms();
+                let maybe_snap = {
+                    let mut st = self
+                        .bus
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    st.active.remove(&self.task_id);
+                    let _ = st.take_cancelled_call_id(&self.call_id);
+                    let already_terminal = st
+                        .snapshots
+                        .iter()
+                        .find(|s| s.task_id == self.task_id)
+                        .is_some_and(|s| s.status.is_terminal());
+                    if already_terminal {
+                        None
+                    } else {
+                        st.update_snapshot_status(
+                            &self.task_id,
+                            BackgroundTaskStatus::Failed,
+                            Some("后台任务异常中止。".to_owned()),
+                            Some("background task aborted or panicked".to_owned()),
+                            Some(now_ms),
+                        )
+                    }
+                };
+                if let Some(snap) = maybe_snap {
+                    self.bus
+                        .emit_background_task_updated(&self.conversation_id, snap);
+                }
+            }
+        }
+
+        let mut drop_guard = DelegatedTaskDropGuard {
+            bus: self.clone(),
+            task_id: task_id.clone(),
+            call_id: call_id.clone(),
+            conversation_id: conversation_id.clone(),
+            armed: true,
+        };
+
         // 1. If `requires_gui == true`, acquire the unified `Semaphore(1)` GUI lease
         //    (cancellation-aware!) before invoking `AgentRuntime` with `gui_lease_held = true`.
         let _gui_guard = if requires_gui {
             match self.inner.gui_lease.acquire_cancelled(&cancel_token).await {
                 Ok(guard) => Some(guard),
                 Err(_) => {
+                    drop_guard.armed = false;
                     self.finalize_delegated_task(
                         &task_id,
                         &call_id,
@@ -1220,6 +1388,22 @@ impl LiveTaskBus {
         } else {
             None
         };
+
+        if cancel_token.is_cancelled() {
+            drop_guard.armed = false;
+            self.finalize_delegated_task(
+                &task_id,
+                &call_id,
+                &conversation_id,
+                ws_session_gen,
+                &label,
+                BackgroundTaskStatus::Cancelled,
+                "后台任务已取消。".to_owned(),
+                None,
+            )
+            .await;
+            return;
+        }
 
         // Transition Queued -> Running.
         if let Some(snap) = self.update_task_status(
@@ -1267,6 +1451,7 @@ impl LiveTaskBus {
                 } else {
                     format!("后台任务启动失败：{err_msg}")
                 };
+                drop_guard.armed = false;
                 self.finalize_delegated_task(
                     &task_id,
                     &call_id,
@@ -1370,6 +1555,7 @@ impl LiveTaskBus {
             }
         };
 
+        drop_guard.armed = false;
         self.finalize_delegated_task(
             &task_id,
             &call_id,
@@ -1396,22 +1582,34 @@ impl LiveTaskBus {
         error: Option<String>,
     ) {
         let now_ms = now_unix_ms();
-        let (suppress_response, final_snap) = {
+        let (suppress_response, final_snap, persisted_summary) = {
             let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             let removed = st.active.remove(task_id);
-            let explicitly_cancelled = st.cancelled_call_ids.remove(call_id);
+            let explicitly_cancelled = st.take_cancelled_call_id(call_id);
             let suppress = explicitly_cancelled
                 || removed
                     .as_ref()
                     .is_some_and(|e| e.suppress_tool_response);
-            let snap = st.update_snapshot_status(
-                task_id,
-                status,
-                Some(summary.clone()),
-                error.clone(),
-                Some(now_ms),
-            );
-            (suppress, snap)
+            // Follow-up-2: if snapshot was already moved to terminal `Cancelled` (e.g. via
+            // `toolCallCancellation` or `cancel_task`), preserve its original cancellation
+            // summary/timestamp and do not emit a duplicate overwritten update.
+            let existing_cancelled_summary = st
+                .snapshots
+                .iter()
+                .find(|s| s.task_id == task_id && s.status == BackgroundTaskStatus::Cancelled)
+                .map(|s| s.summary.clone().unwrap_or_else(|| summary.clone()));
+            if let Some(preserved_summary) = existing_cancelled_summary {
+                (suppress, None, preserved_summary)
+            } else {
+                let snap = st.update_snapshot_status(
+                    task_id,
+                    status,
+                    Some(summary.clone()),
+                    error.clone(),
+                    Some(now_ms),
+                );
+                (suppress, snap, summary.clone())
+            }
         };
 
         if let Some(snap) = final_snap {
@@ -1426,7 +1624,7 @@ impl LiveTaskBus {
             task_id: task_id.to_owned(),
             label: label.to_owned(),
             status,
-            summary: summary.clone(),
+            summary: persisted_summary,
             tainted_context,
         };
         if let Err(err) = self
@@ -1482,7 +1680,11 @@ impl LiveTaskBus {
         }
     }
 
-    fn handle_task_status(&self, call: LiveToolCall) -> LiveToolResponse {
+    fn handle_task_status(
+        &self,
+        call: LiveToolCall,
+        conversation_id: &str,
+    ) -> LiveToolResponse {
         let requested_id = call
             .args
             .get("task_id")
@@ -1490,10 +1692,16 @@ impl LiveTaskBus {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let scoped_conv = conversation_id.trim();
 
         let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matches_scope = |conv: &str| scoped_conv.is_empty() || conv == scoped_conv;
         let response = if let Some(tid) = requested_id {
-            match st.snapshots.iter().find(|s| s.task_id == tid) {
+            match st
+                .snapshots
+                .iter()
+                .find(|s| s.task_id == tid && matches_scope(&s.conversation_id))
+            {
                 Some(snap) => json!({
                     "ok": true,
                     "found": true,
@@ -1507,12 +1715,27 @@ impl LiveTaskBus {
                 }),
             }
         } else {
+            let scoped_tasks: Vec<&BackgroundTaskSnapshot> = st
+                .snapshots
+                .iter()
+                .filter(|s| matches_scope(&s.conversation_id))
+                .collect();
+            let scoped_active_gui = st
+                .active
+                .values()
+                .filter(|e| matches_scope(&e.conversation_id) && e.requires_gui)
+                .count();
+            let scoped_active_non_gui = st
+                .active
+                .values()
+                .filter(|e| matches_scope(&e.conversation_id) && !e.requires_gui)
+                .count();
             json!({
                 "ok": true,
-                "active_count": st.active.len(),
-                "active_gui_count": st.active_gui_count(),
-                "active_non_gui_count": st.active_non_gui_count(),
-                "tasks": st.snapshots,
+                "active_count": scoped_active_gui + scoped_active_non_gui,
+                "active_gui_count": scoped_active_gui,
+                "active_non_gui_count": scoped_active_non_gui,
+                "tasks": scoped_tasks,
             })
         };
 
@@ -1524,7 +1747,11 @@ impl LiveTaskBus {
         }
     }
 
-    fn handle_cancel_task(&self, call: LiveToolCall) -> LiveToolResponse {
+    fn handle_cancel_task(
+        &self,
+        call: LiveToolCall,
+        conversation_id: &str,
+    ) -> LiveToolResponse {
         let cancel_all = call
             .args
             .get("all")
@@ -1537,6 +1764,7 @@ impl LiveTaskBus {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let scoped_conv = conversation_id.trim();
 
         let now_ms = now_unix_ms();
         let mut updates: Vec<(String, BackgroundTaskSnapshot)> = Vec::new();
@@ -1544,16 +1772,24 @@ impl LiveTaskBus {
 
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let matches_scope = |conv: &str| scoped_conv.is_empty() || conv == scoped_conv;
+            let scoped_active_ids: Vec<String> = st
+                .active
+                .iter()
+                .filter(|(_, entry)| matches_scope(&entry.conversation_id))
+                .map(|(tid, _)| tid.clone())
+                .collect();
+
             let targets: Vec<String> = if cancel_all {
-                st.active.keys().cloned().collect()
+                scoped_active_ids
             } else if let Some(tid) = requested_id.clone() {
-                if st.active.contains_key(&tid) {
+                if scoped_active_ids.iter().any(|id| id == &tid) {
                     vec![tid]
                 } else {
                     Vec::new()
                 }
-            } else if st.active.len() == 1 {
-                st.active.keys().cloned().collect()
+            } else if scoped_active_ids.len() == 1 {
+                scoped_active_ids
             } else {
                 Vec::new()
             };
@@ -1567,7 +1803,7 @@ impl LiveTaskBus {
                     None
                 };
                 if let Some((call_id, conv_id)) = cancelled {
-                    st.cancelled_call_ids.insert(call_id);
+                    st.record_cancelled_call_id(call_id);
                     if let Some(snap) = st.update_snapshot_status(
                         &tid,
                         BackgroundTaskStatus::Cancelled,
@@ -1626,22 +1862,30 @@ impl LiveTaskBus {
             .map(|n| (n as usize).clamp(1, MAX_RECALL_MEMORIES_LIMIT))
             .unwrap_or(DEFAULT_RECALL_MEMORIES_LIMIT);
 
-        let Some(store) = self.inner.memory_store.clone() else {
-            return LiveToolResponse {
-                id: call.id,
-                name: call.name,
-                response: json!({
-                    "ok": true,
-                    "count": 0,
-                    "memories": [],
-                }),
-                scheduling: None,
+        let settings_store = Arc::clone(&self.inner.settings);
+        let memory_store_opt = self.inner.memory_store.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let memory_enabled = settings_store
+                .load_settings()
+                .map(|s| s.persona.memory_enabled)
+                .unwrap_or(false);
+            if !memory_enabled {
+                return Ok(None);
+            }
+            let Some(store) = memory_store_opt else {
+                return Ok(Some(Vec::new()));
             };
-        };
-
-        let res = tokio::task::spawn_blocking(move || store.list_memories()).await;
+            store.list_memories().map(Some)
+        })
+        .await;
         let response = match res {
-            Ok(Ok(mut records)) => {
+            Ok(Ok(None)) => json!({
+                "ok": true,
+                "disabled": true,
+                "count": 0,
+                "memories": [],
+            }),
+            Ok(Ok(Some(mut records))) => {
                 records.sort_by(|a, b| {
                     b.updated_at_ms
                         .cmp(&a.updated_at_ms)
@@ -1918,6 +2162,7 @@ mod tests {
 
             let bus = LiveTaskBus::new(
                 runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
                 Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
                 Arc::new(|_, _| {}),
             );
@@ -2453,5 +2698,453 @@ mod tests {
 
         client_gen2.shutdown().await;
         server_task.abort();
+    }
+
+    /// Required-1 adversarial test:
+    /// After `WHEN_IDLE` `toolResponse` (or `on_server_turn_boundary`), a late `InputTranscription`
+    /// arriving from the SAME utterance epoch MUST NOT increment `user_utterance_seq` or unlock
+    /// a second `delegate_task`.
+    #[tokio::test]
+    async fn required1_late_input_transcription_after_when_idle_cannot_unlock_second_delegate_task()
+    {
+        let fx = BusFixture::new("r1-late-transcript", ToolRegistry::new());
+        let dispatch_ctx = LiveToolDispatchContext {
+            conversation_id: "conv-bus-1".into(),
+            ws_session_gen: 1,
+            hands_free: false,
+        };
+
+        // Utterance epoch #1: activityEnd counts seq=1, Task 1 accepted.
+        fx.bus.begin_user_utterance();
+        assert_eq!(fx.bus.observe_user_activity_end(true), 1);
+        fx.mock.push_text_reply("任务 1 已完成");
+        let imm1 = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "c-r1-1".into(),
+                    name: "delegate_task".into(),
+                    args: json!({"goal": "First task", "requires_gui": false}),
+                }],
+                dispatch_ctx.clone(),
+            )
+            .await;
+        assert!(imm1.is_empty());
+        assert!(wait_until(Duration::from_secs(2), || fx.bus.active_task_count() == 0).await);
+
+        // Simulate TurnComplete + WHEN_IDLE toolResponse consumption (no new begin_user_utterance!).
+        fx.bus.on_server_turn_boundary();
+        fx.bus.record_tool_response_sent(true);
+
+        // Late InputTranscription from epoch #1 arrives -> MUST NOT increment user_utterance_seq!
+        assert_eq!(fx.bus.observe_input_transcription("迟到的同一轮转写"), 1);
+
+        // Model attempts to self-excite a second delegate_task -> MUST be blocked!
+        let imm2 = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "c-r1-2".into(),
+                    name: "delegate_task".into(),
+                    args: json!({"goal": "Self-excited second task", "requires_gui": false}),
+                }],
+                dispatch_ctx,
+            )
+            .await;
+        assert_eq!(imm2.len(), 1);
+        assert_eq!(imm2[0].response["error"], json!("self_excitation_blocked"));
+        assert_eq!(imm2[0].scheduling, Some(LiveToolScheduling::Silent));
+    }
+
+    /// Required-2 adversarial test:
+    /// When `settings.persona.memory_enabled == false`, `recall_user_memories` MUST return
+    /// `{"ok": true, "disabled": true, "count": 0, "memories": []}` without leaking stored facts.
+    #[tokio::test]
+    async fn required2_recall_user_memories_respects_memory_enabled_false() {
+        let fx = BusFixture::new("r2-privacy", ToolRegistry::new());
+        fx.store
+            .upsert_memory("secret_pref", "private fact must not leak", "profile", false, 100)
+            .unwrap();
+
+        // Disable memory_enabled in JsonSettingsStore.
+        let settings_path = fx.dir.join("settings.json");
+        let settings_store = JsonSettingsStore::new(settings_path);
+        let mut s = settings_store.load_settings().unwrap();
+        s.persona.memory_enabled = false;
+        settings_store.save_settings(&s).unwrap();
+
+        let res = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "c-mem-off".into(),
+                    name: "recall_user_memories".into(),
+                    args: json!({"query": "private"}),
+                }],
+                LiveToolDispatchContext {
+                    conversation_id: "conv-bus-1".into(),
+                    ws_session_gen: 1,
+                    hands_free: false,
+                },
+            )
+            .await;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].response["ok"], json!(true));
+        assert_eq!(res[0].response["disabled"], json!(true));
+        assert_eq!(res[0].response["count"], json!(0));
+        assert_eq!(res[0].response["memories"], json!([]));
+    }
+
+    /// Required-3 & Follow-up-4 adversarial test:
+    /// 1. `RevealPathTool::requires_gui_lease() == true` & `HighlightElementTool::requires_gui_lease() == false`;
+    /// 2. If a `requires_gui = true` background task panics inside tool execution, RAII Drop
+    ///    guards release `st.active`, `SharedGuiLease`, and `AgentRuntime` background slots so a
+    ///    new `requires_gui = true` task is immediately accepted afterward!
+    #[tokio::test]
+    async fn required3_reveal_path_requires_gui_lease_and_panicking_task_releases_slot_via_raii() {
+        use furifuri_desktop::{HighlightElementTool, OverlayHighlightShowCallback};
+
+        let desktop_exec = Arc::new(MockDesktopExecutor::with_sample_apps());
+        let reveal_tool = RevealPathTool::new(desktop_exec);
+        assert!(
+            reveal_tool.requires_gui_lease(),
+            "RevealPathTool must require SharedGuiLease to prevent Finder focus theft"
+        );
+        let noop_cb: OverlayHighlightShowCallback = Arc::new(|_, _, _, _, _, _| None);
+        let hl_tool = HighlightElementTool::new(SharedAxSnapshotCache::new(), noop_cb);
+        assert!(
+            !hl_tool.requires_gui_lease(),
+            "HighlightElementTool is click-through and exempt from SharedGuiLease"
+        );
+
+        struct PanickingGuiTool;
+        impl AgentTool for PanickingGuiTool {
+            fn name(&self) -> &str {
+                "panicking_gui_tool"
+            }
+            fn description(&self) -> &str {
+                "Simulates an unexpected panic inside a GUI tool."
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({"type": "object", "properties": {}})
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn requires_gui_lease(&self) -> bool {
+                true
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+                Box::pin(async {
+                    panic!("simulated GUI tool panic");
+                })
+            }
+        }
+
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(PanickingGuiTool));
+        let fx = BusFixture::new("r3-panic-raii", tools);
+        let dispatch_ctx = LiveToolDispatchContext {
+            conversation_id: "conv-bus-1".into(),
+            ws_session_gen: 1,
+            hands_free: false,
+        };
+
+        // Utterance #1: launch GUI task #1 which panics inside AgentRuntime background task!
+        fx.bus.begin_user_utterance();
+        fx.bus.observe_input_transcription("触发一次异常");
+        fx.mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-panic-1",
+            "panicking_gui_tool",
+            json!({}),
+            None,
+        )]));
+        let imm1 = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "call-panic-gui".into(),
+                    name: "delegate_task".into(),
+                    args: json!({"goal": "trigger panic", "requires_gui": true}),
+                }],
+                dispatch_ctx.clone(),
+            )
+            .await;
+        assert!(imm1.is_empty());
+
+        // RAII Drop guards MUST release BOTH LiveTaskBus active slot AND AgentRuntime slot AND SharedGuiLease!
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                fx.bus.active_task_count() == 0
+                    && fx.runtime.active_background_task_ids().is_empty()
+                    && fx.runtime.gui_lease().available_permits() == 1
+            })
+            .await,
+            "panic MUST NOT leak LiveTaskBus slot, AgentRuntime registration, or SharedGuiLease"
+        );
+        let snaps = fx.bus.list_snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].status, BackgroundTaskStatus::Failed);
+
+        // Utterance #2: a brand-new `requires_gui = true` task MUST succeed without capacity_exceeded!
+        fx.bus.begin_user_utterance();
+        fx.bus.observe_input_transcription("再执行一个正常界面任务");
+        fx.mock.push_text_reply("恢复后的 GUI 任务已完成");
+        let imm2 = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "call-after-panic".into(),
+                    name: "delegate_task".into(),
+                    args: json!({"goal": "normal gui task", "requires_gui": true}),
+                }],
+                dispatch_ctx,
+            )
+            .await;
+        assert!(imm2.is_empty(), "new GUI task after panic must be accepted");
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                fx.bus.active_task_count() == 0
+                    && fx
+                        .bus
+                        .list_snapshots()
+                        .iter()
+                        .any(|s| s.call_id == "call-after-panic" && s.status == BackgroundTaskStatus::Completed)
+            })
+            .await
+        );
+    }
+
+    /// Required-4 + Follow-up-2 + Follow-up-3 adversarial test:
+    /// 1. Main conversation hydration (`project_items_to_blocks`) skips internal `live-task-*`
+    ///    items (0 forged `User(goal)` bubbles, 0 duplicate raw assistant replies), rendering ONLY
+    ///    the concise `bg-summary-*` completion card;
+    /// 2. Multi-conversation scoping: `task_status`, `cancel_task`, `list_snapshots_for_conversation`,
+    ///    and `cancel_tasks_for_conversation` strictly isolate conversations A vs B;
+    /// 3. Follow-up-2: `cancelled_call_ids` stays bounded (`<= MAX_CANCELLED_CALL_IDS`) and
+    ///    `finalize_delegated_task` preserves the original cancellation reason without overwriting.
+    #[tokio::test]
+    async fn required4_and_followups_hydration_isolation_scoped_multi_conv_and_bounded_cancelled_ids()
+    {
+        use furifuri_core::{
+            BlockRole, StateAxesSnapshot, UiPatchCoalescer, project_items_to_blocks,
+        };
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(DelayedCancellableTool {
+            name: "slow_multi_conv",
+            delay: Duration::from_secs(5),
+            taints: false,
+            gui_lease: false,
+            started: Arc::clone(&started),
+        }));
+        let fx = BusFixture::new("r4-multi-conv", tools);
+        fx.store
+            .create_conversation("conv-bus-2", "Second Conv", 1001)
+            .unwrap();
+
+        // 1. Completed delegated task in conv-bus-1 -> verify main hydration has ZERO forged
+        //    User(goal) bubble and ZERO duplicate raw assistant text, ONLY bg-summary card!
+        fx.bus.begin_user_utterance();
+        fx.bus.observe_input_transcription("帮我算一下");
+        fx.mock.push_text_reply("最终结果是 99");
+        let imm = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "c-hydrate-1".into(),
+                    name: "delegate_task".into(),
+                    args: json!({
+                        "goal": "INTERNAL_GOAL_MUST_NOT_BECOME_USER_BUBBLE",
+                        "label": "计算任务",
+                        "requires_gui": false
+                    }),
+                }],
+                LiveToolDispatchContext {
+                    conversation_id: "conv-bus-1".into(),
+                    ws_session_gen: 1,
+                    hands_free: false,
+                },
+            )
+            .await;
+        assert!(imm.is_empty());
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                fx.bus.active_task_count() == 0
+                    && fx
+                        .store
+                        .list_turns("conv-bus-1")
+                        .unwrap()
+                        .iter()
+                        .any(|t| t.id.starts_with("bg-summary-"))
+            })
+            .await
+        );
+
+        let all_items = fx.store.list_items("conv-bus-1").unwrap();
+        let hydrated_blocks = project_items_to_blocks(&all_items);
+        assert!(
+            !hydrated_blocks
+                .iter()
+                .any(|b| b.content.contains("INTERNAL_GOAL_MUST_NOT_BECOME_USER_BUBBLE")),
+            "main conversation hydration must NEVER forge a User(goal) bubble from delegate_task.goal"
+        );
+        assert_eq!(
+            hydrated_blocks.len(),
+            1,
+            "hydration must contain ONLY the single bg-summary card (no duplicate raw assistant block): {hydrated_blocks:?}"
+        );
+        assert_eq!(hydrated_blocks[0].role, BlockRole::System);
+        assert!(hydrated_blocks[0].turn_id.starts_with("bg-summary-"));
+        assert!(hydrated_blocks[0].content.contains("最终结果是 99"));
+
+        // 2. Multi-conversation scoping: spawn one active task in conv-bus-1 and one in conv-bus-2.
+        fx.mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "t-c1",
+            "slow_multi_conv",
+            json!({}),
+            None,
+        )]));
+        fx.mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "t-c2",
+            "slow_multi_conv",
+            json!({}),
+            None,
+        )]));
+
+        fx.bus.begin_user_utterance();
+        fx.bus.observe_input_transcription("会话1长任务");
+        assert!(
+            fx.bus
+                .dispatch_tool_calls(
+                    vec![LiveToolCall {
+                        id: "c-scope-1".into(),
+                        name: "delegate_task".into(),
+                        args: json!({"goal": "conv1 slow task", "requires_gui": false}),
+                    }],
+                    LiveToolDispatchContext {
+                        conversation_id: "conv-bus-1".into(),
+                        ws_session_gen: 1,
+                        hands_free: false,
+                    },
+                )
+                .await
+                .is_empty()
+        );
+
+        fx.bus.begin_user_utterance();
+        fx.bus.observe_input_transcription("会话2长任务");
+        assert!(
+            fx.bus
+                .dispatch_tool_calls(
+                    vec![LiveToolCall {
+                        id: "c-scope-2".into(),
+                        name: "delegate_task".into(),
+                        args: json!({"goal": "conv2 slow task", "requires_gui": false}),
+                    }],
+                    LiveToolDispatchContext {
+                        conversation_id: "conv-bus-2".into(),
+                        ws_session_gen: 1,
+                        hands_free: false,
+                    },
+                )
+                .await
+                .is_empty()
+        );
+        assert_eq!(fx.bus.active_task_count(), 2);
+
+        // Hydrating conv-bus-2 restores ONLY conv-bus-2's background tasks!
+        let mut coalescer = UiPatchCoalescer::default();
+        let proj_c2 = coalescer.hydrate_conversation_with_tasks(
+            "conv-bus-2",
+            Vec::new(),
+            StateAxesSnapshot::default(),
+            fx.bus.list_snapshots_for_conversation("conv-bus-2"),
+        );
+        assert_eq!(proj_c2.background_tasks.len(), 1);
+        assert_eq!(proj_c2.background_tasks[0].conversation_id, "conv-bus-2");
+
+        // `task_status` scoped to conv-bus-2 sees ONLY conv-bus-2's active task (Follow-up-3).
+        let st_c2 = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "c-status-c2".into(),
+                    name: "task_status".into(),
+                    args: json!({}),
+                }],
+                LiveToolDispatchContext {
+                    conversation_id: "conv-bus-2".into(),
+                    ws_session_gen: 1,
+                    hands_free: false,
+                },
+            )
+            .await;
+        assert_eq!(st_c2[0].response["active_count"], json!(1));
+        assert_eq!(st_c2[0].response["tasks"].as_array().unwrap().len(), 1);
+
+        // `cancel_task(all=true)` in conv-bus-2 cancels ONLY conv-bus-2, preserving conv-bus-1!
+        let cancel_c2 = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "c-cancel-c2".into(),
+                    name: "cancel_task".into(),
+                    args: json!({"all": true}),
+                }],
+                LiveToolDispatchContext {
+                    conversation_id: "conv-bus-2".into(),
+                    ws_session_gen: 1,
+                    hands_free: false,
+                },
+            )
+            .await;
+        assert_eq!(cancel_c2[0].response["ok"], json!(true));
+        assert!(
+            wait_until(Duration::from_secs(2), || fx.bus.active_task_count() == 1).await,
+            "cancelling conv-bus-2 must leave conv-bus-1 active task running"
+        );
+        // Follow-up-2: original cancel reason is preserved after finalize_delegated_task runs!
+        let c2_snap = fx
+            .bus
+            .list_snapshots_for_conversation("conv-bus-2")
+            .into_iter()
+            .next()
+            .expect("conv-bus-2 snapshot");
+        assert_eq!(c2_snap.status, BackgroundTaskStatus::Cancelled);
+        assert_eq!(
+            c2_snap.summary.as_deref(),
+            Some("已按用户要求取消后台任务。"),
+            "finalize_delegated_task must preserve original Cancelled reason"
+        );
+
+        // Deleting conv-bus-1 cancels conv-bus-1's active task and purges its snapshots.
+        let purged = fx
+            .bus
+            .cancel_tasks_for_conversation("conv-bus-1", "会话已删除");
+        assert_eq!(purged, 1);
+        assert!(fx.bus.list_snapshots_for_conversation("conv-bus-1").is_empty());
+        assert!(wait_until(Duration::from_secs(2), || fx.bus.active_task_count() == 0).await);
+
+        // Follow-up-2: bounded `cancelled_call_ids` never exceeds MAX_CANCELLED_CALL_IDS (128).
+        let ids: Vec<String> = (0..200).map(|i| format!("flood-cancel-{i}")).collect();
+        let _ = fx.bus.handle_tool_call_cancellation(&ids);
+        let len = fx
+            .bus
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .cancelled_call_ids
+            .len();
+        assert!(
+            len <= MAX_CANCELLED_CALL_IDS,
+            "cancelled_call_ids must stay bounded at <= {MAX_CANCELLED_CALL_IDS}, got {len}"
+        );
     }
 }

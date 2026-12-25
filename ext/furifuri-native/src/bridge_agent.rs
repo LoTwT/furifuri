@@ -36,6 +36,7 @@ pub(crate) fn register(registry: &mut Registry) {
 pub struct JsBackgroundTaskSnapshot {
     pub task_id: String,
     pub call_id: String,
+    pub conversation_id: Option<String>,
     pub label: String,
     pub goal: String,
     pub requires_gui: bool,
@@ -52,6 +53,7 @@ impl From<BackgroundTaskSnapshot> for JsBackgroundTaskSnapshot {
         Self {
             task_id: value.task_id,
             call_id: value.call_id,
+            conversation_id: (!value.conversation_id.is_empty()).then_some(value.conversation_id),
             label: value.label,
             goal: value.goal,
             requires_gui: value.requires_gui,
@@ -77,6 +79,7 @@ impl TryFrom<JsBackgroundTaskSnapshot> for BackgroundTaskSnapshot {
         Ok(Self {
             task_id: value.task_id,
             call_id: value.call_id,
+            conversation_id: value.conversation_id.unwrap_or_default(),
             label: value.label,
             goal: value.goal,
             requires_gui: value.requires_gui,

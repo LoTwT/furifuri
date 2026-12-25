@@ -508,8 +508,20 @@ impl UiPatchCoalescer {
     pub fn hydrate_conversation(
         &mut self,
         conversation_id: impl Into<String>,
+        blocks: Vec<BlockSnapshot>,
+        axes: StateAxesSnapshot,
+    ) -> SessionProjection {
+        self.hydrate_conversation_with_tasks(conversation_id, blocks, axes, Vec::new())
+    }
+
+    /// Hydrates the projection for a conversation switch or initial load while restoring any
+    /// active/recent `background_tasks` scoped to that conversation.
+    pub fn hydrate_conversation_with_tasks(
+        &mut self,
+        conversation_id: impl Into<String>,
         mut blocks: Vec<BlockSnapshot>,
         axes: StateAxesSnapshot,
+        background_tasks: Vec<BackgroundTaskSnapshot>,
     ) -> SessionProjection {
         let next_epoch = self.projection.epoch + 1;
         if blocks.len() > self.config.max_blocks {
@@ -542,6 +554,11 @@ impl UiPatchCoalescer {
             }
         }
 
+        let mut bounded_tasks = Vec::new();
+        for task in background_tasks {
+            upsert_background_task(&mut bounded_tasks, task, DEFAULT_MAX_BACKGROUND_TASKS);
+        }
+
         let companion_phase = derive_companion_phase(&axes);
         self.projection = SessionProjection {
             conversation_id: conversation_id.into(),
@@ -553,7 +570,7 @@ impl UiPatchCoalescer {
             blocks,
             draft: None,
             speech_caption: None,
-            background_tasks: Vec::new(),
+            background_tasks: bounded_tasks,
             max_blocks: self.config.max_blocks,
             total_accepted_events: 0,
             dropped_stale_events: 0,
@@ -2291,6 +2308,7 @@ mod tests {
             BackgroundTaskSnapshot {
                 task_id: id.to_owned(),
                 call_id: format!("call-{id}"),
+                conversation_id: "conv-bg".to_owned(),
                 label: format!("Task {id}"),
                 goal: format!("Goal {id}"),
                 requires_gui: false,

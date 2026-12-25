@@ -1806,6 +1806,129 @@ pub mod test_mock_server {
 
         (ws_url, recording, handle)
     }
+
+    /// Spawns a mock Gemini Live WS server for `M5-PR2a Required-1` barge-in regression:
+    /// 1. Turn 1 `activityEnd` -> emits Turn 1 audio + output (no turnComplete) so client enters Speaking;
+    /// 2. On Turn 2 `activityStart` (BEFORE Turn 2 `activityEnd` / uplink), server injects a stale
+    ///    Turn 1 `inputTranscription("旧轮残留原话")` followed by `interrupted: true`;
+    /// 3. On Turn 2 `activityEnd`, server emits Turn 2 `inputTranscription("第二轮干净原话")` +
+    ///    `outputTranscription("收到第二轮")` + `turnComplete`.
+    pub async fn spawn_m5_pr2a_r1_barge_in_stale_input_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind r1 barge-in mock ws");
+        let addr = listener.local_addr().expect("r1 barge-in mock ws addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+
+        let handle = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            if ws.next().await.is_none() {
+                return;
+            }
+            let _ = ws
+                .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await;
+
+            let encode_pcm = |samples: &[i16]| -> String {
+                let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            };
+
+            let mut start_count = 0usize;
+            let mut end_count = 0usize;
+            while let Some(Ok(WsMsg::Text(msg))) = ws.next().await {
+                let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) else {
+                    continue;
+                };
+                if val.pointer("/realtimeInput/activityStart").is_some() {
+                    start_count += 1;
+                    // start #1 = silent Hold, start #2 = 10ms HF click, start #3 = Turn 1 speech,
+                    // start #4 = Turn 2 local barge-in!
+                    if start_count == 4 {
+                        // Inject stale Turn 1 inputTranscription BEFORE Turn 2 uplink/activityEnd!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "旧轮残留原话", "finished": true }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "interrupted": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                } else if val.pointer("/realtimeInput/activityEnd").is_some() {
+                    end_count += 1;
+                    // end #1 = pure silent Hold (server emits nothing),
+                    // end #2 = 10ms transient HF click (server emits nothing),
+                    // end #3 = real Turn 1 speech, end #4 = real Turn 2 speech.
+                    if end_count == 3 {
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第一轮语音", "finished": true },
+                                        "outputTranscription": { "text": "正在播报第一轮", "finished": false },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[800, -800, 800, -800])
+                                                }
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if end_count == 4 {
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第二轮干净原话", "finished": true },
+                                        "outputTranscription": { "text": "收到第二轮", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[500, -500, 500, -500])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        (ws_url, handle)
+    }
 }
 
 #[cfg(test)]

@@ -43,7 +43,8 @@ pub use runtime::{
     build_effective_system_instruction_with_persona_and_memories, canonicalize_json_value,
     evaluate_tool_approval_requirement, evaluate_tool_approval_requirement_with_mode,
     format_audible_interruption_note, format_foreground_context, format_persona_instruction,
-    format_user_memories_block, is_turn_input_tainted, should_inject_voice_soft_prompt,
+    format_user_memories_block, is_history_context_tainted, is_turn_input_tainted,
+    should_inject_voice_soft_prompt,
 };
 pub use sse::{SseDecodeError, SseEvent, SseFrameDecoder};
 pub use tools::{

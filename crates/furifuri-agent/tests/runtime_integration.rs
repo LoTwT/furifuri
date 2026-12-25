@@ -9292,3 +9292,306 @@ async fn m5_pr2a_shared_gui_lease_serializes_fg_and_bg_without_deadlock_and_canc
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M5-PR2a Required-4 & Required-5 Adversarial Integration Test:
+/// 1. Concurrent `persist_live_turn` while a foreground Cascade turn is actively streaming MUST
+///    NOT overwrite or clear `UiPatchCoalescer.get_snapshot().active_turn_id`;
+/// 2. Cross-restart sticky taint:
+///    - A `pre_tainted = true` background task that fails/cancels before generating assistant text
+///      persists `tainted_context = true` on its user item, AND
+///    - A standalone `ItemRole::System` `bg-summary-*` card with `tainted_context = true` causes
+///      `is_history_context_tainted` to return `true` after restarting with a fresh `AgentRuntime`
+///      (empty in-memory `ConversationTaintState`), gating subsequent `ApprovalPolicy::Tainted` tools!
+#[tokio::test]
+async fn m5_pr2a_r4_r5_concurrent_persist_live_turn_preserves_fg_active_turn_and_restart_keeps_sticky_taint()
+{
+    use furifuri_core::ApprovalPolicy;
+
+    struct SlowFgTool {
+        release: Arc<Notify>,
+        entered: Arc<Notify>,
+    }
+
+    impl AgentTool for SlowFgTool {
+        fn name(&self) -> &str {
+            "slow_fg_step"
+        }
+        fn description(&self) -> &str {
+            "Blocks until notified."
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            let release = Arc::clone(&self.release);
+            let entered = Arc::clone(&self.entered);
+            Box::pin(async move {
+                entered.notify_one();
+                tokio::select! {
+                    _ = ctx.cancel_token.cancelled() => Err(AgentError::Cancelled),
+                    _ = release.notified() => Ok(ToolOutput::ok(json!({"ok": true}))),
+                }
+            })
+        }
+    }
+
+    struct TaintedGateProbeTool;
+    impl AgentTool for TaintedGateProbeTool {
+        fn name(&self) -> &str {
+            "tainted_gate_probe"
+        }
+        fn description(&self) -> &str {
+            "Requires approval when context is tainted."
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Tainted
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async { Ok(ToolOutput::ok(json!({"ok": true}))) })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m5-pr2a-r4-r5-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-r4-fg");
+
+    let release = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(SlowFgTool {
+        release: Arc::clone(&release),
+        entered: Arc::clone(&entered),
+    }));
+    registry.register(Arc::new(TaintedGateProbeTool));
+    let registry = Arc::new(registry);
+
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-fg-1",
+        "slow_fg_step",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Foreground finished");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::clone(&blobs),
+        Arc::new(mock),
+        Arc::clone(&registry),
+        AgentRuntimeConfig::default(),
+    );
+
+    let mut rx = runtime.subscribe_conversation_events();
+    let fg_handle = runtime
+        .send_turn(
+            "conv-r4-fg",
+            TurnInput::text("Foreground streaming turn", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let fg_turn_id = fg_handle.turn_id.clone();
+
+    // Wait until foreground turn is actively running inside its tool step.
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("fg tool entered");
+
+    // Concurrently persist a Live turn in the SAME conversation!
+    let live_res = runtime
+        .persist_live_turn(furifuri_agent::LiveTurnPersistRequest {
+            conversation_id: "conv-r4-fg".into(),
+            turn_id: Some("live-concurrent-1".into()),
+            user_transcript: "顺便问一句".into(),
+            assistant_transcript: "收到。".into(),
+            provenance: InputProvenance::UserVoice,
+            interrupted: false,
+            interrupt_reason: None,
+            usage: None,
+        })
+        .unwrap();
+
+    // Feed all events so far into UiPatchCoalescer -> `active_turn_id` MUST still be `fg_turn_id`!
+    let mut coalescer = UiPatchCoalescer::default();
+    let mut seq_cursor = 0u64;
+    let mut ts = 10u64;
+    while let Ok(conv_ev) = rx.try_recv() {
+        for se in project_agent_event(&conv_ev.event, &mut seq_cursor) {
+            let _ = coalescer.ingest(se, ts);
+            ts += 1;
+        }
+    }
+    let snap = coalescer.get_snapshot();
+    assert_eq!(
+        snap.active_turn_id.as_deref(),
+        Some(fg_turn_id.as_str()),
+        "concurrent persist_live_turn MUST NOT overwrite or clear foreground active_turn_id"
+    );
+    assert!(
+        snap.blocks
+            .iter()
+            .any(|b| b.turn_id == live_res.turn_id && b.content == "收到。"),
+        "live turn blocks must still project into the conversation stream"
+    );
+
+    release.notify_one();
+    fg_handle.wait().await.unwrap();
+
+    // --- Part 2 (Required-5): Cross-restart sticky taint recovery ---
+    // Case 2a: Pre-tainted delegated background task cancelled BEFORE producing assistant text ->
+    // persisted user item carries `tainted_context: true` -> survives restart!
+    store
+        .create_conversation("conv-r5-cancel", "R5 Cancel", 1000)
+        .unwrap();
+    let cancel_tok = CancellationToken::new();
+    let entered2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    let mut reg2 = ToolRegistry::new();
+    reg2.register(Arc::new(SlowFgTool {
+        release: Arc::clone(&release2),
+        entered: Arc::clone(&entered2),
+    }));
+    reg2.register(Arc::new(TaintedGateProbeTool));
+    let reg2 = Arc::new(reg2);
+    let mock2 = MockLlmProvider::new();
+    mock2.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-bg-slow",
+        "slow_fg_step",
+        json!({}),
+        None,
+    )]));
+    let rt_before_restart = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::clone(&blobs),
+        Arc::new(mock2),
+        Arc::clone(&reg2),
+        AgentRuntimeConfig::default(),
+    );
+    let bg_h = rt_before_restart
+        .send_live_delegated_turn(furifuri_agent::LiveDelegatedTurnRequest {
+            conversation_id: "conv-r5-cancel".into(),
+            turn_id: Some("live-task-r5-cancel".into()),
+            goal: "pre-tainted goal".into(),
+            label: Some("Tainted task".into()),
+            provenance: InputProvenance::LiveDelegation,
+            raw_user_transcript: Some("raw".into()),
+            pre_tainted: true,
+            hands_free: false,
+            gui_lease_held: false,
+            foreground: None,
+            external_cancel_token: Some(cancel_tok.clone()),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered2.notified())
+        .await
+        .expect("bg tool entered");
+    cancel_tok.cancel();
+    bg_h.wait().await.unwrap();
+
+    let items_cancel = store.list_items("conv-r5-cancel").unwrap();
+    assert!(
+        furifuri_agent::is_history_context_tainted(&items_cancel, reg2.as_ref(), 3),
+        "pre_tainted background task cancelled before assistant output must still persist tainted_context=true"
+    );
+
+    // Case 2b: Conversation containing ONLY an `ItemRole::System` `bg-summary-*` card with
+    // `tainted_context: true` -> freshly constructed AgentRuntime (simulating full restart with
+    // empty in-memory ConversationTaintState) MUST treat history as tainted and require approval!
+    store
+        .create_conversation("conv-r5-sys", "R5 System Summary", 1000)
+        .unwrap();
+    rt_before_restart
+        .persist_background_task_summary(furifuri_agent::BackgroundTaskSummaryPersistRequest {
+            conversation_id: "conv-r5-sys".into(),
+            task_id: "live-task-sys-1".into(),
+            label: "看屏任务".into(),
+            status: furifuri_core::BackgroundTaskStatus::Completed,
+            summary: "已读取外部网页内容".into(),
+            tainted_context: true,
+        })
+        .unwrap();
+
+    let sys_items = store.list_items("conv-r5-sys").unwrap();
+    assert!(
+        furifuri_agent::is_history_context_tainted(&sys_items, reg2.as_ref(), 3),
+        "System bg-summary card with tainted_context=true must preserve sticky taint across restarts"
+    );
+
+    // Simulate full restart: brand-new AgentRuntime with empty in-memory ConversationTaintState!
+    let mock_after_restart = MockLlmProvider::new();
+    mock_after_restart.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-after-restart",
+        "tainted_gate_probe",
+        json!({}),
+        None,
+    )]));
+    mock_after_restart.push_text_reply("After restart denied.");
+    let rt_after_restart = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock_after_restart),
+        reg2,
+        AgentRuntimeConfig::default(),
+    );
+    assert!(!rt_after_restart.is_conversation_tainted("conv-r5-sys"));
+    let mut ev_after = rt_after_restart.subscribe_events();
+    let h_after = rt_after_restart
+        .send_turn(
+            "conv-r5-sys",
+            TurnInput::text("clean typed prompt after restart", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tainted_triggered,
+                tool_name,
+                ..
+            }) = ev_after.recv().await
+            {
+                assert_eq!(tool_name, "tainted_gate_probe");
+                assert!(tainted_triggered, "restart sticky taint must trigger tainted approval");
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("sticky taint from System summary card must force approval after restart");
+    rt_after_restart
+        .resolve_approval(&req_id, false, Some("denied".into()))
+        .unwrap();
+    h_after.wait().await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

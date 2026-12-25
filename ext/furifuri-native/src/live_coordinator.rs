@@ -47,6 +47,14 @@ const DEFAULT_HANDS_FREE_VAD_HANGOVER: Duration = Duration::from_millis(800);
 /// Default cleaned-frame RMS threshold for Hands-Free speech onset & local barge-in.
 const DEFAULT_HANDS_FREE_RMS_THRESHOLD: f32 = 0.035;
 
+/// Minimum RMS threshold (with non-zero PCM) for a Hold frame to count as real speech
+/// rather than pure digital silence (`rms == 0.0` / all-zero PCM).
+const LIVE_HOLD_MIN_SPEECH_RMS: f32 = 0.005;
+
+/// Minimum effective speech duration in Hands-Free mode (`30ms @ 16kHz = 480 samples`,
+/// equivalent to `>= 3` consecutive 10ms frames) to filter single-frame transient clicks.
+const LIVE_HANDS_FREE_MIN_SPEECH_SAMPLES: usize = 480;
+
 /// Bounded reconnect backoff delays on `GoAway` / transient disconnect before Cascade fallback.
 const LIVE_RECONNECT_BACKOFFS_MS: [u64; 2] = [150, 400];
 
@@ -475,12 +483,15 @@ impl LiveActorCtx {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
-        let memories = self
-            .deps
-            .memory_store
-            .as_ref()
-            .and_then(|ms| ms.list_memories().ok())
-            .unwrap_or_default();
+        let memories = if settings.persona.memory_enabled {
+            self.deps
+                .memory_store
+                .as_ref()
+                .and_then(|ms| ms.list_memories().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let base_live_instruction = format!(
             "请使用简洁、自然的口语回答，适合全双工实时语音交流。\n\n{LIVE_DELEGATION_SYSTEM_GUIDANCE}"
         );
@@ -567,8 +578,11 @@ struct ActorState {
     pending_hold_ended: bool,
     /// `true` once real speech (VAD / RMS) has been observed in the current Hands-Free turn.
     hands_free_voice_detected: bool,
-    /// `true` once non-empty uplink PCM has been transmitted in the current activity window.
-    had_non_empty_audio_in_activity: bool,
+    /// Total effective speech samples (non-zero PCM above energy/VAD gate) observed in the
+    /// current activity window (`M5-PR2a Required-1`).
+    effective_speech_samples_in_activity: usize,
+    /// Whether the current activity window was captured in Hands-Free mode.
+    activity_is_hands_free: bool,
     activity_open: bool,
     /// `true` while the server is actively emitting model output (`AudioChunk` / `OutputTranscription`)
     /// for a response turn that has not yet ended with `turnComplete` or `interrupted`.
@@ -599,7 +613,8 @@ impl ActorState {
             hold_confirmed: false,
             pending_hold_ended: false,
             hands_free_voice_detected: false,
-            had_non_empty_audio_in_activity: false,
+            effective_speech_samples_in_activity: 0,
+            activity_is_hands_free: false,
             activity_open: false,
             server_turn_in_flight: false,
             awaiting_old_turn_end: false,
@@ -814,9 +829,18 @@ async fn send_activity_end_if_open(ctx: &LiveActorCtx, st: &mut ActorState) {
     {
         let _ = client.send_activity_end().await;
         st.activity_open = false;
-        let had_audio = st.had_non_empty_audio_in_activity;
-        st.had_non_empty_audio_in_activity = false;
-        ctx.deps.task_bus.observe_user_activity_end(had_audio);
+        let speech_samples = st.effective_speech_samples_in_activity;
+        let is_hf = st.activity_is_hands_free;
+        st.effective_speech_samples_in_activity = 0;
+        st.activity_is_hands_free = false;
+        let had_effective_speech = if is_hf {
+            speech_samples >= LIVE_HANDS_FREE_MIN_SPEECH_SAMPLES
+        } else {
+            speech_samples > 0
+        };
+        ctx.deps
+            .task_bus
+            .observe_user_activity_end(had_effective_speech);
         // NEVER blindly mark `server_turn_in_flight = true` before the server actually starts
         // emitting model output; a silent Hold release must not trigger false barge-in later.
         if st.awaiting_old_turn_end {
@@ -837,7 +861,8 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.hold_confirmed = false;
             st.pending_hold_ended = false;
             st.hands_free_voice_detected = false;
-            st.had_non_empty_audio_in_activity = false;
+            st.effective_speech_samples_in_activity = 0;
+            st.activity_is_hands_free = false;
             st.uplink_pcm_buf.clear();
             st.input_mode = MODE_HOLD;
             ctx.active_mode.store(MODE_HOLD, Ordering::Release);
@@ -902,6 +927,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             }
             let settings = ctx.load_settings();
             st.input_mode = MODE_HANDS_FREE;
+            st.activity_is_hands_free = true;
             ctx.active_mode.store(MODE_HANDS_FREE, Ordering::Release);
             if let Some(turn) = st.active_turn.as_mut() {
                 turn.provenance = InputProvenance::UserVoiceHandsFree;
@@ -1119,12 +1145,21 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
     if st.input_mode == MODE_IDLE {
         return;
     }
-    let speech_detected = frame.vad_active || frame.rms >= DEFAULT_HANDS_FREE_RMS_THRESHOLD;
+    let has_nonzero_pcm = frame.pcm_i16.iter().any(|&s| s != 0);
+    let speech_detected =
+        has_nonzero_pcm && (frame.vad_active || frame.rms >= DEFAULT_HANDS_FREE_RMS_THRESHOLD);
+    let hold_speech_detected =
+        has_nonzero_pcm && (frame.vad_active || frame.rms >= LIVE_HOLD_MIN_SPEECH_RMS);
 
     match st.input_mode {
         MODE_HOLD => {
             if speech_detected {
                 st.hands_free_voice_detected = true;
+            }
+            if hold_speech_detected {
+                st.effective_speech_samples_in_activity = st
+                    .effective_speech_samples_in_activity
+                    .saturating_add(frame.pcm_i16.len());
             }
             st.uplink_pcm_buf.extend_from_slice(&frame.pcm_i16);
             if st.uplink_pcm_buf.len() > LIVE_MAX_PREBUFFER_SAMPLES {
@@ -1138,6 +1173,7 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
                 && client.send_activity_start().await.is_ok()
             {
                 st.activity_open = true;
+                st.activity_is_hands_free = false;
             }
             if st.activity_open && st.uplink_pcm_buf.len() >= LIVE_UPLINK_BATCH_SAMPLES {
                 flush_uplink_pcm(ctx, st).await;
@@ -1168,13 +1204,17 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
                     st.turn_epoch = ctx.deps.audio.playback_epoch();
                     ctx.set_state(LiveSessionState::Listening);
                     ctx.deps.task_bus.begin_user_utterance();
-                    st.had_non_empty_audio_in_activity = false;
+                    st.effective_speech_samples_in_activity = 0;
+                    st.activity_is_hands_free = true;
                     if let Some(client) = st.client.as_ref()
                         && client.send_activity_start().await.is_ok()
                     {
                         st.activity_open = true;
                     }
                 }
+                st.effective_speech_samples_in_activity = st
+                    .effective_speech_samples_in_activity
+                    .saturating_add(frame.pcm_i16.len());
             }
 
             if st.activity_open || (st.pending_connect.is_some() && st.hands_free_voice_detected) {
@@ -1255,6 +1295,13 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             }
         }
         LiveSessionEvent::InputTranscription { text, finished } => {
+            // Required-1: drop stale old-turn transcription arriving during local barge-in before
+            // new-turn uplink was sent, and ignore late unsolicited transcription with no active turn.
+            if (st.awaiting_old_turn_end && !st.new_turn_uplink_sent_after_barge_in)
+                || st.active_turn.is_none()
+            {
+                return;
+            }
             if st.awaiting_old_turn_end
                 && st.new_turn_uplink_sent_after_barge_in
                 && !text.trim().is_empty()
@@ -1632,11 +1679,8 @@ async fn flush_uplink_pcm(ctx: &LiveActorCtx, st: &mut ActorState) {
         }
         sent_any = true;
     }
-    if sent_any {
-        st.had_non_empty_audio_in_activity = true;
-        if st.awaiting_old_turn_end {
-            st.new_turn_uplink_sent_after_barge_in = true;
-        }
+    if sent_any && st.awaiting_old_turn_end {
+        st.new_turn_uplink_sent_after_barge_in = true;
     }
 }
 
@@ -1899,6 +1943,7 @@ mod tests {
             let notice_for_bus = Arc::clone(&notices);
             let task_bus = LiveTaskBus::new(
                 runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
                 Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
                 Arc::new(move |code, msg| {
                     notice_for_bus.lock().unwrap().push((code, msg));
@@ -2439,7 +2484,12 @@ mod tests {
             let shutdown = CancellationToken::new();
 
             let ptt_for_reset = Arc::clone(&ptt);
-            let task_bus = LiveTaskBus::new(runtime.clone(), None, Arc::new(|_, _| {}));
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                None,
+                Arc::new(|_, _| {}),
+            );
             let coordinator = Arc::new(LiveCoordinator::spawn(
                 &tokio::runtime::Handle::current(),
                 LiveCoordinatorDeps {
@@ -2786,7 +2836,12 @@ mod tests {
 
             let ptt_reset = Arc::clone(&ptt);
             let suppress_reset = Arc::clone(&suppress_cancel);
-            let task_bus = LiveTaskBus::new(runtime.clone(), None, Arc::new(|_, _| {}));
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                None,
+                Arc::new(|_, _| {}),
+            );
             let coordinator = Arc::new(LiveCoordinator::spawn(
                 &tokio::runtime::Handle::current(),
                 LiveCoordinatorDeps {
@@ -2980,6 +3035,7 @@ mod tests {
             let shutdown = CancellationToken::new();
             let task_bus = LiveTaskBus::new(
                 runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
                 Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
                 Arc::new(|_, _| {}),
             );
@@ -3117,6 +3173,156 @@ mod tests {
             shutdown.cancel();
             server_task.abort();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// M5-PR2a Required-1 Adversarial Regression:
+    /// 1. Barge-in window stale `InputTranscription("旧轮残留原话")` arriving BEFORE Turn 2 uplink
+    ///    must be dropped completely and NEVER pollute Turn 2's `raw_user_transcript` or bump
+    ///    `user_utterance_seq`;
+    /// 2. Pure silent Hold (`&[0i16; 640]`, `vad_active=false`, `rms=0.0`) release MUST NOT
+    ///    increment `user_utterance_seq`;
+    /// 3. Single-frame 10ms transient noise (`160` samples < `480`) in Hands-Free mode MUST NOT
+    ///    increment `user_utterance_seq`.
+    #[test]
+    fn required1_barge_in_drops_stale_input_transcription_and_silent_hold_does_not_bump_utterance_seq()
+    {
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2a_r1_barge_in_stale_input_server;
+
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) = spawn_m5_pr2a_r1_barge_in_stale_input_server().await;
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("m5-r1-guard", &handle);
+            fx.coordinator.set_endpoint_override(Some(ws_url));
+            fx.coordinator.set_timing_overrides(
+                None,
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_millis(50)),
+            );
+
+            // 1. Pure silent Hold (all-zero PCM, rms=0.0, vad=false) -> MUST NOT bump user_utterance_seq!
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                        && fx.coordinator.is_capturing_live()
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_hold_engaged();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fx.coordinator.push_capture_frame(&[0i16; 640], false, 0.0);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                fx.coordinator.task_bus().user_utterance_seq(),
+                0,
+                "pure silent Hold (rms == 0.0) MUST NOT increment user_utterance_seq"
+            );
+
+            // 2. Single-frame 10ms transient click in Hands-Free (160 samples < 480) -> MUST NOT bump!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.is_capturing_live()
+                        && fx.coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[300i16; 160], false, 0.08);
+            // Wait for 50ms VAD hangover to emit activityEnd.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(
+                fx.coordinator.task_bus().user_utterance_seq(),
+                0,
+                "10ms single-frame transient click in Hands-Free MUST NOT increment user_utterance_seq"
+            );
+            fx.coordinator.on_ptt_ended(true);
+            assert!(
+                wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await
+            );
+
+            // 3. Real Turn 1 speech -> enters Speaking -> barge-in starts Turn 2 (activityStart triggers
+            //    stale Turn 1 InputTranscription("旧轮残留原话") BEFORE Turn 2 sends uplink!)
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.is_capturing_live()
+                        && fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[400i16; 640], true, 0.25);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Speaking
+                })
+                .await
+            );
+            let seq_after_t1 = fx.coordinator.task_bus().user_utterance_seq();
+            assert_eq!(seq_after_t1, 1);
+
+            // Local barge-in: send activityStart ONLY (no audio yet) -> wait briefly for server's
+            // stale Turn 1 InputTranscription("旧轮残留原话") to arrive and be DROPPED!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.is_capturing_live()
+                        && fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(
+                fx.coordinator.task_bus().raw_user_transcript(),
+                "",
+                "stale Turn 1 InputTranscription during barge-in window MUST be dropped"
+            );
+            assert_eq!(
+                fx.coordinator.task_bus().user_utterance_seq(),
+                1,
+                "stale Turn 1 InputTranscription MUST NOT prematurely bump Turn 2 utterance_seq"
+            );
+
+            // Now speak Turn 2 and release -> Turn 2's clean InputTranscription persists without stale contamination!
+            fx.coordinator.push_capture_frame(&[420i16; 640], true, 0.28);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 2
+                })
+                .await
+            );
+            assert_eq!(fx.coordinator.task_bus().user_utterance_seq(), 2);
+            assert_eq!(
+                fx.coordinator.task_bus().raw_user_transcript(),
+                "第二轮干净原话"
+            );
+            let turns = fx.store.list_turns("conv-live-1").unwrap();
+            let t2_items = fx.store.list_turn_items(&turns[1].id).unwrap();
+            let user_text = match t2_items[0].decode_content().unwrap() {
+                ItemContent::Text { markdown, .. } => markdown,
+                other => panic!("unexpected: {other:?}"),
+            };
+            assert_eq!(user_text, "第二轮干净原话");
+            assert!(
+                !user_text.contains("旧轮残留原话"),
+                "Turn 2 user transcript must have zero stale Turn 1 contamination"
+            );
+
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
         });
     }
 }

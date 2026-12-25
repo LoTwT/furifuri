@@ -775,6 +775,10 @@ impl AgentTool for RevealPathTool {
         "reveal_path"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Highlights an existing local file or folder in Finder without opening or executing it."
     }
@@ -1901,6 +1905,13 @@ fn parse_explicit_overlay_rect(val: &Value) -> Option<OverlayRect> {
 impl AgentTool for HighlightElementTool {
     fn name(&self) -> &str {
         "highlight_element"
+    }
+
+    /// Intentionally exempt from [`SharedGuiLease`]: `highlight_element` renders a pure
+    /// click-through visual pointer without stealing OS focus or mutating AX/input state, and
+    /// `OverlayHighlightManager` always gives approval preview highlights higher priority.
+    fn requires_gui_lease(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {

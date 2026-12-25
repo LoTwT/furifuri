@@ -582,6 +582,14 @@ impl ConversationItem {
 /// Projects persisted [`ConversationItem`]s into ordered [`BlockSnapshot`]s suitable for
 /// [`crate::UiPatchCoalescer::hydrate_conversation`] when switching or restoring a conversation.
 ///
+/// Returns `true` when `turn_id` identifies an internal Live-delegated background execution
+/// turn whose internal prompt (`delegate_task.goal`), reasoning, and raw assistant reply must
+/// NOT be hydrated into the main conversation stream as forged user/assistant bubbles
+/// (approval audit cards and standalone `bg-summary-*` cards remain visible).
+pub fn is_live_delegated_turn_id(turn_id: &str) -> bool {
+    turn_id.starts_with("live-task-") || turn_id.starts_with("live-bg-")
+}
+
 /// Pairs `FunctionCall` + `FunctionResponse` (by `(turn_id, call_id)`) and
 /// `ApprovalRequest` + `ApprovalDecision` (by `(turn_id, request_id)`) into unified
 /// card blocks while preserving chronological order and `thought_signature` metadata.
@@ -594,6 +602,14 @@ pub fn project_items_to_blocks(items: &[ConversationItem]) -> Vec<BlockSnapshot>
         let Ok(content) = item.decode_content() else {
             continue;
         };
+        if is_live_delegated_turn_id(&item.turn_id)
+            && !matches!(
+                content,
+                ItemContent::ApprovalRequest { .. } | ItemContent::ApprovalDecision { .. }
+            )
+        {
+            continue;
+        }
         let role = match item.role {
             ItemRole::User => BlockRole::User,
             ItemRole::Model => BlockRole::Assistant,

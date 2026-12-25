@@ -185,6 +185,8 @@ impl BackgroundTaskStatus {
 pub struct BackgroundTaskSnapshot {
     pub task_id: String,
     pub call_id: String,
+    #[serde(default)]
+    pub conversation_id: String,
     pub label: String,
     pub goal: String,
     #[serde(default)]

@@ -1918,6 +1918,7 @@ impl AgentHost {
         };
         let live_task_bus = LiveTaskBus::new(
             runtime.clone(),
+            Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
             Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
             Arc::clone(&live_notice_cb),
         );
@@ -3037,17 +3038,28 @@ impl AgentHost {
 
     pub(crate) fn delete_conversation(&self, conversation_id: &str) -> bool {
         self.runtime.clear_conversation_taint(conversation_id);
-        // Stop any active speech + foreground turn in the target conversation before deleting it.
+        let _ = self
+            .live_task_bus
+            .cancel_tasks_for_conversation(conversation_id, "会话已删除，后台任务已取消。");
+        // Stop any active speech + foreground turn + background tasks in the target conversation before deleting it.
         if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
-        if self.runtime.active_turn_id(conversation_id).is_some() {
+        {
             let rt = self.runtime.clone();
             let cid = conversation_id.to_owned();
+            let has_fg = rt.active_turn_id(&cid).is_some();
             let _ = self.block_on(async move {
+                if has_fg {
+                    let _ = tokio::time::timeout(
+                        SHUTDOWN_TURN_CLOSE_CAP,
+                        rt.interrupt_turn(&cid, InterruptReason::UserCancel),
+                    )
+                    .await;
+                }
                 let _ = tokio::time::timeout(
                     SHUTDOWN_TURN_CLOSE_CAP,
-                    rt.interrupt_turn(&cid, InterruptReason::UserCancel),
+                    rt.cancel_background_tasks_for_conversation(&cid, InterruptReason::UserCancel),
                 )
                 .await;
             });
@@ -3857,12 +3869,15 @@ impl AgentHost {
 
         // Always lock `routing` BEFORE `coalescer` to match `ingest_routed_event` lock order
         // and guarantee zero cross-conversation event leakage across switches.
+        let bg_tasks = self
+            .live_task_bus
+            .list_snapshots_for_conversation(conversation_id);
         let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
         r.active_conversation_id = conversation_id.to_owned();
         r.seq_cursor = 0;
 
         let mut c = self.coalescer.lock().unwrap_or_else(|p| p.into_inner());
-        c.hydrate_conversation(conversation_id.to_owned(), blocks, axes)
+        c.hydrate_conversation_with_tasks(conversation_id.to_owned(), blocks, axes, bg_tasks)
     }
 
     fn persist_active_conversation_id(&self, active_id: Option<String>) {

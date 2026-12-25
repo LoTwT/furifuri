@@ -587,7 +587,7 @@ pub fn canonicalize_json_value(value: &Value) -> String {
 ///    `ItemContent::Text { tainted_context: true, .. }` generated under a tainted context —
 ///    closing the taint-laundering bypass where an older screenshot rolls out of the 3-image
 ///    window while the assistant's text summary of that screenshot remains in history.
-fn is_history_context_tainted(
+pub fn is_history_context_tainted(
     history_items: &[ConversationItem],
     tools: &ToolRegistry,
     max_inline_history_images: usize,
@@ -646,7 +646,17 @@ fn is_history_context_tainted(
                     return true;
                 }
             }
-            ItemRole::System => {}
+            ItemRole::System => {
+                // Preserve sticky taint across restarts even when only `bg-summary-*` System
+                // cards remain visible in the main conversation stream (`M5-PR2a Required-5`).
+                if let Ok(ItemContent::Text {
+                    tainted_context: true,
+                    ..
+                }) = item.decode_content()
+                {
+                    return true;
+                }
+            }
         }
     }
 
@@ -2028,7 +2038,54 @@ impl AgentRuntime {
         let conv_id_task = conversation_id.clone();
         let turn_id_task = turn_id.clone();
 
+        struct BackgroundRegistrationDropGuard {
+            inner: Arc<RuntimeInner>,
+            task_id: String,
+            closed_tx: Option<watch::Sender<Option<InterruptSummary>>>,
+            armed: bool,
+        }
+
+        impl Drop for BackgroundRegistrationDropGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some((conv_id, mut summary)) =
+                    self.inner.finish_background_registration(&self.task_id)
+                {
+                    summary.pending_approval_id = None;
+                    summary.status = TaskStatus::Failed;
+                    let tid = self.task_id.clone();
+                    self.inner.emit_conversation_event(&conv_id, |seq| {
+                        AgentEvent::TaskUpdated {
+                            turn_id: tid,
+                            seq,
+                            task: summary,
+                            completed: true,
+                        }
+                    });
+                    self.inner.sync_background_overlay(&conv_id, &self.task_id);
+                }
+                if let Some(tx) = self.closed_tx.take() {
+                    let _ = tx.send(Some(InterruptSummary {
+                        interrupted: false,
+                        turn_id: Some(self.task_id.clone()),
+                        synthetic_tool_results: 0,
+                        closed_approvals: 0,
+                        closure: None,
+                    }));
+                }
+            }
+        }
+
         let join_handle = tokio::spawn(async move {
+            let mut drop_guard = BackgroundRegistrationDropGuard {
+                inner: inner.clone(),
+                task_id: turn_id_task.clone(),
+                closed_tx: Some(closed_tx),
+                armed: true,
+            };
+
             let result = execute_background_turn(
                 inner.clone(),
                 conv_id_task.clone(),
@@ -2082,7 +2139,10 @@ impl AgentRuntime {
                     closure: None,
                 },
             };
-            let _ = closed_tx.send(Some(close_summary));
+            drop_guard.armed = false;
+            if let Some(tx) = drop_guard.closed_tx.take() {
+                let _ = tx.send(Some(close_summary));
+            }
 
             result
         });
@@ -2487,11 +2547,17 @@ impl AgentRuntime {
         };
         self.inner.store.update_turn_status(&turn_id, &update)?;
 
-        self.inner
-            .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnStarted {
-                turn_id: turn_id.clone(),
-                seq,
-            });
+        // When an active foreground turn is already streaming in this conversation, emit ONLY
+        // `BlockStarted` + `BlockCompleted` (never `TurnStarted` / `TurnCompleted` / `TurnInterrupted`)
+        // so concurrent Live turn persistence never overwrites or clears `active_turn_id`.
+        let has_active_foreground_turn = self.active_turn_id(&req.conversation_id).is_some();
+        if !has_active_foreground_turn {
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                });
+        }
         if let Some(ref uid) = user_item_id {
             self.inner
                 .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::BlockStarted {
@@ -2528,20 +2594,26 @@ impl AgentRuntime {
                     block_id: aid.clone(),
                 });
         }
-        if let Some(info) = interrupted_info {
-            self.inner
-                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnInterrupted {
-                    turn_id: turn_id.clone(),
-                    seq,
-                    info,
-                });
-        } else {
-            self.inner
-                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnCompleted {
-                    turn_id: turn_id.clone(),
-                    seq,
-                    usage: req.usage,
-                });
+        if !has_active_foreground_turn {
+            if let Some(info) = interrupted_info {
+                self.inner
+                    .emit_conversation_event(&req.conversation_id, |seq| {
+                        AgentEvent::TurnInterrupted {
+                            turn_id: turn_id.clone(),
+                            seq,
+                            info,
+                        }
+                    });
+            } else {
+                self.inner
+                    .emit_conversation_event(&req.conversation_id, |seq| {
+                        AgentEvent::TurnCompleted {
+                            turn_id: turn_id.clone(),
+                            seq,
+                            usage: req.usage,
+                        }
+                    });
+            }
         }
 
         Ok(LiveTurnPersistResult {
@@ -2774,6 +2846,42 @@ impl AgentRuntime {
         }
 
         Ok(truncate_to_max_chars(&collected, max_chars))
+    }
+
+    /// Cancels all active background tasks belonging to `conversation_id` and awaits their closure.
+    pub async fn cancel_background_tasks_for_conversation(
+        &self,
+        conversation_id: &str,
+        reason: InterruptReason,
+    ) -> usize {
+        let targets: Vec<watch::Receiver<Option<InterruptSummary>>> = {
+            let map = self
+                .inner
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.values()
+                .filter(|c| c.conversation_id == conversation_id)
+                .map(|c| {
+                    set_interrupt_metadata(
+                        &c.interrupt_metadata,
+                        InterruptMetadata::reason_only(reason),
+                    );
+                    c.cancel_token.cancel();
+                    c.closed_rx.clone()
+                })
+                .collect()
+        };
+        let count = targets.len();
+        let waits = targets.into_iter().map(|mut rx| async move {
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let _ = join_all(waits).await;
+        count
     }
 
     /// Cancels a single active background task by `task_id` (`turn_id`) and awaits its closure.
@@ -3189,6 +3297,9 @@ struct TurnExecutionTracker {
     /// only on the next turn.
     turn_start_approval_mode: DesktopApprovalMode,
     tainted_by_input_or_tool: bool,
+    /// `true` when this turn started pre-tainted by Live session/conversation sticky taint
+    /// (distinct from a clean `UserTyped` prompt merely accompanying an `ImageBlob`).
+    pre_tainted_from_session: bool,
     active_foreground: Option<ForegroundContext>,
     /// Trusted user utterances accumulated in this turn (excludes untrusted provenances such as
     /// `UserPaste` / `UserFileDrop` / `ScreenCapture` / `SystemEvent` / `ToolOutput`).
@@ -3223,6 +3334,7 @@ impl TurnExecutionTracker {
         gui_lease_held: bool,
         turn_start_approval_mode: DesktopApprovalMode,
         tainted_by_input_or_tool: bool,
+        pre_tainted_from_session: bool,
         active_foreground: Option<ForegroundContext>,
         initial_user_utterance: String,
     ) -> Self {
@@ -3233,6 +3345,7 @@ impl TurnExecutionTracker {
             gui_lease_held,
             turn_start_approval_mode,
             tainted_by_input_or_tool,
+            pre_tainted_from_session,
             active_foreground,
             user_utterance: initial_user_utterance,
             tainted_auto_staged_text_count: 0,
@@ -3334,8 +3447,8 @@ async fn execute_foreground_turn(
             .map(|s| s.desktop.approval_mode)
             .unwrap_or(DesktopApprovalMode::Strict)
     };
-    let initial_tainted = is_turn_input_tainted(&initial_input)
-        || inner.conversation_taint().is_tainted(&conversation_id);
+    let pre_tainted_from_session = inner.conversation_taint().is_tainted(&conversation_id);
+    let initial_tainted = is_turn_input_tainted(&initial_input) || pre_tainted_from_session;
     if initial_tainted {
         inner.conversation_taint().mark_tainted(&conversation_id);
     }
@@ -3346,6 +3459,7 @@ async fn execute_foreground_turn(
         false,
         turn_start_approval_mode,
         initial_tainted,
+        pre_tainted_from_session,
         initial_input.foreground.clone(),
         initial_utterance,
     );
@@ -3416,9 +3530,9 @@ async fn execute_background_turn(
             .map(|s| s.desktop.approval_mode)
             .unwrap_or(DesktopApprovalMode::Strict)
     };
-    let initial_tainted = is_turn_input_tainted(&initial_input)
-        || opts.pre_tainted
-        || inner.conversation_taint().is_tainted(&conversation_id);
+    let pre_tainted_from_session =
+        opts.pre_tainted || inner.conversation_taint().is_tainted(&conversation_id);
+    let initial_tainted = is_turn_input_tainted(&initial_input) || pre_tainted_from_session;
     if initial_tainted {
         inner.conversation_taint().mark_tainted(&conversation_id);
     }
@@ -3429,6 +3543,7 @@ async fn execute_background_turn(
         opts.gui_lease_held,
         turn_start_approval_mode,
         initial_tainted,
+        pre_tainted_from_session,
         initial_input.foreground.clone(),
         initial_utterance,
     );
@@ -5155,6 +5270,7 @@ fn persist_and_emit_user_input(
     let now = now_unix_ms();
     let mut blob_refs = Vec::new();
     let provenance_tainted = is_untrusted_provenance(input.provenance);
+    let effective_tainted = provenance_tainted || tracker.pre_tainted_from_session;
 
     for part in &input.parts {
         let ord = tracker.alloc_ord();
@@ -5169,7 +5285,7 @@ fn persist_and_emit_user_input(
                     ItemRole::User,
                     &ItemContent::Text {
                         markdown: markdown.clone(),
-                        tainted_context: provenance_tainted,
+                        tainted_context: effective_tainted,
                     },
                     None,
                     None,
@@ -5255,7 +5371,7 @@ fn persist_and_emit_user_input(
                         blob_id: blob_id.clone(),
                         transcript: transcript.clone(),
                         duration_ms: *duration_ms,
-                        tainted_context: provenance_tainted,
+                        tainted_context: effective_tainted,
                     },
                     None,
                     None,
