@@ -1580,6 +1580,22 @@ impl AgentBridge {
             .voice
             .as_ref()
             .is_some_and(|v| v.status_hints_enabled.is_none());
+        let voice_transport_mode_omitted = settings
+            .voice
+            .as_ref()
+            .is_some_and(|v| v.voice_transport_mode.is_none());
+        let live_model_omitted = settings
+            .voice
+            .as_ref()
+            .is_some_and(|v| v.live_model.is_none());
+        let live_idle_sleep_omitted = settings
+            .voice
+            .as_ref()
+            .is_some_and(|v| v.live_idle_sleep_secs.is_none());
+        let live_hands_free_silence_omitted = settings
+            .voice
+            .as_ref()
+            .is_some_and(|v| v.live_hands_free_silence_secs.is_none());
         let desktop_omitted = settings.desktop.is_none();
         let persona_omitted = settings.persona.is_none();
         let approval_mode_omitted = settings
@@ -1606,6 +1622,10 @@ impl AgentBridge {
         let host = agent_host::ensure_host().map_err(JsError::Error)?;
         if voice_omitted
             || status_hints_omitted
+            || voice_transport_mode_omitted
+            || live_model_omitted
+            || live_idle_sleep_omitted
+            || live_hands_free_silence_omitted
             || desktop_omitted
             || approval_mode_omitted
             || screen_capture_omitted
@@ -1617,8 +1637,23 @@ impl AgentBridge {
             let current = host.get_settings();
             if voice_omitted {
                 parsed.voice = current.voice;
-            } else if status_hints_omitted {
-                parsed.voice.status_hints_enabled = current.voice.status_hints_enabled;
+            } else {
+                if status_hints_omitted {
+                    parsed.voice.status_hints_enabled = current.voice.status_hints_enabled;
+                }
+                if voice_transport_mode_omitted {
+                    parsed.voice.voice_transport_mode = current.voice.voice_transport_mode;
+                }
+                if live_model_omitted {
+                    parsed.voice.live_model = current.voice.live_model;
+                }
+                if live_idle_sleep_omitted {
+                    parsed.voice.live_idle_sleep_secs = current.voice.live_idle_sleep_secs;
+                }
+                if live_hands_free_silence_omitted {
+                    parsed.voice.live_hands_free_silence_secs =
+                        current.voice.live_hands_free_silence_secs;
+                }
             }
             if desktop_omitted {
                 parsed.desktop = current.desktop;
@@ -3267,12 +3302,16 @@ mod tests {
         )
         .unwrap();
 
-        // First persist a non-default VoiceSettings.
+        // First persist a non-default VoiceSettings (including Live transport fields).
         let mut initial = AgentBridge::get_settings();
         let custom_voice = crate::bridge_voice::JsVoiceSettingsView {
             tts_backend: "os_native".into(),
             tts_voice: "Aoede".into(),
             follow_up_window_ms: 9_000,
+            voice_transport_mode: Some("live".into()),
+            live_model: Some("gemini-live-1".into()),
+            live_idle_sleep_secs: Some(90),
+            live_hands_free_silence_secs: Some(25),
             input_device_id: Some("BuiltInMic".into()),
             ..crate::bridge_voice::JsVoiceSettingsView::default()
         };

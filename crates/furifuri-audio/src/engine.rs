@@ -37,7 +37,8 @@ use crate::transport::{detect_device_transport, is_bluetooth_transport};
 use crate::types::{
     AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioMeterSnapshot, CAPTURE_FRAME_SAMPLES,
     CAPTURE_SAMPLE_RATE_HZ, CaptureConfig, CaptureFrame, CaptureStartReport, CaptureStopReport,
-    DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS, PlaybackClearReport, f32_to_i16,
+    DEFAULT_DECLICK_FADE_MS, DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS,
+    DEFAULT_PLAYOUT_JITTER_MS, PlaybackClearReport, f32_to_i16,
 };
 
 /// Playback ring capacity in mono samples (~5.46 seconds at 48 kHz, rounded to 262,144).
@@ -78,6 +79,9 @@ pub struct AudioEngineOptions {
     /// Idle duration in milliseconds before automatically releasing an open output stream
     /// once playback has drained (`0` disables automatic idle release; default `3_000` ms).
     pub idle_output_release_ms: u64,
+    /// Streaming downlink playout jitter pre-roll watermark in milliseconds (default `70` ms;
+    /// `0` disables pre-roll buffering).
+    pub playout_jitter_ms: u32,
     /// Internal test mode: simulate a host with zero audio input/output devices.
     pub(crate) simulate_no_devices: bool,
     /// Internal test hook: provide a deterministic virtual output ring without OS audio I/O.
@@ -110,6 +114,7 @@ impl Default for AudioEngineOptions {
             meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
             enable_device_monitor: true,
             idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
+            playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
             simulate_no_devices: false,
             #[cfg(test)]
             virtual_output: None,
@@ -153,6 +158,7 @@ enum ControlCommand {
     },
     DefaultDeviceChanged(AudioDeviceKind),
     DevicesChanged(Option<AudioDeviceKind>),
+    SetPlaybackKeepalive(bool),
     Shutdown,
 }
 
@@ -204,8 +210,14 @@ struct SharedState {
     capturing: AtomicBool,
     playing: AtomicBool,
     output_stream_open: AtomicBool,
+    /// Suppresses idle output stream release while full-duplex Live AEC3 requires a steady render reference.
+    playback_keepalive: AtomicBool,
     /// Lock-free mirror of `playback.epoch` for fast pre-checks; always updated under `playback`.
     playback_epoch: AtomicU64,
+    /// Playout jitter pre-roll target in milliseconds (read lock-free in real-time output callback).
+    playout_jitter_ms: AtomicU32,
+    /// Monotonic flush counter bumped by `flush_playback()` to release sub-watermark tails immediately.
+    playout_flush_seq: AtomicU64,
     out_rms_bits: AtomicU32,
     output_rate_hz: AtomicU32,
     hotswap_rebuilds: AtomicU64,
@@ -217,12 +229,15 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn new(default_mock_media: Option<MediaActivity>) -> Self {
+    fn new(default_mock_media: Option<MediaActivity>, playout_jitter_ms: u32) -> Self {
         Self {
             capturing: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             output_stream_open: AtomicBool::new(false),
+            playback_keepalive: AtomicBool::new(false),
             playback_epoch: AtomicU64::new(0),
+            playout_jitter_ms: AtomicU32::new(playout_jitter_ms),
+            playout_flush_seq: AtomicU64::new(0),
             out_rms_bits: AtomicU32::new(0),
             output_rate_hz: AtomicU32::new(48_000),
             hotswap_rebuilds: AtomicU64::new(0),
@@ -317,7 +332,10 @@ impl AudioEngine {
         } else {
             None
         };
-        let shared = Arc::new(SharedState::new(default_mock_media));
+        let shared = Arc::new(SharedState::new(
+            default_mock_media,
+            options.playout_jitter_ms,
+        ));
 
         let monitor = if options.enable_device_monitor && !options.simulate_no_devices {
             let tx = cmd_tx.clone();
@@ -370,6 +388,7 @@ impl AudioEngine {
             meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
             enable_device_monitor: false,
             idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
+            playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
             simulate_no_devices: true,
             #[cfg(test)]
             virtual_output: None,
@@ -394,6 +413,44 @@ impl AudioEngine {
     /// Returns whether an OS output stream is currently open (becomes `false` after idle release).
     pub fn is_output_stream_open(&self) -> bool {
         self.shared.output_stream_open.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables AEC3 full-duplex playback output stream keepalive.
+    ///
+    /// When `enabled == true`, suppresses `DEFAULT_IDLE_OUTPUT_RELEASE_MS` (3000ms) idle output
+    /// release and keeps the `cpal` output stream & `sonora` AEC3 render reference converged
+    /// across turns. When `enabled == false`, immediately restores normal idle output release.
+    pub fn set_playback_keepalive(&self, enabled: bool) {
+        self.shared
+            .playback_keepalive
+            .store(enabled, Ordering::Release);
+        let _ = self.send_command(ControlCommand::SetPlaybackKeepalive(enabled));
+    }
+
+    /// Returns whether AEC3 playback output stream keepalive is currently active.
+    pub fn is_playback_keepalive(&self) -> bool {
+        self.shared.playback_keepalive.load(Ordering::Acquire)
+    }
+
+    /// Configures the streaming downlink playout jitter pre-roll watermark in milliseconds
+    /// (clamped to `0..=500`, default `70` ms).
+    pub fn set_playout_jitter_ms(&self, ms: u32) {
+        self.shared
+            .playout_jitter_ms
+            .store(ms.min(500), Ordering::Release);
+    }
+
+    /// Returns the configured streaming playout jitter pre-roll watermark in milliseconds.
+    pub fn playout_jitter_ms(&self) -> u32 {
+        self.shared.playout_jitter_ms.load(Ordering::Acquire)
+    }
+
+    /// Immediately releases any queued samples currently held below the playout jitter pre-roll
+    /// watermark (e.g. on Live `turnComplete` or short earcon chimes).
+    pub fn flush_playback(&self) {
+        self.shared
+            .playout_flush_seq
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns the current monotonic playback epoch (incremented on every `clear_playback()`).
@@ -786,7 +843,12 @@ impl AudioEngine {
             })?;
 
             match reply_rx.recv().map_err(|_| AudioError::EngineClosed)?? {
-                PushOutcome::Written(n) => return Ok(n),
+                PushOutcome::Written(n) => {
+                    if n > 0 {
+                        self.flush_playback();
+                    }
+                    return Ok(n);
+                }
                 PushOutcome::Cancelled => return Err(AudioError::PlaybackCancelled),
                 PushOutcome::Backpressure => {
                     let now = Instant::now();
@@ -1097,6 +1159,10 @@ fn maybe_release_idle_playback(
     shared: &SharedState,
     idle_release_timeout: Duration,
 ) {
+    if shared.playback_keepalive.load(Ordering::Acquire) {
+        *output_idle_since = None;
+        return;
+    }
     let Some(pb) = active_playback.as_ref() else {
         *output_idle_since = None;
         return;
@@ -1175,7 +1241,10 @@ fn run_control_loop(
 
         let wait_timeout = if should_poll_playback {
             Some(tick)
-        } else if active_playback.is_some() && !idle_release_timeout.is_zero() {
+        } else if active_playback.is_some()
+            && !idle_release_timeout.is_zero()
+            && !shared.playback_keepalive.load(Ordering::Acquire)
+        {
             match output_idle_since {
                 Some(since) => {
                     let remaining = idle_release_timeout.saturating_sub(since.elapsed());
@@ -1485,6 +1554,30 @@ fn run_control_loop(
                     }
                 }
             }
+            ControlCommand::SetPlaybackKeepalive(enabled) => {
+                if enabled {
+                    output_idle_since = None;
+                    if active_playback.is_none() {
+                        let current_epoch = shared.playback_epoch.load(Ordering::Acquire);
+                        if let Ok(pb) = open_playback_stream(
+                            &shared,
+                            &render_ref_prod_slot,
+                            &options,
+                            current_epoch,
+                        ) {
+                            active_playback = Some(pb);
+                        }
+                    }
+                } else {
+                    // Immediately re-arm idle release countdown if playback is already drained.
+                    maybe_release_idle_playback(
+                        &mut active_playback,
+                        &mut output_idle_since,
+                        &shared,
+                        idle_release_timeout,
+                    );
+                }
+            }
             ControlCommand::Shutdown => break,
         }
     }
@@ -1733,6 +1826,7 @@ fn start_cpal_playback(
 
     let cb_shared = Arc::clone(&shared);
     let ref_slot = Arc::clone(&render_ref_prod_slot);
+    let mut playout = OutputPlayoutState::new(native_rate, initial_epoch);
     let err_fn = |err: cpal::Error| {
         let _ = err;
     };
@@ -1743,7 +1837,14 @@ fn start_cpal_playback(
             .build_output_stream(
                 stream_cfg,
                 move |data: &mut [f32], _| {
-                    fill_output_f32(data, native_channels, &mut cons, &cb_shared, &ref_slot);
+                    fill_output_f32(
+                        data,
+                        native_channels,
+                        &mut cons,
+                        &cb_shared,
+                        &ref_slot,
+                        &mut playout,
+                    );
                 },
                 err_fn,
                 None,
@@ -1753,7 +1854,14 @@ fn start_cpal_playback(
             .build_output_stream(
                 stream_cfg,
                 move |data: &mut [i16], _| {
-                    fill_output_i16(data, native_channels, &mut cons, &cb_shared, &ref_slot);
+                    fill_output_i16(
+                        data,
+                        native_channels,
+                        &mut cons,
+                        &cb_shared,
+                        &ref_slot,
+                        &mut playout,
+                    );
                 },
                 err_fn,
                 None,
@@ -1763,7 +1871,14 @@ fn start_cpal_playback(
             .build_output_stream(
                 stream_cfg,
                 move |data: &mut [u16], _| {
-                    fill_output_u16(data, native_channels, &mut cons, &cb_shared, &ref_slot);
+                    fill_output_u16(
+                        data,
+                        native_channels,
+                        &mut cons,
+                        &cb_shared,
+                        &ref_slot,
+                        &mut playout,
+                    );
                 },
                 err_fn,
                 None,
@@ -1873,23 +1988,141 @@ fn forward_render_ref(mono: &[f32], ref_slot: &Mutex<Option<RingProducer>>) {
     }
 }
 
+/// Real-time-safe, zero-allocation, lock-free output callback state implementing:
+/// - `~70ms` streaming playout jitter pre-roll watermark with immediate `flush_playback()` bypass;
+/// - `~2ms` linear de-click fade-out from the last rendered sample to `0.0` whenever
+///   `clear_playback()` advances `playback_epoch`.
+struct OutputPlayoutState {
+    native_rate_hz: u32,
+    last_epoch: u64,
+    last_sample: f32,
+    fade_start_sample: f32,
+    fade_total: usize,
+    fade_remaining: usize,
+    buffering: bool,
+    seen_flush_seq: u64,
+}
+
+impl OutputPlayoutState {
+    fn new(native_rate_hz: u32, initial_epoch: u64) -> Self {
+        Self {
+            native_rate_hz: native_rate_hz.max(8_000),
+            last_epoch: initial_epoch,
+            last_sample: 0.0,
+            fade_start_sample: 0.0,
+            fade_total: 0,
+            fade_remaining: 0,
+            buffering: true,
+            seen_flush_seq: 0,
+        }
+    }
+
+    #[inline]
+    fn declick_samples(&self) -> usize {
+        ((self.native_rate_hz as usize) * (DEFAULT_DECLICK_FADE_MS as usize))
+            .div_ceil(1_000)
+            .max(1)
+    }
+
+    /// Populates `dst` with mono output samples without heap allocations or blocking locks.
+    /// Returns `(non_silence_samples, ring_still_active)`.
+    #[inline]
+    fn render_mono_into(
+        &mut self,
+        dst: &mut [f32],
+        cons: &mut RingConsumer,
+        shared: &SharedState,
+    ) -> (usize, bool) {
+        let cur_epoch = shared.playback_epoch.load(Ordering::Acquire);
+        if cur_epoch != self.last_epoch {
+            self.last_epoch = cur_epoch;
+            if self.last_sample.abs() > 1e-6 {
+                let ramp = self.declick_samples();
+                self.fade_start_sample = self.last_sample;
+                self.fade_total = ramp;
+                self.fade_remaining = ramp;
+            } else {
+                self.fade_remaining = 0;
+            }
+            self.buffering = true;
+            self.seen_flush_seq = shared.playout_flush_seq.load(Ordering::Acquire);
+        }
+
+        let mut offset = 0usize;
+        let mut active_samples = 0usize;
+
+        // 1. Complete any active ~2ms linear de-click fade-out before reading new audio.
+        while offset < dst.len() && self.fade_remaining > 0 {
+            let gain = if self.fade_total > 0 {
+                (self.fade_remaining - 1) as f32 / self.fade_total as f32
+            } else {
+                0.0
+            };
+            let sample = self.fade_start_sample * gain;
+            dst[offset] = sample;
+            self.last_sample = sample;
+            self.fade_remaining -= 1;
+            offset += 1;
+            active_samples += 1;
+        }
+
+        if offset < dst.len() {
+            let tail = &mut dst[offset..];
+            let jitter_ms = shared.playout_jitter_ms.load(Ordering::Acquire);
+            let target_samples = ((self.native_rate_hz as u64) * u64::from(jitter_ms) / 1_000)
+                as usize;
+            let flush_seq = shared.playout_flush_seq.load(Ordering::Acquire);
+            let flushed = flush_seq != self.seen_flush_seq;
+
+            if self.buffering {
+                let occ = cons.occupied_len();
+                if target_samples == 0 || occ >= target_samples || (flushed && occ > 0) {
+                    self.buffering = false;
+                } else {
+                    tail.fill(0.0);
+                    self.last_sample = 0.0;
+                    // Keep `playing == true` while pre-rolling non-empty audio so idle release does
+                    // not close the stream mid-watermark.
+                    return (active_samples, active_samples > 0 || occ > 0);
+                }
+            }
+
+            let popped = cons.pop_or_silence(tail);
+            active_samples += popped;
+            if let Some(&last) = tail.last() {
+                self.last_sample = last;
+            }
+            if popped < tail.len() && cons.occupied_len() == 0 {
+                // Burst drained cleanly: re-arm jitter pre-roll for the next utterance burst.
+                self.buffering = true;
+                self.seen_flush_seq = shared.playout_flush_seq.load(Ordering::Acquire);
+            }
+        }
+
+        let still_active = active_samples > 0 || self.fade_remaining > 0 || cons.occupied_len() > 0;
+        (active_samples, still_active)
+    }
+}
+
 fn fill_output_f32(
     data: &mut [f32],
     channels: usize,
     cons: &mut RingConsumer,
     shared: &SharedState,
     ref_slot: &Mutex<Option<RingProducer>>,
+    playout: &mut OutputPlayoutState,
 ) {
     let ch = channels.max(1);
     let mut scratch = [0.0f32; RT_STACK_CHUNK];
-    let mut total_popped = 0usize;
+    let mut any_active = false;
     let mut sum_sq = 0.0f64;
     let mut total_frames = 0usize;
 
     for chunk in data.chunks_mut(RT_STACK_CHUNK * ch) {
         let frames = chunk.len() / ch;
-        let popped = cons.pop_or_silence(&mut scratch[..frames]);
-        total_popped += popped;
+        let (_popped, chunk_active) =
+            playout.render_mono_into(&mut scratch[..frames], cons, shared);
+        any_active |= chunk_active;
         total_frames += frames;
         forward_render_ref(&scratch[..frames], ref_slot);
 
@@ -1909,8 +2142,7 @@ fn fill_output_f32(
         0.0
     };
     shared.set_out_rms(rms);
-    let still_has_audio = total_popped > 0 || cons.occupied_len() > 0;
-    shared.playing.store(still_has_audio, Ordering::Release);
+    shared.playing.store(any_active, Ordering::Release);
 }
 
 fn fill_output_i16(
@@ -1919,17 +2151,19 @@ fn fill_output_i16(
     cons: &mut RingConsumer,
     shared: &SharedState,
     ref_slot: &Mutex<Option<RingProducer>>,
+    playout: &mut OutputPlayoutState,
 ) {
     let ch = channels.max(1);
     let mut scratch = [0.0f32; RT_STACK_CHUNK];
-    let mut total_popped = 0usize;
+    let mut any_active = false;
     let mut sum_sq = 0.0f64;
     let mut total_frames = 0usize;
 
     for chunk in data.chunks_mut(RT_STACK_CHUNK * ch) {
         let frames = chunk.len() / ch;
-        let popped = cons.pop_or_silence(&mut scratch[..frames]);
-        total_popped += popped;
+        let (_popped, chunk_active) =
+            playout.render_mono_into(&mut scratch[..frames], cons, shared);
+        any_active |= chunk_active;
         total_frames += frames;
         forward_render_ref(&scratch[..frames], ref_slot);
 
@@ -1950,8 +2184,7 @@ fn fill_output_i16(
         0.0
     };
     shared.set_out_rms(rms);
-    let still_has_audio = total_popped > 0 || cons.occupied_len() > 0;
-    shared.playing.store(still_has_audio, Ordering::Release);
+    shared.playing.store(any_active, Ordering::Release);
 }
 
 fn fill_output_u16(
@@ -1960,17 +2193,19 @@ fn fill_output_u16(
     cons: &mut RingConsumer,
     shared: &SharedState,
     ref_slot: &Mutex<Option<RingProducer>>,
+    playout: &mut OutputPlayoutState,
 ) {
     let ch = channels.max(1);
     let mut scratch = [0.0f32; RT_STACK_CHUNK];
-    let mut total_popped = 0usize;
+    let mut any_active = false;
     let mut sum_sq = 0.0f64;
     let mut total_frames = 0usize;
 
     for chunk in data.chunks_mut(RT_STACK_CHUNK * ch) {
         let frames = chunk.len() / ch;
-        let popped = cons.pop_or_silence(&mut scratch[..frames]);
-        total_popped += popped;
+        let (_popped, chunk_active) =
+            playout.render_mono_into(&mut scratch[..frames], cons, shared);
+        any_active |= chunk_active;
         total_frames += frames;
         forward_render_ref(&scratch[..frames], ref_slot);
 
@@ -1991,8 +2226,7 @@ fn fill_output_u16(
         0.0
     };
     shared.set_out_rms(rms);
-    let still_has_audio = total_popped > 0 || cons.occupied_len() > 0;
-    shared.playing.store(still_has_audio, Ordering::Release);
+    shared.playing.store(any_active, Ordering::Release);
 }
 
 /// Encapsulates resampling and AEC3 frame feeding between asynchronous render-reference
@@ -2208,6 +2442,7 @@ mod tests {
             meter_interval_ms: 40,
             enable_device_monitor: false,
             idle_output_release_ms,
+            playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
             simulate_no_devices: true,
             virtual_output: Some(VirtualOutputConfig {
                 sample_rate_hz,
@@ -2321,7 +2556,7 @@ mod tests {
     /// before the control loop blocks or when default output hot-swap rebuild fails.
     #[test]
     fn meter_bus_emits_terminal_playing_false_on_drain_and_output_rebuild_failure() {
-        let shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
+        let shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive), 0));
         shared.playing.store(true, Ordering::Release);
         shared.set_out_rms(0.25);
         shared.meter_bus.publish(AudioMeterSnapshot {
@@ -2358,7 +2593,7 @@ mod tests {
         assert!(after_fail.vad_active);
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let loop_shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
+        let loop_shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive), 0));
         loop_shared.playing.store(true, Ordering::Release);
         loop_shared.meter_bus.publish(AudioMeterSnapshot {
             in_rms: 0.0,
@@ -2376,6 +2611,7 @@ mod tests {
                     meter_interval_ms: 40,
                     enable_device_monitor: false,
                     idle_output_release_ms: 0,
+                    playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
                     simulate_no_devices: true,
                     virtual_output: None,
                 },
@@ -2405,7 +2641,7 @@ mod tests {
     /// pre-interrupt queued `ControlCommand::PushPlayback` items and resets `playing`/`out_rms`.
     #[test]
     fn playback_epoch_discards_stale_queued_push_after_clear() {
-        let shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
+        let shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive), 0));
         let (mut prod, _cons, ctrl) = spsc_ring(16);
         attach_playback_ring_control(&shared, ctrl.clone());
 
@@ -2462,7 +2698,7 @@ mod tests {
         // Concurrent control-loop queue test: pre-queued stale `PushPlayback` commands
         // arriving after `playback_epoch` advances are discarded safely with `Cancelled`.
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let loop_shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive)));
+        let loop_shared = Arc::new(SharedState::new(Some(MediaActivity::Inactive), 0));
         let epoch_before_clear = loop_shared.playback_epoch.load(Ordering::Acquire);
 
         let mut replies = Vec::new();
@@ -2504,6 +2740,7 @@ mod tests {
                     meter_interval_ms: 40,
                     enable_device_monitor: false,
                     idle_output_release_ms: 0,
+                    playout_jitter_ms: DEFAULT_PLAYOUT_JITTER_MS,
                     simulate_no_devices: true,
                     virtual_output: None,
                 },
@@ -3075,5 +3312,204 @@ mod tests {
         );
         assert_eq!(pinned_in, AudioTransport::BuiltIn);
         assert!(!is_bluetooth_transport(pinned_in));
+    }
+
+    /// M5-PR1: Verifies AEC3 `set_playback_keepalive(true)` suppresses idle output release
+    /// and `set_playback_keepalive(false)` immediately restores normal idle release.
+    #[test]
+    fn playback_keepalive_suppresses_and_restores_idle_output_release() {
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(48_000, 16_384, 40);
+        engine.set_playback_keepalive(true);
+        assert!(engine.is_playback_keepalive());
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !engine.is_output_stream_open() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            engine.is_output_stream_open(),
+            "set_playback_keepalive(true) must open and hold virtual output stream"
+        );
+
+        // Push a short burst and drain it completely so output is idle.
+        let epoch = engine.playback_epoch();
+        let written = engine
+            .push_playback_pcm_tagged(
+                &[0.25f32; 240],
+                24_000,
+                1,
+                epoch,
+                PlaybackTag::Speech {
+                    segment_id: "live-keepalive".to_owned(),
+                },
+            )
+            .unwrap();
+        assert!(written > 0);
+        if let Ok(mut guard) = consumer_slot.lock()
+            && let Some(cons) = guard.as_mut()
+        {
+            let mut drain = [0.0f32; 1024];
+            let _ = cons.pop_slice(&mut drain);
+        }
+        engine.shared.playing.store(false, Ordering::Release);
+
+        // Wait well beyond idle_output_release_ms (40ms): stream MUST stay open!
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            engine.is_output_stream_open(),
+            "output stream must remain open while keepalive is enabled"
+        );
+
+        // Disable keepalive -> idle release must close the output stream promptly.
+        engine.set_playback_keepalive(false);
+        assert!(!engine.is_playback_keepalive());
+        let release_deadline = Instant::now() + Duration::from_millis(300);
+        while engine.is_output_stream_open() && Instant::now() < release_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !engine.is_output_stream_open(),
+            "output stream must release promptly once keepalive is disabled"
+        );
+    }
+
+    /// M5-PR1: Verifies ~70ms playout jitter pre-roll watermark and explicit flush release.
+    #[test]
+    fn playout_jitter_buffer_holds_until_watermark_or_flush() {
+        let rate = 24_000u32;
+        let shared = Arc::new(SharedState::new(
+            Some(MediaActivity::Inactive),
+            DEFAULT_PLAYOUT_JITTER_MS, // 70ms => 1,680 samples @ 24kHz
+        ));
+        let (mut prod, mut cons, ctrl) = spsc_ring(16_384);
+        attach_playback_ring_control(&shared, ctrl);
+        let ref_slot: Mutex<Option<RingProducer>> = Mutex::new(None);
+        let mut playout = OutputPlayoutState::new(rate, 0);
+
+        // Push 40ms (960 samples < 1,680 watermark): callback must output silence and keep samples buffered.
+        assert_eq!(prod.push_slice(&vec![0.4f32; 960]), 960);
+        let mut out = vec![1.0f32; 240];
+        fill_output_f32(&mut out, 1, &mut cons, &shared, &ref_slot, &mut playout);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "sub-70ms pre-roll must emit silence while accumulating jitter buffer"
+        );
+        assert_eq!(cons.occupied_len(), 960);
+        assert!(shared.playing.load(Ordering::Acquire));
+
+        // Push another 40ms (total 1,920 >= 1,680 watermark): callback must release audio immediately!
+        assert_eq!(prod.push_slice(&vec![0.4f32; 960]), 960);
+        fill_output_f32(&mut out, 1, &mut cons, &shared, &ref_slot, &mut playout);
+        assert!(
+            out.iter().all(|&s| (s - 0.4).abs() < 1e-6),
+            "once >= 70ms is buffered, audio must play cleanly"
+        );
+
+        // Drain the rest so jitter buffer re-arms for next burst.
+        let mut drain = vec![0.0f32; 2_048];
+        fill_output_f32(&mut drain, 1, &mut cons, &shared, &ref_slot, &mut playout);
+        assert_eq!(cons.occupied_len(), 0);
+
+        // Push a short 20ms tail (480 samples < 1,680) and explicitly flush (e.g. turnComplete):
+        assert_eq!(prod.push_slice(&vec![0.3f32; 480]), 480);
+        shared.playout_flush_seq.fetch_add(1, Ordering::AcqRel);
+        let mut flushed_out = vec![0.0f32; 480];
+        fill_output_f32(
+            &mut flushed_out,
+            1,
+            &mut cons,
+            &shared,
+            &ref_slot,
+            &mut playout,
+        );
+        assert!(
+            flushed_out.iter().all(|&s| (s - 0.3).abs() < 1e-6),
+            "explicit flush must release sub-70ms tail immediately"
+        );
+    }
+
+    /// M5-PR1: Verifies lock-free ~2ms linear de-click fade-out on `clear_playback()` epoch jump
+    /// and strict `PlaybackCancelled` zero-write rejection for stale epochs.
+    #[test]
+    fn playout_declick_fade_out_on_clear_and_stale_epoch_rejection() {
+        let (engine, consumer_slot, _rebuilds) = make_virtual_engine(48_000, 16_384, 0);
+        engine.set_playout_jitter_ms(0);
+        let epoch0 = engine.playback_epoch();
+        // Fill steady DC signal at 0.8 (resampled 48k -> 48k 1:1).
+        let written = engine
+            .push_playback_pcm_tagged(
+                &vec![0.8f32; 2_048],
+                48_000,
+                1,
+                epoch0,
+                PlaybackTag::Speech {
+                    segment_id: "declick-seg".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(written, 2_048);
+
+        let mut cons = consumer_slot.lock().unwrap().take().unwrap();
+        let ref_slot: Mutex<Option<RingProducer>> = Mutex::new(None);
+        let mut playout = OutputPlayoutState::new(48_000, epoch0);
+
+        // Render first 256 samples -> steady 0.8.
+        let mut block1 = vec![0.0f32; 256];
+        fill_output_f32(
+            &mut block1,
+            1,
+            &mut cons,
+            &engine.shared,
+            &ref_slot,
+            &mut playout,
+        );
+        assert!((block1[255] - 0.8).abs() < 1e-5);
+
+        // Trigger barge-in clear!
+        let _ = engine.clear_playback();
+        let epoch1 = engine.playback_epoch();
+        assert_eq!(epoch1, epoch0 + 1);
+
+        // Stale epoch write MUST fail with PlaybackCancelled and zero ring writes.
+        let stale_err = engine.push_playback_pcm_tagged(
+            &[0.5f32; 128],
+            48_000,
+            1,
+            epoch0,
+            PlaybackTag::Speech {
+                segment_id: "stale".to_owned(),
+            },
+        );
+        assert_eq!(stale_err, Err(AudioError::PlaybackCancelled));
+        assert_eq!(cons.occupied_len(), 0);
+
+        // Next callback block must linearly fade from ~0.8 -> 0.0 over ~2ms (96 samples @ 48kHz).
+        let mut block2 = vec![0.0f32; 256];
+        fill_output_f32(
+            &mut block2,
+            1,
+            &mut cons,
+            &engine.shared,
+            &ref_slot,
+            &mut playout,
+        );
+        let fade_len = 96usize;
+        assert!(block2[0] > 0.78 && block2[0] < 0.8);
+        assert_eq!(block2[fade_len - 1], 0.0);
+        assert!(block2[fade_len..].iter().all(|&s| s == 0.0));
+        // Every consecutive step during the 2ms ramp must be strictly monotonically decreasing
+        // with bounded slope (eliminating click discontinuity).
+        let max_step = (0.8 / fade_len as f32) + 1e-4;
+        let mut prev = 0.8f32;
+        for &s in &block2[..fade_len] {
+            assert!(s <= prev, "fade must decrease monotonically");
+            assert!(
+                (prev - s) <= max_step,
+                "fade step {} exceeded bounded linear slope {}",
+                prev - s,
+                max_step
+            );
+            prev = s;
+        }
     }
 }

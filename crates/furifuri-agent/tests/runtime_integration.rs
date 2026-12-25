@@ -8653,3 +8653,233 @@ async fn m5_pr0_required_1_approval_gate_passes_real_turn_ctx_to_approval_summar
     handle.wait().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hands_free_voice_provenance_forces_tainted_context_and_strict_approval_mode() {
+    struct LocalNativeStageTool {
+        executions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AgentTool for LocalNativeStageTool {
+        fn name(&self) -> &str {
+            "local_stage_action"
+        }
+        fn description(&self) -> &str {
+            "Local reversible stage action auto-allowed in Relaxed mode when clean."
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> furifuri_core::ApprovalPolicy {
+            furifuri_core::ApprovalPolicy::Tainted
+        }
+        fn assess_call(
+            &self,
+            _args: &Value,
+            _ctx: &furifuri_agent::ToolAssessmentContext,
+        ) -> furifuri_core::ActionRiskAssessment {
+            furifuri_core::ActionRiskAssessment {
+                risk: furifuri_core::ActionRisk {
+                    reversibility: furifuri_core::ActionReversibility::Reversible,
+                    egress: furifuri_core::ActionEgress::Local,
+                    scope: furifuri_core::ActionScope::App,
+                },
+                phase: furifuri_core::ActionPhase::Commit,
+                target_app_id: Some("com.apple.calculator".into()),
+                target_app: Some("Calculator".into()),
+                target_summary: Some("Press =".into()),
+                text_payload: None,
+                high_risk_sink: false,
+                external_content_app: false,
+                approval_binding_hash: None,
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move {
+                self.executions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ToolOutput::ok(json!({ "ok": true })))
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m5-pr1-hands-free-strict-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-hf");
+    // Explicitly configure Relaxed mode globally; UserVoiceHandsFree MUST downgrade to Strict!
+    let mut settings = store.load_settings().unwrap();
+    settings.desktop.approval_mode = furifuri_core::DesktopApprovalMode::Relaxed;
+    store.save_settings(&settings).unwrap();
+
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(LocalNativeStageTool {
+        executions: Arc::clone(&executions),
+    }));
+
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-hf-1",
+        "local_stage_action",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("已完成");
+
+    let runtime = AgentRuntime::new(
+        Arc::clone(&store) as Arc<dyn ConversationStore>,
+        Arc::clone(&store) as Arc<dyn SettingsStore>,
+        Arc::clone(&store) as Arc<dyn SecretStore>,
+        blobs,
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+
+    let input = TurnInput::text("帮我按等号", InputProvenance::UserVoiceHandsFree);
+    assert!(
+        furifuri_agent::is_turn_input_tainted(&input),
+        "UserVoiceHandsFree must mark input tainted"
+    );
+
+    let mut rx = runtime.subscribe_events();
+    let handle = runtime.send_turn("conv-hf", input).await.unwrap();
+
+    // Even under global Relaxed mode, UserVoiceHandsFree forces Strict + tainted -> requires approval!
+    let (req_id, tainted_triggered) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tainted_triggered,
+                ..
+            }) = rx.recv().await
+            {
+                return (request_id, tainted_triggered);
+            }
+        }
+    })
+    .await
+    .expect("UserVoiceHandsFree must downgrade Relaxed -> Strict and require approval");
+    assert!(tainted_triggered);
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    runtime.resolve_approval(&req_id, true, None).unwrap();
+    handle.wait().await.unwrap();
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn persist_live_turn_shares_turn_ord_allocation_and_projects_ui_events() {
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m5-pr1-persist-live-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-live-persist");
+    let mock = MockLlmProvider::new();
+    mock.push_text_reply("Cascade reply");
+
+    let runtime = AgentRuntime::new(
+        Arc::clone(&store) as Arc<dyn ConversationStore>,
+        Arc::clone(&store) as Arc<dyn SettingsStore>,
+        Arc::clone(&store) as Arc<dyn SecretStore>,
+        blobs,
+        Arc::new(mock),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let mut rx = runtime.subscribe_conversation_events();
+
+    // Turn 1: Live turn (PTT)
+    let r1 = runtime
+        .persist_live_turn(furifuri_agent::LiveTurnPersistRequest {
+            conversation_id: "conv-live-persist".into(),
+            turn_id: None,
+            user_transcript: "你好 Live".into(),
+            assistant_transcript: "你好，我在听。".into(),
+            provenance: InputProvenance::UserVoice,
+            interrupted: false,
+            interrupt_reason: None,
+            usage: None,
+        })
+        .unwrap();
+    assert_eq!(r1.turn_ord, 1);
+
+    // Turn 2: Cascade turn via send_turn (must allocate ord = 2 without collision)
+    let handle = runtime
+        .send_turn(
+            "conv-live-persist",
+            TurnInput::text("切回级联", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    handle.wait().await.unwrap();
+
+    // Turn 3: Interrupted Hands-Free Live turn (must allocate ord = 3 and mark items tainted)
+    let r3 = runtime
+        .persist_live_turn(furifuri_agent::LiveTurnPersistRequest {
+            conversation_id: "conv-live-persist".into(),
+            turn_id: None,
+            user_transcript: "免提打断测试".into(),
+            assistant_transcript: "正在说一半".into(),
+            provenance: InputProvenance::UserVoiceHandsFree,
+            interrupted: true,
+            interrupt_reason: Some(InterruptReason::UserBargeIn),
+            usage: None,
+        })
+        .unwrap();
+    assert_eq!(r3.turn_ord, 3);
+
+    let turns = store.list_turns("conv-live-persist").unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns.iter().map(|t| t.ord).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(turns[0].status, furifuri_core::TurnStatus::Completed);
+    assert_eq!(turns[2].status, furifuri_core::TurnStatus::Interrupted);
+
+    // Verify Turn 3 items carry tainted_context = true
+    let t3_items = store.list_turn_items(&r3.turn_id).unwrap();
+    assert_eq!(t3_items.len(), 2);
+    for item in &t3_items {
+        match item.decode_content().unwrap() {
+            furifuri_core::ItemContent::Text { tainted_context, .. } => assert!(tainted_context),
+            other => panic!("unexpected item content: {other:?}"),
+        }
+    }
+
+    // Verify monotonically increasing seq across Live + Cascade events
+    let mut prev_seq = 0u64;
+    let mut saw_live_completed = false;
+    let mut saw_live_interrupted = false;
+    while let Ok(ev) = rx.try_recv() {
+        assert!(ev.event.seq() > prev_seq, "seqs must strictly increase");
+        prev_seq = ev.event.seq();
+        match &ev.event {
+            AgentEvent::TurnCompleted { turn_id, .. } if *turn_id == r1.turn_id => {
+                saw_live_completed = true;
+            }
+            AgentEvent::TurnInterrupted { turn_id, .. } if *turn_id == r3.turn_id => {
+                saw_live_interrupted = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_live_completed);
+    assert!(saw_live_interrupted);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

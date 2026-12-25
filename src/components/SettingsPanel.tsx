@@ -64,6 +64,32 @@ export const TTS_BACKEND_OPTIONS: ReadonlyArray<{
   { value: "os_native", label: "OS Native", description: "Local system speech" },
 ];
 
+export const VOICE_TRANSPORT_MODE_OPTIONS: ReadonlyArray<{
+  value: "cascade" | "live";
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "cascade",
+    label: "标准级联（默认）",
+    description: "STT → LLM → TTS 稳定链路",
+  },
+  {
+    value: "live",
+    label: "Live 全双工语音（实验性）",
+    description: "直连 gemini-live-1 低延迟打断",
+  },
+];
+
+const VALID_VOICE_TRANSPORT_MODES = new Set(["cascade", "live"]);
+export const DEFAULT_LIVE_MODEL = "gemini-live-1";
+export const DEFAULT_LIVE_IDLE_SLEEP_SECS = 45;
+export const MIN_LIVE_IDLE_SLEEP_SECS = 10;
+export const MAX_LIVE_IDLE_SLEEP_SECS = 300;
+export const DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS = 18;
+export const MIN_LIVE_HANDS_FREE_SILENCE_SECS = 5;
+export const MAX_LIVE_HANDS_FREE_SILENCE_SECS = 60;
+
 export const DESKTOP_APPROVAL_MODE_OPTIONS: ReadonlyArray<{
   value: "strict" | "relaxed";
   label: string;
@@ -288,6 +314,10 @@ export function defaultVoiceSettingsView(): JsVoiceSettingsView {
     speechBudgetChars: 120,
     hotwordsEnabled: true,
     statusHintsEnabled: true,
+    voiceTransportMode: "cascade",
+    liveModel: DEFAULT_LIVE_MODEL,
+    liveIdleSleepSecs: DEFAULT_LIVE_IDLE_SLEEP_SECS,
+    liveHandsFreeSilenceSecs: DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS,
   };
 }
 
@@ -297,6 +327,10 @@ export function normalizeVoiceSettings(
 ): JsVoiceSettingsView {
   const base = defaultVoiceSettingsView();
   if (!voice) return base;
+  const transportMode =
+    voice.voiceTransportMode && VALID_VOICE_TRANSPORT_MODES.has(voice.voiceTransportMode)
+      ? voice.voiceTransportMode
+      : base.voiceTransportMode;
   return {
     ...(voice.apiBaseUrl !== undefined ? { apiBaseUrl: voice.apiBaseUrl } : {}),
     sttModel: voice.sttModel ?? base.sttModel,
@@ -315,6 +349,11 @@ export function normalizeVoiceSettings(
     speechBudgetChars: voice.speechBudgetChars ?? base.speechBudgetChars,
     hotwordsEnabled: voice.hotwordsEnabled ?? base.hotwordsEnabled,
     statusHintsEnabled: voice.statusHintsEnabled ?? base.statusHintsEnabled,
+    voiceTransportMode: transportMode,
+    liveModel: (voice.liveModel ?? "").trim() || base.liveModel,
+    liveIdleSleepSecs: voice.liveIdleSleepSecs ?? base.liveIdleSleepSecs,
+    liveHandsFreeSilenceSecs:
+      voice.liveHandsFreeSilenceSecs ?? base.liveHandsFreeSilenceSecs,
   };
 }
 
@@ -452,6 +491,33 @@ export function validateVoiceSettings(voice: JsVoiceSettingsView): string | null
   ) {
     return "Speech budget characters must be an integer >= firstSentenceMinChars.";
   }
+  const transportMode = voice.voiceTransportMode ?? "cascade";
+  if (!VALID_VOICE_TRANSPORT_MODES.has(transportMode)) {
+    return `Unsupported voice transport mode "${transportMode}".`;
+  }
+  const liveModel = voice.liveModel ?? DEFAULT_LIVE_MODEL;
+  if (liveModel.trim().length === 0) {
+    return "Live Model must not be empty.";
+  }
+  const liveIdleSleepSecs = voice.liveIdleSleepSecs ?? DEFAULT_LIVE_IDLE_SLEEP_SECS;
+  if (
+    !Number.isFinite(liveIdleSleepSecs) ||
+    !Number.isInteger(liveIdleSleepSecs) ||
+    liveIdleSleepSecs < MIN_LIVE_IDLE_SLEEP_SECS ||
+    liveIdleSleepSecs > MAX_LIVE_IDLE_SLEEP_SECS
+  ) {
+    return `Live Idle Sleep must be an integer between ${MIN_LIVE_IDLE_SLEEP_SECS} and ${MAX_LIVE_IDLE_SLEEP_SECS} seconds.`;
+  }
+  const liveHandsFreeSilenceSecs =
+    voice.liveHandsFreeSilenceSecs ?? DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS;
+  if (
+    !Number.isFinite(liveHandsFreeSilenceSecs) ||
+    !Number.isInteger(liveHandsFreeSilenceSecs) ||
+    liveHandsFreeSilenceSecs < MIN_LIVE_HANDS_FREE_SILENCE_SECS ||
+    liveHandsFreeSilenceSecs > MAX_LIVE_HANDS_FREE_SILENCE_SECS
+  ) {
+    return `Live Hands-Free Silence must be an integer between ${MIN_LIVE_HANDS_FREE_SILENCE_SECS} and ${MAX_LIVE_HANDS_FREE_SILENCE_SECS} seconds.`;
+  }
   return null;
 }
 
@@ -585,6 +651,7 @@ interface InstantSettingsSlice {
   outputSafetyMode: string;
   showL0Badge: boolean;
   statusHintsEnabled: boolean;
+  voiceTransportMode: string;
   approvalMode: string;
   openAppApproval: string;
   openUrlApproval: string;
@@ -603,6 +670,7 @@ function extractInstantSlice(settings: JsSettingsView): InstantSettingsSlice {
     outputSafetyMode: settings.outputSafetyMode,
     showL0Badge: Boolean(settings.showL0Badge),
     statusHintsEnabled: Boolean(voice.statusHintsEnabled ?? true),
+    voiceTransportMode: voice.voiceTransportMode ?? "cascade",
     approvalMode: desktop.approvalMode ?? "strict",
     openAppApproval: desktop.openAppApproval,
     openUrlApproval: desktop.openUrlApproval,
@@ -625,9 +693,14 @@ function applyInstantSlice(
   if (patch.showL0Badge !== undefined) {
     next.showL0Badge = patch.showL0Badge;
   }
-  if (patch.statusHintsEnabled !== undefined) {
+  if (patch.statusHintsEnabled !== undefined || patch.voiceTransportMode !== undefined) {
     const voice = normalizeVoiceSettings(next.voice);
-    voice.statusHintsEnabled = patch.statusHintsEnabled;
+    if (patch.statusHintsEnabled !== undefined) {
+      voice.statusHintsEnabled = patch.statusHintsEnabled;
+    }
+    if (patch.voiceTransportMode !== undefined) {
+      voice.voiceTransportMode = patch.voiceTransportMode;
+    }
     next.voice = voice;
   }
   const desktop = normalizeDesktopSettings(next.desktop);
@@ -663,8 +736,11 @@ function applyInstantSlice(
 }
 
 function serializeFormFields(settings: JsSettingsView): string {
-  const { statusHintsEnabled: _instantStatusHints, ...manualVoice } =
-    normalizeVoiceSettings(settings.voice);
+  const {
+    statusHintsEnabled: _instantStatusHints,
+    voiceTransportMode: _instantVoiceTransportMode,
+    ...manualVoice
+  } = normalizeVoiceSettings(settings.voice);
   const persona = normalizePersonaSettings(settings.persona);
   return JSON.stringify({
     provider: {
@@ -1850,6 +1926,63 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 {voiceExpanded() ? "Collapse" : "Expand"}
               </Text>
             </View>
+          </View>
+
+          {/* Voice Transport Mode (Instant Effect) */}
+          <View testID="settings-voice-transport-section" class="gap-1.5">
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-foreground text-xs font-medium">语音对话引擎</Text>
+              {() => {
+                const liveState = currentVoiceStatus()?.liveSessionState;
+                return liveState ? (
+                  <Text
+                    testID="settings-voice-live-state"
+                    class="text-muted-foreground text-[10px] font-mono"
+                  >
+                    {`Live: ${liveState}`}
+                  </Text>
+                ) : null;
+              }}
+            </View>
+            <View class="flex-row gap-2">
+              {VOICE_TRANSPORT_MODE_OPTIONS.map((option) => (
+                <View
+                  testID={`settings-voice-transport-mode-${option.value}`}
+                  class={
+                    effectiveInstant().voiceTransportMode === option.value
+                      ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
+                      : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
+                  }
+                  onPress={() =>
+                    persistInstantPatch({
+                      voiceTransportMode: option.value,
+                    })
+                  }
+                >
+                  <Text
+                    class={
+                      effectiveInstant().voiceTransportMode === option.value
+                        ? "text-primary-foreground text-xs font-medium"
+                        : "text-secondary-foreground text-xs font-medium"
+                    }
+                  >
+                    {option.label}
+                  </Text>
+                  <Text
+                    class={
+                      effectiveInstant().voiceTransportMode === option.value
+                        ? "text-primary-foreground/80 text-[10px]"
+                        : "text-muted-foreground text-[10px]"
+                    }
+                  >
+                    {option.description}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            <Text class="text-muted-foreground text-[11px]">
+              默认级联模式；开启后直连 gemini-live-1 支持低延迟全双工与随时打断，不可用时自动回退级联。
+            </Text>
           </View>
 
           {() =>
@@ -3075,6 +3208,11 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 <View class="px-2 py-0.5 rounded bg-secondary">
                   <Text class="text-secondary-foreground text-[10px] font-mono">
                     {`Media: ${vs.mediaActivity}`}
+                  </Text>
+                </View>
+                <View class="px-2 py-0.5 rounded bg-secondary">
+                  <Text class="text-secondary-foreground text-[10px] font-mono">
+                    {`Live: ${vs.liveSessionState ?? "disconnected"}`}
                   </Text>
                 </View>
               </View>

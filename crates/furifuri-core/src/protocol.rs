@@ -13,6 +13,7 @@ pub enum InputProvenance {
     #[default]
     UserTyped,
     UserVoice,
+    UserVoiceHandsFree,
     UserPaste,
     UserFileDrop,
     QuickAsk,
@@ -26,6 +27,7 @@ impl InputProvenance {
         match self {
             Self::UserTyped => "user_typed",
             Self::UserVoice => "user_voice",
+            Self::UserVoiceHandsFree => "user_voice_hands_free",
             Self::UserPaste => "user_paste",
             Self::UserFileDrop => "user_file_drop",
             Self::QuickAsk => "quick_ask",
@@ -39,6 +41,7 @@ impl InputProvenance {
         match value {
             "user_typed" => Some(Self::UserTyped),
             "user_voice" => Some(Self::UserVoice),
+            "user_voice_hands_free" => Some(Self::UserVoiceHandsFree),
             "user_paste" => Some(Self::UserPaste),
             "user_file_drop" => Some(Self::UserFileDrop),
             "quick_ask" => Some(Self::QuickAsk),

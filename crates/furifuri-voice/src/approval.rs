@@ -23,6 +23,8 @@ pub enum VoiceApprovalInputSource {
     PhysicalPtt,
     /// Hands-free VAD / Follow-up microphone capture (strictly forbidden from approving).
     FollowUpVad,
+    /// Live Tap-to-Latch hands-free microphone capture (strictly forbidden from approving).
+    HandsFree,
 }
 
 /// Deterministic classification result for spoken approval transcripts.
@@ -441,9 +443,10 @@ pub fn classify_voice_approval(
         return VoiceApprovalDecision::AmbiguousOrNoise;
     }
 
-    // Hard security gate (Sunna P0-1 + Phoenix P0-2):
-    // Follow-up VAD can NEVER return `Approve` or `SupersedeNewTurn` regardless of transcript.
-    if source == VoiceApprovalInputSource::FollowUpVad {
+    // Hard security gate (Sunna P0-1 + Phoenix P0-2 + M5 hands-free downgrade):
+    // Non-physical-PTT sources (Follow-up VAD & Live HandsFree) can NEVER return
+    // `Approve`, `ApproveAppForTurn`, or `SupersedeNewTurn` regardless of transcript.
+    if source != VoiceApprovalInputSource::PhysicalPtt {
         return if is_pure_deny(&norm) {
             VoiceApprovalDecision::Deny
         } else {
@@ -831,5 +834,34 @@ mod tests {
                 "trap `{trap}` must NEVER classify as Approve"
             );
         }
+    }
+
+    #[test]
+    fn hands_free_voice_source_never_approves_or_supersedes() {
+        for phrase in [
+            "好",
+            "好的",
+            "确认",
+            "yes",
+            "approve",
+            "都确认",
+            "这轮都允许",
+            "帮我打开浏览器查一下今天的天气预报吧",
+        ] {
+            let decision = classify_voice_approval(phrase, VoiceApprovalInputSource::HandsFree);
+            assert_eq!(
+                decision,
+                VoiceApprovalDecision::AmbiguousOrNoise,
+                "hands-free phrase `{phrase}` must NEVER approve or supersede"
+            );
+        }
+        assert_eq!(
+            classify_voice_approval("取消", VoiceApprovalInputSource::HandsFree),
+            VoiceApprovalDecision::Deny
+        );
+        assert_eq!(
+            classify_voice_approval("cancel", VoiceApprovalInputSource::HandsFree),
+            VoiceApprovalDecision::Deny
+        );
     }
 }

@@ -73,7 +73,11 @@ pub fn should_inject_voice_soft_prompt(
 ) -> bool {
     matches!(
         (safety_mode, provenance),
-        (OutputSafetyMode::VoiceFirst, _) | (OutputSafetyMode::Auto, InputProvenance::UserVoice)
+        (OutputSafetyMode::VoiceFirst, _)
+            | (
+                OutputSafetyMode::Auto,
+                InputProvenance::UserVoice | InputProvenance::UserVoiceHandsFree
+            )
     )
 }
 
@@ -244,10 +248,14 @@ pub fn build_effective_system_instruction_with_persona_and_memories(
 
 /// Returns `true` when a [`TurnInput`] introduces untrusted external media/files or provenance
 /// that taints the active LLM context for [`ApprovalPolicy::Tainted`] evaluation.
+///
+/// Hands-free voice (`InputProvenance::UserVoiceHandsFree`) is always treated as untrusted
+/// ambient audio so any turn triggered from hands-free listening is automatically tainted.
 fn is_untrusted_provenance(provenance: InputProvenance) -> bool {
     matches!(
         provenance,
-        InputProvenance::UserPaste
+        InputProvenance::UserVoiceHandsFree
+            | InputProvenance::UserPaste
             | InputProvenance::UserFileDrop
             | InputProvenance::ScreenCapture
             | InputProvenance::SystemEvent
@@ -1180,6 +1188,32 @@ impl RuntimeInner {
         }
         removed.map(|ctrl| (ctrl.conversation_id, ctrl.summary))
     }
+}
+
+/// Request payload for atomically persisting a completed or interrupted Gemini Live turn
+/// through `AgentRuntime`'s shared `turn_alloc_lock` and `conversation_seqs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTurnPersistRequest {
+    pub conversation_id: String,
+    pub turn_id: Option<String>,
+    pub user_transcript: String,
+    pub assistant_transcript: String,
+    pub provenance: InputProvenance,
+    pub interrupted: bool,
+    pub interrupt_reason: Option<InterruptReason>,
+    pub usage: Option<UsageStats>,
+}
+
+/// Result returned after persisting a Gemini Live turn into `ConversationStore` and
+/// broadcasting its projection events (`TurnStarted`, `BlockStarted`, `BlockCompleted`,
+/// `TurnCompleted` / `TurnInterrupted`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTurnPersistResult {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub turn_ord: u64,
+    pub user_item_id: Option<String>,
+    pub assistant_item_id: Option<String>,
 }
 
 /// Headless async Agent runtime coordinating LLM streaming, tools, approvals, steering,
@@ -2167,6 +2201,168 @@ impl AgentRuntime {
         Ok(true)
     }
 
+    /// Atomically allocates the next monotonic turn `ord` (via `turn_alloc_lock`), writes a
+    /// completed or interrupted Gemini Live turn's user/assistant transcripts into the shared
+    /// [`ConversationStore`], and emits epoch-ordered [`AgentEvent`]s through `conversation_seqs`
+    /// so `UiPatchCoalescer` reflects the turn immediately with zero `UNIQUE (conversation_id, ord)`
+    /// collisions across Live and Cascade turns.
+    pub fn persist_live_turn(
+        &self,
+        req: LiveTurnPersistRequest,
+    ) -> Result<LiveTurnPersistResult, AgentError> {
+        let user_text = req.user_transcript.trim().to_owned();
+        let assistant_text = req.assistant_transcript.trim().to_owned();
+        if user_text.is_empty() && assistant_text.is_empty() {
+            return Err(AgentError::InvalidInput(
+                "cannot persist an empty live turn".to_owned(),
+            ));
+        }
+
+        let turn_id = req.turn_id.unwrap_or_else(|| {
+            let nonce = self.inner.next_nonce();
+            format!("live-turn-{}-{nonce}", now_unix_ms())
+        });
+        let record = self
+            .inner
+            .allocate_and_start_turn(&req.conversation_id, &turn_id)?;
+        let now_ms = now_unix_ms();
+        let tainted_context = is_untrusted_provenance(req.provenance);
+
+        let mut items: Vec<ConversationItem> = Vec::with_capacity(2);
+        let mut next_ord = 0u64;
+        let user_item_id = if !user_text.is_empty() {
+            let id = format!("{turn_id}-user-{}", self.inner.next_nonce());
+            let item = ConversationItem::from_content(
+                id.clone(),
+                turn_id.clone(),
+                next_ord,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: user_text.clone(),
+                    tainted_context,
+                },
+                None,
+                None,
+                now_ms,
+            )?;
+            items.push(item);
+            next_ord += 1;
+            Some(id)
+        } else {
+            None
+        };
+
+        let assistant_item_id = if !assistant_text.is_empty() {
+            let id = format!("{turn_id}-assistant-{}", self.inner.next_nonce());
+            let item = ConversationItem::from_content(
+                id.clone(),
+                turn_id.clone(),
+                next_ord,
+                ItemRole::Model,
+                &ItemContent::Text {
+                    markdown: assistant_text.clone(),
+                    tainted_context,
+                },
+                None,
+                None,
+                now_ms,
+            )?;
+            items.push(item);
+            Some(id)
+        } else {
+            None
+        };
+
+        self.inner.store.append_items(&items)?;
+
+        let interrupted_info = req.interrupted.then(|| InterruptedTurnInfo {
+            generated: assistant_text.clone(),
+            spoken_until: None,
+            reason: req.interrupt_reason.unwrap_or(InterruptReason::UserBargeIn),
+            spoken_text: None,
+            spoken_extras: Vec::new(),
+        });
+
+        let update = TurnStatusUpdate {
+            status: if req.interrupted {
+                TurnStatus::Interrupted
+            } else {
+                TurnStatus::Completed
+            },
+            finished_at_ms: Some(now_ms),
+            interrupted: interrupted_info.clone(),
+            usage: req.usage.clone(),
+            failure_kind: None,
+            failure_message: None,
+        };
+        self.inner.store.update_turn_status(&turn_id, &update)?;
+
+        self.inner
+            .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnStarted {
+                turn_id: turn_id.clone(),
+                seq,
+            });
+        if let Some(ref uid) = user_item_id {
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::BlockStarted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    block_id: uid.clone(),
+                    role: BlockRole::User,
+                    kind: BlockKind::Markdown,
+                    initial_text: user_text.clone(),
+                    meta: None,
+                });
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::BlockCompleted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    block_id: uid.clone(),
+                });
+        }
+        if let Some(ref aid) = assistant_item_id {
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::BlockStarted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    block_id: aid.clone(),
+                    role: BlockRole::Assistant,
+                    kind: BlockKind::Markdown,
+                    initial_text: assistant_text.clone(),
+                    meta: None,
+                });
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::BlockCompleted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    block_id: aid.clone(),
+                });
+        }
+        if let Some(info) = interrupted_info {
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnInterrupted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    info,
+                });
+        } else {
+            self.inner
+                .emit_conversation_event(&req.conversation_id, |seq| AgentEvent::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    seq,
+                    usage: req.usage,
+                });
+        }
+
+        Ok(LiveTurnPersistResult {
+            conversation_id: req.conversation_id,
+            turn_id,
+            turn_ord: record.ord,
+            user_item_id,
+            assistant_item_id,
+        })
+    }
+
     /// Generates a short (1–2 sentence) natural spoken continuation for Progressive Tail Handoff
     /// using `settings.provider.lite_model` through an ephemeral, non-persisted single-step LLM
     /// call (never touches `ConversationStore` or control-plane events).
@@ -2806,11 +3002,16 @@ async fn execute_foreground_turn(
     } else {
         initial_input.primary_text()
     };
-    let turn_start_approval_mode = inner
-        .settings
-        .load_settings()
-        .map(|s| s.desktop.approval_mode)
-        .unwrap_or(DesktopApprovalMode::Strict);
+    let turn_start_approval_mode = if initial_input.provenance == InputProvenance::UserVoiceHandsFree
+    {
+        DesktopApprovalMode::Strict
+    } else {
+        inner
+            .settings
+            .load_settings()
+            .map(|s| s.desktop.approval_mode)
+            .unwrap_or(DesktopApprovalMode::Strict)
+    };
     let mut tracker = TurnExecutionTracker::new(
         conversation_id.clone(),
         turn_record.id.clone(),
@@ -2867,11 +3068,16 @@ async fn execute_background_turn(
     } else {
         initial_input.primary_text()
     };
-    let turn_start_approval_mode = inner
-        .settings
-        .load_settings()
-        .map(|s| s.desktop.approval_mode)
-        .unwrap_or(DesktopApprovalMode::Strict);
+    let turn_start_approval_mode = if initial_input.provenance == InputProvenance::UserVoiceHandsFree
+    {
+        DesktopApprovalMode::Strict
+    } else {
+        inner
+            .settings
+            .load_settings()
+            .map(|s| s.desktop.approval_mode)
+            .unwrap_or(DesktopApprovalMode::Strict)
+    };
     let mut tracker = TurnExecutionTracker::new(
         conversation_id,
         turn_record.id.clone(),

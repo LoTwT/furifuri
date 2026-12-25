@@ -14,6 +14,12 @@ pub const DEFAULT_METER_INTERVAL_MS: u64 = 40;
 /// Default idle timeout before automatically releasing the open output stream (3 seconds).
 pub const DEFAULT_IDLE_OUTPUT_RELEASE_MS: u64 = 3_000;
 
+/// Default streaming downlink playout jitter buffer pre-roll in milliseconds (~70 ms, within 60–80 ms).
+pub const DEFAULT_PLAYOUT_JITTER_MS: u32 = 70;
+
+/// Real-time lock-free linear de-click fade-out duration in milliseconds on barge-in clear.
+pub const DEFAULT_DECLICK_FADE_MS: u32 = 2;
+
 /// Direction of an audio endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioDeviceKind {

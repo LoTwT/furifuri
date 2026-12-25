@@ -173,6 +173,7 @@ export function defaultVoiceStatus(): JsVoiceStatus {
     inputTransport: "unknown",
     outputTransport: "unknown",
     mediaActivity: "unknown",
+    liveSessionState: "disconnected",
   };
 }
 
@@ -1961,6 +1962,7 @@ export async function saveSettings(
   const prevBadge = prevSettings.showL0Badge;
   const prevPttBinding = prevSettings.pttBinding;
   const prevTtsBackend = prevSettings.voice?.ttsBackend;
+  const prevVoiceTransportMode = prevSettings.voice?.voiceTransportMode;
   const payload: JsSettingsView = {
     ...next,
     provider: { ...next.provider },
@@ -1968,7 +1970,26 @@ export async function saveSettings(
       ...next.pttBinding,
       modifiers: [...next.pttBinding.modifiers],
     },
-    voice: normalizeVoiceSettings(next.voice),
+    voice: normalizeVoiceSettings(
+      next.voice
+        ? {
+            ...normalizeVoiceSettings(prevSettings.voice),
+            ...next.voice,
+            voiceTransportMode:
+              next.voice.voiceTransportMode ??
+              normalizeVoiceSettings(prevSettings.voice).voiceTransportMode,
+            liveModel:
+              next.voice.liveModel ??
+              normalizeVoiceSettings(prevSettings.voice).liveModel,
+            liveIdleSleepSecs:
+              next.voice.liveIdleSleepSecs ??
+              normalizeVoiceSettings(prevSettings.voice).liveIdleSleepSecs,
+            liveHandsFreeSilenceSecs:
+              next.voice.liveHandsFreeSilenceSecs ??
+              normalizeVoiceSettings(prevSettings.voice).liveHandsFreeSilenceSecs,
+          }
+        : prevSettings.voice,
+    ),
     desktop: normalizeDesktopSettings(
       next.desktop
         ? {
@@ -2009,7 +2030,10 @@ export async function saveSettings(
       autoStart: true,
     });
   }
-  if (prevTtsBackend !== normalizedSaved.voice?.ttsBackend) {
+  if (
+    prevTtsBackend !== normalizedSaved.voice?.ttsBackend ||
+    prevVoiceTransportMode !== normalizedSaved.voice?.voiceTransportMode
+  ) {
     void refreshVoiceStatus();
   }
   void refreshScreenCaptureStatus();
