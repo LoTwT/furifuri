@@ -319,6 +319,7 @@ struct MockDesktopState {
     fail_open_url: Option<String>,
     fail_reveal_path: Option<String>,
     simulated_delay: Duration,
+    list_indexed_calls: usize,
 }
 
 impl Default for MockDesktopState {
@@ -334,6 +335,7 @@ impl Default for MockDesktopState {
             fail_open_url: None,
             fail_reveal_path: None,
             simulated_delay: Duration::ZERO,
+            list_indexed_calls: 0,
         }
     }
 }
@@ -482,12 +484,21 @@ impl MockDesktopExecutor {
             .unwrap_or_else(|p| p.into_inner())
             .simulated_delay = delay;
     }
+
+    /// Returns the number of times `list_indexed_apps()` was actually invoked on this mock.
+    pub fn list_indexed_call_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .list_indexed_calls
+    }
 }
 
 impl DesktopActionExecutor for MockDesktopExecutor {
     fn list_indexed_apps(&self) -> Result<Vec<AppEntry>, DesktopActionError> {
         let (delay, apps) = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.list_indexed_calls += 1;
             (guard.simulated_delay, guard.apps.clone())
         };
         if !delay.is_zero() {

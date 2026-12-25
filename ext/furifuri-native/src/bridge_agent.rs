@@ -11,7 +11,8 @@ use std::sync::Arc;
 use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
     AppSettings, ApprovalGrantScope, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy,
-    ConcurrencyPolicy, ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopSettings,
+    ConcurrencyPolicy, ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY,
+    DesktopApprovalMode, DesktopSettings,
     ForegroundContext, InputAxis, InputProvenance, InterruptReason, MemoryRecord, ModelTier,
     OutputSafetyMode, OverlayAxis, OverlayHighlightState, OverlayRect, PersonaSettings,
     ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis,
@@ -694,17 +695,19 @@ impl From<JsProviderConfigView> for ProviderConfig {
 /// Desktop action approval policy & screen capture / Accessibility privacy settings exposed inside [`JsSettingsView`].
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct JsDesktopSettingsView {
-    /// `"tainted" | "always"`
+    /// Global desktop confirmation tier (`"strict" | "relaxed"`, defaults to `"strict"`).
+    pub approval_mode: Option<String>,
+    /// `"tainted" | "always"` (legacy field retained for JSON/DTO backward compatibility).
     pub open_app_approval: String,
-    /// `"tainted" | "always"`
+    /// `"tainted" | "always"` (`"always"` enforces explicit confirmation for all external URLs).
     pub open_url_approval: String,
-    /// `"always" | "tainted"` (defaults to `"always"`).
+    /// `"always" | "tainted"` (legacy field retained for JSON compatibility; ignored at runtime).
     pub quit_app_approval: Option<String>,
     /// Opt-in on-demand screen capture master toggle (defaults to `false`).
     pub screen_capture_enabled: Option<bool>,
     /// Opt-in read-only Accessibility (`read_ui`) master toggle (defaults to `false`).
     pub ax_read_enabled: Option<bool>,
-    /// Opt-in controlled UI automation (`focus_and_type` / `press_element` / `submit_element`) master toggle (defaults to `false`).
+    /// Opt-in controlled UI automation (`focus_and_type` / `press_element` / `submit_element` / `run_ui_sequence`) master toggle (defaults to `false`).
     pub ui_control_enabled: Option<bool>,
 }
 
@@ -712,6 +715,7 @@ impl From<DesktopSettings> for JsDesktopSettingsView {
     fn from(value: DesktopSettings) -> Self {
         let normalized = value.normalized();
         Self {
+            approval_mode: Some(normalized.approval_mode.as_str().to_owned()),
             open_app_approval: normalized.open_app_approval.as_str().to_owned(),
             open_url_approval: normalized.open_url_approval.as_str().to_owned(),
             quit_app_approval: Some(normalized.quit_app_approval.as_str().to_owned()),
@@ -736,11 +740,20 @@ impl TryFrom<JsDesktopSettingsView> for DesktopSettings {
                 None => Err(JsError::Type(format!("unknown {field} `{raw}`"))),
             }
         };
+        let approval_mode = match value.approval_mode.as_deref() {
+            Some(raw) => DesktopApprovalMode::parse(raw.trim()).ok_or_else(|| {
+                JsError::Type(format!(
+                    "unknown approvalMode `{raw}`; use `strict` or `relaxed`"
+                ))
+            })?,
+            None => DesktopApprovalMode::Strict,
+        };
         let quit_app_approval = match value.quit_app_approval.as_deref() {
             Some(raw) => parse_desktop_policy("quitAppApproval", raw)?,
             None => ApprovalPolicy::Always,
         };
         let settings = Self {
+            approval_mode,
             open_app_approval: parse_desktop_policy("openAppApproval", &value.open_app_approval)?,
             open_url_approval: parse_desktop_policy("openUrlApproval", &value.open_url_approval)?,
             quit_app_approval,
@@ -1569,6 +1582,10 @@ impl AgentBridge {
             .is_some_and(|v| v.status_hints_enabled.is_none());
         let desktop_omitted = settings.desktop.is_none();
         let persona_omitted = settings.persona.is_none();
+        let approval_mode_omitted = settings
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.approval_mode.is_none());
         let screen_capture_omitted = settings
             .desktop
             .as_ref()
@@ -1590,6 +1607,7 @@ impl AgentBridge {
         if voice_omitted
             || status_hints_omitted
             || desktop_omitted
+            || approval_mode_omitted
             || screen_capture_omitted
             || ax_read_omitted
             || ui_control_omitted
@@ -1605,6 +1623,9 @@ impl AgentBridge {
             if desktop_omitted {
                 parsed.desktop = current.desktop;
             } else {
+                if approval_mode_omitted {
+                    parsed.desktop.approval_mode = current.desktop.approval_mode;
+                }
                 if screen_capture_omitted {
                     parsed.desktop.screen_capture_enabled = current.desktop.screen_capture_enabled;
                 }
@@ -3641,6 +3662,7 @@ mod tests {
         assert_eq!(
             initial.desktop,
             Some(JsDesktopSettingsView {
+                approval_mode: Some("strict".to_owned()),
                 open_app_approval: "tainted".to_owned(),
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("always".to_owned()),
@@ -3650,9 +3672,10 @@ mod tests {
             })
         );
 
-        // Save `always` for open_app, `tainted` for open_url & quit_app, `screen_capture_enabled: true`, `ax_read_enabled: true`, `ui_control_enabled: true`.
+        // Save `relaxed` approval_mode, `always` for open_app, `tainted` for open_url & quit_app, `screen_capture_enabled: true`, `ax_read_enabled: true`, `ui_control_enabled: true`.
         let mut next = initial.clone();
         next.desktop = Some(JsDesktopSettingsView {
+            approval_mode: Some("relaxed".to_owned()),
             open_app_approval: "always".to_owned(),
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: Some("tainted".to_owned()),
@@ -3664,6 +3687,7 @@ mod tests {
         assert_eq!(
             saved.desktop,
             Some(JsDesktopSettingsView {
+                approval_mode: Some("relaxed".to_owned()),
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("tainted".to_owned()),
@@ -3680,6 +3704,7 @@ mod tests {
         assert_eq!(
             preserved.desktop,
             Some(JsDesktopSettingsView {
+                approval_mode: Some("relaxed".to_owned()),
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("tainted".to_owned()),
@@ -3689,9 +3714,10 @@ mod tests {
             })
         );
 
-        // Legacy caller omitting `quit_app_approval: None`, `screen_capture_enabled: None`, `ax_read_enabled: None`, `ui_control_enabled: None` preserves persisted values.
+        // Legacy caller omitting `approval_mode: None`, `quit_app_approval: None`, `screen_capture_enabled: None`, `ax_read_enabled: None`, `ui_control_enabled: None` preserves persisted values.
         let mut partial_desktop = preserved.clone();
         partial_desktop.desktop = Some(JsDesktopSettingsView {
+            approval_mode: None,
             open_app_approval: "always".to_owned(),
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: None,
@@ -3703,6 +3729,7 @@ mod tests {
         assert_eq!(
             preserved_partial.desktop,
             Some(JsDesktopSettingsView {
+                approval_mode: Some("relaxed".to_owned()),
                 open_app_approval: "always".to_owned(),
                 open_url_approval: "tainted".to_owned(),
                 quit_app_approval: Some("tainted".to_owned()),
@@ -3712,9 +3739,10 @@ mod tests {
             })
         );
 
-        // Attempting to weaken policy to `never` is rejected with JsError::Type (open_app & quit_app).
+        // Attempting to weaken policy to `never` or set disallowed `autonomous` mode is rejected.
         let mut invalid = preserved_partial.clone();
         invalid.desktop = Some(JsDesktopSettingsView {
+            approval_mode: Some("strict".to_owned()),
             open_app_approval: "never".to_owned(),
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: Some("always".to_owned()),
@@ -3724,8 +3752,9 @@ mod tests {
         });
         assert!(AgentBridge::save_settings(invalid).is_err());
 
-        let mut invalid_quit = preserved_partial;
+        let mut invalid_quit = preserved_partial.clone();
         invalid_quit.desktop = Some(JsDesktopSettingsView {
+            approval_mode: Some("strict".to_owned()),
             open_app_approval: "tainted".to_owned(),
             open_url_approval: "tainted".to_owned(),
             quit_app_approval: Some("never".to_owned()),
@@ -3734,6 +3763,18 @@ mod tests {
             ui_control_enabled: Some(false),
         });
         assert!(AgentBridge::save_settings(invalid_quit).is_err());
+
+        let mut invalid_mode = preserved_partial;
+        invalid_mode.desktop = Some(JsDesktopSettingsView {
+            approval_mode: Some("autonomous".to_owned()),
+            open_app_approval: "tainted".to_owned(),
+            open_url_approval: "tainted".to_owned(),
+            quit_app_approval: Some("always".to_owned()),
+            screen_capture_enabled: Some(false),
+            ax_read_enabled: Some(false),
+            ui_control_enabled: Some(false),
+        });
+        assert!(AgentBridge::save_settings(invalid_mode).is_err());
 
         assert!(AgentBridge::reset_test_runtime());
     }
@@ -4647,8 +4688,10 @@ mod tests {
         let secrets = Arc::new(InMemorySecretStore::new());
 
         let ui_exec = Arc::new(MockUiActionExecutor::default());
-        let cache = SharedAxSnapshotCache::new();
-        cache.store(AxWindowSnapshot {
+        let ax_exec = Arc::new(furifuri_desktop::MockAxReaderExecutor::new(
+            furifuri_desktop::AxPermissionStatus::Granted,
+        ));
+        ax_exec.set_snapshot(AxWindowSnapshot {
             snapshot_id: "ax-safari-r2".to_owned(),
             pid: 4242,
             app_name: "Safari".to_owned(),
@@ -4670,6 +4713,7 @@ mod tests {
                     focused: false,
                     is_secure: false,
                     is_editable: true,
+                    in_web_area: false,
                     actions: vec!["AXConfirm".to_owned()],
                 },
                 AxElementSnapshot {
@@ -4684,6 +4728,7 @@ mod tests {
                     focused: false,
                     is_secure: false,
                     is_editable: false,
+                    in_web_area: false,
                     actions: vec!["AXPress".to_owned()],
                 },
                 AxElementSnapshot {
@@ -4698,17 +4743,27 @@ mod tests {
                     focused: false,
                     is_secure: true,
                     is_editable: true,
+                    in_web_area: false,
                     actions: Vec::new(),
                 },
             ],
         });
+        let cache = SharedAxSnapshotCache::new();
         let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ax_read_enabled: true,
             ui_control_enabled: true,
             ..DesktopSettings::default()
         });
         let sensitive = Arc::new(SensitiveAppPolicy::default());
 
         let mut reg = ToolRegistry::new();
+        furifuri_desktop::register_read_ui_tool_with_policy_and_cache(
+            &mut reg,
+            ax_exec,
+            Arc::clone(&sensitive),
+            policy.clone(),
+            cache.clone(),
+        );
         reg.register(Arc::new(FocusAndTypeTool::new(
             Arc::clone(&ui_exec) as Arc<dyn UiActionExecutor>,
             cache.clone(),
@@ -4729,39 +4784,40 @@ mod tests {
         )));
 
         let mock = MockLlmProvider::new();
+        // Step 0: Acquire turn-owned snapshot via read_ui so all subsequent UI calls bind to this turn's snapshot_id.
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "c-read-ui",
+            "read_ui",
+            json!({}),
+            None,
+        )]));
         // Step 1: 3 calls targeting AXSecureTextField (#sec) -> all 3 MUST preflight-fail with
         //         secure_field_blocked, 0 approvals, 0 UI quota!
         mock.push_step(MockStep::new(vec![
             MockStreamChunk::function_call(
                 "c-sec-type",
                 "focus_and_type",
-                json!({ "element_id": "#sec", "text": "pw", "submit": false }),
+                json!({ "snapshot_id": "ax-safari-r2", "element_id": "#sec", "text": "pw", "submit": false }),
                 None,
             ),
             MockStreamChunk::function_call(
                 "c-sec-press",
                 "press_element",
-                json!({ "element_id": "#sec" }),
+                json!({ "snapshot_id": "ax-safari-r2", "element_id": "#sec" }),
                 None,
             ),
             MockStreamChunk::function_call(
                 "c-sec-submit",
                 "submit_element",
-                json!({ "element_id": "#sec" }),
+                json!({ "snapshot_id": "ax-safari-r2", "element_id": "#sec" }),
                 None,
             ),
         ]));
-        // Step 2: Press #2 Reload on Safari (tainted or Commit+Local+Reversible -> prompts because
-        //         no Safari lease exists; we use is_commit=false? Wait: on clean turn, Reload press
-        //         is Commit+Local+Reversible+Tainted -> let's pass a second Reload after marking
-        //         tainted? Simpler: press #2 with label "Reload" on a tainted turn or use a clean
-        //         press on an approval-requiring action? Wait: PressElementTool is ApprovalPolicy::Tainted,
-        //         so on a clean turn non-destructive Reload auto-runs. Let's make turn tainted? No,
-        //         focus_and_type with non-user-utterance text on Safari prompts with allow_app_for_turn=true!)
+        // Step 2: focus_and_type with non-user-utterance text on Safari prompts with allow_app_for_turn=true!
         mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
             "c-safari-lease",
             "focus_and_type",
-            json!({ "element_id": "#1", "text": "hello safe", "submit": false }),
+            json!({ "snapshot_id": "ax-safari-r2", "element_id": "#1", "text": "hello safe", "submit": false }),
             None,
         )]));
         // Step 3: Even AFTER Safari has an active AppForTurn lease, focus_and_type with \n and \r
@@ -4769,13 +4825,13 @@ mod tests {
         mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
             "c-safari-nl",
             "focus_and_type",
-            json!({ "element_id": "#1", "text": "hello\n", "submit": false }),
+            json!({ "snapshot_id": "ax-safari-r2", "element_id": "#1", "text": "hello\n", "submit": false }),
             None,
         )]));
         mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
             "c-safari-cr",
             "focus_and_type",
-            json!({ "element_id": "#1", "text": "hello\r", "submit": false }),
+            json!({ "snapshot_id": "ax-safari-r2", "element_id": "#1", "text": "hello\r", "submit": false }),
             None,
         )]));
         mock.push_text_reply("Finished.");

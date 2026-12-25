@@ -47,6 +47,103 @@ pub const MAX_INLINE_IMAGE_BYTES: usize = 14 * 1024 * 1024;
 /// `image/*` attachments) inlined as Base64 into a single LLM request body.
 pub const DEFAULT_MAX_INLINE_HISTORY_IMAGES: usize = 3;
 
+/// Number of most recent `read_ui` responses retained in full within the current active turn
+/// (`item.turn_id == request.turn_id`); earlier `read_ui` responses in the active turn and ALL
+/// `read_ui` responses in completed historical turns are projected to deterministic compact JSON
+/// summaries on the wire without mutating persisted SQLite records.
+pub const DEFAULT_ACTIVE_TURN_FULL_READ_UI_KEEP: usize = 2;
+
+/// Deterministic notice attached to compacted `read_ui` wire projections.
+pub const COMPACTED_READ_UI_NOTE: &str =
+    "Historical read_ui tree compacted; call read_ui again if fresh element IDs are needed.";
+
+fn is_compactable_read_ui_response(name: &str, response: &Value) -> bool {
+    name == "read_ui"
+        && response.is_object()
+        && (response.get("elements").is_some() || response.get("snapshot_id").is_some())
+}
+
+/// Projects a full `read_ui` `FunctionResponse` object into a deterministic, single-line
+/// cache-friendly JSON summary without mutating persisted history.
+pub fn compact_read_ui_response(response: &Value) -> Value {
+    let snapshot_id = response
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let app_name = response
+        .get("app_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let window_title = response
+        .get("window_title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let element_count = response
+        .get("element_count")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            response
+                .get("elements")
+                .and_then(Value::as_array)
+                .map(|arr| arr.len() as u64)
+        })
+        .unwrap_or(0);
+
+    // Insert keys in fixed lexicographical order for 100% byte-deterministic wire prefixes.
+    let mut map = Map::new();
+    map.insert("app_name".to_owned(), Value::String(app_name.to_owned()));
+    map.insert("compacted".to_owned(), Value::Bool(true));
+    map.insert(
+        "element_count".to_owned(),
+        Value::Number(serde_json::Number::from(element_count)),
+    );
+    map.insert(
+        "note".to_owned(),
+        Value::String(COMPACTED_READ_UI_NOTE.to_owned()),
+    );
+    map.insert(
+        "snapshot_id".to_owned(),
+        Value::String(snapshot_id.to_owned()),
+    );
+    map.insert("tool".to_owned(), Value::String("read_ui".to_owned()));
+    map.insert(
+        "window_title".to_owned(),
+        Value::String(window_title.to_owned()),
+    );
+    Value::Object(map)
+}
+
+/// Selects the indices inside `items` whose `read_ui` `FunctionResponse` payloads should be
+/// transmitted in full: only the `keep_recent_in_active_turn` most recent compactable `read_ui`
+/// responses belonging to `active_turn_id`. All completed historical turns (`item.turn_id !=
+/// active_turn_id`) are always compacted for 100% frozen cross-turn prefix caching.
+pub fn select_full_read_ui_item_indices(
+    items: &[ConversationItem],
+    active_turn_id: &str,
+    keep_recent_in_active_turn: usize,
+) -> HashSet<usize> {
+    let mut kept = HashSet::new();
+    if keep_recent_in_active_turn == 0 || active_turn_id.trim().is_empty() {
+        return kept;
+    }
+
+    for (item_index, item) in items.iter().enumerate().rev() {
+        if kept.len() >= keep_recent_in_active_turn {
+            break;
+        }
+        if item.role != ItemRole::Tool || item.turn_id != active_turn_id {
+            continue;
+        }
+        if let Ok(ItemContent::FunctionResponse { name, response, .. }) = item.decode_content()
+            && is_compactable_read_ui_response(&name, &response)
+        {
+            kept.insert(item_index);
+        }
+    }
+
+    kept
+}
+
 /// Identifies a specific inline-eligible image slot inside `LlmTurnRequest::items`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InlineImageSlot {
@@ -341,6 +438,11 @@ pub fn build_gemini_request_body(
     let mut pending_tool_responses: Vec<PendingToolResponse> = Vec::new();
     let kept_images =
         select_inline_history_image_slots(&request.items, request.max_inline_history_images);
+    let kept_full_read_ui = select_full_read_ui_item_indices(
+        &request.items,
+        &request.turn_id,
+        DEFAULT_ACTIVE_TURN_FULL_READ_UI_KEEP,
+    );
 
     for (item_index, item) in request.items.iter().enumerate() {
         match item.role {
@@ -533,6 +635,11 @@ pub fn build_gemini_request_body(
                 } = decoded
                 {
                     let mut response_obj = ensure_json_object_response(response, is_error);
+                    if is_compactable_read_ui_response(&name, &response_obj)
+                        && !kept_full_read_ui.contains(&item_index)
+                    {
+                        response_obj = compact_read_ui_response(&response_obj);
+                    }
                     let mut parts = Vec::new();
                     let mut omitted_any_media = false;
 
@@ -2722,5 +2829,237 @@ mod tests {
         assert!(matches!(err, AgentError::InlineImageLimitExceeded { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m5_pr0_read_ui_compaction_freezes_history_keeps_k2_active_preserves_wire_id_and_thought_sig()
+    {
+        let mk_model_call = |id: &str, turn_id: &str, ord: u64, call_id: &str, sig: &str| {
+            let raw = json!({
+                "functionCall": {
+                    "id": call_id,
+                    "name": "read_ui",
+                    "args": {}
+                },
+                "thoughtSignature": sig
+            })
+            .to_string();
+            ConversationItem::from_content(
+                id,
+                turn_id,
+                ord,
+                ItemRole::Model,
+                &ItemContent::FunctionCall {
+                    call_id: call_id.to_owned(),
+                    name: "read_ui".to_owned(),
+                    args_json: "{}".to_owned(),
+                    cancel_policy: furifuri_core::CancelPolicy::Abortable,
+                },
+                Some(raw),
+                Some(sig.to_owned()),
+                ord + 1,
+            )
+            .unwrap()
+        };
+        let mk_read_ui_resp = |id: &str,
+                               turn_id: &str,
+                               ord: u64,
+                               call_id: &str,
+                               snap_id: &str,
+                               app: &str,
+                               title: &str| {
+            ConversationItem::from_content(
+                id,
+                turn_id,
+                ord,
+                ItemRole::Tool,
+                &ItemContent::FunctionResponse {
+                    call_id: call_id.to_owned(),
+                    name: "read_ui".to_owned(),
+                    response: json!({
+                        "ok": true,
+                        "status": "ok",
+                        "snapshot_id": snap_id,
+                        "pid": 1001,
+                        "app_name": app,
+                        "window_title": title,
+                        "element_count": 2,
+                        "elements": [
+                            { "element_id": "#1", "role": "AXButton", "label": "1" },
+                            { "element_id": "#2", "role": "AXButton", "label": "+" }
+                        ]
+                    }),
+                    is_error: false,
+                    cancelled: false,
+                    attachments: Vec::new(),
+                    tainted_context: true,
+                },
+                None,
+                None,
+                ord + 2,
+            )
+            .unwrap()
+        };
+        let mk_user = |id: &str, turn_id: &str, ord: u64, text: &str| {
+            ConversationItem::from_content(
+                id,
+                turn_id,
+                ord,
+                ItemRole::User,
+                &ItemContent::Text {
+                    markdown: text.to_owned(),
+                    tainted_context: false,
+                },
+                None,
+                None,
+                ord + 1,
+            )
+            .unwrap()
+        };
+        let mk_model_text = |id: &str, turn_id: &str, ord: u64, text: &str| {
+            ConversationItem::from_content(
+                id,
+                turn_id,
+                ord,
+                ItemRole::Model,
+                &ItemContent::Text {
+                    markdown: text.to_owned(),
+                    tainted_context: true,
+                },
+                None,
+                None,
+                ord + 1,
+            )
+            .unwrap()
+        };
+
+        // Turn 1 (historical) has 1 read_ui response.
+        let mut items = vec![
+            mk_user("u1", "t1", 0, "看看计算器"),
+            mk_model_call("mc1", "t1", 1, "wire-1", "sig-1"),
+            mk_read_ui_resp("tr1", "t1", 2, "wire-1", "ax-1", "Calculator", "Calculator"),
+            mk_model_text("mt1", "t1", 3, "看到了计算器。"),
+            // Turn 2 (active) starts with 1st read_ui.
+            mk_user("u2", "t2", 4, "算 1+1"),
+            mk_model_call("mc2a", "t2", 5, "wire-2a", "sig-2a"),
+            mk_read_ui_resp("tr2a", "t2", 6, "wire-2a", "ax-2a", "Calculator", "Calculator"),
+        ];
+
+        let req_hop1 = LlmTurnRequest {
+            conversation_id: "c1".into(),
+            turn_id: "t2".into(),
+            model: None,
+            system_instruction: None,
+            items: items.clone(),
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: Some("k".into()),
+            blob_store: None,
+            max_inline_history_images: 3,
+        };
+        let body_hop1 = build_gemini_request_body(&req_hop1, None).unwrap();
+
+        // Historical turn t1 read_ui MUST be compacted while preserving wire_id and thoughtSignature!
+        let c1_model = &body_hop1["contents"][1]["parts"][0];
+        assert_eq!(c1_model["thoughtSignature"], json!("sig-1"));
+        let c1_fr = &body_hop1["contents"][2]["parts"][0]["functionResponse"];
+        assert_eq!(c1_fr["id"], json!("wire-1"));
+        assert!(body_hop1["contents"][2]["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(c1_fr["response"]["compacted"], json!(true));
+        assert_eq!(c1_fr["response"]["tool"], json!("read_ui"));
+        assert_eq!(c1_fr["response"]["snapshot_id"], json!("ax-1"));
+        assert_eq!(c1_fr["response"]["app_name"], json!("Calculator"));
+        assert_eq!(c1_fr["response"]["window_title"], json!("Calculator"));
+        assert_eq!(c1_fr["response"]["element_count"], json!(2));
+        assert_eq!(c1_fr["response"]["note"], json!(COMPACTED_READ_UI_NOTE));
+        assert!(c1_fr["response"].get("elements").is_none());
+
+        // Active turn t2 1st read_ui is kept in full (within K=2).
+        let c2a_fr = &body_hop1["contents"][6]["parts"][0]["functionResponse"];
+        assert_eq!(c2a_fr["id"], json!("wire-2a"));
+        assert!(c2a_fr["response"].get("elements").is_some());
+        assert!(c2a_fr["response"].get("compacted").is_none());
+
+        // Add 2nd read_ui in active turn t2 -> BOTH 2a and 2b kept full; prefix for t1..t2a is byte-identical!
+        items.push(mk_model_call("mc2b", "t2", 7, "wire-2b", "sig-2b"));
+        items.push(mk_read_ui_resp(
+            "tr2b",
+            "t2",
+            8,
+            "wire-2b",
+            "ax-2b",
+            "Calculator",
+            "Calculator",
+        ));
+        let req_hop2 = LlmTurnRequest {
+            items: items.clone(),
+            ..req_hop1.clone()
+        };
+        let body_hop2 = build_gemini_request_body(&req_hop2, None).unwrap();
+        let prefix_hop1 = serde_json::to_string(&body_hop1["contents"].as_array().unwrap()[..7]).unwrap();
+        let prefix_hop2 = serde_json::to_string(&body_hop2["contents"].as_array().unwrap()[..7]).unwrap();
+        assert_eq!(
+            prefix_hop1, prefix_hop2,
+            "K=2 active retention must preserve 100% byte-identical prefix between hop 1 and hop 2"
+        );
+        assert!(
+            body_hop2["contents"][6]["parts"][0]["functionResponse"]["response"]
+                .get("elements")
+                .is_some()
+        );
+        assert!(
+            body_hop2["contents"][8]["parts"][0]["functionResponse"]["response"]
+                .get("elements")
+                .is_some()
+        );
+
+        // Add 3rd read_ui in active turn t2 -> 2a gets compacted, 2b and 2c remain full, t1 prefix stays byte-identical!
+        items.push(mk_model_call("mc2c", "t2", 9, "wire-2c", "sig-2c"));
+        items.push(mk_read_ui_resp(
+            "tr2c",
+            "t2",
+            10,
+            "wire-2c",
+            "ax-2c",
+            "Calculator",
+            "Calculator",
+        ));
+        let req_hop3 = LlmTurnRequest {
+            items: items.clone(),
+            ..req_hop1
+        };
+        let body_hop3 = build_gemini_request_body(&req_hop3, None).unwrap();
+        let hist_prefix_hop1 = serde_json::to_string(&body_hop1["contents"].as_array().unwrap()[..4]).unwrap();
+        let hist_prefix_hop3 = serde_json::to_string(&body_hop3["contents"].as_array().unwrap()[..4]).unwrap();
+        assert_eq!(
+            hist_prefix_hop1, hist_prefix_hop3,
+            "historical turn prefix bytes must remain 100% deterministic across hops"
+        );
+        assert_eq!(
+            body_hop3["contents"][6]["parts"][0]["functionResponse"]["response"]["compacted"],
+            json!(true)
+        );
+        assert_eq!(
+            body_hop3["contents"][6]["parts"][0]["functionResponse"]["id"],
+            json!("wire-2a")
+        );
+        assert!(
+            body_hop3["contents"][8]["parts"][0]["functionResponse"]["response"]
+                .get("elements")
+                .is_some()
+        );
+        assert!(
+            body_hop3["contents"][10]["parts"][0]["functionResponse"]["response"]
+                .get("elements")
+                .is_some()
+        );
+
+        // Original ConversationItem records in memory / persistence remain 100% untouched!
+        if let ItemContent::FunctionResponse { response, .. } = items[2].decode_content().unwrap() {
+            assert!(response.get("elements").is_some());
+            assert!(response.get("compacted").is_none());
+        } else {
+            panic!("expected FunctionResponse");
+        }
     }
 }

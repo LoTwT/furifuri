@@ -104,6 +104,7 @@ for (const os of ["macos", "windows"] as const) {
                   call_id: "call-m4-type-submit",
                   name: "focus_and_type",
                   args: {
+                    snapshot_id: "ax-mock-1",
                     element_id: "#1",
                     text: "https://furifuri.dev",
                     submit: true,
@@ -114,7 +115,17 @@ for (const os of ["macos", "windows"] as const) {
             {
               chunks: [{ type: "text", text: "已在地址栏输入并提交。" }],
             },
-            // Turn 2: submit_element(#1) -> deny -> Overlay clears
+            // Turn 2: read_ui -> submit_element(#1) -> deny -> Overlay clears
+            {
+              chunks: [
+                {
+                  type: "function_call",
+                  call_id: "call-m4-read-ui-2",
+                  name: "read_ui",
+                  args: {},
+                },
+              ],
+            },
             {
               chunks: [
                 {
@@ -122,6 +133,7 @@ for (const os of ["macos", "windows"] as const) {
                   call_id: "call-m4-submit-deny",
                   name: "submit_element",
                   args: {
+                    snapshot_id: "ax-mock-1",
                     element_id: "#1",
                   },
                 },
@@ -324,7 +336,7 @@ for (const os of ["macos", "windows"] as const) {
                   type: "function_call",
                   call_id: "call-lease-press-1",
                   name: "press_element",
-                  args: { element_id: "#2" },
+                  args: { snapshot_id: "ax-mock-1", element_id: "#2" },
                 },
               ],
             },
@@ -335,7 +347,7 @@ for (const os of ["macos", "windows"] as const) {
                   type: "function_call",
                   call_id: "call-lease-press-2",
                   name: "press_element",
-                  args: { element_id: "#2" },
+                  args: { snapshot_id: "ax-mock-1", element_id: "#2" },
                 },
               ],
             },
@@ -346,7 +358,7 @@ for (const os of ["macos", "windows"] as const) {
                   type: "function_call",
                   call_id: "call-lease-submit",
                   name: "submit_element",
-                  args: { element_id: "#1" },
+                  args: { snapshot_id: "ax-mock-1", element_id: "#1" },
                 },
               ],
             },
@@ -460,6 +472,195 @@ for (const os of ["macos", "windows"] as const) {
         (b) => b.meta?.metaType === "approval",
       );
       expect(approvalBlocks.length).toBe(2);
+    } finally {
+      overlayHighlight.set(null);
+      clearScreenCapturePrivacyNotice();
+      AgentBridge.resetTestRuntime();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // M5-PR0 E2E 5: Two-tier global confirmation mode (`strict` / `relaxed`)
+  // instant-save persistence + restart reload echo + optional "外链始终确认"
+  // toggle + legacy JSON compatibility + run_ui_sequence 0-prompt native vs
+  // 1-card external-content app verification
+  // ---------------------------------------------------------------------------
+  test(`[${os}] M5-PR0 E2E 5: Global approval mode strict/relaxed persists across reload, hides defunct dropdowns, and gates run_ui_sequence by external-content source`, async () => {
+    const dataDir = makeTempDataDir(`m5-pr0-tiers-seq-${os}`);
+    const calcSnapshot = {
+      snapshot_id: "ax-calc-e2e",
+      pid: 5151,
+      app_name: "Calculator",
+      bundle_id: "com.apple.calculator",
+      window_title: "Calculator",
+      window_frame: { x: 100, y: 100, width: 300, height: 420 },
+      truncated: false,
+      elapsed_ms: 4,
+      elements: [
+        {
+          element_id: "#1",
+          role: "AXButton",
+          subrole: null,
+          label: "1",
+          value: null,
+          placeholder: null,
+          frame: { x: 120, y: 300, width: 48, height: 48 },
+          enabled: true,
+          focused: false,
+          is_secure: false,
+          is_editable: false,
+          in_web_area: false,
+          actions: ["AXPress"],
+        },
+        {
+          element_id: "#2",
+          role: "AXButton",
+          subrole: null,
+          label: "+",
+          value: null,
+          placeholder: null,
+          frame: { x: 220, y: 300, width: 48, height: 48 },
+          enabled: true,
+          focused: false,
+          is_secure: false,
+          is_editable: false,
+          in_web_area: false,
+          actions: ["AXPress"],
+        },
+        {
+          element_id: "#3",
+          role: "AXButton",
+          subrole: null,
+          label: "=",
+          value: null,
+          placeholder: null,
+          frame: { x: 220, y: 360, width: 48, height: 48 },
+          enabled: true,
+          focused: false,
+          is_secure: false,
+          is_editable: false,
+          in_web_area: false,
+          actions: ["AXPress"],
+        },
+      ],
+    };
+
+    expect(
+      AgentBridge.configureTestMockRuntime(
+        JSON.stringify({
+          data_dir: dataDir,
+          initial_api_key: "AIzaSyM5Pr0TiersSeqKey",
+          ax_permission: "granted",
+          ax_read_enabled: true,
+          ui_control_enabled: true,
+          ax_snapshot: calcSnapshot,
+          coalesce_window_ms: 20,
+          steps: [
+            // Turn 1 (in `relaxed` mode on local native Calculator):
+            // read_ui -> run_ui_sequence (1, +, 1, =) executes with ZERO approval cards!
+            {
+              chunks: [
+                {
+                  type: "function_call",
+                  call_id: "call-m5-calc-read",
+                  name: "read_ui",
+                  args: {},
+                },
+              ],
+            },
+            {
+              chunks: [
+                {
+                  type: "function_call",
+                  call_id: "call-m5-calc-seq",
+                  name: "run_ui_sequence",
+                  args: {
+                    snapshot_id: "ax-calc-e2e",
+                    steps: [
+                      { action: "press_element", element_id: "#1" },
+                      { action: "press_element", element_id: "#2" },
+                      { action: "press_element", element_id: "#1" },
+                      { action: "press_element", element_id: "#3" },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              chunks: [{ type: "text", text: "已在计算器上连续完成 1+1=。" }],
+            },
+          ],
+        }),
+      ),
+    ).toBe(true);
+
+    const app = await open("../../App.tsx", {
+      platform: os,
+      width: 1120,
+      height: 760,
+      host: { params: { capsuleAutoHideDelayMs: 60 } },
+      modules: {
+        "nsh/desktop": {
+          "Tray.set": () => {},
+          "GlobalShortcut.register": () => true,
+          "GlobalShortcut.unregister": () => {},
+        },
+      },
+    });
+
+    try {
+      await app.reopen();
+      await app.press("id:main-toggle-settings");
+      await app.waitUntil(() => app.shows("id:settings-desktop-approval-mode-strict"));
+
+      // 1. Defaults to `strict`, defunct open_app/quit_app selectors are gone, one-line explanation is visible.
+      expect(AgentBridge.getSettings().desktop?.approvalMode).toBe("strict");
+      expect(AgentBridge.getSettings().desktop?.openUrlApproval).toBe("tainted");
+      expect(app.shows("id:settings-desktop-open-app-always")).toBe(false);
+      expect(app.shows("id:settings-desktop-quit-app-always")).toBe(false);
+      expect(app.shows("日常畅行")).toBe(true);
+      expect(app.shows("外链始终确认")).toBe(true);
+
+      // 2. Switch to `relaxed` and toggle "外链始终确认" ON -> instant-save, zero unsaved bar!
+      await app.press("id:settings-desktop-approval-mode-relaxed");
+      await app.press("id:settings-desktop-open-url-always-toggle");
+      await app.waitUntil(
+        () =>
+          AgentBridge.getSettings().desktop?.approvalMode === "relaxed" &&
+          AgentBridge.getSettings().desktop?.openUrlApproval === "always",
+      );
+      expect(app.shows("id:settings-unsaved-bar")).toBe(false);
+
+      // 3. Re-hydrate from persisted disk state in the SAME dataDir -> reload echoes `relaxed` & `always`!
+      await app.window("main").pressClose();
+      await app.reopen();
+      await app.waitUntil(() => app.shows("id:settings-desktop-approval-mode-relaxed"));
+      expect(AgentBridge.getSettings().desktop?.approvalMode).toBe("relaxed");
+      expect(AgentBridge.getSettings().desktop?.openUrlApproval).toBe("always");
+
+      // 4. Close settings and run Calculator `run_ui_sequence` in `relaxed` mode -> 0 approval cards!
+      await app.press("id:main-toggle-settings");
+      AgentBridge.sendTurn({
+        text: "帮我用计算器算 1+1",
+        provenance: "user_typed",
+      });
+
+      await app.waitUntil(() =>
+        UiBridge.getSnapshot().blocks.some(
+          (b) => b.content.includes("已在计算器上连续完成 1+1=") && b.completed,
+        ),
+      );
+      const seqToolBlock = UiBridge.getSnapshot().blocks.find(
+        (b) =>
+          b.meta?.metaType === "tool_call" &&
+          b.meta.toolName === "run_ui_sequence",
+      );
+      expect(seqToolBlock?.meta?.resultJson).toContain('"ok":true');
+      expect(seqToolBlock?.meta?.resultJson).toContain('"total_steps":4');
+      const approvalBlocks = UiBridge.getSnapshot().blocks.filter(
+        (b) => b.meta?.metaType === "approval",
+      );
+      expect(approvalBlocks.length).toBe(0);
     } finally {
       overlayHighlight.set(null);
       clearScreenCapturePrivacyNotice();

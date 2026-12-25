@@ -238,6 +238,7 @@ pub trait AgentTool: Send + Sync {
             target_summary,
             text_payload: None,
             high_risk_sink: false,
+            external_content_app: false,
             approval_binding_hash: Some(binding_hash),
             target_rect: None,
         }
@@ -250,10 +251,36 @@ pub trait AgentTool: Send + Sync {
     }
 
     /// Returns `true` when this tool performs a mutating desktop UI control action
-    /// (`focus_and_type`, `press_element`, `submit_element`) counted toward the per-turn
-    /// UI action circuit breaker (`DEFAULT_MAX_UI_ACTIONS_PER_TURN`).
+    /// (`focus_and_type`, `press_element`, `submit_element`, `run_ui_sequence`) counted toward
+    /// the per-turn UI action circuit breaker (`DEFAULT_MAX_UI_ACTIONS_PER_TURN`).
     fn counts_as_ui_action(&self) -> bool {
         false
+    }
+
+    /// Returns the per-call quota weight consumed against `DEFAULT_MAX_UI_ACTIONS_PER_TURN`.
+    ///
+    /// Defaults to `1` when [`Self::counts_as_ui_action`] is `true` and `0` otherwise.
+    /// Multi-step tools such as `run_ui_sequence` override this to return `steps.len()`,
+    /// closing multi-step quota bypasses.
+    fn ui_action_weight(&self, _args: &Value) -> usize {
+        usize::from(self.counts_as_ui_action())
+    }
+
+    /// Returns the number of draft text-writing steps in this call counted toward the per-turn
+    /// tainted anti-stitching ceiling (`>= 2` auto-admitted text writes trigger confirmation).
+    fn staged_text_write_count(
+        &self,
+        _args: &Value,
+        assessment: &ActionRiskAssessment,
+        _user_utterance: &str,
+    ) -> usize {
+        usize::from(
+            assessment.phase == ActionPhase::Stage
+                && assessment
+                    .text_payload
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+        )
     }
 
     /// Optional fast preflight check run BEFORE UI action quota accounting and approval gating.
@@ -263,6 +290,18 @@ pub trait AgentTool: Send + Sync {
     /// consuming the per-turn UI action circuit-breaker quota.
     fn preflight_before_approval(&self, _args: &Value) -> Option<ToolOutput> {
         None
+    }
+
+    /// Context-aware fast preflight check run BEFORE UI action quota accounting and approval
+    /// gating, giving tools access to `ctx.turn_id` for owner-isolated snapshot validation.
+    ///
+    /// Defaults to delegating to [`Self::preflight_before_approval`].
+    fn preflight_before_approval_with_ctx(
+        &self,
+        args: &Value,
+        _ctx: &ToolAssessmentContext,
+    ) -> Option<ToolOutput> {
+        self.preflight_before_approval(args)
     }
 
     /// Human-readable approval card summary used when approval is required.

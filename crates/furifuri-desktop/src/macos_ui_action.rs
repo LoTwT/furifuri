@@ -48,12 +48,12 @@ use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppPolicy};
 use crate::ui_action::{
     ClickFallbackTarget, DEFAULT_HUMAN_ACTIVITY_YIELD_MS, DEFAULT_MODIFIER_POLL_INTERVAL,
     DEFAULT_MODIFIER_RELEASE_WAIT, DEFAULT_POST_APPROVAL_POLL_INTERVAL,
-    DEFAULT_POST_APPROVAL_SETTLE_WAIT, FocusAndTypeOutcome, MAX_CLICK_FALLBACK_DRIFT_PT,
-    MAX_UTF16_CHUNK_UNITS, PressDeliveryMethod, PressElementOutcome, SharedApprovalTimestamp,
-    SubmitElementOutcome, SubmitTarget, TypeDeliveryMethod, UiActionAbort, UiActionExecutor,
-    UiActionTarget, UiInputSafetyProbe, check_human_activity_yield,
-    check_human_activity_yield_with_post_approval, evaluate_click_fallback_coordinate,
-    split_utf16_chunks, wait_for_physical_modifiers_release,
+    DEFAULT_POST_APPROVAL_SETTLE_WAIT, FocusAndTypeOutcome, LiveTargetObservation,
+    MAX_CLICK_FALLBACK_DRIFT_PT, MAX_UTF16_CHUNK_UNITS, PressDeliveryMethod, PressElementOutcome,
+    SharedApprovalTimestamp, SubmitElementOutcome, SubmitTarget, TypeDeliveryMethod, UiActionAbort,
+    UiActionExecutor, UiActionTarget, UiInputSafetyProbe, UiStepExecOptions,
+    check_human_activity_yield, check_human_activity_yield_with_post_approval,
+    evaluate_click_fallback_coordinate, split_utf16_chunks, wait_for_physical_modifiers_release,
 };
 
 const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
@@ -77,8 +77,10 @@ const PHYSICAL_MODIFIER_MASK: u64 = K_CG_EVENT_FLAG_MASK_SHIFT
     | K_CG_EVENT_FLAG_MASK_ALTERNATE
     | K_CG_EVENT_FLAG_MASK_COMMAND;
 
+const K_VK_ANSI_A: u16 = 0x00;
 const K_VK_ANSI_V: u16 = 0x09;
 const K_VK_RETURN: u16 = 0x24;
+const K_VK_DELETE: u16 = 0x33;
 
 const ACTIVATION_CONFIRM_TIMEOUT_MS: u64 = 250;
 const ACTIVATION_CONFIRM_POLL_MS: u64 = 15;
@@ -295,6 +297,7 @@ impl MacOsUiActionExecutor {
         target_bundle_id: Option<&str>,
         target_window_title: &str,
         target_element: Option<&UiActionTarget>,
+        force_zero_grace_yield: bool,
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<ForegroundAppInfo, UiActionAbort> {
@@ -369,13 +372,16 @@ impl MacOsUiActionExecutor {
             cancel_check,
         )?;
 
-        // Gate 5 (HIGH-1): 400ms human activity yield guard. When freshly approved (<= 1000ms),
-        // allows a bounded <= 650ms monotonic quiet-settle wait so GUI clicks on "Allow" settle
-        // cleanly without self-aborting while any new physical input immediately yields.
+        // Gate 5 (HIGH-1 / M5-PR0): 400ms human activity yield guard. When freshly approved
+        // (<= 1000ms) AND NOT forced to zero-grace (step 2..=N of run_ui_sequence), allows a
+        // bounded <= 650ms monotonic quiet-settle wait so GUI clicks on "Allow" settle cleanly
+        // without self-aborting while any new physical input immediately yields.
+        let post_approval_recent =
+            !force_zero_grace_yield && self.approval_ts.is_recently_approved();
         check_human_activity_yield_with_post_approval(
             self.probe.as_ref(),
             DEFAULT_HUMAN_ACTIVITY_YIELD_MS,
-            self.approval_ts.is_recently_approved(),
+            post_approval_recent,
             DEFAULT_POST_APPROVAL_SETTLE_WAIT,
             DEFAULT_POST_APPROVAL_POLL_INTERVAL,
             cancel_check,
@@ -464,11 +470,54 @@ impl UiActionExecutor for MacOsUiActionExecutor {
         })
     }
 
+    fn inspect_live_target(
+        &self,
+        target: &UiActionTarget,
+    ) -> Result<LiveTargetObservation, UiActionAbort> {
+        let frontmost_pid = self.frontmost_app_pid();
+        let window_title = read_frontmost_window_title_if_trusted(target.pid);
+        let live_element_frame = target.handle.as_ref().and_then(read_element_frame);
+        Ok(LiveTargetObservation {
+            frontmost_pid,
+            window_title,
+            live_element_frame,
+        })
+    }
+
+    fn inspect_live_window(&self, pid: i32) -> Result<LiveTargetObservation, UiActionAbort> {
+        let frontmost_pid = self.frontmost_app_pid();
+        let window_title = read_frontmost_window_title_if_trusted(pid);
+        Ok(LiveTargetObservation {
+            frontmost_pid,
+            window_title,
+            live_element_frame: None,
+        })
+    }
+
     fn focus_and_type(
         &self,
         target: &UiActionTarget,
         text: &str,
         submit: bool,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<FocusAndTypeOutcome, UiActionAbort> {
+        self.focus_and_type_with_options(
+            target,
+            text,
+            submit,
+            UiStepExecOptions::default(),
+            sensitive_policy,
+            cancel_check,
+        )
+    }
+
+    fn focus_and_type_with_options(
+        &self,
+        target: &UiActionTarget,
+        text: &str,
+        submit: bool,
+        opts: UiStepExecOptions,
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<FocusAndTypeOutcome, UiActionAbort> {
@@ -478,18 +527,31 @@ impl UiActionExecutor for MacOsUiActionExecutor {
             target.bundle_id.as_deref(),
             &target.window_title,
             Some(target),
+            opts.force_zero_grace_yield,
             sensitive_policy,
             cancel_check,
         )?;
         self.focus_target_element(target, cancel_check)?;
 
         // MEDIUM-4: Mandatory secondary AXSecureTextField check AFTER focus (and any click
-        // fallback) and BEFORE any keyboard injection (unicode_cgevent / paste / Return)!
+        // fallback) and BEFORE any keyboard injection (clear / unicode_cgevent / paste / Return)!
         if is_focused_element_secure_for_pid(target.pid) {
             return Err(UiActionAbort::SecureFieldBlocked(
                 "Post-focus Accessibility check detected AXSecureTextField; refusing text injection."
                     .to_owned(),
             ));
+        }
+
+        if opts.clear_first {
+            check_human_activity_yield(self.probe.as_ref(), DEFAULT_HUMAN_ACTIVITY_YIELD_MS)?;
+            if cancel_check.is_some_and(|c| c()) {
+                return Err(UiActionAbort::Cancelled);
+            }
+            post_tagged_key_combo(K_VK_ANSI_A, K_CG_EVENT_FLAG_MASK_COMMAND)?;
+            post_tagged_key_combo(K_VK_DELETE, 0)?;
+            if sleep_cancellable(Duration::from_millis(20), cancel_check) {
+                return Err(UiActionAbort::Cancelled);
+            }
         }
 
         let pre_value = target.handle.as_ref().and_then(read_ax_string_value);
@@ -572,12 +634,28 @@ impl UiActionExecutor for MacOsUiActionExecutor {
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<PressElementOutcome, UiActionAbort> {
+        self.press_element_with_options(
+            target,
+            UiStepExecOptions::default(),
+            sensitive_policy,
+            cancel_check,
+        )
+    }
+
+    fn press_element_with_options(
+        &self,
+        target: &UiActionTarget,
+        opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<PressElementOutcome, UiActionAbort> {
         self.check_pre_action_gates(
             target.pid,
             &target.app_name,
             target.bundle_id.as_deref(),
             &target.window_title,
             Some(target),
+            opts.force_zero_grace_yield,
             sensitive_policy,
             cancel_check,
         )?;
@@ -616,6 +694,21 @@ impl UiActionExecutor for MacOsUiActionExecutor {
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<SubmitElementOutcome, UiActionAbort> {
+        self.submit_element_with_options(
+            target,
+            UiStepExecOptions::default(),
+            sensitive_policy,
+            cancel_check,
+        )
+    }
+
+    fn submit_element_with_options(
+        &self,
+        target: &SubmitTarget,
+        opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<SubmitElementOutcome, UiActionAbort> {
         let target_pid = target.pid();
         let target_app_name = target.app_name();
         self.check_pre_action_gates(
@@ -624,6 +717,7 @@ impl UiActionExecutor for MacOsUiActionExecutor {
             target.bundle_id(),
             target.window_title(),
             target.as_element_target(),
+            opts.force_zero_grace_yield,
             sensitive_policy,
             cancel_check,
         )?;

@@ -512,10 +512,13 @@ for (const platform of ["macos", "windows"] as const) {
       await app.press("id:main-toggle-settings");
       await app.waitUntil(() => app.shows("id:settings-desktop-screen-capture-toggle"));
 
-      // 1. Before toggle: screenCaptureEnabled is false, quitAppApproval defaults to "always",
+      // 1. Before toggle: screenCaptureEnabled is false, approvalMode defaults to "strict",
+      //    quitAppApproval defaults to "always", defunct quit_app selector is absent,
       //    and sticky unsaved bar is hidden.
       expect(AgentBridge.getSettings().desktop?.screenCaptureEnabled).toBe(false);
+      expect(AgentBridge.getSettings().desktop?.approvalMode).toBe("strict");
       expect(AgentBridge.getSettings().desktop?.quitAppApproval).toBe("always");
+      expect(app.shows("id:settings-desktop-quit-app-tainted")).toBe(false);
       expect(app.shows("id:settings-unsaved-bar")).toBe(false);
 
       // Trigger capture_screen while app toggle is OFF -> returns disabled_in_app_settings with os_permission="granted".
@@ -541,13 +544,13 @@ for (const platform of ["macos", "windows"] as const) {
       await app.waitUntil(() => app.shows("id:settings-unsaved-bar"));
       expect(app.shows("id:settings-unsaved-save-button")).toBe(true);
 
-      // 3. Click ONLY the "允许按需看屏" toggle and quit_app "Tainted" button — DO NOT click Save Settings!
+      // 3. Click ONLY the "允许按需看屏" toggle and global "日常畅行" button — DO NOT click Save Settings!
       await app.press("id:settings-desktop-screen-capture-toggle");
-      await app.press("id:settings-desktop-quit-app-tainted");
+      await app.press("id:settings-desktop-approval-mode-relaxed");
       await app.waitUntil(
         () =>
           AgentBridge.getSettings().desktop?.screenCaptureEnabled === true &&
-          AgentBridge.getSettings().desktop?.quitAppApproval === "tainted",
+          AgentBridge.getSettings().desktop?.approvalMode === "relaxed",
       );
       expect(AgentBridge.getScreenCaptureStatus().enabled).toBe(true);
 
@@ -586,7 +589,8 @@ for (const platform of ["macos", "windows"] as const) {
           !app.shows("id:settings-unsaved-bar"),
       );
       expect(AgentBridge.getSettings().desktop?.screenCaptureEnabled).toBe(true);
-      expect(AgentBridge.getSettings().desktop?.quitAppApproval).toBe("tainted");
+      expect(AgentBridge.getSettings().desktop?.approvalMode).toBe("relaxed");
+      expect(AgentBridge.getSettings().desktop?.quitAppApproval).toBe("always");
     } finally {
       setScreenCaptureNoticeDurationMs(3000);
       clearScreenCapturePrivacyNotice();

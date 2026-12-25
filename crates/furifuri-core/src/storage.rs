@@ -1479,17 +1479,60 @@ fn default_quit_app_approval() -> ApprovalPolicy {
     ApprovalPolicy::Always
 }
 
+/// Global two-tier desktop approval mode persisted inside [`DesktopSettings`].
+///
+/// - [`Self::Strict`] (default): requires confirmation for reversible local commits and
+///   non-user-utterance staged text writes in tainted turns (supports `AppForTurn` lease).
+/// - [`Self::Relaxed`]: auto-allows `open_app`, focus, non-destructive reversible local
+///   `press_element`, and newline/control-free draft `focus_and_type` on local native apps
+///   (`!external_content_app`), while keeping the per-turn anti-stitching ceiling (`>= 2` text
+///   writes forced confirm), external-content app confirmation, L2 confirmation, and L3 red lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopApprovalMode {
+    #[default]
+    Strict,
+    Relaxed,
+}
+
+impl DesktopApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Relaxed => "relaxed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "relaxed" => Some(Self::Relaxed),
+            _ => None,
+        }
+    }
+
+    /// Returns the stricter of two modes (`Strict` dominates `Relaxed`), used for turn-internal
+    /// TOCTOU enforcement (`stricter(turn_start_mode, live_mode)`).
+    pub fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Relaxed, Self::Relaxed) => Self::Relaxed,
+            _ => Self::Strict,
+        }
+    }
+}
+
 /// Non-secret desktop action approval policy & privacy settings persisted inside [`AppSettings`].
 ///
-/// Controls whether deterministic desktop actions (`open_app` / `open_url` / `quit_app`) require
-/// approval only when the LLM context is tainted (`Tainted`) or on every invocation (`Always`),
-/// as well as the opt-in on-demand screen capture master toggle (`screen_capture_enabled`,
-/// strictly `false` by default). `quit_app_approval` defaults to `Always` as a fail-safe.
-/// `ApprovalPolicy::Never` is intentionally disallowed for all three desktop actions so
-/// tainted-context exfiltration / execution / termination guardrails cannot be weakened via settings.
+/// Controls the global two-tier desktop confirmation mode (`approval_mode`: `Strict` / `Relaxed`),
+/// legacy per-tool approval policies (`open_app_approval` / `open_url_approval` / `quit_app_approval`,
+/// retained for backward compatibility with `max(tier_policy, legacy_setting)`), as well as the
+/// opt-in privacy master toggles (`screen_capture_enabled`, `ax_read_enabled`, `ui_control_enabled`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
+    /// Global two-tier confirmation mode (`strict` default, or `relaxed`).
+    #[serde(default)]
+    pub approval_mode: DesktopApprovalMode,
     pub open_app_approval: ApprovalPolicy,
     pub open_url_approval: ApprovalPolicy,
     #[serde(default = "default_quit_app_approval")]
@@ -1500,7 +1543,7 @@ pub struct DesktopSettings {
     /// Opt-in privacy master toggle for read-only Accessibility (`read_ui`) tree reading (default: `false`).
     #[serde(default)]
     pub ax_read_enabled: bool,
-    /// Opt-in privacy master toggle for controlled UI automation (`focus_and_type` / `press_element` / `submit_element`, default: `false`).
+    /// Opt-in privacy master toggle for controlled UI automation (`focus_and_type` / `press_element` / `submit_element` / `run_ui_sequence`, default: `false`).
     #[serde(default)]
     pub ui_control_enabled: bool,
 }
@@ -1539,6 +1582,7 @@ impl DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            approval_mode: DesktopApprovalMode::Strict,
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
@@ -2254,6 +2298,7 @@ mod tests {
         assert_eq!(legacy.provider.effective_summarizer_model(), "gemini-2.5-flash-lite");
         assert_eq!(legacy.voice.api_base_url, None);
         assert_eq!(legacy.desktop, DesktopSettings::default());
+        assert_eq!(legacy.desktop.approval_mode, DesktopApprovalMode::Strict);
         assert_eq!(legacy.desktop.open_app_approval, ApprovalPolicy::Tainted);
         assert_eq!(legacy.desktop.open_url_approval, ApprovalPolicy::Tainted);
         assert_eq!(legacy.desktop.quit_app_approval, ApprovalPolicy::Always);
@@ -2261,7 +2306,29 @@ mod tests {
         assert!(!legacy.desktop.ax_read_enabled);
         assert!(!legacy.desktop.ui_control_enabled);
         assert_eq!(
+            DesktopApprovalMode::Strict.stricter(DesktopApprovalMode::Relaxed),
+            DesktopApprovalMode::Strict
+        );
+        assert_eq!(
+            DesktopApprovalMode::Relaxed.stricter(DesktopApprovalMode::Strict),
+            DesktopApprovalMode::Strict
+        );
+        assert_eq!(
+            DesktopApprovalMode::Relaxed.stricter(DesktopApprovalMode::Relaxed),
+            DesktopApprovalMode::Relaxed
+        );
+        assert_eq!(
+            DesktopApprovalMode::parse("strict"),
+            Some(DesktopApprovalMode::Strict)
+        );
+        assert_eq!(
+            DesktopApprovalMode::parse("RELAXED"),
+            Some(DesktopApprovalMode::Relaxed)
+        );
+        assert_eq!(DesktopApprovalMode::parse("autonomous"), None);
+        assert_eq!(
             DesktopSettings {
+                approval_mode: DesktopApprovalMode::Strict,
                 open_app_approval: ApprovalPolicy::Never,
                 open_url_approval: ApprovalPolicy::Never,
                 quit_app_approval: ApprovalPolicy::Never,
@@ -2273,6 +2340,7 @@ mod tests {
             DesktopSettings::default()
         );
         assert!(DesktopSettings {
+            approval_mode: DesktopApprovalMode::Strict,
             open_app_approval: ApprovalPolicy::Never,
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Always,
@@ -2283,6 +2351,7 @@ mod tests {
         .validate()
         .is_err());
         assert!(DesktopSettings {
+            approval_mode: DesktopApprovalMode::Strict,
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Tainted,
             quit_app_approval: ApprovalPolicy::Never,
@@ -2293,6 +2362,7 @@ mod tests {
         .validate()
         .is_err());
         assert!(DesktopSettings {
+            approval_mode: DesktopApprovalMode::Relaxed,
             open_app_approval: ApprovalPolicy::Tainted,
             open_url_approval: ApprovalPolicy::Always,
             quit_app_approval: ApprovalPolicy::Tainted,

@@ -1974,6 +1974,9 @@ export async function saveSettings(
         ? {
             ...normalizeDesktopSettings(prevSettings.desktop),
             ...next.desktop,
+            approvalMode:
+              next.desktop.approvalMode ??
+              normalizeDesktopSettings(prevSettings.desktop).approvalMode,
           }
         : prevSettings.desktop,
     ),

@@ -16,17 +16,17 @@ use furifuri_core::{
     ApprovalGrantScope, ApprovalPolicy, ApprovalStatus, BlobRefRecord, BlobStore, BlockKind,
     BlockMeta, BlockRole, CancelPolicy, ConcurrencyPolicy, ContentPart, ControlAction,
     ConversationAgentEvent, ConversationItem, ConversationStore, DEFAULT_MEMORY_CATEGORY,
-    ForegroundContext, InFlightTurnState, InputAxis, InputProvenance, InterruptReason,
-    InterruptedTurnClosure, InterruptedTurnInfo, ItemContent, ItemRole, MAX_MEMORY_CATEGORY_CHARS,
-    MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MemoryRecord, MemoryStore, ModelTier,
-    OutputSafetyMode, OverlayAxis, OverlayRect, PendingApproval, PendingToolCall, PersonaSettings,
-    RunAxis, SecretKey, SecretStore, SettingsStore, SpeechAxis, StateAxesSnapshot, StorageError,
-    TaskSource, TaskStatus, TaskSummary, TurnFailureKind, TurnInput, TurnIntent, TurnRecord,
-    TurnStatus, TurnStatusUpdate, UsageStats, close_interrupted_turn,
-    compute_approval_binding_hash, extract_app_display_label, floor_char_boundary,
-    is_bidi_control, is_eligible_for_app_for_turn_lease, is_high_risk_sink_app,
-    is_user_utterance_substring, resolve_app_lease_key, sanitize_multiline_text,
-    sanitize_single_line_text,
+    DesktopApprovalMode, ForegroundContext, InFlightTurnState, InputAxis, InputProvenance,
+    InterruptReason, InterruptedTurnClosure, InterruptedTurnInfo, ItemContent, ItemRole,
+    MAX_MEMORY_CATEGORY_CHARS, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_KEY_CHARS, MemoryRecord,
+    MemoryStore, ModelTier, OutputSafetyMode, OverlayAxis, OverlayRect, PendingApproval,
+    PendingToolCall, PersonaSettings, RunAxis, SecretKey, SecretStore, SettingsStore, SpeechAxis,
+    StateAxesSnapshot, StorageError, TaskSource, TaskStatus, TaskSummary, TurnFailureKind,
+    TurnInput, TurnIntent, TurnRecord, TurnStatus, TurnStatusUpdate, UsageStats,
+    close_interrupted_turn, compute_approval_binding_hash, extract_app_display_label,
+    floor_char_boundary, is_bidi_control, is_eligible_for_app_for_turn_lease,
+    is_high_risk_sink_app, is_user_utterance_substring, resolve_app_lease_key,
+    sanitize_multiline_text, sanitize_single_line_text,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -357,9 +357,10 @@ pub fn format_foreground_context(fg: &ForegroundContext) -> Option<String> {
 
 /// Default maximum model->tool->model iterations per turn before failing safely.
 pub const DEFAULT_MAX_TOOL_STEPS: usize = 20;
-/// Default maximum mutating UI control actions (`focus_and_type` / `press_element` / `submit_element`)
-/// permitted per turn before tripping the `ui_action_limit_reached` circuit breaker.
-pub const DEFAULT_MAX_UI_ACTIONS_PER_TURN: usize = 8;
+/// Default maximum mutating UI control actions (`focus_and_type` / `press_element` /
+/// `submit_element` / `run_ui_sequence` weighted by step count) permitted per turn before
+/// tripping the `ui_action_limit_reached` circuit breaker.
+pub const DEFAULT_MAX_UI_ACTIONS_PER_TURN: usize = 16;
 /// Consecutive identical no-progress tool call threshold before tripping the loop circuit breaker.
 pub const DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT: usize = 3;
 /// Maximum automatic re-confirmations allowed if approval binding hash drifts after approval.
@@ -375,31 +376,58 @@ pub struct ApprovalEvaluation {
     pub assessment: ActionRiskAssessment,
 }
 
-/// Evaluates whether a specific tool call requires explicit user confirmation under the M4
-/// dynamic per-call risk matrix:
-/// - `ReadOnly`: follows the tool's declared `ApprovalPolicy` (default no prompt; `Always` prompts;
-///   `Tainted` prompts only when `is_tainted`).
-/// - Mandatory high-risk triggers (whenever `phase != ReadOnly` or `policy == Always`):
-///   - `policy == ApprovalPolicy::Always`
-///   - `assessment.high_risk_sink` (terminals, password managers, system settings)
-///   - `assessment.risk.reversibility == ActionReversibility::Irreversible`
-///   - `assessment.phase == ActionPhase::Commit && assessment.risk.egress == ActionEgress::External`
-/// - `Commit`: requires approval whenever `is_tainted || risk.egress == External || policy == Always`.
-/// - `Stage` (non-high-risk app focus / draft text):
-///   - clean context -> auto-execute;
-///   - tainted context -> if `text_payload` is non-empty and NOT a substring of `user_utterance`
-///     (`!is_user_utterance_substring`), require approval; otherwise (user's own dictated text or
-///     pure focus) auto-execute without approval fatigue.
+/// Evaluates whether a specific tool call requires explicit user confirmation under the
+/// default [`DesktopApprovalMode::Strict`] policy.
+///
+/// Convenience wrapper around [`evaluate_tool_approval_requirement_with_mode`].
 pub fn evaluate_tool_approval_requirement(
+    tool_name: &str,
+    policy: ApprovalPolicy,
+    assessment: ActionRiskAssessment,
+    is_tainted: bool,
+    user_utterance: &str,
+) -> ApprovalEvaluation {
+    evaluate_tool_approval_requirement_with_mode(
+        tool_name,
+        policy,
+        assessment,
+        is_tainted,
+        user_utterance,
+        DesktopApprovalMode::Strict,
+    )
+}
+
+/// Evaluates whether a specific tool call requires explicit user confirmation under the
+/// centralized two-tier global permission model (`Strict` / `Relaxed`) + external-content-app
+/// distinction and legacy config convergence (`max(tier_policy, legacy_setting)`):
+///
+/// - **L3 Red Line (never relaxed, never leasable)**: `high_risk_sink` (terminals, IDEs with
+///   integrated terminals, password managers, system settings, terminal-like targets).
+/// - **Legacy convergence**: `policy == ApprovalPolicy::Always` is NEVER silently relaxed.
+/// - **L2 (never relaxed, never leasable)**: `Irreversible`, `ActionEgress::External` in
+///   tainted turns (and `Commit + External` even clean), `submit_element`, destructive buttons,
+///   `quit_app`, newline/control-char text payloads.
+/// - **Tainted + External Content App (`external_content_app == true`)**: BOTH `Strict` and
+///   `Relaxed` require confirmation (reversible local actions still support `AppForTurn`).
+/// - **Tainted + Local Native App (`!external_content_app`, `Reversible`, `Local`)**:
+///   - `Strict`: reversible local `Commit` and non-user-utterance `Stage` require confirmation;
+///   - `Relaxed`: `open_app`, focus, non-destructive reversible local `press_element`, and
+///     newline/control-free draft `focus_and_type` auto-allow (0 prompts), while runtime
+///     still enforces the per-turn anti-stitching ceiling (`>= 2` text writes forced confirm).
+pub fn evaluate_tool_approval_requirement_with_mode(
     tool_name: &str,
     policy: ApprovalPolicy,
     mut assessment: ActionRiskAssessment,
     is_tainted: bool,
     user_utterance: &str,
+    approval_mode: DesktopApprovalMode,
 ) -> ApprovalEvaluation {
     let effective_high_risk_sink = assessment.high_risk_sink
         || is_high_risk_sink_app(
-            assessment.target_app_id.as_deref().or(assessment.target_app.as_deref()),
+            assessment
+                .target_app_id
+                .as_deref()
+                .or(assessment.target_app.as_deref()),
             assessment.target_app.as_deref(),
         );
     assessment.high_risk_sink = effective_high_risk_sink;
@@ -420,6 +448,10 @@ pub fn evaluate_tool_approval_requirement(
         });
     assessment.approval_binding_hash = Some(binding_hash.clone());
 
+    let is_relaxed_local_native = approval_mode == DesktopApprovalMode::Relaxed
+        && !assessment.external_content_app
+        && assessment.risk.egress == ActionEgress::Local;
+
     let (requires_approval, risk_reason, tainted_triggered) = match assessment.phase {
         ActionPhase::ReadOnly => match policy {
             ApprovalPolicy::Always => (true, Some("高危操作确认".to_owned()), false),
@@ -438,6 +470,16 @@ pub fn evaluate_tool_approval_requirement(
             } else if is_tainted {
                 if assessment.risk.egress == ActionEgress::External {
                     (true, Some("受外部内容影响 · 外部访问确认".to_owned()), true)
+                } else if assessment.external_content_app {
+                    (
+                        true,
+                        Some("受外部内容影响 · 外部内容应用确认".to_owned()),
+                        true,
+                    )
+                } else if is_relaxed_local_native {
+                    // Relaxed mode on local native apps auto-allows newline/control-free draft
+                    // typing; per-turn anti-stitching (`>= 2` text writes) still escalates in runtime.
+                    (false, None, false)
                 } else {
                     // [M4-PR1 R1] Never pre-trim `text_payload`: any non-empty payload (including
                     // raw whitespace/newlines/control chars like " ", "\n", "\r", "\t") must pass
@@ -475,7 +517,17 @@ pub fn evaluate_tool_approval_requirement(
             } else if policy == ApprovalPolicy::Always {
                 (true, Some("高危操作确认".to_owned()), false)
             } else if is_tainted {
-                (true, Some("受外部内容影响".to_owned()), true)
+                if assessment.external_content_app {
+                    (
+                        true,
+                        Some("受外部内容影响 · 外部内容应用确认".to_owned()),
+                        true,
+                    )
+                } else if is_relaxed_local_native {
+                    (false, None, false)
+                } else {
+                    (true, Some("受外部内容影响".to_owned()), true)
+                }
             } else {
                 (false, None, false)
             }
@@ -2618,18 +2670,22 @@ struct TurnExecutionTracker {
     conversation_id: String,
     turn_id: String,
     is_background: bool,
+    /// Snapshot of `DesktopSettings::approval_mode` taken at turn start for TOCTOU defense:
+    /// every tool evaluation uses `turn_start_approval_mode.stricter(live_mode)` so tightening
+    /// `Relaxed -> Strict` applies immediately while relaxing `Strict -> Relaxed` takes effect
+    /// only on the next turn.
+    turn_start_approval_mode: DesktopApprovalMode,
     tainted_by_input_or_tool: bool,
     active_foreground: Option<ForegroundContext>,
     /// Trusted user utterances accumulated in this turn (excludes untrusted provenances such as
     /// `UserPaste` / `UserFileDrop` / `ScreenCapture` / `SystemEvent` / `ToolOutput`).
     user_utterance: String,
-    /// Number of auto-admitted (non-prompted) `ActionPhase::Stage` calls carrying non-empty
-    /// `text_payload` already allowed in this tainted turn. Any 2nd+ such call (same-step
-    /// parallel or cross-step serial) is forcibly escalated to user approval to prevent
-    /// multi-fragment payload stitching.
+    /// Number of auto-admitted (non-prompted) draft text writes already allowed in this tainted
+    /// turn. Any 2nd+ such write (parallel, serial, or multi-step inside `run_ui_sequence`) is
+    /// forcibly escalated to user approval to prevent multi-fragment payload stitching.
     tainted_auto_staged_text_count: usize,
-    /// Number of mutating UI control actions (`counts_as_ui_action() == true`) already executed
-    /// in this turn (bounded by `AgentRuntimeConfig::max_ui_actions_per_turn`, default 8).
+    /// Weighted count of mutating UI control actions (`ui_action_weight`) already executed
+    /// in this turn (bounded by `AgentRuntimeConfig::max_ui_actions_per_turn`, default 16).
     executed_ui_actions: usize,
     /// Canonical normalized lowercase keys of ordinary non-high-risk apps granted an
     /// `ApprovalGrantScope::AppForTurn` lease for this turn only (automatically destroyed
@@ -2650,6 +2706,7 @@ impl TurnExecutionTracker {
         conversation_id: String,
         turn_id: String,
         is_background: bool,
+        turn_start_approval_mode: DesktopApprovalMode,
         tainted_by_input_or_tool: bool,
         active_foreground: Option<ForegroundContext>,
         initial_user_utterance: String,
@@ -2658,6 +2715,7 @@ impl TurnExecutionTracker {
             conversation_id,
             turn_id,
             is_background,
+            turn_start_approval_mode,
             tainted_by_input_or_tool,
             active_foreground,
             user_utterance: initial_user_utterance,
@@ -2748,10 +2806,16 @@ async fn execute_foreground_turn(
     } else {
         initial_input.primary_text()
     };
+    let turn_start_approval_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
     let mut tracker = TurnExecutionTracker::new(
         conversation_id.clone(),
         turn_record.id.clone(),
         false,
+        turn_start_approval_mode,
         is_turn_input_tainted(&initial_input),
         initial_input.foreground.clone(),
         initial_utterance,
@@ -2803,10 +2867,16 @@ async fn execute_background_turn(
     } else {
         initial_input.primary_text()
     };
+    let turn_start_approval_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
     let mut tracker = TurnExecutionTracker::new(
         conversation_id,
         turn_record.id.clone(),
         true,
+        turn_start_approval_mode,
         is_turn_input_tainted(&initial_input),
         initial_input.foreground.clone(),
         initial_utterance,
@@ -2854,30 +2924,45 @@ enum ApprovalGateOutcome {
     Interrupted(TurnOutcome),
 }
 
-/// [M4-PR1 R1] Enforces at most one auto-admitted (non-prompted) `ActionPhase::Stage` call
-/// carrying non-empty `text_payload` per tainted turn; the 2nd and subsequent calls (parallel
-/// or serial) are forcibly escalated to user confirmation to prevent fragment-stitching bypasses.
+/// Computes the effective approval mode for a tool evaluation inside an active turn:
+/// `turn_start_mode.stricter(live_mode)`. Tightening `Relaxed -> Strict` applies immediately;
+/// relaxing `Strict -> Relaxed` applies only to the next turn.
+fn resolve_effective_approval_mode(
+    inner: &RuntimeInner,
+    turn_start_mode: DesktopApprovalMode,
+) -> DesktopApprovalMode {
+    let live_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
+    turn_start_mode.stricter(live_mode)
+}
+
+/// [M4-PR1 R1 / M5-PR0] Enforces at most one auto-admitted (non-prompted) draft text write per
+/// tainted turn; any 2nd+ text write (parallel, serial, or multi-step inside `run_ui_sequence`)
+/// is forcibly escalated to user confirmation to prevent fragment-stitching bypasses.
 fn maybe_escalate_repeated_tainted_stage_text(
     eval: &mut ApprovalEvaluation,
+    text_writes: usize,
     effective_tainted: bool,
     tracker: &mut TurnExecutionTracker,
 ) {
-    let has_non_empty_stage_text = effective_tainted
-        && eval.assessment.phase == ActionPhase::Stage
-        && eval
-            .assessment
-            .text_payload
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-    if !has_non_empty_stage_text || eval.requires_approval {
+    if !effective_tainted || text_writes == 0 || eval.requires_approval {
         return;
     }
-    if tracker.tainted_auto_staged_text_count >= 1 {
+    if tracker
+        .tainted_auto_staged_text_count
+        .saturating_add(text_writes)
+        >= 2
+    {
         eval.requires_approval = true;
         eval.tainted_triggered = true;
         eval.risk_reason = Some("受外部内容影响 · 多次连续填字需确认".to_owned());
     } else {
-        tracker.tainted_auto_staged_text_count += 1;
+        tracker.tainted_auto_staged_text_count = tracker
+            .tainted_auto_staged_text_count
+            .saturating_add(text_writes);
     }
 }
 
@@ -3226,11 +3311,13 @@ async fn run_tool_approval_gate(
                         });
                     }
 
-                    // [MEDIUM-1] Re-run fast preflight immediately after user approval (e.g. AX
-                    // snapshot expired while waiting): short-circuit cleanly with the structured
-                    // preflight output instead of surfacing a doomed empty reconfirmation card or
-                    // minting an AppForTurn lease against a stale target.
-                    if let Some(preflight_out) = tool.preflight_before_approval(&fc.args) {
+                    // [MEDIUM-1 / M5-PR0] Re-run context-aware fast preflight immediately after
+                    // user approval (e.g. AX snapshot expired or owner mismatch while waiting):
+                    // short-circuit cleanly with the structured preflight output instead of
+                    // surfacing a doomed empty reconfirmation card or minting an AppForTurn lease.
+                    if let Some(preflight_out) =
+                        tool.preflight_before_approval_with_ctx(&fc.args, assessment_ctx)
+                    {
                         return Ok(ApprovalGateOutcome::Denied(preflight_out));
                     }
 
@@ -3238,13 +3325,16 @@ async fn run_tool_approval_gate(
                     // Immediately re-assess before entering `execute`. If target app, target
                     // control summary, or text payload drifted after confirmation, refuse
                     // execution and require fresh user confirmation.
+                    let effective_mode =
+                        resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
                     let recheck_assessment = tool.assess_call(&fc.args, assessment_ctx);
-                    let mut recheck_eval = evaluate_tool_approval_requirement(
+                    let mut recheck_eval = evaluate_tool_approval_requirement_with_mode(
                         tool.name(),
                         tool.approval_policy(),
                         recheck_assessment,
                         effective_tainted,
                         &tracker.user_utterance,
+                        effective_mode,
                     );
                     if recheck_eval.binding_hash == approved_binding_hash {
                         if scope == ApprovalGrantScope::AppForTurn
@@ -3880,10 +3970,13 @@ async fn run_turn_body(
                 continue;
             };
 
-            // Fast preflight validation runs BEFORE UI action quota accounting and approval
-            // gating so stale/missing AX snapshots or invalid parameters fail fast without
-            // surfacing empty approval cards or consuming the per-turn 8-action budget.
-            if let Some(preflight_output) = tool.preflight_before_approval(&fc.args) {
+            // Context-aware fast preflight validation runs BEFORE UI action quota accounting
+            // and approval gating so missing/stale/cross-turn AX snapshots or unresolvable
+            // apps fail fast without surfacing empty approval cards or consuming quota.
+            let preflight_ctx = make_assessment_ctx(effective_tainted);
+            if let Some(preflight_output) =
+                tool.preflight_before_approval_with_ctx(&fc.args, &preflight_ctx)
+            {
                 slot_results[idx] = Some(SlotToolResult::Immediate {
                     output: preflight_output,
                     tainted_context: false,
@@ -3901,7 +3994,7 @@ async fn run_turn_body(
         // Phase 1: Taint-producing tools evaluated first when context starts clean.
         let max_ui_actions = inner.config.max_ui_actions_per_turn;
         let mut step_admitted_ui_actions: usize = 0;
-        let make_ui_limit_output = |tool_name: &str, executed: usize| ToolOutput {
+        let make_ui_limit_output = |tool_name: &str, executed: usize, requested: usize| ToolOutput {
             response: json!({
                 "ok": false,
                 "status": "ui_action_limit_reached",
@@ -3909,8 +4002,9 @@ async fn run_turn_body(
                 "tool_name": tool_name,
                 "limit": max_ui_actions,
                 "executed": executed,
+                "requested_weight": requested,
                 "error": format!(
-                    "单轮 UI 操控动作已达上限（{max_ui_actions} 次），已熔断拦截 `{tool_name}`。请停止继续操控并向用户汇报当前进度。"
+                    "单轮 UI 操控动作已达上限（{max_ui_actions} 次，当前已用 {executed} 次，本次需 {requested} 次），已熔断拦截 `{tool_name}`。请停止继续操控并向用户汇报当前进度。"
                 ),
             }),
             is_error: true,
@@ -3919,40 +4013,45 @@ async fn run_turn_body(
 
         for (idx, tool) in phase1_taint_producers {
             let fc = &step_calls[idx].0;
-            if tool.counts_as_ui_action()
-                && tracker
-                    .executed_ui_actions
-                    .saturating_add(step_admitted_ui_actions)
-                    >= max_ui_actions
-            {
+            let weight = tool.ui_action_weight(&fc.args);
+            let used_so_far = tracker
+                .executed_ui_actions
+                .saturating_add(step_admitted_ui_actions);
+            if weight > 0 && used_so_far.saturating_add(weight) > max_ui_actions {
                 slot_results[idx] = Some(SlotToolResult::Immediate {
-                    output: make_ui_limit_output(
-                        &fc.name,
-                        tracker
-                            .executed_ui_actions
-                            .saturating_add(step_admitted_ui_actions),
-                    ),
+                    output: make_ui_limit_output(&fc.name, used_so_far, weight),
                     tainted_context: false,
                 });
                 continue;
             }
             let assessment_ctx = make_assessment_ctx(effective_tainted);
-            let mut eval = evaluate_tool_approval_requirement(
+            let effective_mode =
+                resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
+            let assessment = tool.assess_call(&fc.args, &assessment_ctx);
+            let text_writes =
+                tool.staged_text_write_count(&fc.args, &assessment, &tracker.user_utterance);
+            let mut eval = evaluate_tool_approval_requirement_with_mode(
                 tool.name(),
                 tool.approval_policy(),
-                tool.assess_call(&fc.args, &assessment_ctx),
+                assessment,
                 effective_tainted,
                 &tracker.user_utterance,
+                effective_mode,
             );
-            maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
+            maybe_escalate_repeated_tainted_stage_text(
+                &mut eval,
+                text_writes,
+                effective_tainted,
+                tracker,
+            );
             let covered_by_lease = eval.requires_approval
                 && is_covered_by_app_for_turn_lease(&eval, &tracker.approved_apps_for_turn);
             if !eval.requires_approval || covered_by_lease {
                 if tool.taints_context() {
                     effective_tainted = true;
                 }
-                if tool.counts_as_ui_action() {
-                    step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
+                if weight > 0 {
+                    step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(weight);
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
                 let bound_hash = covered_by_lease.then_some(eval.binding_hash);
@@ -3976,8 +4075,9 @@ async fn run_turn_body(
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
-                        if tool.counts_as_ui_action() {
-                            step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
+                        if weight > 0 {
+                            step_admitted_ui_actions =
+                                step_admitted_ui_actions.saturating_add(weight);
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
                         ready_to_run.push((idx, tool, Some(approved_hash)));
@@ -3996,32 +4096,37 @@ async fn run_turn_body(
         // Phase 2: All remaining tools evaluated in exact `step_calls` order against final `effective_tainted`.
         for (idx, tool) in phase2_ordered {
             let fc = &step_calls[idx].0;
-            if tool.counts_as_ui_action()
-                && tracker
-                    .executed_ui_actions
-                    .saturating_add(step_admitted_ui_actions)
-                    >= max_ui_actions
-            {
+            let weight = tool.ui_action_weight(&fc.args);
+            let used_so_far = tracker
+                .executed_ui_actions
+                .saturating_add(step_admitted_ui_actions);
+            if weight > 0 && used_so_far.saturating_add(weight) > max_ui_actions {
                 slot_results[idx] = Some(SlotToolResult::Immediate {
-                    output: make_ui_limit_output(
-                        &fc.name,
-                        tracker
-                            .executed_ui_actions
-                            .saturating_add(step_admitted_ui_actions),
-                    ),
+                    output: make_ui_limit_output(&fc.name, used_so_far, weight),
                     tainted_context: false,
                 });
                 continue;
             }
             let assessment_ctx = make_assessment_ctx(effective_tainted);
-            let mut eval = evaluate_tool_approval_requirement(
+            let effective_mode =
+                resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
+            let assessment = tool.assess_call(&fc.args, &assessment_ctx);
+            let text_writes =
+                tool.staged_text_write_count(&fc.args, &assessment, &tracker.user_utterance);
+            let mut eval = evaluate_tool_approval_requirement_with_mode(
                 tool.name(),
                 tool.approval_policy(),
-                tool.assess_call(&fc.args, &assessment_ctx),
+                assessment,
                 effective_tainted,
                 &tracker.user_utterance,
+                effective_mode,
             );
-            maybe_escalate_repeated_tainted_stage_text(&mut eval, effective_tainted, tracker);
+            maybe_escalate_repeated_tainted_stage_text(
+                &mut eval,
+                text_writes,
+                effective_tainted,
+                tracker,
+            );
             let covered_by_lease = eval.requires_approval
                 && is_covered_by_app_for_turn_lease(&eval, &tracker.approved_apps_for_turn);
             if eval.requires_approval && !covered_by_lease {
@@ -4043,8 +4148,9 @@ async fn run_turn_body(
                         if tool.taints_context() {
                             effective_tainted = true;
                         }
-                        if tool.counts_as_ui_action() {
-                            step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
+                        if weight > 0 {
+                            step_admitted_ui_actions =
+                                step_admitted_ui_actions.saturating_add(weight);
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
                         ready_to_run.push((idx, tool, Some(approved_hash)));
@@ -4061,8 +4167,8 @@ async fn run_turn_body(
                 if tool.taints_context() {
                     effective_tainted = true;
                 }
-                if tool.counts_as_ui_action() {
-                    step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(1);
+                if weight > 0 {
+                    step_admitted_ui_actions = step_admitted_ui_actions.saturating_add(weight);
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
                 let bound_hash = covered_by_lease.then_some(eval.binding_hash);
@@ -4078,24 +4184,29 @@ async fn run_turn_body(
             let mut parallel_drift_reconfirm_counts: HashMap<usize, usize> = HashMap::new();
             loop {
                 let assessment_ctx = make_assessment_ctx(effective_tainted);
+                let effective_mode =
+                    resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
                 let mut preflight_failed: Option<(usize, usize, ToolOutput)> = None;
                 let mut drifted: Option<(usize, Option<String>, ApprovalEvaluation)> = None;
                 for (pos, (idx, tool, approved_hash)) in ready_to_run.iter().enumerate() {
                     let fc = &step_calls[*idx].0;
-                    // [MEDIUM-1] Re-run fast preflight before TOCTOU drift re-check so a sibling
-                    // whose snapshot expired during parallel approval wait fails fast cleanly
-                    // without popping a doomed empty reconfirmation card.
-                    if let Some(preflight_out) = tool.preflight_before_approval(&fc.args) {
+                    // [MEDIUM-1 / M5-PR0] Re-run context-aware fast preflight before TOCTOU drift
+                    // re-check so a sibling whose snapshot expired during parallel approval wait
+                    // fails fast cleanly without popping a doomed empty reconfirmation card.
+                    if let Some(preflight_out) =
+                        tool.preflight_before_approval_with_ctx(&fc.args, &assessment_ctx)
+                    {
                         preflight_failed = Some((pos, *idx, preflight_out));
                         break;
                     }
                     let recheck_assessment = tool.assess_call(&fc.args, &assessment_ctx);
-                    let recheck_eval = evaluate_tool_approval_requirement(
+                    let recheck_eval = evaluate_tool_approval_requirement_with_mode(
                         tool.name(),
                         tool.approval_policy(),
                         recheck_assessment,
                         effective_tainted,
                         &tracker.user_utterance,
+                        effective_mode,
                     );
                     match approved_hash.as_deref() {
                         Some(expected_hash) if recheck_eval.binding_hash != expected_hash => {
@@ -4304,10 +4415,10 @@ async fn run_turn_body(
                 slot_results[idx] = Some(outcome);
             }
 
-            let ui_actions_executed = ready_to_run
+            let ui_actions_executed: usize = ready_to_run
                 .iter()
-                .filter(|(_, tool, _)| tool.counts_as_ui_action())
-                .count();
+                .map(|(idx, tool, _)| tool.ui_action_weight(&step_calls[*idx].0.args))
+                .sum();
             tracker.executed_ui_actions = tracker
                 .executed_ui_actions
                 .saturating_add(ui_actions_executed);

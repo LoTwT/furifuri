@@ -325,6 +325,10 @@ pub struct ActionRiskAssessment {
     pub text_payload: Option<String>,
     /// Whether the target application is a high-risk sink (terminal, password manager, system settings).
     pub high_risk_sink: bool,
+    /// Whether the target belongs to an external-content application (browser, IM, mail,
+    /// Electron/web host) or resides inside an `AXWebArea` web rendering subtree.
+    #[serde(default)]
+    pub external_content_app: bool,
     /// Deterministic binding hash over `(tool_name, target_app, target_summary, text_payload)`
     /// preventing target or text drift between approval and execution.
     pub approval_binding_hash: Option<String>,
@@ -1427,6 +1431,7 @@ mod tests {
             target_summary: Some("点击 1".into()),
             text_payload: None,
             high_risk_sink: false,
+            external_content_app: false,
             approval_binding_hash: None,
             target_rect: None,
         };
