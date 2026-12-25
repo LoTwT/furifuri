@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use furifuri_agent::{
     AgentError, AgentTool, ToolAssessmentContext, ToolContext, ToolOutput, ToolRegistry,
@@ -20,8 +20,12 @@ use serde_json::{Value, json};
 
 use crate::app_index::{AppEntry, AppResolution, resolve_app_query, sanitize_summary_text};
 use crate::ax::{
-    AxElementSnapshot, AxPermissionStatus, AxReadBudget, AxReaderExecutor, AxWindowSnapshot,
-    MAX_AX_BUNDLE_ID_CHARS, sanitize_ax_snapshot, sanitize_ax_text,
+    AxPermissionStatus, AxReadBudget, AxReaderExecutor, MAX_AX_BUNDLE_ID_CHARS,
+    is_external_content_app, sanitize_ax_snapshot, sanitize_ax_text,
+};
+pub use crate::ax::{
+    DEFAULT_AX_SNAPSHOT_CACHE_CAPACITY, DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, SharedAxSnapshotCache,
 };
 use crate::error::DesktopError;
 use crate::executor::{
@@ -53,236 +57,9 @@ pub const MAX_HIGHLIGHT_DURATION_MS: u64 = 8000;
 /// Maximum Unicode character length for sanitized highlight overlay labels (`80`).
 pub const MAX_HIGHLIGHT_LABEL_CHARS: usize = 80;
 
-/// Maximum age (`60s`) before a cached `read_ui` snapshot is rejected as `stale_snapshot`
-/// by mutating UI control tools (`focus_and_type` / `press_element` / `submit_element`).
-pub const DEFAULT_AX_SNAPSHOT_MAX_AGE_MS: u64 = 60_000;
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis() as u64
-}
-
-#[derive(Debug, Clone)]
-struct CachedAxSnapshotEntry {
-    snapshot: AxWindowSnapshot,
-    captured_at_ms: u64,
-    #[cfg(target_os = "macos")]
-    handles: std::collections::HashMap<String, crate::macos_ax::OwnedAxElement>,
-}
-
-/// Thread-safe single-slot cache holding the latest sanitized [`AxWindowSnapshot`]
-/// produced by `read_ui`, its capture timestamp (`captured_at_ms`), and on macOS its
-/// retained `HashMap<String, OwnedAxElement>` handle table.
-///
-/// Calling [`Self::clear`] (on toggle-off, conversation create/switch/delete) drops the
-/// cached snapshot and releases all macOS `OwnedAxElement` CoreFoundation references.
-#[derive(Debug, Clone, Default)]
-pub struct SharedAxSnapshotCache {
-    inner: Arc<Mutex<Option<CachedAxSnapshotEntry>>>,
-}
-
-impl SharedAxSnapshotCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn store(&self, snapshot: AxWindowSnapshot) {
-        self.store_with_captured_at(snapshot, now_unix_ms());
-    }
-
-    pub fn store_with_captured_at(&self, snapshot: AxWindowSnapshot, captured_at_ms: u64) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedAxSnapshotEntry {
-            snapshot,
-            captured_at_ms,
-            #[cfg(target_os = "macos")]
-            handles: std::collections::HashMap::new(),
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn store_with_handles(
-        &self,
-        snapshot: AxWindowSnapshot,
-        handles: std::collections::HashMap<String, crate::macos_ax::OwnedAxElement>,
-    ) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedAxSnapshotEntry {
-            snapshot,
-            captured_at_ms: now_unix_ms(),
-            handles,
-        });
-    }
-
-    pub fn latest(&self) -> Option<AxWindowSnapshot> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|entry| entry.snapshot.clone())
-    }
-
-    pub fn captured_at_ms(&self) -> Option<u64> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|entry| entry.captured_at_ms)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn lookup_handle(
-        &self,
-        snapshot_id: &str,
-        element_id: &str,
-    ) -> Option<crate::macos_ax::OwnedAxElement> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.as_ref()?;
-        if entry.snapshot.snapshot_id != snapshot_id {
-            return None;
-        }
-        entry.handles.get(element_id.trim()).cloned()
-    }
-
-    pub fn clear(&self) {
-        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    }
-
-    /// Resolves `element_id` (and optional `snapshot_id` guard) against the cached latest snapshot.
-    pub fn lookup_element(
-        &self,
-        element_id: &str,
-        expected_snapshot_id: Option<&str>,
-    ) -> Result<(String, AxElementSnapshot), (&'static str, String)> {
-        let Some(snapshot) = self.latest() else {
-            return Err((
-                "snapshot_not_found",
-                "No cached read_ui snapshot is available. Call read_ui first or supply an explicit rect."
-                    .to_owned(),
-            ));
-        };
-        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
-            && snapshot.snapshot_id != expected
-        {
-            return Err((
-                "snapshot_mismatch",
-                format!(
-                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
-                    snapshot.snapshot_id
-                ),
-            ));
-        }
-        let target_id = element_id.trim();
-        let Some(elem) = snapshot
-            .elements
-            .iter()
-            .find(|e| e.element_id == target_id)
-            .cloned()
-        else {
-            return Err((
-                "element_not_found",
-                format!(
-                    "Element `{target_id}` was not found in latest snapshot `{}`.",
-                    snapshot.snapshot_id
-                ),
-            ));
-        };
-        Ok((snapshot.snapshot_id, elem))
-    }
-
-    /// Returns the latest cached [`AxWindowSnapshot`] while enforcing `max_age_ms` staleness
-    /// and optional `expected_snapshot_id` guard (used by targetless `submit_element`).
-    pub fn lookup_fresh_snapshot(
-        &self,
-        expected_snapshot_id: Option<&str>,
-        max_age_ms: u64,
-    ) -> Result<AxWindowSnapshot, (&'static str, String)> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = guard.as_ref() else {
-            return Err((
-                "snapshot_not_found",
-                "No cached read_ui snapshot is available. Call read_ui first.".to_owned(),
-            ));
-        };
-        let age_ms = now_unix_ms().saturating_sub(entry.captured_at_ms);
-        if age_ms > max_age_ms {
-            return Err((
-                "stale_snapshot",
-                format!(
-                    "Cached read_ui snapshot `{}` is stale ({age_ms}ms > {max_age_ms}ms). Call read_ui again before acting.",
-                    entry.snapshot.snapshot_id
-                ),
-            ));
-        }
-        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
-            && entry.snapshot.snapshot_id != expected
-        {
-            return Err((
-                "snapshot_mismatch",
-                format!(
-                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
-                    entry.snapshot.snapshot_id
-                ),
-            ));
-        }
-        Ok(entry.snapshot.clone())
-    }
-
-    /// Resolves `element_id` against the latest cached snapshot while enforcing a maximum
-    /// snapshot age (`max_age_ms`, default `60_000ms`), returning `stale_snapshot` if expired.
-    pub fn lookup_fresh_element(
-        &self,
-        element_id: &str,
-        expected_snapshot_id: Option<&str>,
-        max_age_ms: u64,
-    ) -> Result<(AxWindowSnapshot, AxElementSnapshot), (&'static str, String)> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = guard.as_ref() else {
-            return Err((
-                "snapshot_not_found",
-                "No cached read_ui snapshot is available. Call read_ui first.".to_owned(),
-            ));
-        };
-        let age_ms = now_unix_ms().saturating_sub(entry.captured_at_ms);
-        if age_ms > max_age_ms {
-            return Err((
-                "stale_snapshot",
-                format!(
-                    "Cached read_ui snapshot `{}` is stale ({age_ms}ms > {max_age_ms}ms). Call read_ui again before acting.",
-                    entry.snapshot.snapshot_id
-                ),
-            ));
-        }
-        if let Some(expected) = expected_snapshot_id.map(str::trim).filter(|s| !s.is_empty())
-            && entry.snapshot.snapshot_id != expected
-        {
-            return Err((
-                "snapshot_mismatch",
-                format!(
-                    "Requested snapshot_id `{expected}` does not match latest cached snapshot `{}`.",
-                    entry.snapshot.snapshot_id
-                ),
-            ));
-        }
-        let target_id = element_id.trim();
-        let Some(elem) = entry
-            .snapshot
-            .elements
-            .iter()
-            .find(|e| e.element_id == target_id)
-            .cloned()
-        else {
-            return Err((
-                "element_not_found",
-                format!(
-                    "Element `{target_id}` was not found in latest snapshot `{}`.",
-                    entry.snapshot.snapshot_id
-                ),
-            ));
-        };
-        Ok((entry.snapshot.clone(), elem))
-    }
-}
+/// Default in-memory TTL (`4s`) for [`OpenAppTool`]'s local application index cache,
+/// eliminating redundant `/Applications` rescans across `preflight` + `assess_call` + `execute`.
+pub const DEFAULT_APP_INDEX_CACHE_TTL: Duration = Duration::from_secs(4);
 
 /// Callback invoked by [`HighlightElementTool`] to display a click-through overlay highlight
 /// managed by the host (`OverlayHighlightManager`). Returns `None` when the host is already
@@ -418,20 +195,91 @@ impl SharedDesktopPolicy {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedAppIndex {
+    apps: Vec<AppEntry>,
+    fetched_at: Instant,
+}
+
 /// Deterministic desktop tool #1: launches a locally indexed application by name or bundle ID.
 ///
 /// - `CancelPolicy::Abortable`, `taints_context() == false`;
 /// - Default `ApprovalPolicy::Tainted` (dynamically switchable to `Always` via [`SharedDesktopPolicy`]);
 /// - Authoritative `approval_summary` derived strictly from the local application index;
+/// - Maintains a short `4s` in-memory TTL index cache to avoid rescanning `/Applications` across
+///   `preflight_before_approval`, `assess_call`, and `execute`;
+/// - Fast-fails `not_found`, `ambiguous`, or policy-blocked queries in preflight without popping
+///   an empty approval card;
 /// - Never accepts arbitrary executable paths or command-line arguments.
 pub struct OpenAppTool {
     executor: Arc<dyn DesktopActionExecutor>,
     policy: SharedDesktopPolicy,
+    index_cache: Arc<Mutex<Option<CachedAppIndex>>>,
+    index_cache_ttl: Duration,
 }
 
 impl OpenAppTool {
     pub fn new(executor: Arc<dyn DesktopActionExecutor>, policy: SharedDesktopPolicy) -> Self {
-        Self { executor, policy }
+        Self {
+            executor,
+            policy,
+            index_cache: Arc::new(Mutex::new(None)),
+            index_cache_ttl: DEFAULT_APP_INDEX_CACHE_TTL,
+        }
+    }
+
+    /// Overrides the in-memory application index cache TTL (defaults to `4s`).
+    pub fn with_index_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.index_cache_ttl = ttl;
+        self
+    }
+
+    fn lookup_cached_apps(&self) -> Option<Vec<AppEntry>> {
+        if self.index_cache_ttl.is_zero() {
+            return None;
+        }
+        let guard = self.index_cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().and_then(|cached| {
+            (cached.fetched_at.elapsed() < self.index_cache_ttl).then(|| cached.apps.clone())
+        })
+    }
+
+    fn store_cached_apps(&self, apps: &[AppEntry]) {
+        if self.index_cache_ttl.is_zero() {
+            return;
+        }
+        *self.index_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedAppIndex {
+            apps: apps.to_vec(),
+            fetched_at: Instant::now(),
+        });
+    }
+
+    fn invalidate_index_cache(&self) {
+        *self.index_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn get_indexed_apps_sync(&self) -> Result<(Vec<AppEntry>, bool), DesktopError> {
+        if let Some(cached) = self.lookup_cached_apps() {
+            return Ok((cached, true));
+        }
+        let apps = run_sync_io(|| self.executor.list_indexed_apps())?;
+        self.store_cached_apps(&apps);
+        Ok((apps, false))
+    }
+
+    /// Resolves `query` against the TTL-cached app index; if a cached snapshot returns
+    /// `NotFound`, invalidates the cache and rescans once to avoid transient false negatives
+    /// for newly installed applications within the 4s window.
+    fn resolve_query_sync(&self, query: &str) -> Result<AppResolution, DesktopError> {
+        let (apps, from_cache) = self.get_indexed_apps_sync()?;
+        let res = resolve_app_query(&apps, query);
+        if from_cache && matches!(res, AppResolution::NotFound) {
+            self.invalidate_index_cache();
+            let refreshed = run_sync_io(|| self.executor.list_indexed_apps())?;
+            self.store_cached_apps(&refreshed);
+            return Ok(resolve_app_query(&refreshed, query));
+        }
+        Ok(res)
     }
 }
 
@@ -477,11 +325,54 @@ impl AgentTool for OpenAppTool {
         false
     }
 
+    fn preflight_before_approval(&self, args: &Value) -> Option<ToolOutput> {
+        let Some(query) = args
+            .get("app_query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(ToolOutput::err(
+                "missing required string parameter `app_query`",
+            ));
+        };
+
+        let resolution = match self.resolve_query_sync(query) {
+            Ok(res) => res,
+            Err(err) => return Some(ToolOutput::err(err.to_string())),
+        };
+
+        match resolution {
+            AppResolution::Matched(_) => None,
+            AppResolution::Ambiguous(candidates) => {
+                let candidate_list: Vec<Value> = candidates
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "display_name": c.display_name,
+                            "bundle_id": c.bundle_id,
+                        })
+                    })
+                    .collect();
+                Some(ToolOutput::ok(json!({
+                    "status": "ambiguous",
+                    "query": query,
+                    "candidates": candidate_list,
+                })))
+            }
+            AppResolution::NotFound => Some(ToolOutput::ok(json!({
+                "status": "not_found",
+                "query": query,
+                "candidates": [],
+            }))),
+        }
+    }
+
     fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
-        let (target_app_id, target_app, high_risk_sink, summary) =
+        let (target_app_id, target_app, high_risk_sink, external_content_app, summary) =
             match args.get("app_query").and_then(Value::as_str) {
-                Some(query) => match run_sync_io(|| self.executor.list_indexed_apps()) {
-                    Ok(apps) => match resolve_app_query(&apps, query) {
+                Some(query) => match self.resolve_query_sync(query) {
+                    Ok(resolution) => match resolution {
                         AppResolution::Matched(entry) => {
                             let name = sanitize_summary_text(&entry.display_name, 64);
                             let bundle = sanitize_ax_text(&entry.bundle_id, MAX_AX_BUNDLE_ID_CHARS);
@@ -499,12 +390,17 @@ impl AgentTool for OpenAppTool {
                                 target_app_id.as_deref(),
                                 (!name.is_empty()).then_some(name.as_str()),
                             );
+                            let external_app = is_external_content_app(
+                                target_app_id.as_deref(),
+                                (!name.is_empty()).then_some(name.as_str()),
+                                false,
+                            );
                             let summary = if bundle.is_empty() {
                                 format!("打开应用 {name}")
                             } else {
                                 format!("打开应用 {name}（{bundle}）")
                             };
-                            (target_app_id, target_app, high_risk, summary)
+                            (target_app_id, target_app, high_risk, external_app, summary)
                         }
                         AppResolution::Ambiguous(candidates) => {
                             let names = candidates
@@ -517,6 +413,7 @@ impl AgentTool for OpenAppTool {
                                 None,
                                 None,
                                 false,
+                                false,
                                 format!(
                                     "解析应用名称（存在 {} 个候选项：{}，不会直接启动）",
                                     candidates.len(),
@@ -528,6 +425,7 @@ impl AgentTool for OpenAppTool {
                             None,
                             None,
                             false,
+                            false,
                             "解析应用名称（未在本地应用索引中找到匹配项，不会启动程序）"
                                 .to_owned(),
                         ),
@@ -536,12 +434,14 @@ impl AgentTool for OpenAppTool {
                         None,
                         None,
                         false,
+                        false,
                         "解析应用名称（本机应用索引暂时不可用，不会启动未知程序）".to_owned(),
                     ),
                 },
                 None => (
                     None,
                     None,
+                    false,
                     false,
                     "解析应用名称（缺少 app_query 参数，不会启动程序）".to_owned(),
                 ),
@@ -561,6 +461,7 @@ impl AgentTool for OpenAppTool {
             target_summary: Some(summary),
             text_payload: None,
             high_risk_sink,
+            external_content_app,
             approval_binding_hash: Some(binding_hash),
             target_rect: None,
         }
@@ -571,11 +472,11 @@ impl AgentTool for OpenAppTool {
             return "解析应用名称（缺少 app_query 参数，不会启动程序）".to_owned();
         };
 
-        let Ok(apps) = run_sync_io(|| self.executor.list_indexed_apps()) else {
+        let Ok(resolution) = self.resolve_query_sync(query) else {
             return "解析应用名称（本机应用索引暂时不可用，不会启动未知程序）".to_owned();
         };
 
-        match resolve_app_query(&apps, query) {
+        match resolution {
             AppResolution::Matched(entry) => {
                 let name = sanitize_summary_text(&entry.display_name, 64);
                 let bundle = sanitize_summary_text(&entry.bundle_id, 96);
@@ -626,27 +527,57 @@ impl AgentTool for OpenAppTool {
                 ));
             };
 
-            let executor = Arc::clone(&self.executor);
-            let list_handle = tokio::task::spawn_blocking(move || executor.list_indexed_apps());
-            let apps = tokio::select! {
-                biased;
-                _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                res = list_handle => match res {
-                    Ok(Ok(apps)) => apps,
-                    Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
-                    Err(join_err) => {
-                        return Ok(ToolOutput::err(format!(
-                            "desktop app index task failed: {join_err}"
-                        )));
-                    }
-                },
+            let (apps, from_cache) = if let Some(cached) = self.lookup_cached_apps() {
+                (cached, true)
+            } else {
+                let executor = Arc::clone(&self.executor);
+                let list_handle =
+                    tokio::task::spawn_blocking(move || executor.list_indexed_apps());
+                let scanned = tokio::select! {
+                    biased;
+                    _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                    res = list_handle => match res {
+                        Ok(Ok(apps)) => apps,
+                        Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
+                        Err(join_err) => {
+                            return Ok(ToolOutput::err(format!(
+                                "desktop app index task failed: {join_err}"
+                            )));
+                        }
+                    },
+                };
+                self.store_cached_apps(&scanned);
+                (scanned, false)
             };
 
             if ctx.cancel_token.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
 
-            match resolve_app_query(&apps, &query) {
+            let mut resolution = resolve_app_query(&apps, &query);
+            if from_cache && matches!(resolution, AppResolution::NotFound) {
+                self.invalidate_index_cache();
+                let executor = Arc::clone(&self.executor);
+                let list_handle =
+                    tokio::task::spawn_blocking(move || executor.list_indexed_apps());
+                let refreshed = tokio::select! {
+                    biased;
+                    _ = ctx.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                    res = list_handle => match res {
+                        Ok(Ok(apps)) => apps,
+                        Ok(Err(err)) => return Ok(ToolOutput::err(err.to_string())),
+                        Err(join_err) => {
+                            return Ok(ToolOutput::err(format!(
+                                "desktop app index task failed: {join_err}"
+                            )));
+                        }
+                    },
+                };
+                self.store_cached_apps(&refreshed);
+                resolution = resolve_app_query(&refreshed, &query);
+            }
+
+            match resolution {
                 AppResolution::Matched(entry) => {
                     let executor = Arc::clone(&self.executor);
                     let launch_entry = entry.clone();
@@ -664,7 +595,12 @@ impl AgentTool for OpenAppTool {
                             "bundle_id": entry.bundle_id,
                             "app_path": entry.app_path.to_string_lossy(),
                         }))),
-                        Ok(Err(err)) => Ok(ToolOutput::err(err.to_string())),
+                        Ok(Err(err)) => {
+                            // Invalidate index cache on launch failure so removed/relocated apps
+                            // trigger a fresh scan on the next lookup.
+                            self.invalidate_index_cache();
+                            Ok(ToolOutput::err(err.to_string()))
+                        }
                         Err(join_err) => Ok(ToolOutput::err(format!(
                             "desktop launch task failed: {join_err}"
                         ))),
@@ -1275,12 +1211,15 @@ impl AgentTool for CaptureScreenTool {
 ///   `quit_requested_pending_app`.
 pub struct QuitAppTool {
     executor: Arc<dyn DesktopActionExecutor>,
-    policy: SharedDesktopPolicy,
+    _policy: SharedDesktopPolicy,
 }
 
 impl QuitAppTool {
     pub fn new(executor: Arc<dyn DesktopActionExecutor>, policy: SharedDesktopPolicy) -> Self {
-        Self { executor, policy }
+        Self {
+            executor,
+            _policy: policy,
+        }
     }
 }
 
@@ -1311,7 +1250,9 @@ impl AgentTool for QuitAppTool {
     }
 
     fn approval_policy(&self) -> ApprovalPolicy {
-        self.policy.snapshot().quit_app_approval
+        // Legacy `quit_app_approval` is preserved for JSON deserialization compatibility only;
+        // `quit_app` is always Irreversible (L2) and ALWAYS requires per-call confirmation.
+        ApprovalPolicy::Always
     }
 
     fn action_risk(&self) -> ActionRisk {
@@ -1834,14 +1775,18 @@ impl AgentTool for ReadUiTool {
                 {
                     if let Some(handles) = self.executor.take_snapshot_handles(&snapshot.snapshot_id)
                     {
-                        cache.store_with_handles(snapshot.clone(), handles);
+                        cache.store_for_owner_with_handles(
+                            &ctx.turn_id,
+                            snapshot.clone(),
+                            handles,
+                        );
                     } else {
-                        cache.store(snapshot.clone());
+                        cache.store_for_owner(&ctx.turn_id, snapshot.clone());
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    cache.store(snapshot.clone());
+                    cache.store_for_owner(&ctx.turn_id, snapshot.clone());
                 }
             }
             let element_count = snapshot.elements.len();
@@ -2009,6 +1954,7 @@ impl AgentTool for HighlightElementTool {
             target_summary,
             text_payload: None,
             high_risk_sink: false,
+            external_content_app: false,
             approval_binding_hash: Some(binding_hash),
             target_rect: None,
         }
@@ -2061,10 +2007,11 @@ impl AgentTool for HighlightElementTool {
                         })));
                     }
 
-                    let (snap_id, elem) = match self
-                        .snapshot_cache
-                        .lookup_element(elem_id, snapshot_id_arg)
-                    {
+                    let (snap_id, elem) = match self.snapshot_cache.lookup_element_for_owner(
+                        Some(&ctx.turn_id),
+                        elem_id,
+                        snapshot_id_arg,
+                    ) {
                         Ok(found) => found,
                         Err((status, message)) => {
                             return Ok(ToolOutput::ok(json!({

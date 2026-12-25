@@ -36,10 +36,12 @@ pub use ax::{
     AX_MANUAL_WAKEUP_RETRY_DELAYS_MS, AX_SPARSE_INTERACTIVE_THRESHOLD, AxElementSnapshot,
     AxPermissionStatus, AxReadBudget, AxReaderExecutor, AxWindowSnapshot, CancelCheck,
     DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_DURATION, DEFAULT_AX_MAX_NODES,
-    DEFAULT_AX_MESSAGING_TIMEOUT_SECS, MAX_AX_APP_NAME_CHARS, MAX_AX_LABEL_CHARS,
-    MAX_AX_PLACEHOLDER_CHARS, MAX_AX_VALUE_CHARS, MAX_AX_WINDOW_TITLE_CHARS, MockAxReaderExecutor,
-    REDACTED_SECURE_VALUE, count_interactive_elements, default_ax_reader_executor,
-    is_chromium_or_electron_app, is_interactive_ax_role, is_secure_ax_role,
+    DEFAULT_AX_MESSAGING_TIMEOUT_SECS, DEFAULT_AX_SNAPSHOT_CACHE_CAPACITY,
+    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS, DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, MAX_AX_APP_NAME_CHARS,
+    MAX_AX_LABEL_CHARS, MAX_AX_PLACEHOLDER_CHARS, MAX_AX_VALUE_CHARS, MAX_AX_WINDOW_TITLE_CHARS,
+    MockAxReaderExecutor, REDACTED_SECURE_VALUE, SharedAxSnapshotCache, count_interactive_elements,
+    default_ax_reader_executor, is_chromium_or_electron_app, is_external_content_app,
+    is_interactive_ax_role, is_secure_ax_role, is_web_area_ax_role,
     is_window_traffic_light_subrole, next_ax_snapshot_id, sanitize_ax_element,
     sanitize_ax_snapshot, sanitize_ax_text, should_retain_ax_node,
     should_retry_manual_accessibility,
@@ -88,11 +90,11 @@ pub use sensitive_app::{
 pub use stub::{StubDesktopExecutor, StubScreenCaptureExecutor};
 pub use stub_ax::StubAxReaderExecutor;
 pub use tools::{
-    CaptureScreenTool, DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, DEFAULT_HIGHLIGHT_DURATION_MS,
+    CaptureScreenTool, DEFAULT_APP_INDEX_CACHE_TTL, DEFAULT_HIGHLIGHT_DURATION_MS,
     DEFAULT_READ_UI_TIMEOUT, HighlightElementTool, MAX_HIGHLIGHT_DURATION_MS,
     MAX_HIGHLIGHT_LABEL_CHARS, MAX_READ_UI_TOOL_DEPTH, MIN_HIGHLIGHT_DURATION_MS, OpenAppTool,
     OpenUrlTool, OverlayHighlightShowCallback, QuitAppTool, ReadUiTool, RevealPathTool,
-    SharedAxSnapshotCache, SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
+    SharedDesktopPolicy, register_all_desktop_tools, register_desktop_tools,
     register_highlight_element_tool, register_read_ui_tool,
     register_read_ui_tool_with_policy_and_cache, register_screen_capture_tool,
 };
@@ -100,18 +102,19 @@ pub use ui_action::{
     ClickFallbackTarget, DEFAULT_HUMAN_ACTIVITY_YIELD_MS, DEFAULT_MODIFIER_POLL_INTERVAL,
     DEFAULT_MODIFIER_RELEASE_WAIT, DEFAULT_POST_APPROVAL_POLL_INTERVAL,
     DEFAULT_POST_APPROVAL_SETTLE_WAIT, DEFAULT_POST_APPROVAL_WINDOW_MS, FocusAndTypeOutcome,
-    MAX_CLICK_FALLBACK_DRIFT_PT, MAX_UI_TYPE_TEXT_CHARS, MAX_UTF16_CHUNK_UNITS,
-    MockUiActionExecutor, MockUiInputSafetyProbe, POST_APPROVAL_IDLE_REGRESSION_EPS_SECS,
-    PressDeliveryMethod, PressElementOutcome, RecordedUiAction, SharedApprovalTimestamp,
-    StubUiActionExecutor, SubmitElementOutcome, SubmitTarget, TypeDeliveryMethod, UiActionAbort,
-    UiActionExecutor, UiActionTarget, UiInputSafetyProbe, check_human_activity_yield,
+    LiveTargetObservation, MAX_CLICK_FALLBACK_DRIFT_PT, MAX_UI_TYPE_TEXT_CHARS,
+    MAX_UTF16_CHUNK_UNITS, MockUiActionExecutor, MockUiInputSafetyProbe,
+    POST_APPROVAL_IDLE_REGRESSION_EPS_SECS, PressDeliveryMethod, PressElementOutcome,
+    RecordedUiAction, SharedApprovalTimestamp, StubUiActionExecutor, SubmitElementOutcome,
+    SubmitTarget, TypeDeliveryMethod, UiActionAbort, UiActionExecutor, UiActionTarget,
+    UiInputSafetyProbe, UiStepExecOptions, check_human_activity_yield,
     check_human_activity_yield_with_post_approval, default_ui_action_executor,
     default_ui_action_executor_with_approval, evaluate_click_fallback_coordinate,
     is_commit_or_destructive_element, split_utf16_chunks, wait_for_physical_modifiers_release,
 };
 pub use ui_tools::{
-    DEFAULT_UI_ACTION_TIMEOUT, FocusAndTypeTool, PressElementTool, SubmitElementTool,
-    register_ui_control_tools,
+    DEFAULT_UI_ACTION_TIMEOUT, FocusAndTypeTool, MAX_UI_SEQUENCE_STEPS, MIN_UI_SEQUENCE_STEPS,
+    PressElementTool, RunUiSequenceTool, SubmitElementTool, register_ui_control_tools,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -293,6 +296,7 @@ mod tests {
             screen_capture_enabled: false,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
 
@@ -304,6 +308,7 @@ mod tests {
             screen_capture_enabled: false,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
 
@@ -410,6 +415,7 @@ mod tests {
             screen_capture_enabled: false,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         });
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
     }
@@ -876,6 +882,7 @@ mod tests {
             screen_capture_enabled: true,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         });
         executor.set_permission(ScreenCapturePermissionStatus::Denied);
         let denied = tool.execute(json!({}), make_ctx()).await.unwrap();
@@ -981,6 +988,7 @@ mod tests {
             screen_capture_enabled: true,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         });
 
         // (a) Abortable cancel at 30ms returns AgentError::Cancelled in < 150ms.
@@ -1142,7 +1150,8 @@ mod tests {
             policy.clone(),
         );
 
-        // 1. Default policy is Always; dynamic switch to Tainted works; Never normalizes back to Always.
+        // 1. M5-PR0: QuitAppTool is ALWAYS ApprovalPolicy::Always (Irreversible), ignoring
+        //    legacy `quit_app_approval` even if set to `Tainted` or `Never`.
         assert_eq!(tool.name(), "quit_app");
         assert_eq!(tool.cancel_policy(), CancelPolicy::Abortable);
         assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
@@ -1152,7 +1161,7 @@ mod tests {
             quit_app_approval: ApprovalPolicy::Tainted,
             ..DesktopSettings::default()
         });
-        assert_eq!(tool.approval_policy(), ApprovalPolicy::Tainted);
+        assert_eq!(tool.approval_policy(), ApprovalPolicy::Always);
 
         policy.update(DesktopSettings {
             quit_app_approval: ApprovalPolicy::Never,
@@ -1345,6 +1354,7 @@ mod tests {
             focused: true,
             is_secure: false, // Even if caller forgot to set is_secure, sanitizer enforces it!
             is_editable: true,
+            in_web_area: false,
             actions: vec!["AXConfirm\u{202E}".to_owned()],
         });
         assert!(by_role.is_secure);
@@ -1368,6 +1378,7 @@ mod tests {
             focused: false,
             is_secure: false,
             is_editable: true,
+            in_web_area: false,
             actions: Vec::new(),
         });
         assert!(by_subrole.is_secure);
@@ -1710,6 +1721,7 @@ mod tests {
             focused: true,
             is_secure: false,
             is_editable: true,
+            in_web_area: false,
             actions: Vec::new(),
         }];
         for idx in 2..=30 {
@@ -1730,6 +1742,7 @@ mod tests {
                 focused: false,
                 is_secure: false,
                 is_editable: false,
+                in_web_area: false,
                 actions: vec!["AXPress".to_owned()],
             });
         }
@@ -2095,6 +2108,7 @@ mod tests {
             focused: false,
             is_secure: false,
             is_editable: false,
+            in_web_area: false,
             actions: vec!["AXPress".to_owned()],
         };
         let traffic_lights_only = vec![
@@ -2429,6 +2443,7 @@ mod tests {
                     focused: false,
                     is_secure: false,
                     is_editable: true,
+                    in_web_area: false,
                     actions: vec!["AXConfirm".to_owned()],
                 },
                 AxElementSnapshot {
@@ -2443,6 +2458,7 @@ mod tests {
                     focused: false,
                     is_secure: false,
                     is_editable: false,
+                    in_web_area: false,
                     actions: vec!["AXPress".to_owned()],
                 },
                 AxElementSnapshot {
@@ -2457,6 +2473,7 @@ mod tests {
                     focused: false,
                     is_secure: false,
                     is_editable: false,
+                    in_web_area: false,
                     actions: vec!["AXPress".to_owned()],
                 },
                 AxElementSnapshot {
@@ -2471,6 +2488,7 @@ mod tests {
                     focused: false,
                     is_secure: true,
                     is_editable: true,
+                    in_web_area: false,
                     actions: vec![],
                 },
                 AxElementSnapshot {
@@ -2485,6 +2503,7 @@ mod tests {
                     focused: false,
                     is_secure: false,
                     is_editable: false,
+                    in_web_area: false,
                     actions: vec!["AXPress".to_owned()],
                 },
             ],
@@ -2504,12 +2523,10 @@ mod tests {
             std::time::Duration::from_millis(5),
         );
         let cache = SharedAxSnapshotCache::new();
-        cache.store(sample_ui_control_snapshot(
-            "ax-ui-1",
-            "Safari",
-            "com.apple.Safari",
-            "Docs",
-        ));
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot("ax-ui-1", "Safari", "com.apple.Safari", "Docs"),
+        );
         let policy = SharedDesktopPolicy::default();
         let sensitive = Arc::new(SensitiveAppPolicy::default());
 
@@ -2541,7 +2558,10 @@ mod tests {
 
         // Gate 1: ui_control_enabled == false -> disabled_in_app_settings, zero side effects.
         let disabled = type_tool
-            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-ui-1", "element_id": "#1", "text": "hello" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(disabled.response["ok"], json!(false));
@@ -2558,14 +2578,17 @@ mod tests {
         // Gate 2: OS permission denied / unsupported -> structured response, zero actions.
         exec.set_permission(AxPermissionStatus::Denied);
         let denied = press_tool
-            .execute(json!({ "element_id": "#2" }), make_ctx())
+            .execute(json!({ "snapshot_id": "ax-ui-1", "element_id": "#2" }), make_ctx())
             .await
             .unwrap();
         assert_eq!(denied.response["ok"], json!(false));
         assert_eq!(denied.response["status"], json!("os_permission_required"));
 
         exec.set_permission(AxPermissionStatus::Unsupported);
-        let unsup = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        let unsup = submit_tool
+            .execute(json!({ "snapshot_id": "ax-ui-1" }), make_ctx())
+            .await
+            .unwrap();
         assert_eq!(unsup.response["ok"], json!(false));
         assert_eq!(unsup.response["status"], json!("unsupported"));
         assert!(exec.recorded_actions().is_empty());
@@ -2574,13 +2597,20 @@ mod tests {
 
         // Input validation: NUL byte & >4000 chars rejected.
         let nul_err = type_tool
-            .execute(json!({ "element_id": "#1", "text": "a\0b" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-ui-1", "element_id": "#1", "text": "a\0b" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert!(nul_err.is_error);
         let long_err = type_tool
             .execute(
-                json!({ "element_id": "#1", "text": "x".repeat(MAX_UI_TYPE_TEXT_CHARS + 1) }),
+                json!({
+                    "snapshot_id": "ax-ui-1",
+                    "element_id": "#1",
+                    "text": "x".repeat(MAX_UI_TYPE_TEXT_CHARS + 1)
+                }),
                 make_ctx(),
             )
             .await
@@ -2589,20 +2619,26 @@ mod tests {
 
         // Gate 3a: AXSecureTextField (#4) is unbypassably blocked on all 3 tools.
         let sec_type = type_tool
-            .execute(json!({ "element_id": "#4", "text": "hunter2" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-ui-1", "element_id": "#4", "text": "hunter2" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(sec_type.response["ok"], json!(false));
         assert_eq!(sec_type.response["status"], json!("secure_field_blocked"));
 
         let sec_press = press_tool
-            .execute(json!({ "element_id": "#4" }), make_ctx())
+            .execute(json!({ "snapshot_id": "ax-ui-1", "element_id": "#4" }), make_ctx())
             .await
             .unwrap();
         assert_eq!(sec_press.response["status"], json!("secure_field_blocked"));
 
         exec.set_live_focused_is_secure(true);
-        let sec_submit = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        let sec_submit = submit_tool
+            .execute(json!({ "snapshot_id": "ax-ui-1" }), make_ctx())
+            .await
+            .unwrap();
         assert_eq!(sec_submit.response["status"], json!("secure_field_blocked"));
         exec.set_live_focused_is_secure(false);
 
@@ -2614,7 +2650,10 @@ mod tests {
             Some("Vault"),
         ));
         let sens_out = type_tool
-            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-ui-1", "element_id": "#1", "text": "hello" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(sens_out.response["ok"], json!(false));
@@ -2629,7 +2668,10 @@ mod tests {
         // Gate 4: Physical modifiers held past timeout -> physical_modifiers_held, zero injection.
         probe.set_modifiers_held_forever(true);
         let held_out = type_tool
-            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-ui-1", "element_id": "#1", "text": "hello" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(held_out.response["ok"], json!(false));
@@ -2640,7 +2682,7 @@ mod tests {
         // Gate 5: Human activity < 400ms -> yielded_to_user_activity, zero injection.
         probe.set_seconds_since_last_input(Some(0.18));
         let yield_out = press_tool
-            .execute(json!({ "element_id": "#2" }), make_ctx())
+            .execute(json!({ "snapshot_id": "ax-ui-1", "element_id": "#2" }), make_ctx())
             .await
             .unwrap();
         assert_eq!(yield_out.response["ok"], json!(false));
@@ -2649,13 +2691,17 @@ mod tests {
         assert!(exec.recorded_actions().is_empty());
 
         // Stale snapshot (> 60s old) -> stale_snapshot.
-        cache.store_with_captured_at(
+        cache.store_for_owner_with_captured_at(
+            "turn-1",
             sample_ui_control_snapshot("ax-old", "Safari", "com.apple.Safari", "Docs"),
             1,
         );
         probe.set_seconds_since_last_input(Some(1.0));
         let stale_out = type_tool
-            .execute(json!({ "element_id": "#1", "text": "hello" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-old", "element_id": "#1", "text": "hello" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(stale_out.response["ok"], json!(false));
@@ -2663,17 +2709,20 @@ mod tests {
         assert!(exec.recorded_actions().is_empty());
 
         // Fresh snapshot + modifiers released after 2 polls + idle >= 400ms -> succeeds cleanly!
-        cache.store(sample_ui_control_snapshot(
-            "ax-fresh",
-            "Safari",
-            "com.apple.Safari",
-            "Docs",
-        ));
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot("ax-fresh", "Safari", "com.apple.Safari", "Docs"),
+        );
         probe.set_modifiers_held_for_polls(2);
         probe.set_seconds_since_last_input(Some(0.55));
         let ok_type = type_tool
             .execute(
-                json!({ "element_id": "#1", "text": "你好🚀", "submit": false }),
+                json!({
+                    "snapshot_id": "ax-fresh",
+                    "element_id": "#1",
+                    "text": "你好🚀",
+                    "submit": false
+                }),
                 make_ctx(),
             )
             .await
@@ -2696,17 +2745,26 @@ mod tests {
 
     #[test]
     fn m4_pr4_dynamic_risk_matrix_stage_commit_tainted_high_risk_sink_and_binding_hash() {
-        use furifuri_agent::{ToolAssessmentContext, evaluate_tool_approval_requirement};
-        use furifuri_core::{ActionPhase, OverlayRect};
+        use furifuri_agent::{
+            ToolAssessmentContext, evaluate_tool_approval_requirement,
+            evaluate_tool_approval_requirement_with_mode,
+        };
+        use furifuri_core::{ActionPhase, DesktopApprovalMode, OverlayRect};
 
         let exec = Arc::new(MockUiActionExecutor::default());
         let cache = SharedAxSnapshotCache::new();
-        cache.store(sample_ui_control_snapshot(
-            "ax-risk-1",
-            "Safari",
-            "com.apple.Safari",
-            "Docs",
-        ));
+        let actx = ToolAssessmentContext {
+            turn_id: "turn-1".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
+        cache.store_for_owner(
+            &actx.turn_id,
+            sample_ui_control_snapshot("ax-risk-notes", "Notes", "com.apple.Notes", "Scratchpad"),
+        );
+        cache.store_for_owner(
+            &actx.turn_id,
+            sample_ui_control_snapshot("ax-risk-safari", "Safari", "com.apple.Safari", "Docs"),
+        );
         let policy = SharedDesktopPolicy::default();
         let sensitive = Arc::new(SensitiveAppPolicy::default());
 
@@ -2729,12 +2787,16 @@ mod tests {
             sensitive,
         );
 
-        let actx = ToolAssessmentContext::default();
-
-        // 1. focus_and_type(submit=false) in clean non-high-risk app -> Stage, auto-admitted, carries target_rect.
-        let type_args = json!({ "element_id": "#1", "text": "hello world", "submit": false });
+        // 1. focus_and_type(submit=false) in clean local native app (Notes) -> Stage, auto-admitted, carries target_rect.
+        let type_args = json!({
+            "snapshot_id": "ax-risk-notes",
+            "element_id": "#1",
+            "text": "hello world",
+            "submit": false
+        });
         let type_assess = type_tool.assess_call(&type_args, &actx);
         assert_eq!(type_assess.phase, ActionPhase::Stage);
+        assert!(!type_assess.external_content_app);
         assert_eq!(type_assess.target_rect, Some(OverlayRect::new(260, 96, 480, 28).unwrap()));
         let eval_clean = evaluate_tool_approval_requirement(
             type_tool.name(),
@@ -2745,7 +2807,7 @@ mod tests {
         );
         assert!(!eval_clean.requires_approval);
 
-        // 2. Tainted turn: verbatim user utterance substring auto-admitted (1st time); non-utterance prompts!
+        // 2. Tainted turn on local native app: verbatim user utterance substring auto-admitted; non-utterance prompts in strict!
         let eval_tainted_verbatim = evaluate_tool_approval_requirement(
             type_tool.name(),
             type_tool.approval_policy(),
@@ -2765,8 +2827,45 @@ mod tests {
         assert!(eval_tainted_injected.requires_approval);
         assert!(eval_tainted_injected.tainted_triggered);
 
+        // External content app (Safari) marks external_content_app=true and prompts when tainted in BOTH strict & relaxed!
+        let safari_type_args = json!({
+            "snapshot_id": "ax-risk-safari",
+            "element_id": "#1",
+            "text": "hello world",
+            "submit": false
+        });
+        let safari_assess = type_tool.assess_call(&safari_type_args, &actx);
+        assert!(safari_assess.external_content_app);
+        assert!(
+            evaluate_tool_approval_requirement_with_mode(
+                type_tool.name(),
+                type_tool.approval_policy(),
+                safari_assess.clone(),
+                true,
+                "帮我输入 hello world",
+                DesktopApprovalMode::Strict,
+            )
+            .requires_approval
+        );
+        assert!(
+            evaluate_tool_approval_requirement_with_mode(
+                type_tool.name(),
+                type_tool.approval_policy(),
+                safari_assess,
+                true,
+                "帮我输入 hello world",
+                DesktopApprovalMode::Relaxed,
+            )
+            .requires_approval
+        );
+
         // 3. focus_and_type(submit=true) -> ALWAYS requires approval + target_rect even when clean!
-        let submit_type_args = json!({ "element_id": "#1", "text": "hello world", "submit": true });
+        let submit_type_args = json!({
+            "snapshot_id": "ax-risk-notes",
+            "element_id": "#1",
+            "text": "hello world",
+            "submit": true
+        });
         let submit_type_assess = type_tool.assess_call(&submit_type_args, &actx);
         assert_eq!(submit_type_assess.phase, ActionPhase::Commit);
         assert!(submit_type_assess.target_rect.is_some());
@@ -2785,10 +2884,11 @@ mod tests {
             submit_type_assess.approval_binding_hash
         );
 
-        // 5. press_element on benign "Reload" (#2): clean -> auto; tainted -> ALWAYS prompts!
-        let reload_args = json!({ "element_id": "#2" });
+        // 5. press_element on benign "Reload" (#2): clean -> auto; tainted -> ALWAYS prompts in strict!
+        let reload_args = json!({ "snapshot_id": "ax-risk-safari", "element_id": "#2" });
         let reload_assess = press_tool.assess_call(&reload_args, &actx);
         assert_eq!(reload_assess.phase, ActionPhase::Commit);
+        assert!(reload_assess.external_content_app);
         assert_eq!(reload_assess.target_rect, Some(OverlayRect::new(760, 96, 36, 28).unwrap()));
         assert!(
             !evaluate_tool_approval_requirement(
@@ -2812,9 +2912,9 @@ mod tests {
 
         // 6. press_element on commit keyword ("发送" #3) or unlabeled (#5) or is_commit=true -> ALWAYS prompts even clean!
         for risky_args in [
-            json!({ "element_id": "#3" }),
-            json!({ "element_id": "#5" }),
-            json!({ "element_id": "#2", "is_commit": true }),
+            json!({ "snapshot_id": "ax-risk-notes", "element_id": "#3" }),
+            json!({ "snapshot_id": "ax-risk-notes", "element_id": "#5" }),
+            json!({ "snapshot_id": "ax-risk-notes", "element_id": "#2", "is_commit": true }),
         ] {
             let assess = press_tool.assess_call(&risky_args, &actx);
             assert!(
@@ -2831,7 +2931,10 @@ mod tests {
         }
 
         // 7. submit_element -> ALWAYS prompts with target_rect when element_id provided.
-        let sub_assess = submit_tool.assess_call(&json!({ "element_id": "#1" }), &actx);
+        let sub_assess = submit_tool.assess_call(
+            &json!({ "snapshot_id": "ax-risk-notes", "element_id": "#1" }),
+            &actx,
+        );
         assert!(sub_assess.target_rect.is_some());
         assert!(
             evaluate_tool_approval_requirement(
@@ -2845,13 +2948,19 @@ mod tests {
         );
 
         // 8. High-risk sink (Terminal) forces approval even for clean focus_and_type(submit=false)!
-        cache.store(sample_ui_control_snapshot(
-            "ax-term",
-            "Terminal",
-            "com.apple.Terminal",
-            "zsh",
-        ));
-        let term_assess = type_tool.assess_call(&type_args, &actx);
+        cache.store_for_owner(
+            &actx.turn_id,
+            sample_ui_control_snapshot("ax-term", "Terminal", "com.apple.Terminal", "zsh"),
+        );
+        let term_assess = type_tool.assess_call(
+            &json!({
+                "snapshot_id": "ax-term",
+                "element_id": "#1",
+                "text": "hello world",
+                "submit": false
+            }),
+            &actx,
+        );
         assert!(term_assess.high_risk_sink);
         assert!(
             evaluate_tool_approval_requirement(
@@ -2937,12 +3046,10 @@ mod tests {
             std::time::Duration::from_millis(1),
         );
         let cache = SharedAxSnapshotCache::new();
-        cache.store(sample_ui_control_snapshot(
-            "ax-high1",
-            "Safari",
-            "com.apple.Safari",
-            "Docs",
-        ));
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot("ax-high1", "Safari", "com.apple.Safari", "Docs"),
+        );
         let policy = SharedDesktopPolicy::new(DesktopSettings {
             ui_control_enabled: true,
             ..DesktopSettings::default()
@@ -2959,7 +3066,10 @@ mod tests {
         probe.set_mouse_buttons_held_for_polls(1);
         probe.set_idle_sequence([Some(0.005), Some(0.140), Some(0.280), Some(0.415)]);
         let ok = type_tool
-            .execute(json!({ "element_id": "#1", "text": "approved" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-high1", "element_id": "#1", "text": "approved" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(ok.response["ok"], json!(true));
@@ -2969,7 +3079,10 @@ mod tests {
         approval_ts.record_now();
         probe.set_idle_sequence([Some(0.005), Some(0.120), Some(0.010), Some(0.500)]);
         let yielded_regress = type_tool
-            .execute(json!({ "element_id": "#1", "text": "should-yield" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-high1", "element_id": "#1", "text": "should-yield" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(yielded_regress.response["ok"], json!(false));
@@ -2983,7 +3096,10 @@ mod tests {
         approval_ts.clear();
         probe.set_seconds_since_last_input(Some(0.100));
         let yielded_instant = type_tool
-            .execute(json!({ "element_id": "#1", "text": "no-approval" }), make_ctx())
+            .execute(
+                json!({ "snapshot_id": "ax-high1", "element_id": "#1", "text": "no-approval" }),
+                make_ctx(),
+            )
             .await
             .unwrap();
         assert_eq!(yielded_instant.response["ok"], json!(false));
@@ -3012,23 +3128,36 @@ mod tests {
             policy,
             Arc::new(SensitiveAppPolicy::default()),
         );
-        let actx = ToolAssessmentContext::default();
+        let actx = ToolAssessmentContext {
+            turn_id: "turn-1".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
 
-        // 1. No cached snapshot -> assess_call marks high_risk_sink=true; execute returns snapshot_not_found.
-        let assess_empty = submit_tool.assess_call(&json!({}), &actx);
+        // 1. Missing snapshot_id or no cached snapshot -> assess_call marks high_risk_sink=true; execute fails fast.
+        let assess_empty = submit_tool.assess_call(&json!({ "snapshot_id": "ax-missing" }), &actx);
         assert!(assess_empty.high_risk_sink);
         assert_eq!(assess_empty.target_app, None);
-        let res_empty = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        let res_missing = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        assert_eq!(res_missing.response["ok"], json!(false));
+        assert_eq!(res_missing.response["status"], json!("missing_snapshot_id"));
+        let res_empty = submit_tool
+            .execute(json!({ "snapshot_id": "ax-missing" }), make_ctx())
+            .await
+            .unwrap();
         assert_eq!(res_empty.response["ok"], json!(false));
         assert_eq!(res_empty.response["status"], json!("snapshot_not_found"));
         assert!(exec.recorded_actions().is_empty());
 
         // 2. Stale snapshot (> 60s) -> returns stale_snapshot, zero Return sent.
-        cache.store_with_captured_at(
+        cache.store_for_owner_with_captured_at(
+            "turn-1",
             sample_ui_control_snapshot("ax-stale-sub", "Safari", "com.apple.Safari", "Docs"),
             1,
         );
-        let res_stale = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        let res_stale = submit_tool
+            .execute(json!({ "snapshot_id": "ax-stale-sub" }), make_ctx())
+            .await
+            .unwrap();
         assert_eq!(res_stale.response["ok"], json!(false));
         assert_eq!(res_stale.response["status"], json!("stale_snapshot"));
         assert!(exec.recorded_actions().is_empty());
@@ -3037,29 +3166,31 @@ mod tests {
         let mut self_snap =
             sample_ui_control_snapshot("ax-self", "Furifuri", "dev.eruoo.furifuri", "Main");
         self_snap.pid = std::process::id() as i32;
-        cache.store(self_snap);
-        let assess_self = submit_tool.assess_call(&json!({}), &actx);
+        cache.store_for_owner("turn-1", self_snap);
+        let assess_self = submit_tool.assess_call(&json!({ "snapshot_id": "ax-self" }), &actx);
         assert!(assess_self.high_risk_sink);
-        let res_self = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        let res_self = submit_tool
+            .execute(json!({ "snapshot_id": "ax-self" }), make_ctx())
+            .await
+            .unwrap();
         assert_eq!(res_self.response["ok"], json!(false));
         assert_eq!(res_self.response["status"], json!("self_process_blocked"));
         assert!(exec.recorded_actions().is_empty());
 
         // 4. Fresh Safari snapshot -> binds app, window_title, window_frame rect, and detects
         //    frontmost PID switch or snapshot drift via SHA-256 approval_binding_hash!
-        cache.store(sample_ui_control_snapshot(
-            "ax-sub-fresh",
-            "Safari",
-            "com.apple.Safari",
-            "Docs",
-        ));
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot("ax-sub-fresh", "Safari", "com.apple.Safari", "Docs"),
+        );
         exec.set_live_foreground(ForegroundAppInfo::new(
             Some(4242),
             Some("Safari"),
             Some("com.apple.Safari"),
             Some("Docs"),
         ));
-        let assess_before = submit_tool.assess_call(&json!({}), &actx);
+        let assess_before =
+            submit_tool.assess_call(&json!({ "snapshot_id": "ax-sub-fresh" }), &actx);
         assert!(!assess_before.high_risk_sink);
         assert_eq!(
             assess_before.target_rect,
@@ -3080,7 +3211,8 @@ mod tests {
             Some("com.apple.Terminal"),
             Some("zsh"),
         ));
-        let assess_drifted = submit_tool.assess_call(&json!({}), &actx);
+        let assess_drifted =
+            submit_tool.assess_call(&json!({ "snapshot_id": "ax-sub-fresh" }), &actx);
         assert!(assess_drifted.high_risk_sink);
         assert_ne!(
             assess_before.approval_binding_hash,
@@ -3094,7 +3226,10 @@ mod tests {
             Some("com.apple.Safari"),
             Some("Docs"),
         ));
-        let res_ok = submit_tool.execute(json!({}), make_ctx()).await.unwrap();
+        let res_ok = submit_tool
+            .execute(json!({ "snapshot_id": "ax-sub-fresh" }), make_ctx())
+            .await
+            .unwrap();
         assert_eq!(res_ok.response["ok"], json!(true));
         assert_eq!(res_ok.response["submitted"], json!(true));
         assert_eq!(res_ok.response["app_name"], json!("Safari"));
@@ -3108,12 +3243,10 @@ mod tests {
     async fn m4_pr4_medium4_activation_failure_and_post_focus_secure_field_block() {
         let exec = Arc::new(MockUiActionExecutor::default());
         let cache = SharedAxSnapshotCache::new();
-        cache.store(sample_ui_control_snapshot(
-            "ax-med4",
-            "Safari",
-            "com.apple.Safari",
-            "Login",
-        ));
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot("ax-med4", "Safari", "com.apple.Safari", "Login"),
+        );
         let policy = SharedDesktopPolicy::new(DesktopSettings {
             ui_control_enabled: true,
             ..DesktopSettings::default()
@@ -3134,7 +3267,7 @@ mod tests {
         // 1. Target app fails to become frontmost -> activation_failed, zero blind click/typing!
         exec.set_activation_succeeds(false);
         let act_fail = press_tool
-            .execute(json!({ "element_id": "#2" }), make_ctx())
+            .execute(json!({ "snapshot_id": "ax-med4", "element_id": "#2" }), make_ctx())
             .await
             .unwrap();
         assert_eq!(act_fail.response["ok"], json!(false));
@@ -3147,7 +3280,12 @@ mod tests {
         exec.set_post_focus_becomes_secure(true);
         let post_sec = type_tool
             .execute(
-                json!({ "element_id": "#1", "text": "secret-leak", "submit": true }),
+                json!({
+                    "snapshot_id": "ax-med4",
+                    "element_id": "#1",
+                    "text": "secret-leak",
+                    "submit": true
+                }),
                 make_ctx(),
             )
             .await
@@ -3159,6 +3297,7 @@ mod tests {
 
     #[test]
     fn m4_polish_2_and_3_ui_tools_preflight_before_approval_and_open_app_assess_call() {
+        use furifuri_agent::ToolAssessmentContext;
         use furifuri_core::is_eligible_for_app_for_turn_lease;
 
         let exec = Arc::new(MockUiActionExecutor::default());
@@ -3185,57 +3324,86 @@ mod tests {
             policy.clone(),
             Arc::new(SensitiveAppPolicy::default()),
         );
+        let actx = ToolAssessmentContext {
+            turn_id: "turn-1".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
 
         // 1. Disabled in app settings -> preflight short-circuits before approval for all 3 tools.
         assert_eq!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#2" }),
+                    &actx,
+                )
                 .unwrap()
                 .response["status"],
             json!("disabled_in_app_settings")
         );
         assert_eq!(
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#1", "text": "hello" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#1", "text": "hello" }),
+                    &actx,
+                )
                 .unwrap()
                 .response["status"],
             json!("disabled_in_app_settings")
         );
         assert_eq!(
             submit_tool
-                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#1" }),
+                    &actx,
+                )
                 .unwrap()
                 .response["status"],
             json!("disabled_in_app_settings")
         );
 
-        // Enable UI control, check invalid text & missing snapshot preflight.
+        // Enable UI control, check invalid text, missing snapshot_id & missing snapshot preflight.
         policy.update(DesktopSettings {
             ui_control_enabled: true,
             ..DesktopSettings::default()
         });
         assert!(
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#1", "text": "" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#1", "text": "" }),
+                    &actx,
+                )
                 .unwrap()
                 .is_error
         );
         assert!(
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#1", "text": "a\0b" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#1", "text": "a\0b" }),
+                    &actx,
+                )
                 .unwrap()
                 .is_error
         );
         assert_eq!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .preflight_before_approval_with_ctx(&json!({ "element_id": "#2" }), &actx)
+                .unwrap()
+                .response["status"],
+            json!("missing_snapshot_id")
+        );
+        assert_eq!(
+            press_tool
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-missing", "element_id": "#2" }),
+                    &actx,
+                )
                 .unwrap()
                 .response["status"],
             json!("snapshot_not_found")
         );
         assert_eq!(
             submit_tool
-                .preflight_before_approval(&json!({}))
+                .preflight_before_approval_with_ctx(&json!({ "snapshot_id": "ax-missing" }), &actx)
                 .unwrap()
                 .response["status"],
             json!("snapshot_not_found")
@@ -3248,18 +3416,29 @@ mod tests {
             "com.apple.calculator",
             "Calculator",
         );
-        cache.store_with_captured_at(stale_snap, 1); // epoch + 1ms -> guaranteed > 60s old
+        cache.store_for_owner_with_captured_at(&actx.turn_id, stale_snap, 1);
         for out in [
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-stale", "element_id": "#2" }),
+                    &actx,
+                )
                 .unwrap(),
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#1", "text": "1+1" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-stale", "element_id": "#1", "text": "1+1" }),
+                    &actx,
+                )
                 .unwrap(),
             submit_tool
-                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-stale", "element_id": "#1" }),
+                    &actx,
+                )
                 .unwrap(),
-            submit_tool.preflight_before_approval(&json!({})).unwrap(),
+            submit_tool
+                .preflight_before_approval_with_ctx(&json!({ "snapshot_id": "ax-stale" }), &actx)
+                .unwrap(),
         ] {
             assert_eq!(out.response["ok"], json!(false));
             assert_eq!(out.response["status"], json!("stale_snapshot"));
@@ -3274,46 +3453,63 @@ mod tests {
             "Furifuri",
         );
         self_snap.pid = std::process::id() as i32;
-        cache.store(self_snap);
+        cache.store_for_owner(&actx.turn_id, self_snap);
         assert_eq!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-self", "element_id": "#2" }),
+                    &actx,
+                )
                 .unwrap()
                 .response["status"],
             json!("self_process_blocked")
         );
 
-        cache.store(sample_ui_control_snapshot(
-            "ax-fresh",
-            "Calculator",
-            "com.apple.calculator",
-            "Calculator",
-        ));
+        cache.store_for_owner(
+            &actx.turn_id,
+            sample_ui_control_snapshot(
+                "ax-fresh",
+                "Calculator",
+                "com.apple.calculator",
+                "Calculator",
+            ),
+        );
         assert_eq!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#999" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#999" }),
+                    &actx,
+                )
                 .unwrap()
                 .response["status"],
             json!("element_not_found")
         );
         assert!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#2" }),
+                    &actx,
+                )
                 .is_none()
         );
         assert!(
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#1", "text": "1+1" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#1", "text": "1+1" }),
+                    &actx,
+                )
                 .is_none()
         );
         assert!(
             submit_tool
-                .preflight_before_approval(&json!({ "element_id": "#1" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-fresh", "element_id": "#1" }),
+                    &actx,
+                )
                 .is_none()
         );
 
-        // 4. OpenAppTool::assess_call fills target_app and enforces high-risk sink boundary.
-        use furifuri_agent::ToolAssessmentContext;
+        // 4. OpenAppTool::assess_call fills target_app, external_content_app, and high-risk sink boundary.
         let mock_desktop = Arc::new(MockDesktopExecutor::new(vec![
             AppEntry {
                 display_name: "Calculator".into(),
@@ -3340,6 +3536,7 @@ mod tests {
             Some("Calculator (com.apple.calculator)")
         );
         assert!(!calc_assess.high_risk_sink);
+        assert!(!calc_assess.external_content_app);
         assert!(is_eligible_for_app_for_turn_lease(&calc_assess));
 
         let term_assess = open_app.assess_call(
@@ -3388,27 +3585,45 @@ mod tests {
             Arc::clone(&sensitive),
         );
 
+        let clean_ctx = ToolAssessmentContext {
+            turn_id: "turn-1".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
+
         // 1. [HIGH-2] focus_and_type(submit=false) with \n, \r, or control char MUST escalate
         //    to Commit + Irreversible + External (cannot mint or consume AppForTurn lease!).
-        cache.store(sample_ui_control_snapshot(
-            "ax-wechat-fresh",
-            "WeChat",
-            "com.tencent.xinWeChat",
-            "Chat",
-        ));
-        let clean_ctx = ToolAssessmentContext::default();
+        cache.store_for_owner(
+            &clean_ctx.turn_id,
+            sample_ui_control_snapshot(
+                "ax-wechat-fresh",
+                "WeChat",
+                "com.tencent.xinWeChat",
+                "Chat",
+            ),
+        );
         let safe_stage = type_tool.assess_call(
-            &json!({ "element_id": "#1", "text": "hello world", "submit": false }),
+            &json!({
+                "snapshot_id": "ax-wechat-fresh",
+                "element_id": "#1",
+                "text": "hello world",
+                "submit": false
+            }),
             &clean_ctx,
         );
         assert_eq!(safe_stage.phase, ActionPhase::Stage);
         assert_eq!(safe_stage.risk.reversibility, ActionReversibility::Reversible);
         assert_eq!(safe_stage.risk.egress, ActionEgress::Local);
+        assert!(safe_stage.external_content_app);
         assert!(is_eligible_for_app_for_turn_lease(&safe_stage));
 
         for payload in ["hello\n", "hello\r", "hello\r\n", "hello\u{001B}[A"] {
             let escalated = type_tool.assess_call(
-                &json!({ "element_id": "#1", "text": payload, "submit": false }),
+                &json!({
+                    "snapshot_id": "ax-wechat-fresh",
+                    "element_id": "#1",
+                    "text": payload,
+                    "submit": false
+                }),
                 &clean_ctx,
             );
             assert_eq!(
@@ -3441,14 +3656,17 @@ mod tests {
             ("RustRover", "com.jetbrains.rustrover", "project"),
             ("Notes", "com.apple.Notes", "zsh - interactive terminal"),
         ] {
-            cache.store(sample_ui_control_snapshot(
-                "ax-ide-or-term",
-                app_name,
-                bundle_id,
-                win_title,
-            ));
+            cache.store_for_owner(
+                &clean_ctx.turn_id,
+                sample_ui_control_snapshot("ax-ide-or-term", app_name, bundle_id, win_title),
+            );
             let a_type = type_tool.assess_call(
-                &json!({ "element_id": "#1", "text": "ls", "submit": false }),
+                &json!({
+                    "snapshot_id": "ax-ide-or-term",
+                    "element_id": "#1",
+                    "text": "ls",
+                    "submit": false
+                }),
                 &clean_ctx,
             );
             assert!(
@@ -3457,7 +3675,10 @@ mod tests {
             );
             assert!(!is_eligible_for_app_for_turn_lease(&a_type));
 
-            let a_press = press_tool.assess_call(&json!({ "element_id": "#2" }), &clean_ctx);
+            let a_press = press_tool.assess_call(
+                &json!({ "snapshot_id": "ax-ide-or-term", "element_id": "#2" }),
+                &clean_ctx,
+            );
             assert!(
                 a_press.high_risk_sink,
                 "{app_name} ({bundle_id} / {win_title}) must be high_risk_sink for press_element"
@@ -3473,9 +3694,14 @@ mod tests {
             "Scratchpad",
         );
         elem_term_snap.elements[0].label = Some("Integrated Terminal".to_owned());
-        cache.store(elem_term_snap);
+        cache.store_for_owner(&clean_ctx.turn_id, elem_term_snap);
         let a_elem_term = type_tool.assess_call(
-            &json!({ "element_id": "#1", "text": "echo hi", "submit": false }),
+            &json!({
+                "snapshot_id": "ax-term-elem",
+                "element_id": "#1",
+                "text": "echo hi",
+                "submit": false
+            }),
             &clean_ctx,
         );
         assert!(a_elem_term.high_risk_sink);
@@ -3483,6 +3709,7 @@ mod tests {
 
         // 3. [MEDIUM-1] Stale / missing snapshot MUST NOT fall back to ctx.foreground!
         let notes_fg_ctx = ToolAssessmentContext {
+            turn_id: "turn-1".to_owned(),
             foreground: Some(furifuri_core::ForegroundContext {
                 app_name: "Notes".to_owned(),
                 window_title: "Daily".to_owned(),
@@ -3493,12 +3720,18 @@ mod tests {
             }),
             ..ToolAssessmentContext::default()
         };
-        cache.store_with_captured_at(
+        cache.store_for_owner_with_captured_at(
+            &notes_fg_ctx.turn_id,
             sample_ui_control_snapshot("ax-stale-med1", "Safari", "com.apple.Safari", "Docs"),
             1,
         );
         let stale_type = type_tool.assess_call(
-            &json!({ "element_id": "#1", "text": "hello", "submit": false }),
+            &json!({
+                "snapshot_id": "ax-stale-med1",
+                "element_id": "#1",
+                "text": "hello",
+                "submit": false
+            }),
             &notes_fg_ctx,
         );
         assert_eq!(stale_type.target_app, None);
@@ -3506,7 +3739,10 @@ mod tests {
         assert!(stale_type.high_risk_sink);
         assert!(!is_eligible_for_app_for_turn_lease(&stale_type));
 
-        let stale_press = press_tool.assess_call(&json!({ "element_id": "#2" }), &notes_fg_ctx);
+        let stale_press = press_tool.assess_call(
+            &json!({ "snapshot_id": "ax-stale-med1", "element_id": "#2" }),
+            &notes_fg_ctx,
+        );
         assert_eq!(stale_press.target_app, None);
         assert_eq!(stale_press.target_app_id, None);
         assert!(stale_press.high_risk_sink);
@@ -3532,54 +3768,68 @@ mod tests {
             focused: false,
             is_secure: true,
             is_editable: true,
+            in_web_area: false,
             actions: Vec::new(),
         });
-        cache.store(safari_sec);
+        cache.store_for_owner(&clean_ctx.turn_id, safari_sec);
         assert_eq!(
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#sec", "text": "pw" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-safari-sec", "element_id": "#sec", "text": "pw" }),
+                    &clean_ctx,
+                )
                 .unwrap()
                 .response["status"],
             json!("secure_field_blocked")
         );
         assert_eq!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#sec" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-safari-sec", "element_id": "#sec" }),
+                    &clean_ctx,
+                )
                 .unwrap()
                 .response["status"],
             json!("secure_field_blocked")
         );
         assert_eq!(
             submit_tool
-                .preflight_before_approval(&json!({ "element_id": "#sec" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-safari-sec", "element_id": "#sec" }),
+                    &clean_ctx,
+                )
                 .unwrap()
                 .response["status"],
             json!("secure_field_blocked")
         );
 
-        cache.store(sample_ui_control_snapshot(
-            "ax-1pass",
-            "1Password",
-            "com.1password.1password",
-            "Vault",
-        ));
+        cache.store_for_owner(
+            &clean_ctx.turn_id,
+            sample_ui_control_snapshot("ax-1pass", "1Password", "com.1password.1password", "Vault"),
+        );
         assert_eq!(
             type_tool
-                .preflight_before_approval(&json!({ "element_id": "#1", "text": "hi" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-1pass", "element_id": "#1", "text": "hi" }),
+                    &clean_ctx,
+                )
                 .unwrap()
                 .response["status"],
             json!("sensitive_app_blocked")
         );
         assert_eq!(
             press_tool
-                .preflight_before_approval(&json!({ "element_id": "#2" }))
+                .preflight_before_approval_with_ctx(
+                    &json!({ "snapshot_id": "ax-1pass", "element_id": "#2" }),
+                    &clean_ctx,
+                )
                 .unwrap()
                 .response["status"],
             json!("sensitive_app_blocked")
         );
         assert_eq!(
             submit_tool
-                .preflight_before_approval(&json!({}))
+                .preflight_before_approval_with_ctx(&json!({ "snapshot_id": "ax-1pass" }), &clean_ctx)
                 .unwrap()
                 .response["status"],
             json!("sensitive_app_blocked")
@@ -3601,13 +3851,14 @@ mod tests {
             &json!({ "app_query": "LongBundleApp" }),
             &clean_ctx,
         );
-        cache.store(sample_ui_control_snapshot(
-            "ax-long-bundle",
-            "LongBundleApp",
-            &long_bundle,
-            "Main",
-        ));
-        let press_assess = press_tool.assess_call(&json!({ "element_id": "#2" }), &clean_ctx);
+        cache.store_for_owner(
+            &clean_ctx.turn_id,
+            sample_ui_control_snapshot("ax-long-bundle", "LongBundleApp", &long_bundle, "Main"),
+        );
+        let press_assess = press_tool.assess_call(
+            &json!({ "snapshot_id": "ax-long-bundle", "element_id": "#2" }),
+            &clean_ctx,
+        );
         assert_eq!(open_assess.target_app_id, Some(long_bundle.clone()));
         assert_eq!(press_assess.target_app_id, Some(long_bundle));
         assert_eq!(
@@ -3620,6 +3871,1013 @@ mod tests {
         assert_eq!(
             quit_tool.action_risk().reversibility,
             ActionReversibility::Irreversible
+        );
+    }
+
+    #[test]
+    fn m5_pr0_external_content_app_and_web_area_classification() {
+        // Browsers, WebViews, IM/social/collab, mail, and Electron shells -> true.
+        for (bundle_id, app_name) in [
+            (Some("com.apple.Safari"), Some("Safari")),
+            (Some("com.google.Chrome"), Some("Google Chrome")),
+            (Some("company.thebrowser.Browser"), Some("Arc")),
+            (Some("company.thebrowser.dia"), Some("Dia")),
+            (Some("com.microsoft.edgemac"), Some("Microsoft Edge")),
+            (Some("org.mozilla.firefox"), Some("Firefox")),
+            (Some("org.mozilla.floorp"), Some("Floorp")),
+            (Some("org.mozilla.librewolf"), Some("LibreWolf")),
+            (Some("net.waterfox.waterfox"), Some("Waterfox")),
+            (Some("org.torproject.torbrowser"), Some("Tor Browser")),
+            (Some("com.example.msedgewebview2"), Some("Embedded")),
+            (Some("com.brave.Browser"), Some("Brave Browser")),
+            (Some("com.tencent.xinWeChat"), Some("WeChat")),
+            (Some("com.tencent.qq"), Some("QQ")),
+            (Some("com.tencent.tim"), Some("TIM")),
+            (Some("com.tencent.meeting"), Some("腾讯会议")),
+            (Some("ru.keepcoder.Telegram"), Some("Telegram")),
+            (Some("com.tinyspeck.slackmacgap"), Some("Slack")),
+            (Some("com.hnc.Discord"), Some("Discord")),
+            (Some("net.whatsapp.WhatsApp"), Some("WhatsApp")),
+            (Some("com.electron.lark"), Some("Feishu")),
+            (Some("im.riot.app"), Some("Element")),
+            (Some("Mattermost.Desktop"), Some("Mattermost")),
+            (Some("Cisco-Systems.Spark"), Some("Webex")),
+            (Some("com.cisco.webexmeetingsapp"), Some("Webex")),
+            (Some("com.skype.skype"), Some("Skype")),
+            (Some("com.apple.mail"), Some("Mail")),
+            (Some("com.microsoft.Outlook"), Some("Microsoft Outlook")),
+            (Some("com.readdle.smartemail-Mac"), Some("Spark")),
+            (Some("com.tencent.Foxmail"), Some("Foxmail")),
+            (Some("com.netease.macmail"), Some("网易邮箱大师")),
+            (Some("ch.protonmail.desktop"), Some("Proton Mail")),
+            (Some("com.postbox-inc.postbox"), Some("Postbox")),
+            (Some("com.emclient.mail.client"), Some("eM Client")),
+            (Some("com.hey.app"), Some("HEY")),
+            (Some("notion.id"), Some("Notion")),
+            (Some("com.example.host"), Some("邮箱大师")),
+            (None, Some("微信")),
+            (None, Some("飞书")),
+        ] {
+            assert!(
+                is_external_content_app(bundle_id, app_name, false),
+                "expected external_content_app=true for ({bundle_id:?}, {app_name:?})"
+            );
+        }
+
+        // Fail-closed: missing or whitespace-only bundle_id MUST return true even for unknown/native names!
+        assert!(is_external_content_app(None, Some("CustomShell"), false));
+        assert!(is_external_content_app(None, Some("Calculator"), false));
+        assert!(is_external_content_app(Some("   "), Some("Calculator"), false));
+        assert!(is_external_content_app(Some("\u{202E}"), Some("Notes"), false));
+
+        // Local native apps without AXWebArea -> false.
+        for (bundle_id, app_name) in [
+            (Some("com.apple.calculator"), Some("Calculator")),
+            (Some("com.apple.Notes"), Some("Notes")),
+            (Some("com.apple.finder"), Some("Finder")),
+            (Some("com.apple.iCal"), Some("Calendar")),
+            (Some("com.apple.clock"), Some("Clock")),
+            (Some("com.apple.Preview"), Some("Preview")),
+            (Some("com.apple.TextEdit"), Some("TextEdit")),
+        ] {
+            assert!(
+                !is_external_content_app(bundle_id, app_name, false),
+                "expected external_content_app=false for native ({bundle_id:?}, {app_name:?})"
+            );
+            // Any element inside an AXWebArea subtree MUST classify as external content even in a native app!
+            assert!(
+                is_external_content_app(bundle_id, app_name, true),
+                "in_web_area=true must force external_content_app=true for ({bundle_id:?}, {app_name:?})"
+            );
+        }
+
+        // Web-area role helper & FocusAndTypeTool propagation from AxElementSnapshot.in_web_area.
+        assert!(is_web_area_ax_role("AXWebArea", None));
+        assert!(!is_web_area_ax_role("AXButton", None));
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let mut native_web_snap = sample_ui_control_snapshot(
+            "ax-notes-web",
+            "Notes",
+            "com.apple.Notes",
+            "Embedded Preview",
+        );
+        native_web_snap.elements[0].in_web_area = true;
+        cache.store_for_owner("turn-web", native_web_snap);
+        let type_tool = FocusAndTypeTool::new(
+            exec,
+            cache,
+            SharedDesktopPolicy::new(DesktopSettings {
+                ui_control_enabled: true,
+                ..DesktopSettings::default()
+            }),
+            Arc::new(SensitiveAppPolicy::default()),
+        );
+        let ctx = furifuri_agent::ToolAssessmentContext {
+            turn_id: "turn-web".to_owned(),
+            ..furifuri_agent::ToolAssessmentContext::default()
+        };
+        let web_assess = type_tool.assess_call(
+            &json!({ "snapshot_id": "ax-notes-web", "element_id": "#1", "text": "hi" }),
+            &ctx,
+        );
+        assert!(web_assess.external_content_app);
+    }
+
+    #[test]
+    fn m5_pr0_snapshot_cache_owner_isolation_lru_and_bounded_180s_ttl_renewal() {
+        let cache = SharedAxSnapshotCache::with_capacity(16);
+        let t0 = 1_700_000_000_000u64;
+        let ttl = DEFAULT_AX_SNAPSHOT_MAX_AGE_MS;
+        let hard_cap = DEFAULT_AX_SNAPSHOT_HARD_CAP_MS;
+
+        // 1. Owner isolation: turn-A snapshot cannot be resolved by turn-B.
+        cache.store_for_owner_with_captured_at(
+            "turn-A",
+            sample_ui_control_snapshot("ax-a1", "Calculator", "com.apple.calculator", "Calculator"),
+            t0,
+        );
+        assert!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-A", "ax-a1", ttl, hard_cap, t0 + 10_000)
+                .is_ok()
+        );
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-B", "ax-a1", ttl, hard_cap, t0 + 10_000)
+                .unwrap_err()
+                .0,
+            "snapshot_owner_mismatch"
+        );
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-A",
+                    "ax-does-not-exist",
+                    ttl,
+                    hard_cap,
+                    t0 + 10_000,
+                )
+                .unwrap_err()
+                .0,
+            "snapshot_mismatch"
+        );
+
+        // 2. Bounded TTL renewal: initial 60s, renew +60s at t=50s, alive at t=100s,
+        //    renew again at t=110s, alive at t=165s, HARD EXPIRED at t=180_001ms!
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-A", "ax-a1", ttl, hard_cap, t0 + 60_001)
+                .unwrap_err()
+                .0,
+            "stale_snapshot"
+        );
+        // Navigation commit or drift > 80pt MUST NOT renew!
+        assert!(!cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            4242,
+            "Calculator",
+            true,
+            Some(5.0),
+            ttl,
+            hard_cap,
+            t0 + 50_000,
+        ));
+        assert!(!cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            4242,
+            "Calculator",
+            false,
+            Some(85.0),
+            ttl,
+            hard_cap,
+            t0 + 50_000,
+        ));
+        // Valid same-window non-navigation renewal with drift <= 80pt succeeds.
+        assert!(cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            4242,
+            "Calculator",
+            false,
+            Some(12.0),
+            ttl,
+            hard_cap,
+            t0 + 50_000,
+        ));
+        assert!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-A", "ax-a1", ttl, hard_cap, t0 + 100_000)
+                .is_ok()
+        );
+        // Wrong PID or changed window_title MUST NOT renew!
+        assert!(!cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            9999,
+            "Calculator",
+            false,
+            None,
+            ttl,
+            hard_cap,
+            t0 + 105_000,
+        ));
+        assert!(!cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            4242,
+            "Different Window",
+            false,
+            None,
+            ttl,
+            hard_cap,
+            t0 + 105_000,
+        ));
+        // Valid renewal at t=110s -> alive at t=165s, but hard cap 180s rejects at t=180_001ms.
+        assert!(cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            4242,
+            "Calculator",
+            false,
+            None,
+            ttl,
+            hard_cap,
+            t0 + 110_000,
+        ));
+        assert!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-A", "ax-a1", ttl, hard_cap, t0 + 165_000)
+                .is_ok()
+        );
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-A", "ax-a1", ttl, hard_cap, t0 + 180_001)
+                .unwrap_err()
+                .0,
+            "stale_snapshot"
+        );
+        assert!(!cache.renew_for_owner_at_ms(
+            "turn-A",
+            "ax-a1",
+            4242,
+            "Calculator",
+            false,
+            None,
+            ttl,
+            hard_cap,
+            t0 + 180_001,
+        ));
+
+        // 3. 16-entry LRU capacity eviction & clear().
+        cache.clear();
+        assert!(cache.is_empty());
+        for i in 0..20 {
+            cache.store_for_owner_with_captured_at(
+                "turn-lru",
+                sample_ui_control_snapshot(
+                    &format!("ax-{i}"),
+                    "Calculator",
+                    "com.apple.calculator",
+                    "Calculator",
+                ),
+                t0 + (i as u64) * 100,
+            );
+        }
+        assert_eq!(cache.len(), 16);
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-lru", "ax-0", ttl, hard_cap, t0 + 5_000)
+                .unwrap_err()
+                .0,
+            "snapshot_mismatch"
+        );
+        assert!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms("turn-lru", "ax-19", ttl, hard_cap, t0 + 5_000)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn m5_pr0_open_app_index_ttl_cache_preflight_fast_fail_and_external_content_flag() {
+        use furifuri_agent::ToolAssessmentContext;
+        use std::time::Duration;
+
+        let executor = Arc::new(MockDesktopExecutor::new(vec![
+            AppEntry::new("Calculator", "com.apple.calculator", "/System/Applications/Calculator.app"),
+            AppEntry::new("Safari", "com.apple.Safari", "/System/Applications/Safari.app"),
+            AppEntry::new("Mole", "com.example.mole", "/Applications/Mole.app"),
+            AppEntry::new("Mole Cleaner", "com.example.mole.cleaner", "/Applications/Mole Cleaner.app"),
+        ]));
+        let tool = OpenAppTool::new(
+            Arc::clone(&executor) as Arc<dyn DesktopActionExecutor>,
+            SharedDesktopPolicy::default(),
+        )
+        .with_index_cache_ttl(Duration::from_millis(60));
+
+        let ctx = ToolAssessmentContext::default();
+
+        // 1. Preflight + assess_call + execute within TTL hit cached index -> only 1 underlying scan!
+        assert!(
+            tool.preflight_before_approval_with_ctx(&json!({ "app_query": "Calculator" }), &ctx)
+                .is_none()
+        );
+        let calc_assess = tool.assess_call(&json!({ "app_query": "Calculator" }), &ctx);
+        assert!(!calc_assess.external_content_app);
+        let safari_assess = tool.assess_call(&json!({ "app_query": "Safari" }), &ctx);
+        assert!(safari_assess.external_content_app);
+        let exec_ok = tool
+            .execute(json!({ "app_query": "Calculator" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(exec_ok.response["status"], json!("launched"));
+        assert_eq!(executor.list_indexed_call_count(), 1);
+
+        // 2. Preflight fast-fails `ambiguous` from cache (still 1 scan!), while `not_found` on a
+        //    cache hit performs a 1x cache-invalidating rescan so newly installed apps aren't missed.
+        let amb = tool
+            .preflight_before_approval_with_ctx(&json!({ "app_query": "Mol" }), &ctx)
+            .expect("ambiguous must short-circuit in preflight");
+        assert_eq!(amb.response["status"], json!("ambiguous"));
+        assert_eq!(executor.list_indexed_call_count(), 1);
+
+        let nf = tool
+            .preflight_before_approval_with_ctx(&json!({ "app_query": "NoSuchApp999" }), &ctx)
+            .expect("not_found must short-circuit in preflight");
+        assert_eq!(nf.response["status"], json!("not_found"));
+        assert_eq!(executor.list_indexed_call_count(), 2);
+
+        // 2b. Newly installed app added inside the 4s TTL window is immediately discovered via
+        //     cache-hit NotFound rescan (zero transient false negative!).
+        executor.set_apps(vec![
+            AppEntry::new("Calculator", "com.apple.calculator", "/System/Applications/Calculator.app"),
+            AppEntry::new("Safari", "com.apple.Safari", "/System/Applications/Safari.app"),
+            AppEntry::new("FreshApp", "com.example.freshapp", "/Applications/FreshApp.app"),
+        ]);
+        assert!(
+            tool.preflight_before_approval_with_ctx(&json!({ "app_query": "FreshApp" }), &ctx)
+                .is_none()
+        );
+        assert_eq!(executor.list_indexed_call_count(), 3);
+
+        // 2c. launch_app failure invalidates cache immediately so the next call rescans cleanly.
+        executor.set_launch_failure(Some("application bundle removed".to_owned()));
+        let launch_err = tool
+            .execute(json!({ "app_query": "FreshApp" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(launch_err.is_error);
+        executor.set_launch_failure(None);
+        assert!(
+            tool.preflight_before_approval_with_ctx(&json!({ "app_query": "Safari" }), &ctx)
+                .is_none()
+        );
+        assert_eq!(executor.list_indexed_call_count(), 4);
+
+        // 3. After TTL expires, next call refreshes the app index cleanly.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            tool.preflight_before_approval_with_ctx(&json!({ "app_query": "Safari" }), &ctx)
+                .is_none()
+        );
+        assert_eq!(executor.list_indexed_call_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn m5_pr0_run_ui_sequence_quota_l2_last_constraint_binding_hash_and_zero_grace_abort() {
+        use furifuri_agent::ToolAssessmentContext;
+        use furifuri_core::{
+            ActionPhase, ActionReversibility, OverlayRect, is_eligible_for_app_for_turn_lease,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let probe = Arc::new(MockUiInputSafetyProbe::new_idle());
+        let approval_ts = SharedApprovalTimestamp::new();
+        let exec = Arc::new(
+            MockUiActionExecutor::new(
+                AxPermissionStatus::Granted,
+                Arc::clone(&probe) as Arc<dyn UiInputSafetyProbe>,
+            )
+            .with_approval_timestamp(approval_ts.clone()),
+        );
+        exec.set_post_approval_settle_budget(
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(1),
+        );
+
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+        let seq_tool = RunUiSequenceTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+
+        let actx = ToolAssessmentContext {
+            turn_id: "turn-1".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
+
+        let make_calc_snapshot = |id: &str| AxWindowSnapshot {
+            snapshot_id: id.to_owned(),
+            pid: 4242,
+            app_name: "Calculator".to_owned(),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: "Calculator".to_owned(),
+            window_frame: Some(furifuri_core::ScreenRect::new(100.0, 100.0, 300.0, 420.0)),
+            truncated: false,
+            elapsed_ms: 4,
+            elements: vec![
+                AxElementSnapshot {
+                    element_id: "#1".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("1".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(120.0, 300.0, 48.0, 48.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    in_web_area: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#2".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("+".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(240.0, 300.0, 48.0, 48.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    in_web_area: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#3".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("=".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(240.0, 360.0, 48.0, 48.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    in_web_area: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxElementSnapshot {
+                    element_id: "#4".to_owned(),
+                    role: "AXTextField".to_owned(),
+                    subrole: None,
+                    label: Some("Memo".to_owned()),
+                    value: Some(String::new()),
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(120.0, 140.0, 200.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: true,
+                    in_web_area: false,
+                    actions: vec![],
+                },
+                AxElementSnapshot {
+                    element_id: "#5".to_owned(),
+                    role: "AXButton".to_owned(),
+                    subrole: None,
+                    label: Some("发送".to_owned()),
+                    value: None,
+                    placeholder: None,
+                    frame: Some(furifuri_core::ScreenRect::new(120.0, 200.0, 64.0, 28.0)),
+                    enabled: true,
+                    focused: false,
+                    is_secure: false,
+                    is_editable: false,
+                    in_web_area: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+            ],
+        };
+        cache.store_for_owner("turn-1", make_calc_snapshot("ax-calc-1"));
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some("Calculator"),
+        ));
+
+        // 1. Quota weight = steps.len(); staged_text_write_count counts focus_and_type steps.
+        let calc_seq_args = json!({
+            "snapshot_id": "ax-calc-1",
+            "steps": [
+                { "action": "press_element", "element_id": "#1" },
+                { "action": "press_element", "element_id": "#2" },
+                { "action": "press_element", "element_id": "#1" },
+                { "action": "press_element", "element_id": "#3" }
+            ]
+        });
+        let l1_assess = seq_tool.assess_call(&calc_seq_args, &actx);
+        assert_eq!(seq_tool.ui_action_weight(&calc_seq_args), 4);
+        assert_eq!(
+            seq_tool.staged_text_write_count(&calc_seq_args, &l1_assess, "帮我算 1+1"),
+            0
+        );
+        assert!(
+            seq_tool
+                .preflight_before_approval_with_ctx(&calc_seq_args, &actx)
+                .is_none()
+        );
+
+        // Cross-turn snapshot rejected in preflight!
+        let other_turn_ctx = ToolAssessmentContext {
+            turn_id: "turn-other".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
+        assert_eq!(
+            seq_tool
+                .preflight_before_approval_with_ctx(&calc_seq_args, &other_turn_ctx)
+                .unwrap()
+                .response["status"],
+            json!("snapshot_owner_mismatch")
+        );
+
+        // 2. L2-must-be-last constraint: destructive / submit / newline in middle step rejected in preflight!
+        let bad_mid_l2 = json!({
+            "snapshot_id": "ax-calc-1",
+            "steps": [
+                { "action": "press_element", "element_id": "#5" },
+                { "action": "press_element", "element_id": "#1" }
+            ]
+        });
+        assert_eq!(
+            seq_tool
+                .preflight_before_approval_with_ctx(&bad_mid_l2, &actx)
+                .unwrap()
+                .response["status"],
+            json!("l2_step_must_be_last")
+        );
+        let bad_mid_submit = json!({
+            "snapshot_id": "ax-calc-1",
+            "steps": [
+                { "action": "submit_element", "element_id": "#4" },
+                { "action": "press_element", "element_id": "#1" }
+            ]
+        });
+        assert_eq!(
+            seq_tool
+                .preflight_before_approval_with_ctx(&bad_mid_submit, &actx)
+                .unwrap()
+                .response["status"],
+            json!("l2_step_must_be_last")
+        );
+
+        // Trailing L2 step is permitted in preflight, marks batch Irreversible (no AppForTurn),
+        // and aims target_rect at the highest-risk (trailing L2) step!
+        let trailing_l2 = json!({
+            "snapshot_id": "ax-calc-1",
+            "steps": [
+                { "action": "focus_and_type", "element_id": "#4", "text": "hello", "clear_first": true },
+                { "action": "press_element", "element_id": "#5" }
+            ]
+        });
+        assert!(
+            seq_tool
+                .preflight_before_approval_with_ctx(&trailing_l2, &actx)
+                .is_none()
+        );
+        let l2_assess = seq_tool.assess_call(&trailing_l2, &actx);
+        assert_eq!(
+            seq_tool.staged_text_write_count(&trailing_l2, &l2_assess, "随便点一下"),
+            1
+        );
+        assert_eq!(l2_assess.risk.reversibility, ActionReversibility::Irreversible);
+        assert!(!is_eligible_for_app_for_turn_lease(&l2_assess));
+        assert_eq!(
+            l2_assess.target_rect,
+            Some(OverlayRect::new(120, 200, 64, 28).unwrap())
+        );
+        assert!(
+            l2_assess
+                .target_summary
+                .as_deref()
+                .unwrap()
+                .starts_with("共 2 步 ·")
+        );
+
+        // Pure L1 Calculator sequence is eligible for AppForTurn, aims target_rect at step 1,
+        // and has a lossless SHA-256 approval_binding_hash that changes if ANY step changes!
+        assert_eq!(l1_assess.phase, ActionPhase::Commit);
+        assert_eq!(l1_assess.risk.reversibility, ActionReversibility::Reversible);
+        assert!(!l1_assess.external_content_app);
+        assert!(is_eligible_for_app_for_turn_lease(&l1_assess));
+        assert_eq!(
+            l1_assess.target_rect,
+            Some(OverlayRect::new(120, 300, 48, 48).unwrap())
+        );
+        let mut mutated_seq = calc_seq_args.clone();
+        mutated_seq["steps"][2]["element_id"] = json!("#2");
+        let mutated_assess = seq_tool.assess_call(&mutated_seq, &actx);
+        assert_ne!(
+            l1_assess.approval_binding_hash,
+            mutated_assess.approval_binding_hash
+        );
+
+        // 3. Happy path execution: 4 Calculator presses succeed in one call, steps 2..=4 use zero-grace yield.
+        let ok_res = seq_tool.execute(calc_seq_args.clone(), make_ctx()).await.unwrap();
+        assert_eq!(ok_res.response["ok"], json!(true));
+        assert_eq!(ok_res.response["completed_steps"].as_array().unwrap().len(), 4);
+        assert_eq!(ok_res.response["total_steps"], json!(4));
+        assert_eq!(exec.zero_grace_step_count(), 3);
+        assert_eq!(exec.recorded_actions().len(), 4);
+
+        // 4. Zero-grace 400ms HID yield on step 2: even immediately after approval_ts.record_now(),
+        //    if the human touches mouse/keyboard between step 1 and step 2 (idle=120ms), step 2
+        //    MUST abort immediately with zero blind retries and return completed_steps=[step 0]!
+        exec.clear_recorded_actions();
+        approval_ts.record_now();
+        probe.set_seconds_since_last_input(Some(1.0));
+        let probe_for_hook = Arc::clone(&probe);
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_clone = Arc::clone(&hook_calls);
+        exec.set_after_action_hook(Some(Arc::new(move |_step| {
+            if hook_calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Human touches input right after step 1 finishes.
+                probe_for_hook.set_seconds_since_last_input(Some(0.12));
+            }
+        })));
+        let aborted_hid = seq_tool.execute(calc_seq_args.clone(), make_ctx()).await.unwrap();
+        assert_eq!(aborted_hid.response["ok"], json!(false));
+        assert_eq!(aborted_hid.response["status"], json!("yielded_to_user_activity"));
+        assert_eq!(aborted_hid.response["failed_step_index"], json!(1));
+        assert_eq!(aborted_hid.response["completed_steps"].as_array().unwrap().len(), 1);
+        assert_eq!(exec.recorded_actions().len(), 1);
+
+        // 5. Mid-sequence element drift (> 80pt) before step 2 -> immediate abort, zero blind click!
+        exec.clear_recorded_actions();
+        probe.set_seconds_since_last_input(Some(1.0));
+        let exec_for_drift = Arc::clone(&exec);
+        let drift_calls = Arc::new(AtomicUsize::new(0));
+        exec.set_after_action_hook(Some(Arc::new(move |_step| {
+            if drift_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Shift element #2 by +150pt (> 80pt drift limit) before step 2 runs.
+                exec_for_drift.set_live_element_frame(
+                    "#2",
+                    Some(furifuri_core::ScreenRect::new(390.0, 300.0, 48.0, 48.0)),
+                );
+            }
+        })));
+        let aborted_drift = seq_tool.execute(calc_seq_args, make_ctx()).await.unwrap();
+        assert_eq!(aborted_drift.response["ok"], json!(false));
+        assert_eq!(aborted_drift.response["status"], json!("target_drifted"));
+        assert_eq!(aborted_drift.response["failed_step_index"], json!(1));
+        assert_eq!(aborted_drift.response["completed_steps"].as_array().unwrap().len(), 1);
+        assert_eq!(exec.recorded_actions().len(), 1);
+        exec.set_after_action_hook(None);
+    }
+
+    #[tokio::test]
+    async fn m5_pr0_review_r1_r2_r5_and_followup1_adversarial_regressions() {
+        use furifuri_agent::ToolAssessmentContext;
+        use furifuri_core::{
+            ActionEgress, ActionPhase, ActionReversibility, is_eligible_for_app_for_turn_lease,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let exec = Arc::new(MockUiActionExecutor::default());
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+
+        let type_tool = FocusAndTypeTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let press_tool = PressElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let submit_tool = SubmitElementTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+        let seq_tool = RunUiSequenceTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        );
+
+        let turn_ctx = ToolAssessmentContext {
+            turn_id: "turn-real-42".to_owned(),
+            ..ToolAssessmentContext::default()
+        };
+        cache.store_for_owner(
+            &turn_ctx.turn_id,
+            sample_ui_control_snapshot("ax-r1", "Safari", "com.apple.Safari", "Docs"),
+        );
+
+        // 1. [Required-1] approval_summary_with_ctx uses real turn_id for all 4 UI tools
+        //    and NEVER degrades to "快照不可用" or "无有效前台窗口快照" or typo "前沿".
+        let s_type = type_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-r1", "element_id": "#1", "text": "hello" }),
+            &turn_ctx,
+        );
+        assert!(s_type.contains("Safari") && s_type.contains("Search Box"), "got: {s_type}");
+        assert!(!s_type.contains("快照不可用"));
+
+        let s_press = press_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-r1", "element_id": "#2" }),
+            &turn_ctx,
+        );
+        assert!(s_press.contains("Safari") && s_press.contains("Reload"), "got: {s_press}");
+        assert!(!s_press.contains("快照不可用"));
+
+        let s_submit = submit_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-r1", "element_id": "#1" }),
+            &turn_ctx,
+        );
+        assert!(s_submit.contains("Safari") && s_submit.contains("Search Box"), "got: {s_submit}");
+        assert!(!s_submit.contains("前沿") && !s_submit.contains("无有效前台"));
+
+        // Verify typo "前沿" -> "前台" even on missing snapshot!
+        let s_submit_missing = submit_tool.approval_summary_with_ctx(
+            &json!({ "snapshot_id": "ax-nonexistent", "element_id": "#1" }),
+            &turn_ctx,
+        );
+        assert!(s_submit_missing.contains("前台"));
+        assert!(!s_submit_missing.contains("前沿"));
+
+        let s_seq = seq_tool.approval_summary_with_ctx(
+            &json!({
+                "snapshot_id": "ax-r1",
+                "steps": [
+                    { "action": "focus_and_type", "element_id": "#1", "text": "hi" },
+                    { "action": "press_element", "element_id": "#2" }
+                ]
+            }),
+            &turn_ctx,
+        );
+        assert!(
+            s_seq.contains("共 2 步") && s_seq.contains("Safari") && s_seq.contains("Reload"),
+            "got: {s_seq}"
+        );
+        assert!(!s_seq.contains("快照不可用"));
+
+        // 2. [Required-2] RunUiSequenceTool::staged_text_write_count trims action identically
+        //    to parse_ui_sequence_args so `"focus_and_type "` CANNOT bypass 1-text-stage ceiling!
+        let padded_seq = json!({
+            "snapshot_id": "ax-r1",
+            "steps": [
+                { "action": "focus_and_type ", "element_id": "#1", "text": "part1" },
+                { "action": " focus_and_type\t", "element_id": "#1", "text": "part2" }
+            ]
+        });
+        let padded_assess = seq_tool.assess_call(&padded_seq, &turn_ctx);
+        assert_eq!(
+            seq_tool.staged_text_write_count(&padded_seq, &padded_assess, "hello"),
+            2
+        );
+
+        // 3. [Follow-up-1] Unicode LS (\u{2028}), PS (\u{2029}), and BiDi RLO (\u{202E})
+        //    MUST escalate focus_and_type(submit=false) to Commit + Irreversible + External
+        //    AND fail middle-step L2 check in run_ui_sequence!
+        for payload in ["line1\u{2028}line2", "para1\u{2029}para2", "safe\u{202E}evil"] {
+            let escalated = type_tool.assess_call(
+                &json!({
+                    "snapshot_id": "ax-r1",
+                    "element_id": "#1",
+                    "text": payload,
+                    "submit": false
+                }),
+                &turn_ctx,
+            );
+            assert_eq!(escalated.phase, ActionPhase::Commit, "payload {payload:?}");
+            assert_eq!(escalated.risk.reversibility, ActionReversibility::Irreversible);
+            assert_eq!(escalated.risk.egress, ActionEgress::External);
+            assert!(!is_eligible_for_app_for_turn_lease(&escalated));
+
+            let mid_l2 = seq_tool
+                .preflight_before_approval_with_ctx(
+                    &json!({
+                        "snapshot_id": "ax-r1",
+                        "steps": [
+                            { "action": "focus_and_type", "element_id": "#1", "text": payload },
+                            { "action": "press_element", "element_id": "#2" }
+                        ]
+                    }),
+                    &turn_ctx,
+                )
+                .expect("middle step with LS/PS/BiDi must fail preflight");
+            assert_eq!(mid_l2.response["status"], json!("l2_step_must_be_last"));
+        }
+
+        // 4. [Required-5] Window title drift:
+        //    (a) empty title "" -> non-empty title "New Tab" MUST abort!
+        let mut empty_title_snap =
+            sample_ui_control_snapshot("ax-empty-title", "Calculator", "com.apple.calculator", "");
+        empty_title_snap.pid = 4242;
+        cache.store_for_owner("turn-1", empty_title_snap);
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some("New Tab"),
+        ));
+        let empty_to_nonempty = seq_tool
+            .execute(
+                json!({
+                    "snapshot_id": "ax-empty-title",
+                    "steps": [{ "action": "press_element", "element_id": "#2" }]
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_to_nonempty.response["ok"], json!(false));
+        assert_eq!(empty_to_nonempty.response["status"], json!("target_drifted"));
+
+        //    (b) non-empty title "Calculator" -> empty title "" MUST abort!
+        cache.store_for_owner(
+            "turn-1",
+            sample_ui_control_snapshot(
+                "ax-nonempty-title",
+                "Calculator",
+                "com.apple.calculator",
+                "Calculator",
+            ),
+        );
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some(""),
+        ));
+        let nonempty_to_empty = seq_tool
+            .execute(
+                json!({
+                    "snapshot_id": "ax-nonempty-title",
+                    "steps": [{ "action": "press_element", "element_id": "#2" }]
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nonempty_to_empty.response["ok"], json!(false));
+        assert_eq!(nonempty_to_empty.response["status"], json!("target_drifted"));
+
+        //    (c) non-empty title "Calculator" -> unreadable None MUST abort!
+        exec.set_live_foreground(ForegroundAppInfo {
+            pid: Some(4242),
+            app_name: Some("Calculator".to_owned()),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: None,
+        });
+        let nonempty_to_none = seq_tool
+            .execute(
+                json!({
+                    "snapshot_id": "ax-nonempty-title",
+                    "steps": [{ "action": "press_element", "element_id": "#2" }]
+                }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nonempty_to_none.response["ok"], json!(false));
+        assert_eq!(nonempty_to_none.response["status"], json!("target_drifted"));
+
+        //    (d) Missing live observation (window_title=None or live_element_frame=None) MUST NOT renew TTL!
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let captured_50s_ago = now_ms.saturating_sub(50_000);
+        cache.store_for_owner_with_captured_at(
+            "turn-1",
+            sample_ui_control_snapshot("ax-no-renew", "Calculator", "com.apple.calculator", "Calc"),
+            captured_50s_ago,
+        );
+        // Set unreadable live window title (None) -> PressElementTool succeeds (on mock),
+        // but maybe_renew_snapshot_after_action MUST refuse renewal!
+        exec.set_live_foreground(ForegroundAppInfo {
+            pid: Some(4242),
+            app_name: Some("Calculator".to_owned()),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: None,
+        });
+        let press_ok = press_tool
+            .execute(
+                json!({ "snapshot_id": "ax-no-renew", "element_id": "#2" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(press_ok.response["ok"], json!(true));
+        // If it had renewed at now_ms, it would be fresh at now_ms + 20_000; because renewal was
+        // refused, it MUST be stale at now_ms + 20_000 (70s > 60s)!
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-1",
+                    "ax-no-renew",
+                    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
+                    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+                    now_ms + 20_000,
+                )
+                .unwrap_err()
+                .0,
+            "stale_snapshot"
+        );
+
+        // Also verify missing live_element_frame (None) when snapshot had frame refuses renewal!
+        cache.store_for_owner_with_captured_at(
+            "turn-1",
+            sample_ui_control_snapshot(
+                "ax-no-frame-renew",
+                "Calculator",
+                "com.apple.calculator",
+                "Calc",
+            ),
+            captured_50s_ago,
+        );
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(4242),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some("Calc"),
+        ));
+        exec.set_live_element_frame("#2", None);
+        let press_ok2 = press_tool
+            .execute(
+                json!({ "snapshot_id": "ax-no-frame-renew", "element_id": "#2" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(press_ok2.response["ok"], json!(true));
+        assert_eq!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-1",
+                    "ax-no-frame-renew",
+                    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
+                    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+                    now_ms + 20_000,
+                )
+                .unwrap_err()
+                .0,
+            "stale_snapshot"
+        );
+
+        // Contrast: when pid, window_title, AND live_element_frame all match within 80pt, renewal SUCCEEDS!
+        exec.set_live_element_frame(
+            "#2",
+            Some(furifuri_core::ScreenRect::new(765.0, 96.0, 36.0, 28.0)),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _ = calls;
+        let press_ok3 = press_tool
+            .execute(
+                json!({ "snapshot_id": "ax-no-frame-renew", "element_id": "#2" }),
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(press_ok3.response["ok"], json!(true));
+        assert!(
+            cache
+                .lookup_fresh_snapshot_for_owner_at_ms(
+                    "turn-1",
+                    "ax-no-frame-renew",
+                    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
+                    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
+                    now_ms + 20_000,
+                )
+                .is_ok()
         );
     }
 }

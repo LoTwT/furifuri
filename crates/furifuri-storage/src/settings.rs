@@ -16,8 +16,9 @@ use std::thread;
 use std::time::Duration;
 
 use furifuri_core::{
-    AppSettings, ApprovalPolicy, DesktopSettings, OutputSafetyMode, PersonaSettings,
-    ProviderConfig, PttKeySetting, SettingsStore, StorageError, TtsBackendKind, VoiceSettings,
+    AppSettings, ApprovalPolicy, DesktopApprovalMode, DesktopSettings, OutputSafetyMode,
+    PersonaSettings, ProviderConfig, PttKeySetting, SettingsStore, StorageError, TtsBackendKind,
+    VoiceSettings,
 };
 use serde::Deserialize;
 
@@ -347,6 +348,8 @@ fn default_quit_app_approval() -> ApprovalPolicy {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct BackwardCompatibleDesktopSettings {
+    #[serde(default)]
+    approval_mode: DesktopApprovalMode,
     open_app_approval: ApprovalPolicy,
     open_url_approval: ApprovalPolicy,
     #[serde(default = "default_quit_app_approval")]
@@ -363,6 +366,7 @@ impl Default for BackwardCompatibleDesktopSettings {
     fn default() -> Self {
         let d = DesktopSettings::default();
         Self {
+            approval_mode: d.approval_mode,
             open_app_approval: d.open_app_approval,
             open_url_approval: d.open_url_approval,
             quit_app_approval: d.quit_app_approval,
@@ -376,6 +380,7 @@ impl Default for BackwardCompatibleDesktopSettings {
 impl BackwardCompatibleDesktopSettings {
     fn into_desktop_settings(self) -> DesktopSettings {
         DesktopSettings {
+            approval_mode: self.approval_mode,
             open_app_approval: self.open_app_approval,
             open_url_approval: self.open_url_approval,
             quit_app_approval: self.quit_app_approval,
@@ -606,6 +611,10 @@ mod tests {
         .unwrap();
         let desktop_loaded = store.load_settings().expect("load desktop settings");
         assert_eq!(
+            desktop_loaded.desktop.approval_mode,
+            DesktopApprovalMode::Strict
+        );
+        assert_eq!(
             desktop_loaded.desktop.open_app_approval,
             ApprovalPolicy::Always
         );
@@ -615,6 +624,28 @@ mod tests {
         );
         assert_eq!(
             desktop_loaded.desktop.quit_app_approval,
+            ApprovalPolicy::Always
+        );
+
+        fs::write(
+            &path,
+            r#"{
+                "desktop": {
+                    "approval_mode": "relaxed",
+                    "open_url_approval": "always"
+                }
+            }"#,
+        )
+        .unwrap();
+        let relaxed_loaded = store
+            .load_settings()
+            .expect("approval_mode=relaxed should deserialize cleanly");
+        assert_eq!(
+            relaxed_loaded.desktop.approval_mode,
+            DesktopApprovalMode::Relaxed
+        );
+        assert_eq!(
+            relaxed_loaded.desktop.open_url_approval,
             ApprovalPolicy::Always
         );
 

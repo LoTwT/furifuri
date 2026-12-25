@@ -5120,6 +5120,7 @@ async fn m4_pr1_dynamic_risk_matrix_stage_commit_high_risk_sink_and_user_utteran
                 target_summary,
                 text_payload,
                 high_risk_sink,
+                external_content_app: false,
                 approval_binding_hash: Some(hash),
                 target_rect: None,
             }
@@ -5442,6 +5443,7 @@ async fn m4_pr1_approval_binding_hash_drift_refuses_execution_and_reconfirms() {
                 target_summary: Some("Active Input".to_owned()),
                 text_payload: Some(payload.to_owned()),
                 high_risk_sink: app == "com.apple.Terminal",
+                external_content_app: false,
                 approval_binding_hash: Some(hash),
                 target_rect: None,
             }
@@ -6001,6 +6003,7 @@ async fn m4_pr1_r1_adversarial_stage_whitespace_control_micro_and_multi_stitch_b
                 target_summary: Some("Chat Input".to_owned()),
                 text_payload,
                 high_risk_sink: false,
+                external_content_app: false,
                 approval_binding_hash: Some(hash),
                 target_rect: None,
             }
@@ -6286,6 +6289,7 @@ async fn m4_pr1_r2_parallel_multi_approval_toctou_drift_blocks_execution_and_rec
                 target_summary: Some("Active Input".to_owned()),
                 text_payload: Some(payload),
                 high_risk_sink: app == "com.apple.Terminal",
+                external_content_app: false,
                 approval_binding_hash: Some(hash),
                 target_rect: None,
             }
@@ -6547,6 +6551,7 @@ async fn m4_pr1_f2_default_assess_call_preserves_reversible_external_tainted_too
                 target_summary: Some("Send Message".to_owned()),
                 text_payload: Some("hello".to_owned()),
                 high_risk_sink: false,
+                external_content_app: false,
                 approval_binding_hash: Some(compute_approval_binding_hash(
                     self.name(),
                     Some("com.tencent.xinWeChat"),
@@ -6968,6 +6973,7 @@ async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_b
                 target_summary: Some(summary),
                 text_payload: text,
                 high_risk_sink: false,
+                external_content_app: false,
                 approval_binding_hash: Some(binding_hash),
                 target_rect: OverlayRect::new(200, 120, 320, 32),
             }
@@ -7016,8 +7022,8 @@ async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_b
         AgentRuntimeConfig::default(),
     );
 
-    // Part A: Execute 8 distinct UI actions in a single clean turn; the 9th MUST trip `ui_action_limit_reached`!
-    for i in 1..=9 {
+    // Part A: Execute 16 distinct UI actions in a single clean turn; the 17th MUST trip `ui_action_limit_reached`!
+    for i in 1..=17 {
         mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
             format!("ui-call-{i}"),
             "focus_and_type",
@@ -7034,12 +7040,12 @@ async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_b
 
     assert_eq!(
         exec_count.load(Ordering::SeqCst),
-        8,
-        "exactly 8 UI actions must execute before the 9th is blocked"
+        16,
+        "exactly 16 UI actions must execute before the 17th is blocked"
     );
 
     let items = store.list_items("conv-ui-limit").unwrap();
-    let ninth_resp = items
+    let seventeenth_resp = items
         .iter()
         .filter_map(|it| it.decode_content().ok())
         .find_map(|c| match c {
@@ -7048,14 +7054,14 @@ async fn m4_pr4_runtime_ui_action_limit_8_per_turn_and_tainted_stage_quota_and_b
                 response,
                 is_error,
                 ..
-            } if call_id == "ui-call-9" => Some((response, is_error)),
+            } if call_id == "ui-call-17" => Some((response, is_error)),
             _ => None,
         })
-        .expect("9th call FunctionResponse must be persisted");
-    assert!(ninth_resp.1, "9th UI action must be an error response");
-    assert_eq!(ninth_resp.0["status"], json!("ui_action_limit_reached"));
-    assert_eq!(ninth_resp.0["limit"], json!(8));
-    assert_eq!(ninth_resp.0["executed"], json!(8));
+        .expect("17th call FunctionResponse must be persisted");
+    assert!(seventeenth_resp.1, "17th UI action must be an error response");
+    assert_eq!(seventeenth_resp.0["status"], json!("ui_action_limit_reached"));
+    assert_eq!(seventeenth_resp.0["limit"], json!(16));
+    assert_eq!(seventeenth_resp.0["executed"], json!(16));
 
     // Part B: Tainted turn (via UserPaste) -> 1st verbatim focus_and_type auto-executes, 2nd
     // forces approval with target_rect, AND mutating target_label mid-approval triggers SHA-256
@@ -7371,6 +7377,7 @@ async fn m4_polish_2_and_3_preflight_skips_approval_and_quota_and_app_for_turn_l
                 target_summary: Some(summary),
                 text_payload: None,
                 high_risk_sink: false,
+                external_content_app: false,
                 approval_binding_hash: Some(hash),
                 target_rect: None,
             }
@@ -7753,6 +7760,7 @@ async fn m4_polish_r2_medium1_post_approval_and_parallel_toctou_preflight_blocks
                     target_summary: Some(summary),
                     text_payload: None,
                     high_risk_sink: true,
+                    external_content_app: false,
                     approval_binding_hash: None,
                     target_rect: None,
                 };
@@ -7775,6 +7783,7 @@ async fn m4_polish_r2_medium1_post_approval_and_parallel_toctou_preflight_blocks
                 target_summary: Some(summary),
                 text_payload: None,
                 high_risk_sink: false,
+                external_content_app: false,
                 approval_binding_hash: Some(hash),
                 target_rect: None,
             }
@@ -7971,5 +7980,676 @@ async fn m4_polish_r2_medium1_post_approval_and_parallel_toctou_preflight_blocks
         "only #p1 may execute; expired #exp and #p2 must never execute"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m5_pr0_two_tier_matrix_toctou_legacy_convergence_weighted_quota_and_sticky_taint() {
+    use furifuri_agent::{
+        ToolAssessmentContext, build_gemini_request_body,
+        evaluate_tool_approval_requirement_with_mode,
+    };
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalPolicy, CancelPolicy, DesktopApprovalMode, ProviderConfig,
+        SettingsStore, compute_approval_binding_hash,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Direct matrix checks: strict vs relaxed, local native vs external content app,
+    //    L2, L3, and legacy Always convergence (`max(tier_policy, legacy_setting)`).
+    let mk_assess = |phase: ActionPhase,
+                     reversibility: ActionReversibility,
+                     egress: ActionEgress,
+                     high_risk_sink: bool,
+                     external_content_app: bool,
+                     text_payload: Option<&str>| {
+        ActionRiskAssessment {
+            risk: ActionRisk {
+                reversibility,
+                egress,
+                scope: ActionScope::App,
+            },
+            phase,
+            target_app_id: Some(if external_content_app {
+                "com.apple.Safari".into()
+            } else {
+                "com.apple.calculator".into()
+            }),
+            target_app: Some(if external_content_app {
+                "Safari (com.apple.Safari)".into()
+            } else {
+                "Calculator (com.apple.calculator)".into()
+            }),
+            target_summary: Some("Press 1".into()),
+            text_payload: text_payload.map(ToOwned::to_owned),
+            high_risk_sink,
+            external_content_app,
+            approval_binding_hash: Some(compute_approval_binding_hash(
+                "press_element",
+                Some("app"),
+                Some("Press 1"),
+                text_payload,
+            )),
+            target_rect: None,
+        }
+    };
+
+    // Tainted + local native reversible local Commit: strict prompts, relaxed auto-allows!
+    let local_press = mk_assess(
+        ActionPhase::Commit,
+        ActionReversibility::Reversible,
+        ActionEgress::Local,
+        false,
+        false,
+        None,
+    );
+    assert!(
+        evaluate_tool_approval_requirement_with_mode(
+            "press_element",
+            ApprovalPolicy::Tainted,
+            local_press.clone(),
+            true,
+            "帮我算 1+1",
+            DesktopApprovalMode::Strict,
+        )
+        .requires_approval
+    );
+    assert!(
+        !evaluate_tool_approval_requirement_with_mode(
+            "press_element",
+            ApprovalPolicy::Tainted,
+            local_press.clone(),
+            true,
+            "帮我算 1+1",
+            DesktopApprovalMode::Relaxed,
+        )
+        .requires_approval
+    );
+
+    // Legacy Always convergence: even in Relaxed + local native, policy=Always NEVER relaxes!
+    assert!(
+        evaluate_tool_approval_requirement_with_mode(
+            "open_app",
+            ApprovalPolicy::Always,
+            local_press.clone(),
+            true,
+            "打开计算器",
+            DesktopApprovalMode::Relaxed,
+        )
+        .requires_approval
+    );
+
+    // Tainted + local native Stage non-utterance: strict prompts, relaxed auto-allows (1st time)!
+    let local_stage_non_utterance = mk_assess(
+        ActionPhase::Stage,
+        ActionReversibility::Reversible,
+        ActionEgress::Local,
+        false,
+        false,
+        Some("summary draft"),
+    );
+    assert!(
+        evaluate_tool_approval_requirement_with_mode(
+            "focus_and_type",
+            ApprovalPolicy::Tainted,
+            local_stage_non_utterance.clone(),
+            true,
+            "帮我记一下",
+            DesktopApprovalMode::Strict,
+        )
+        .requires_approval
+    );
+    assert!(
+        !evaluate_tool_approval_requirement_with_mode(
+            "focus_and_type",
+            ApprovalPolicy::Tainted,
+            local_stage_non_utterance,
+            true,
+            "帮我记一下",
+            DesktopApprovalMode::Relaxed,
+        )
+        .requires_approval
+    );
+
+    // Tainted + external content app: BOTH strict and relaxed prompt!
+    let ext_press = mk_assess(
+        ActionPhase::Commit,
+        ActionReversibility::Reversible,
+        ActionEgress::Local,
+        false,
+        true,
+        None,
+    );
+    for mode in [DesktopApprovalMode::Strict, DesktopApprovalMode::Relaxed] {
+        assert!(
+            evaluate_tool_approval_requirement_with_mode(
+                "press_element",
+                ApprovalPolicy::Tainted,
+                ext_press.clone(),
+                true,
+                "点一下",
+                mode,
+            )
+            .requires_approval
+        );
+    }
+
+    // L2 (Irreversible / External) & L3 (high_risk_sink): BOTH strict and relaxed prompt!
+    let l2_submit = mk_assess(
+        ActionPhase::Commit,
+        ActionReversibility::Irreversible,
+        ActionEgress::External,
+        false,
+        false,
+        None,
+    );
+    let l3_term = mk_assess(
+        ActionPhase::Stage,
+        ActionReversibility::Reversible,
+        ActionEgress::Local,
+        true,
+        false,
+        Some("ls"),
+    );
+    for mode in [DesktopApprovalMode::Strict, DesktopApprovalMode::Relaxed] {
+        assert!(
+            evaluate_tool_approval_requirement_with_mode(
+                "submit_element",
+                ApprovalPolicy::Tainted,
+                l2_submit.clone(),
+                false,
+                "提交",
+                mode,
+            )
+            .requires_approval
+        );
+        assert!(
+            evaluate_tool_approval_requirement_with_mode(
+                "focus_and_type",
+                ApprovalPolicy::Tainted,
+                l3_term.clone(),
+                false,
+                "ls",
+                mode,
+            )
+            .requires_approval
+        );
+    }
+
+    // 2. Turn-internal TOCTOU + Weighted UI action quota + Anti-stitching + Sticky Taint with
+    //    compacted read_ui in runtime!
+    struct FakeReadUiTool;
+    impl AgentTool for FakeReadUiTool {
+        fn name(&self) -> &str {
+            "read_ui"
+        }
+        fn description(&self) -> &str {
+            "Fake read_ui"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn taints_context(&self) -> bool {
+            true
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move {
+                Ok(ToolOutput::ok(json!({
+                    "ok": true,
+                    "status": "ok",
+                    "snapshot_id": format!("ax-{}", ctx.turn_id),
+                    "app_name": "Calculator",
+                    "window_title": "Calculator",
+                    "element_count": 2,
+                    "elements": [
+                        { "element_id": "#1", "role": "AXButton", "label": "1" },
+                        { "element_id": "#2", "role": "AXButton", "label": "+" }
+                    ]
+                })))
+            })
+        }
+    }
+
+    type OnExecuteHook = Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+    struct WeightedSeqTool {
+        executions: Arc<AtomicUsize>,
+        on_execute: OnExecuteHook,
+    }
+    impl AgentTool for WeightedSeqTool {
+        fn name(&self) -> &str {
+            "weighted_seq"
+        }
+        fn description(&self) -> &str {
+            "Weighted local UI sequence tool"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::MustComplete
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Tainted
+        }
+        fn counts_as_ui_action(&self) -> bool {
+            true
+        }
+        fn ui_action_weight(&self, args: &Value) -> usize {
+            args.get("weight").and_then(Value::as_u64).unwrap_or(1) as usize
+        }
+        fn staged_text_write_count(
+            &self,
+            args: &Value,
+            _assessment: &ActionRiskAssessment,
+            _user_utterance: &str,
+        ) -> usize {
+            args.get("text_writes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize
+        }
+        fn assess_call(&self, args: &Value, _ctx: &ToolAssessmentContext) -> ActionRiskAssessment {
+            let summary = format!(
+                "Run {} steps",
+                args.get("weight").and_then(Value::as_u64).unwrap_or(1)
+            );
+            ActionRiskAssessment {
+                risk: ActionRisk {
+                    reversibility: ActionReversibility::Reversible,
+                    egress: ActionEgress::Local,
+                    scope: ActionScope::App,
+                },
+                phase: ActionPhase::Commit,
+                target_app_id: Some("com.apple.calculator".into()),
+                target_app: Some("Calculator (com.apple.calculator)".into()),
+                target_summary: Some(summary.clone()),
+                text_payload: None,
+                high_risk_sink: false,
+                external_content_app: false,
+                approval_binding_hash: Some(compute_approval_binding_hash(
+                    self.name(),
+                    Some("Calculator (com.apple.calculator)"),
+                    Some(&summary),
+                    None,
+                )),
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                if let Some(cb) = self.on_execute.lock().unwrap().take() {
+                    cb();
+                }
+                Ok(ToolOutput::ok(json!({ "ok": true })))
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m5-pr0-agent-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-m5-pr0");
+    let mock = MockLlmProvider::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let on_execute: OnExecuteHook = Arc::new(std::sync::Mutex::new(None));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(FakeReadUiTool));
+    reg.register(Arc::new(WeightedSeqTool {
+        executions: Arc::clone(&executions),
+        on_execute: Arc::clone(&on_execute),
+    }));
+
+    // Start in Relaxed mode.
+    {
+        let mut s = store.load_settings().unwrap();
+        s.desktop.approval_mode = DesktopApprovalMode::Relaxed;
+        store.save_settings(&s).unwrap();
+    }
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+
+    // Turn 1 (starts Relaxed):
+    // - Step 0: read_ui (taints turn)
+    // - Step 1: weighted_seq(weight=8) -> auto-allowed in Relaxed! During its execute, tighten settings to Strict!
+    // - Step 2: weighted_seq(weight=8) -> TOCTOU: tightening Relaxed->Strict MUST apply IMMEDIATELY -> prompts!
+    // - Step 3: weighted_seq(weight=1) -> quota 8+8+1 = 17 > 16 -> trips `ui_action_limit_reached`!
+    let store_for_tighten = store.clone();
+    *on_execute.lock().unwrap() = Some(Box::new(move || {
+        let mut s = store_for_tighten.load_settings().unwrap();
+        s.desktop.approval_mode = DesktopApprovalMode::Strict;
+        store_for_tighten.save_settings(&s).unwrap();
+    }));
+
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t1-read",
+        "read_ui",
+        json!({}),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t1-seq-1",
+        "weighted_seq",
+        json!({ "weight": 8 }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t1-seq-2",
+        "weighted_seq",
+        json!({ "weight": 8, "step": 2 }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t1-seq-3-over-quota",
+        "weighted_seq",
+        json!({ "weight": 1, "step": 3 }),
+        None,
+    )]));
+    mock.push_text_reply("Turn 1 complete.");
+
+    let h1 = runtime
+        .send_turn("conv-m5-pr0", TurnInput::text("帮我按计算器", InputProvenance::UserTyped))
+        .await
+        .unwrap();
+
+    // Expect approval for t1-seq-2 because mid-turn tightening Relaxed -> Strict took effect immediately!
+    let req_tightened = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tool_name,
+                args_json,
+                ..
+            }) = rx.recv().await
+            {
+                assert_eq!(tool_name, "weighted_seq");
+                assert!(args_json.contains("\"step\":2"), "expected step 2 to prompt, got {args_json}");
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("mid-turn tightening Relaxed -> Strict must trigger immediate confirmation");
+    runtime.resolve_approval(&req_tightened, true, None).unwrap();
+    h1.wait().await.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 2, "only first two 8-weight calls (16 total) may run");
+
+    // Verify 3rd call (weight 1 => 17 > 16) hit ui_action_limit_reached!
+    let items_t1 = store.list_items("conv-m5-pr0").unwrap();
+    let over_quota = items_t1
+        .iter()
+        .filter_map(|it| it.decode_content().ok())
+        .find_map(|c| match c {
+            ItemContent::FunctionResponse {
+                call_id,
+                response,
+                is_error,
+                ..
+            } if call_id == "t1-seq-3-over-quota" => Some((response, is_error)),
+            _ => None,
+        })
+        .expect("over-quota response must be persisted");
+    assert!(over_quota.1);
+    assert_eq!(over_quota.0["status"], json!("ui_action_limit_reached"));
+
+    // Turn 2 (starts Strict, inherits Sticky Taint from Turn 1's compacted read_ui!):
+    // - Step 0: relax settings to Relaxed mid-turn BEFORE tool 2 runs -> MUST STAY Strict for Turn 2!
+    //   Also verify Turn 1's read_ui is compacted on the wire while Sticky Taint is STILL active!
+    let store_for_relax = store.clone();
+    *on_execute.lock().unwrap() = Some(Box::new(move || {
+        let mut s = store_for_relax.load_settings().unwrap();
+        s.desktop.approval_mode = DesktopApprovalMode::Relaxed;
+        store_for_relax.save_settings(&s).unwrap();
+    }));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t2-seq-1",
+        "weighted_seq",
+        json!({ "weight": 1, "turn": 2, "n": 1 }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t2-seq-2",
+        "weighted_seq",
+        json!({ "weight": 1, "turn": 2, "n": 2 }),
+        None,
+    )]));
+    mock.push_text_reply("Turn 2 complete.");
+
+    let h2 = runtime
+        .send_turn("conv-m5-pr0", TurnInput::text("再按一次", InputProvenance::UserTyped))
+        .await
+        .unwrap();
+
+    // t2-seq-1 MUST prompt (Sticky Taint from compacted Turn 1 read_ui + Strict)!
+    let req_t2_1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tainted_triggered,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(tainted_triggered, "Sticky Taint from compacted Turn 1 read_ui must stay active");
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("t2-seq-1 must prompt due to Sticky Taint");
+    runtime.resolve_approval(&req_t2_1, true, None).unwrap();
+
+    // Even though t2-seq-1 relaxed settings to Relaxed mid-turn, t2-seq-2 MUST STILL prompt in Turn 2!
+    let req_t2_2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await {
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("mid-turn relaxation Strict -> Relaxed must NOT apply until next turn");
+    runtime.resolve_approval(&req_t2_2, true, None).unwrap();
+    h2.wait().await.unwrap();
+
+    // Verify wire request for Turn 2 compacted Turn 1's read_ui while SQLite/store kept original elements!
+    let reqs = mock.recorded_requests();
+    let t2_first_req = reqs
+        .iter()
+        .find(|r| r.turn_id != reqs[0].turn_id)
+        .expect("Turn 2 request recorded");
+    let t2_wire = build_gemini_request_body(
+        &furifuri_agent::LlmTurnRequest {
+            conversation_id: t2_first_req.conversation_id.clone(),
+            turn_id: t2_first_req.turn_id.clone(),
+            model: None,
+            system_instruction: None,
+            items: t2_first_req.items.clone(),
+            tools: Vec::new(),
+            config: ProviderConfig::default(),
+            api_key: None,
+            blob_store: None,
+            max_inline_history_images: 3,
+        },
+        None,
+    )
+    .unwrap();
+    let compacted_t1_read = &t2_wire["contents"][2]["parts"][0]["functionResponse"]["response"];
+    assert_eq!(compacted_t1_read["compacted"], json!(true));
+    assert!(compacted_t1_read.get("elements").is_none());
+
+    // Turn 3 (starts Relaxed):
+    // - Step 0: weighted_seq with text_writes=1 -> auto-allowed (0 prompts)!
+    // - Step 1: weighted_seq with text_writes=1 (total 2 in tainted turn) -> anti-stitching FORCES confirmation!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t3-seq-1",
+        "weighted_seq",
+        json!({ "weight": 1, "text_writes": 1, "turn": 3, "n": 1 }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "t3-seq-2",
+        "weighted_seq",
+        json!({ "weight": 1, "text_writes": 1, "turn": 3, "n": 2 }),
+        None,
+    )]));
+    mock.push_text_reply("Turn 3 complete.");
+
+    let h3 = runtime
+        .send_turn("conv-m5-pr0", TurnInput::text("继续输入", InputProvenance::UserTyped))
+        .await
+        .unwrap();
+
+    // Only t3-seq-2 prompts (for repeated text write anti-stitching), proving Turn 3 picked up Relaxed!
+    let req_t3_2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                args_json,
+                risk_reason,
+                ..
+            }) = rx.recv().await
+            {
+                assert!(args_json.contains("\"n\":2"), "t3-seq-1 must auto-allow in Relaxed; got {args_json}");
+                assert!(
+                    risk_reason.as_deref().unwrap_or("").contains("多次连续填字"),
+                    "expected anti-stitching reason, got {risk_reason:?}"
+                );
+                return request_id;
+            }
+        }
+    })
+    .await
+    .expect("2nd text write in tainted Relaxed turn must still force confirmation");
+    runtime.resolve_approval(&req_t3_2, true, None).unwrap();
+    h3.wait().await.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m5_pr0_required_1_approval_gate_passes_real_turn_ctx_to_approval_summary_with_ctx() {
+    use furifuri_agent::ToolAssessmentContext;
+    use furifuri_core::ApprovalPolicy;
+
+    struct CtxAwareSummaryTool;
+    impl AgentTool for CtxAwareSummaryTool {
+        fn name(&self) -> &str {
+            "ctx_summary_tool"
+        }
+        fn description(&self) -> &str {
+            "Tool requiring real turn_id context for approval summary"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn approval_summary(&self, _args: &Value) -> String {
+            "快照不可用（无上下文回退）".to_owned()
+        }
+        fn approval_summary_with_ctx(&self, _args: &Value, ctx: &ToolAssessmentContext) -> String {
+            assert!(
+                !ctx.turn_id.trim().is_empty(),
+                "run_tool_approval_gate must pass non-empty turn_id"
+            );
+            format!("在 Safari 中执行真实步骤（turn={}）", ctx.turn_id)
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+            Box::pin(async move { Ok(ToolOutput::ok(json!({ "ok": true }))) })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "furifuri-m5-pr0-r1-summary-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
+    let store = InMemoryStore::new_with_conversation("conv-r1-summary");
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-r1",
+        "ctx_summary_tool",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("done");
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(CtxAwareSummaryTool));
+
+    let runtime = AgentRuntime::new(
+        Arc::clone(&store) as Arc<dyn ConversationStore>,
+        Arc::clone(&store) as Arc<dyn SettingsStore>,
+        Arc::clone(&store) as Arc<dyn SecretStore>,
+        blobs,
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+    let mut rx = runtime.subscribe_events();
+    let handle = runtime
+        .send_turn(
+            "conv-r1-summary",
+            TurnInput::text("测试真实审批摘要", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+
+    let (req_id, summary) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                summary,
+                ..
+            }) = rx.recv().await
+            {
+                return (request_id, summary);
+            }
+        }
+    })
+    .await
+    .expect("expected ApprovalRequested");
+
+    assert!(
+        summary.contains("在 Safari 中执行真实步骤（turn=") && !summary.contains("快照不可用"),
+        "expected context-aware summary with real turn_id, got: {summary}"
+    );
+    runtime.resolve_approval(&req_id, true, None).unwrap();
+    handle.wait().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

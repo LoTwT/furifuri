@@ -8,7 +8,7 @@
 //! [`MockUiActionExecutor`] (or [`StubUiActionExecutor`]) so tests NEVER focus real
 //! windows, synthesize OS input events, or touch the system clipboard.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -694,6 +694,27 @@ impl SubmitTarget {
     }
 }
 
+/// Execution options for a single controlled UI action step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiStepExecOptions {
+    /// When `true`, skips the post-approval quiet-settle grace window and enforces strict
+    /// zero-grace instantaneous `400ms` physical HID human-activity yield (mandatory for
+    /// steps `2..=N` of `run_ui_sequence`).
+    pub force_zero_grace_yield: bool,
+    /// When `true` on `focus_and_type`, clears existing field content (`Cmd+A` + `Delete`)
+    /// before typing.
+    pub clear_first: bool,
+}
+
+/// Live OS window and element geometry observation used for step-level drift checks and
+/// bounded AX snapshot TTL renewal.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveTargetObservation {
+    pub frontmost_pid: Option<i32>,
+    pub window_title: Option<String>,
+    pub live_element_frame: Option<ScreenRect>,
+}
+
 /// Platform-neutral controlled UI automation executor.
 pub trait UiActionExecutor: Send + Sync {
     /// Zero-prompt read-only check of OS Accessibility permission (`AXIsProcessTrusted()`).
@@ -703,6 +724,28 @@ pub trait UiActionExecutor: Send + Sync {
     /// `assess_call` to detect window-switch drift between approval and execution).
     fn frontmost_app_pid(&self) -> Option<i32> {
         None
+    }
+
+    /// Inspects live frontmost PID, window title, and (when available) live element frame
+    /// for drift checks (`<= 80pt`) and bounded snapshot TTL renewal.
+    fn inspect_live_target(
+        &self,
+        _target: &UiActionTarget,
+    ) -> Result<LiveTargetObservation, UiActionAbort> {
+        Ok(LiveTargetObservation {
+            frontmost_pid: self.frontmost_app_pid(),
+            window_title: None,
+            live_element_frame: None,
+        })
+    }
+
+    /// Inspects live frontmost PID and window title for `pid`.
+    fn inspect_live_window(&self, _pid: i32) -> Result<LiveTargetObservation, UiActionAbort> {
+        Ok(LiveTargetObservation {
+            frontmost_pid: self.frontmost_app_pid(),
+            window_title: None,
+            live_element_frame: None,
+        })
     }
 
     /// Focuses `target`, types `text`, optionally presses Return (`submit`), enforcing all
@@ -716,6 +759,20 @@ pub trait UiActionExecutor: Send + Sync {
         cancel_check: Option<&CancelCheck>,
     ) -> Result<FocusAndTypeOutcome, UiActionAbort>;
 
+    /// Focuses `target`, optionally clears existing text (`opts.clear_first`), types `text`,
+    /// and optionally submits while honoring `opts.force_zero_grace_yield`.
+    fn focus_and_type_with_options(
+        &self,
+        target: &UiActionTarget,
+        text: &str,
+        submit: bool,
+        _opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<FocusAndTypeOutcome, UiActionAbort> {
+        self.focus_and_type(target, text, submit, sensitive_policy, cancel_check)
+    }
+
     /// Invokes semantic `AXPress` (with verified live-coordinate center-click fallback) on `target`.
     fn press_element(
         &self,
@@ -723,6 +780,17 @@ pub trait UiActionExecutor: Send + Sync {
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<PressElementOutcome, UiActionAbort>;
+
+    /// Invokes `press_element` while honoring `opts.force_zero_grace_yield`.
+    fn press_element_with_options(
+        &self,
+        target: &UiActionTarget,
+        _opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<PressElementOutcome, UiActionAbort> {
+        self.press_element(target, sensitive_policy, cancel_check)
+    }
 
     /// Submits the bound `target` (either a specific element or a fresh-snapshot window)
     /// via tagged `Return` after confirming frontmost activation and non-secure focus.
@@ -732,6 +800,17 @@ pub trait UiActionExecutor: Send + Sync {
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<SubmitElementOutcome, UiActionAbort>;
+
+    /// Submits `target` while honoring `opts.force_zero_grace_yield`.
+    fn submit_element_with_options(
+        &self,
+        target: &SubmitTarget,
+        _opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<SubmitElementOutcome, UiActionAbort> {
+        self.submit_element(target, sensitive_policy, cancel_check)
+    }
 }
 
 /// Returns the default production [`UiActionExecutor`] (`MacOsUiActionExecutor` on macOS,
@@ -817,10 +896,10 @@ pub enum RecordedUiAction {
     },
 }
 
-#[derive(Debug)]
 struct MockUiActionState {
     permission: AxPermissionStatus,
     live_foreground: ForegroundAppInfo,
+    live_element_frames: HashMap<String, Option<ScreenRect>>,
     live_focused_is_secure: bool,
     post_focus_becomes_secure: bool,
     target_pid_alive: bool,
@@ -833,7 +912,20 @@ struct MockUiActionState {
     type_method: TypeDeliveryMethod,
     verified_readback: bool,
     press_method: PressDeliveryMethod,
+    clear_first_count: usize,
+    zero_grace_step_count: usize,
     recorded: Vec<RecordedUiAction>,
+    after_action_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for MockUiActionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockUiActionState")
+            .field("permission", &self.permission)
+            .field("live_foreground", &self.live_foreground)
+            .field("recorded_len", &self.recorded.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Deterministic in-memory [`UiActionExecutor`] injected in all `cargo test`, `nsh test`,
@@ -875,6 +967,7 @@ impl MockUiActionExecutor {
                     bundle_id: Some("com.apple.Safari".to_owned()),
                     window_title: Some("Furifuri Docs".to_owned()),
                 },
+                live_element_frames: HashMap::new(),
                 live_focused_is_secure: false,
                 post_focus_becomes_secure: false,
                 target_pid_alive: true,
@@ -887,7 +980,10 @@ impl MockUiActionExecutor {
                 type_method: TypeDeliveryMethod::UnicodeCgEvent,
                 verified_readback: true,
                 press_method: PressDeliveryMethod::AxPress,
+                clear_first_count: 0,
+                zero_grace_step_count: 0,
                 recorded: Vec::new(),
+                after_action_hook: None,
             }),
         }
     }
@@ -913,6 +1009,39 @@ impl MockUiActionExecutor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .live_foreground = fg;
+    }
+
+    /// Overrides the live element frame reported by `inspect_live_target` for `element_id`
+    /// (e.g., to simulate `> 80pt` element drift mid-sequence in unit tests).
+    pub fn set_live_element_frame(&self, element_id: impl Into<String>, frame: Option<ScreenRect>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .live_element_frames
+            .insert(element_id.into(), frame);
+    }
+
+    /// Installs a hook invoked immediately after each successful recorded action with the
+    /// 1-based completed action count (enables deterministic mid-sequence HID/drift tests).
+    pub fn set_after_action_hook(&self, hook: Option<Arc<dyn Fn(usize) + Send + Sync>>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .after_action_hook = hook;
+    }
+
+    pub fn clear_first_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_first_count
+    }
+
+    pub fn zero_grace_step_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .zero_grace_step_count
     }
 
     pub fn set_live_focused_is_secure(&self, is_secure: bool) {
@@ -978,6 +1107,14 @@ impl MockUiActionExecutor {
             .clone()
     }
 
+    pub fn clear_recorded_actions(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded
+            .clear();
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn run_common_gates(
         &self,
@@ -986,6 +1123,7 @@ impl MockUiActionExecutor {
         bundle_id: Option<&str>,
         window_title: &str,
         element: Option<&AxElementSnapshot>,
+        opts: UiStepExecOptions,
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<
@@ -1093,10 +1231,12 @@ impl MockUiActionExecutor {
         }
 
         wait_for_physical_modifiers_release(self.probe.as_ref(), mod_budget, mod_poll, cancel_check)?;
+        let post_approval_recent =
+            !opts.force_zero_grace_yield && self.approval_ts.is_recently_approved();
         check_human_activity_yield_with_post_approval(
             self.probe.as_ref(),
             yield_ms,
-            self.approval_ts.is_recently_approved(),
+            post_approval_recent,
             post_wait,
             post_poll,
             cancel_check,
@@ -1138,11 +1278,56 @@ impl UiActionExecutor for MockUiActionExecutor {
             .pid
     }
 
+    fn inspect_live_target(
+        &self,
+        target: &UiActionTarget,
+    ) -> Result<LiveTargetObservation, UiActionAbort> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let live_element_frame = guard
+            .live_element_frames
+            .get(&target.element.element_id)
+            .copied()
+            .unwrap_or(target.element.frame);
+        Ok(LiveTargetObservation {
+            frontmost_pid: guard.live_foreground.pid,
+            window_title: guard.live_foreground.window_title.clone(),
+            live_element_frame,
+        })
+    }
+
+    fn inspect_live_window(&self, _pid: i32) -> Result<LiveTargetObservation, UiActionAbort> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(LiveTargetObservation {
+            frontmost_pid: guard.live_foreground.pid,
+            window_title: guard.live_foreground.window_title.clone(),
+            live_element_frame: None,
+        })
+    }
+
     fn focus_and_type(
         &self,
         target: &UiActionTarget,
         text: &str,
         submit: bool,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<FocusAndTypeOutcome, UiActionAbort> {
+        self.focus_and_type_with_options(
+            target,
+            text,
+            submit,
+            UiStepExecOptions::default(),
+            sensitive_policy,
+            cancel_check,
+        )
+    }
+
+    fn focus_and_type_with_options(
+        &self,
+        target: &UiActionTarget,
+        text: &str,
+        submit: bool,
+        opts: UiStepExecOptions,
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<FocusAndTypeOutcome, UiActionAbort> {
@@ -1153,6 +1338,7 @@ impl UiActionExecutor for MockUiActionExecutor {
                 target.bundle_id.as_deref(),
                 &target.window_title,
                 Some(&target.element),
+                opts,
                 sensitive_policy,
                 cancel_check,
             )?;
@@ -1165,15 +1351,24 @@ impl UiActionExecutor for MockUiActionExecutor {
             ));
         }
 
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .recorded
-            .push(RecordedUiAction::FocusAndType {
+        let (count, hook) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if opts.clear_first {
+                guard.clear_first_count += 1;
+            }
+            if opts.force_zero_grace_yield {
+                guard.zero_grace_step_count += 1;
+            }
+            guard.recorded.push(RecordedUiAction::FocusAndType {
                 element_id: target.element.element_id.clone(),
                 text: text.to_owned(),
                 submit,
             });
+            (guard.recorded.len(), guard.after_action_hook.clone())
+        };
+        if let Some(cb) = hook {
+            cb(count);
+        }
 
         Ok(FocusAndTypeOutcome {
             method: type_method,
@@ -1190,23 +1385,45 @@ impl UiActionExecutor for MockUiActionExecutor {
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<PressElementOutcome, UiActionAbort> {
+        self.press_element_with_options(
+            target,
+            UiStepExecOptions::default(),
+            sensitive_policy,
+            cancel_check,
+        )
+    }
+
+    fn press_element_with_options(
+        &self,
+        target: &UiActionTarget,
+        opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<PressElementOutcome, UiActionAbort> {
         let (_live_fg, _, _, press_method, _) = self.run_common_gates(
             target.pid,
             &target.app_name,
             target.bundle_id.as_deref(),
             &target.window_title,
             Some(&target.element),
+            opts,
             sensitive_policy,
             cancel_check,
         )?;
 
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .recorded
-            .push(RecordedUiAction::PressElement {
+        let (count, hook) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if opts.force_zero_grace_yield {
+                guard.zero_grace_step_count += 1;
+            }
+            guard.recorded.push(RecordedUiAction::PressElement {
                 element_id: target.element.element_id.clone(),
             });
+            (guard.recorded.len(), guard.after_action_hook.clone())
+        };
+        if let Some(cb) = hook {
+            cb(count);
+        }
 
         Ok(PressElementOutcome {
             method: press_method,
@@ -1221,12 +1438,28 @@ impl UiActionExecutor for MockUiActionExecutor {
         sensitive_policy: &SensitiveAppPolicy,
         cancel_check: Option<&CancelCheck>,
     ) -> Result<SubmitElementOutcome, UiActionAbort> {
+        self.submit_element_with_options(
+            target,
+            UiStepExecOptions::default(),
+            sensitive_policy,
+            cancel_check,
+        )
+    }
+
+    fn submit_element_with_options(
+        &self,
+        target: &SubmitTarget,
+        opts: UiStepExecOptions,
+        sensitive_policy: &SensitiveAppPolicy,
+        cancel_check: Option<&CancelCheck>,
+    ) -> Result<SubmitElementOutcome, UiActionAbort> {
         let (_live_fg, _, _, _, post_focus_secure) = self.run_common_gates(
             target.pid(),
             target.app_name(),
             target.bundle_id(),
             target.window_title(),
             target.as_element_target().map(|t| &t.element),
+            opts,
             sensitive_policy,
             cancel_check,
         )?;
@@ -1241,13 +1474,19 @@ impl UiActionExecutor for MockUiActionExecutor {
         let element_id = target.element_id().map(ToOwned::to_owned);
         let app_name = target.app_name().to_owned();
 
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .recorded
-            .push(RecordedUiAction::SubmitElement {
+        let (count, hook) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if opts.force_zero_grace_yield {
+                guard.zero_grace_step_count += 1;
+            }
+            guard.recorded.push(RecordedUiAction::SubmitElement {
                 element_id: element_id.clone(),
             });
+            (guard.recorded.len(), guard.after_action_hook.clone())
+        };
+        if let Some(cb) = hook {
+            cb(count);
+        }
 
         Ok(SubmitElementOutcome {
             method: "return_key".to_owned(),
@@ -1318,6 +1557,7 @@ mod tests {
             focused: false,
             is_secure: false,
             is_editable: false,
+            in_web_area: false,
             actions: vec!["AXPress".to_owned()],
         };
 

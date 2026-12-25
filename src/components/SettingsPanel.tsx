@@ -64,40 +64,24 @@ export const TTS_BACKEND_OPTIONS: ReadonlyArray<{
   { value: "os_native", label: "OS Native", description: "Local system speech" },
 ];
 
-export const DESKTOP_APPROVAL_OPTIONS: ReadonlyArray<{
-  value: "tainted" | "always";
+export const DESKTOP_APPROVAL_MODE_OPTIONS: ReadonlyArray<{
+  value: "strict" | "relaxed";
   label: string;
   description: string;
 }> = [
   {
-    value: "tainted",
-    label: "Tainted (Default)",
-    description: "Confirm only when context is tainted",
+    value: "strict",
+    label: "严格模式（默认）",
+    description: "受污染轮次与外部操作均确认",
   },
   {
-    value: "always",
-    label: "Always",
-    description: "Confirm every invocation",
+    value: "relaxed",
+    label: "日常畅行",
+    description: "本地原生应用基础操作免确认",
   },
 ];
 
-export const QUIT_APP_APPROVAL_OPTIONS: ReadonlyArray<{
-  value: "always" | "tainted";
-  label: string;
-  description: string;
-}> = [
-  {
-    value: "always",
-    label: "Always (Default)",
-    description: "Confirm every quit_app invocation",
-  },
-  {
-    value: "tainted",
-    label: "Tainted",
-    description: "Confirm only when context is tainted",
-  },
-];
-
+const VALID_DESKTOP_APPROVAL_MODES = new Set(["strict", "relaxed"]);
 const VALID_DESKTOP_APPROVAL_POLICIES = new Set(["tainted", "always"]);
 
 export const MEMORY_CATEGORY_OPTIONS: ReadonlyArray<{
@@ -161,6 +145,7 @@ export function validatePersonaSettings(
 /** Canonical default `JsDesktopSettingsView` matching Rust `DesktopSettings::default()`. */
 export function defaultDesktopSettingsView(): JsDesktopSettingsView {
   return {
+    approvalMode: "strict",
     openAppApproval: "tainted",
     openUrlApproval: "tainted",
     quitAppApproval: "always",
@@ -176,6 +161,10 @@ export function normalizeDesktopSettings(
 ): JsDesktopSettingsView {
   const base = defaultDesktopSettingsView();
   if (!desktop) return base;
+  const approvalMode =
+    desktop.approvalMode && VALID_DESKTOP_APPROVAL_MODES.has(desktop.approvalMode)
+      ? desktop.approvalMode
+      : base.approvalMode;
   const openApp = VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openAppApproval)
     ? desktop.openAppApproval
     : base.openAppApproval;
@@ -188,6 +177,7 @@ export function normalizeDesktopSettings(
       ? desktop.quitAppApproval
       : base.quitAppApproval;
   return {
+    approvalMode,
     openAppApproval: openApp,
     openUrlApproval: openUrl,
     quitAppApproval: quitApp,
@@ -264,6 +254,10 @@ export function formatAccessibilityStatusBadge(
 export function validateDesktopSettings(
   desktop: JsDesktopSettingsView,
 ): string | null {
+  const mode = desktop.approvalMode ?? "strict";
+  if (!VALID_DESKTOP_APPROVAL_MODES.has(mode)) {
+    return `Unsupported desktop approval mode "${mode}".`;
+  }
   if (!VALID_DESKTOP_APPROVAL_POLICIES.has(desktop.openAppApproval)) {
     return `Unsupported open_app approval policy "${desktop.openAppApproval}".`;
   }
@@ -591,6 +585,7 @@ interface InstantSettingsSlice {
   outputSafetyMode: string;
   showL0Badge: boolean;
   statusHintsEnabled: boolean;
+  approvalMode: string;
   openAppApproval: string;
   openUrlApproval: string;
   quitAppApproval: string;
@@ -608,6 +603,7 @@ function extractInstantSlice(settings: JsSettingsView): InstantSettingsSlice {
     outputSafetyMode: settings.outputSafetyMode,
     showL0Badge: Boolean(settings.showL0Badge),
     statusHintsEnabled: Boolean(voice.statusHintsEnabled ?? true),
+    approvalMode: desktop.approvalMode ?? "strict",
     openAppApproval: desktop.openAppApproval,
     openUrlApproval: desktop.openUrlApproval,
     quitAppApproval: desktop.quitAppApproval ?? "always",
@@ -635,6 +631,9 @@ function applyInstantSlice(
     next.voice = voice;
   }
   const desktop = normalizeDesktopSettings(next.desktop);
+  if (patch.approvalMode !== undefined) {
+    desktop.approvalMode = patch.approvalMode;
+  }
   if (patch.openAppApproval !== undefined) {
     desktop.openAppApproval = patch.openAppApproval;
   }
@@ -2267,28 +2266,30 @@ export function SettingsPanel(props: SettingsPanelProps) {
               Desktop Actions Security
             </Text>
             <Text class="text-muted-foreground text-[11px]">
-              Approval policy for deterministic open_app, open_url, and quit_app actions (toggles save immediately).
+              统一管理桌面操控的确认策略（修改后立即生效）。
             </Text>
           </View>
 
           <View class="gap-1.5">
-            <Text class="text-muted-foreground text-[11px]">Open Application (open_app)</Text>
+            <Text class="text-foreground text-xs font-medium">全局确认模式</Text>
             <View class="flex-row gap-2">
-              {DESKTOP_APPROVAL_OPTIONS.map((option) => (
+              {DESKTOP_APPROVAL_MODE_OPTIONS.map((option) => (
                 <View
-                  testID={`settings-desktop-open-app-${option.value}`}
+                  testID={`settings-desktop-approval-mode-${option.value}`}
                   class={
-                    effectiveInstant().openAppApproval === option.value
+                    effectiveInstant().approvalMode === option.value
                       ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
                       : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
                   }
                   onPress={() =>
-                    persistInstantPatch({ openAppApproval: option.value })
+                    persistInstantPatch({
+                      approvalMode: option.value,
+                    })
                   }
                 >
                   <Text
                     class={
-                      effectiveInstant().openAppApproval === option.value
+                      effectiveInstant().approvalMode === option.value
                         ? "text-primary-foreground text-xs font-medium"
                         : "text-secondary-foreground text-xs font-medium"
                     }
@@ -2297,7 +2298,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   </Text>
                   <Text
                     class={
-                      effectiveInstant().openAppApproval === option.value
+                      effectiveInstant().approvalMode === option.value
                         ? "text-primary-foreground/80 text-[10px]"
                         : "text-muted-foreground text-[10px]"
                     }
@@ -2307,81 +2308,46 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </View>
               ))}
             </View>
+            <Text class="text-muted-foreground text-[11px]">
+              日常畅行仅对本地原生应用的基础操作免确认；浏览器/聊天/邮件等外部内容应用及发送/删除/终端/密码框仍会确认。
+            </Text>
           </View>
 
-          <View class="gap-1.5">
-            <Text class="text-muted-foreground text-[11px]">Open Web URL (open_url)</Text>
-            <View class="flex-row gap-2">
-              {DESKTOP_APPROVAL_OPTIONS.map((option) => (
-                <View
-                  testID={`settings-desktop-open-url-${option.value}`}
-                  class={
-                    effectiveInstant().openUrlApproval === option.value
-                      ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
-                      : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
-                  }
-                  onPress={() =>
-                    persistInstantPatch({ openUrlApproval: option.value })
-                  }
-                >
-                  <Text
-                    class={
-                      effectiveInstant().openUrlApproval === option.value
-                        ? "text-primary-foreground text-xs font-medium"
-                        : "text-secondary-foreground text-xs font-medium"
-                    }
-                  >
-                    {option.label}
-                  </Text>
-                  <Text
-                    class={
-                      effectiveInstant().openUrlApproval === option.value
-                        ? "text-primary-foreground/80 text-[10px]"
-                        : "text-muted-foreground text-[10px]"
-                    }
-                  >
-                    {option.description}
-                  </Text>
-                </View>
-              ))}
+          {/* Optional Advanced Toggle: Always Confirm External URLs */}
+          <View class="flex-row items-center justify-between gap-2 pt-2 border-t border-border/60">
+            <View class="gap-0.5 flex-1">
+              <Text class="text-foreground text-xs font-medium">
+                外链始终确认
+              </Text>
+              <Text class="text-muted-foreground text-[11px]">
+                开启后每次打开网页链接（open_url）都会弹出确认，无论当前处于哪种全局模式。
+              </Text>
             </View>
-          </View>
-
-          <View class="gap-1.5">
-            <Text class="text-muted-foreground text-[11px]">Quit Application (quit_app)</Text>
-            <View class="flex-row gap-2">
-              {QUIT_APP_APPROVAL_OPTIONS.map((option) => (
-                <View
-                  testID={`settings-desktop-quit-app-${option.value}`}
-                  class={
-                    effectiveInstant().quitAppApproval === option.value
-                      ? "flex-1 px-2.5 py-1.5 rounded-md bg-primary"
-                      : "flex-1 px-2.5 py-1.5 rounded-md bg-secondary border border-border"
-                  }
-                  onPress={() =>
-                    persistInstantPatch({ quitAppApproval: option.value })
-                  }
-                >
-                  <Text
-                    class={
-                      effectiveInstant().quitAppApproval === option.value
-                        ? "text-primary-foreground text-xs font-medium"
-                        : "text-secondary-foreground text-xs font-medium"
-                    }
-                  >
-                    {option.label}
-                  </Text>
-                  <Text
-                    class={
-                      effectiveInstant().quitAppApproval === option.value
-                        ? "text-primary-foreground/80 text-[10px]"
-                        : "text-muted-foreground text-[10px]"
-                    }
-                  >
-                    {option.description}
-                  </Text>
-                </View>
-              ))}
+            <View
+              testID="settings-desktop-open-url-always-toggle"
+              class={
+                effectiveInstant().openUrlApproval === "always"
+                  ? "px-2.5 py-1 rounded-md bg-primary"
+                  : "px-2.5 py-1 rounded-md bg-secondary border border-border"
+              }
+              onPress={() =>
+                persistInstantPatch({
+                  openUrlApproval:
+                    effectiveInstant().openUrlApproval === "always"
+                      ? "tainted"
+                      : "always",
+                })
+              }
+            >
+              <Text
+                class={
+                  effectiveInstant().openUrlApproval === "always"
+                    ? "text-primary-foreground text-xs font-medium"
+                    : "text-secondary-foreground text-xs font-medium"
+                }
+              >
+                {effectiveInstant().openUrlApproval === "always" ? "已开启" : "已关闭"}
+              </Text>
             </View>
           </View>
 

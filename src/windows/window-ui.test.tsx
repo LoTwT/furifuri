@@ -1169,19 +1169,25 @@ test("M3-PR2a SettingsPanel renders desktop action policies, persists Tainted/Al
     await app.press("id:main-toggle-settings");
     await app.waitFor("id:settings-desktop-section");
 
-    // Defaults start at `tainted` for both open_app and open_url.
+    // Defaults start at `strict` global mode and `tainted` for open_url; defunct open_app/quit_app selectors are hidden.
     expect(AgentBridge.getSettings().desktop).toMatchObject({
+      approvalMode: "strict",
       openAppApproval: "tainted",
       openUrlApproval: "tainted",
+      quitAppApproval: "always",
     });
+    expect(app.shows("id:settings-desktop-approval-mode-strict")).toBe(true);
+    expect(app.shows("id:settings-desktop-approval-mode-relaxed")).toBe(true);
+    expect(app.shows("id:settings-desktop-open-url-always-toggle")).toBe(true);
+    expect(app.shows("id:settings-desktop-open-app-always")).toBe(false);
+    expect(app.shows("id:settings-desktop-quit-app-always")).toBe(false);
 
-    // Switch open_app -> always and open_url -> always, then save.
-    await app.press("id:settings-desktop-open-app-always");
-    await app.press("id:settings-desktop-open-url-always");
-    await app.press("id:settings-save-button");
+    // Switch global mode -> relaxed and enable "外链始终确认" (instant-save, no Save button needed).
+    await app.press("id:settings-desktop-approval-mode-relaxed");
+    await app.press("id:settings-desktop-open-url-always-toggle");
     await app.waitUntil(
       () =>
-        AgentBridge.getSettings().desktop?.openAppApproval === "always" &&
+        AgentBridge.getSettings().desktop?.approvalMode === "relaxed" &&
         AgentBridge.getSettings().desktop?.openUrlApproval === "always",
     );
 
@@ -1191,12 +1197,12 @@ test("M3-PR2a SettingsPanel renders desktop action policies, persists Tainted/Al
     await app.reopen();
     await app.waitFor("id:settings-desktop-section");
 
-    // Toggle open_url back to tainted and verify save round-trip.
-    await app.press("id:settings-desktop-open-url-tainted");
-    await app.press("id:settings-save-button");
+    // Toggle "外链始终确认" back off (`tainted`) and switch back to `strict`.
+    await app.press("id:settings-desktop-open-url-always-toggle");
+    await app.press("id:settings-desktop-approval-mode-strict");
     await app.waitUntil(
       () =>
-        AgentBridge.getSettings().desktop?.openAppApproval === "always" &&
+        AgentBridge.getSettings().desktop?.approvalMode === "strict" &&
         AgentBridge.getSettings().desktop?.openUrlApproval === "tainted",
     );
   } finally {
@@ -1218,24 +1224,28 @@ test("M3-PR2a Follow-up-2: window-store saveSettings preserves persisted desktop
     const savedAlways = await saveSettings({
       ...initial,
       desktop: {
+        approvalMode: "relaxed",
         openAppApproval: "always",
         openUrlApproval: "tainted",
       },
     });
     expect(savedAlways.desktop).toMatchObject({
+      approvalMode: "relaxed",
       openAppApproval: "always",
       openUrlApproval: "tainted",
     });
 
-    // Legacy caller omitting `desktop` must retain `prevSettings.desktop` (`always` / `tainted`).
+    // Legacy caller omitting `desktop` must retain `prevSettings.desktop` (`relaxed` / `always` / `tainted`).
     const withoutDesktop = { ...appSettings() };
     delete withoutDesktop.desktop;
     const preserved = await saveSettings(withoutDesktop);
     expect(preserved.desktop).toMatchObject({
+      approvalMode: "relaxed",
       openAppApproval: "always",
       openUrlApproval: "tainted",
     });
     expect(AgentBridge.getSettings().desktop).toMatchObject({
+      approvalMode: "relaxed",
       openAppApproval: "always",
       openUrlApproval: "tainted",
     });

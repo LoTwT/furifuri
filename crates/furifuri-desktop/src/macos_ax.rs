@@ -37,8 +37,9 @@ use crate::ax::{
     MAX_AX_BUNDLE_ID_CHARS, MAX_AX_LABEL_CHARS, MAX_AX_PLACEHOLDER_CHARS, MAX_AX_ROLE_CHARS,
     MAX_AX_VALUE_CHARS, MAX_AX_WINDOW_TITLE_CHARS, REDACTED_SECURE_VALUE,
     count_interactive_elements, is_chromium_or_electron_app, is_secure_ax_role,
-    next_ax_snapshot_id, role_may_be_editable, role_supports_semantic_value, sanitize_ax_text,
-    sanitize_optional_ax_text, should_retain_ax_node, should_retry_manual_accessibility,
+    is_web_area_ax_role, next_ax_snapshot_id, role_may_be_editable, role_supports_semantic_value,
+    sanitize_ax_text, sanitize_optional_ax_text, should_retain_ax_node,
+    should_retry_manual_accessibility,
 };
 use crate::error::DesktopError;
 use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppPolicy};
@@ -392,9 +393,13 @@ pub fn request_accessibility_permission() -> bool {
     })
 }
 
-/// Lightweight helper for [`crate::MacOsScreenCaptureExecutor::frontmost_app_info`]: reads only
-/// the focused window title when Accessibility is ALREADY granted (never prompts, bounded by
-/// a 100ms Mach IPC timeout).
+/// Lightweight helper reading only the focused window title when Accessibility is ALREADY
+/// granted (never prompts, bounded by a 100ms Mach IPC timeout).
+///
+/// Distinguishes:
+/// - `Some("")`: successfully inspected a live frontmost window whose `AXTitle` is empty/unset;
+/// - `Some(title)`: successfully read a non-empty sanitized window title;
+/// - `None`: untrusted Accessibility, invalid PID, or unable to resolve a frontmost window.
 pub(crate) fn read_frontmost_window_title_if_trusted(pid: i32) -> Option<String> {
     if pid <= 0 || !is_accessibility_trusted() {
         return None;
@@ -405,10 +410,13 @@ pub(crate) fn read_frontmost_window_title_if_trusted(pid: i32) -> Option<String>
     // `<HIServices/AXUIElement.h>`: per-element messaging timeouts are NOT inherited by children.
     let _ = win_elem.set_messaging_timeout(0.1);
     let attr_title = CFString::from_static_str("AXTitle");
-    let raw_title = win_elem.copy_attribute(&attr_title).ok()?;
-    let title = cf_to_string(raw_title.as_raw())?;
-    let cleaned = sanitize_ax_text(&title, MAX_AX_WINDOW_TITLE_CHARS);
-    (!cleaned.is_empty()).then_some(cleaned)
+    match win_elem.copy_attribute(&attr_title) {
+        Ok(raw_title) => {
+            let title = cf_to_string(raw_title.as_raw())?;
+            Some(sanitize_ax_text(&title, MAX_AX_WINDOW_TITLE_CHARS))
+        }
+        Err(_) => Some(String::new()),
+    }
 }
 
 /// Reads the live `(AXPosition, AXSize)` screen frame in global logical Points for `elem`
@@ -867,8 +875,8 @@ fn traverse_window_tree(
     let mut visited: HashSet<OwnedAxElement> = HashSet::new();
     visited.insert(win_elem.clone());
 
-    let mut queue: VecDeque<(OwnedAxElement, usize)> = VecDeque::new();
-    // Seed BFS from the window's direct children (depth 1).
+    let mut queue: VecDeque<(OwnedAxElement, usize, bool)> = VecDeque::new();
+    // Seed BFS from the window's direct children (depth 1, ancestor_in_web_area = false).
     if let Ok(children_cf) = win_elem.copy_attribute(&a_children) {
         let (children, clipped) = extract_ax_children(children_cf.as_raw(), MAX_CHILDREN_PER_NODE);
         if clipped {
@@ -876,12 +884,12 @@ fn traverse_window_tree(
         }
         for child in children {
             if visited.insert(child.clone()) {
-                queue.push_back((child, 1));
+                queue.push_back((child, 1, false));
             }
         }
     }
 
-    while let Some((elem, depth)) = queue.pop_front() {
+    while let Some((elem, depth, ancestor_in_web_area)) = queue.pop_front() {
         if cancel_check.is_some_and(|c| c()) {
             return Err(DesktopError::TimedOut(
                 "AX tree traversal cancelled".to_owned(),
@@ -945,6 +953,8 @@ fn traverse_window_tree(
         if matches!(role.as_str(), "AXWebArea" | "AXDocument") {
             saw_web_area = true;
         }
+        let node_in_web_area =
+            ancestor_in_web_area || is_web_area_ax_role(&role, subrole.as_deref());
 
         // Guardrail #4 & Follow-up-3: determine secure role BEFORE enqueuing children so we
         // never traverse inside an AXSecureTextField's internal sub-elements or query AXValue.
@@ -960,7 +970,7 @@ fn traverse_window_tree(
                 }
                 for child in children {
                     if visited.insert(child.clone()) {
-                        queue.push_back((child, depth + 1));
+                        queue.push_back((child, depth + 1, node_in_web_area));
                     }
                 }
             } else if depth >= budget.max_depth
@@ -1066,6 +1076,7 @@ fn traverse_window_tree(
             focused,
             is_secure,
             is_editable,
+            in_web_area: node_in_web_area,
             actions,
         });
     }

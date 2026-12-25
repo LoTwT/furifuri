@@ -1520,6 +1520,10 @@ pub(crate) struct AgentHost {
     next_nonce: AtomicU64,
 }
 
+/// Concise default system guidance encouraging batching consecutive same-window UI steps
+/// into `run_ui_sequence` and passing the current turn's `snapshot_id`.
+pub(crate) const DEFAULT_DESKTOP_UI_SYSTEM_INSTRUCTION: &str = "When operating on desktop UI elements after calling read_ui, always pass the snapshot_id from the current turn's read_ui result. For consecutive clicks or typing inside the same window (such as calculator button sequences or form entry), batch 2-8 steps into a single run_ui_sequence call (putting any submit or destructive step last) to minimize round trips.";
+
 impl AgentHost {
     /// Builds the default [`ToolRegistry`] combining Furifuri's 3 built-in safe M1 tools
     /// with all 5 desktop tools (`open_app`, `open_url`, `quit_app`, `reveal_path`,
@@ -1633,6 +1637,7 @@ impl AgentHost {
             mock_ax_reader,
             AgentRuntimeConfig {
                 event_channel_capacity: 2048,
+                system_instruction: Some(DEFAULT_DESKTOP_UI_SYSTEM_INSTRUCTION.to_owned()),
                 ..AgentRuntimeConfig::default()
             },
             BLOB_GC_STAGING_GRACE,
@@ -1763,6 +1768,7 @@ impl AgentHost {
         if tools.get("focus_and_type").is_none()
             && tools.get("press_element").is_none()
             && tools.get("submit_element").is_none()
+            && tools.get("run_ui_sequence").is_none()
         {
             register_ui_control_tools(
                 &mut tools,
@@ -4917,6 +4923,8 @@ pub(crate) struct TestMockRuntimeConfig {
     pub ax_grant_on_request: Option<bool>,
     /// Optional initial `desktop.ax_read_enabled` override persisted into test settings.
     pub ax_read_enabled: Option<bool>,
+    /// Optional initial `desktop.approval_mode` override (`"strict" | "relaxed"`) persisted into test settings.
+    pub approval_mode: Option<String>,
     /// Optional initial `desktop.ui_control_enabled` override persisted into test settings.
     pub ui_control_enabled: Option<bool>,
     /// Optional custom mock [`AxWindowSnapshot`] returned by `read_ui`.
@@ -5089,6 +5097,7 @@ impl furifuri_agent::AgentTool for DebugApprovalPreviewTool {
             target_summary: Some(summary.clone()),
             text_payload: None,
             high_risk_sink: false,
+            external_content_app: true,
             approval_binding_hash: Some(furifuri_core::compute_approval_binding_hash(
                 self.name(),
                 Some("Safari"),
@@ -5294,6 +5303,7 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
     if config.screen_capture_enabled.is_some()
         || config.ax_read_enabled.is_some()
         || config.ui_control_enabled.is_some()
+        || config.approval_mode.is_some()
     {
         let mut settings = host.get_settings();
         if let Some(enabled) = config.screen_capture_enabled {
@@ -5304,6 +5314,10 @@ pub(crate) fn configure_test_mock_runtime_from_json(config_json: &str) -> Result
         }
         if let Some(enabled) = config.ui_control_enabled {
             settings.desktop.ui_control_enabled = enabled;
+        }
+        if let Some(raw_mode) = config.approval_mode.as_deref() {
+            settings.desktop.approval_mode = furifuri_core::DesktopApprovalMode::parse(raw_mode)
+                .ok_or_else(|| format!("invalid test approval_mode `{raw_mode}`"))?;
         }
         host.save_settings(settings)?;
     }
@@ -5494,10 +5508,16 @@ fn install_test_host_with_runtime_config(
     let ax_reader: Arc<dyn AxReaderExecutor> =
         Arc::clone(&mock_ax) as Arc<dyn AxReaderExecutor>;
     let last_approval_ts = SharedApprovalTimestamp::new();
-    let ui_action_executor: Arc<dyn UiActionExecutor> = Arc::new(
-        MockUiActionExecutor::new(ax_perm, Arc::new(MockUiInputSafetyProbe::new_idle()))
-            .with_approval_timestamp(last_approval_ts.clone()),
-    );
+    let mock_ui_exec = MockUiActionExecutor::new(ax_perm, Arc::new(MockUiInputSafetyProbe::new_idle()))
+        .with_approval_timestamp(last_approval_ts.clone());
+    let snap = mock_ax.current_snapshot();
+    mock_ui_exec.set_live_foreground(furifuri_desktop::ForegroundAppInfo {
+        pid: Some(snap.pid),
+        app_name: Some(snap.app_name),
+        bundle_id: snap.bundle_id,
+        window_title: Some(snap.window_title),
+    });
+    let ui_action_executor: Arc<dyn UiActionExecutor> = Arc::new(mock_ui_exec);
 
     let host = Arc::new(AgentHost::open_with_runtime_config(
         data_dir,
@@ -6674,6 +6694,7 @@ mod tests {
             screen_capture_enabled: false,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         };
         host.save_settings(updated_settings).unwrap();
 
@@ -6847,6 +6868,7 @@ mod tests {
             screen_capture_enabled: true,
             ax_read_enabled: false,
             ui_control_enabled: false,
+            ..DesktopSettings::default()
         };
         host.save_settings(settings).unwrap();
 

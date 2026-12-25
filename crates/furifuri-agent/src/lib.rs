@@ -15,12 +15,14 @@ pub mod tools;
 
 pub use error::{AgentError, redact_secrets};
 pub use gemini::{
-    CONNECTIVITY_READ_TIMEOUT_SECS, DEFAULT_CONNECT_TIMEOUT_SECS,
-    DEFAULT_MAX_INLINE_HISTORY_IMAGES, GeminiProvider, GeminiSseParser, InlineImageSlot,
-    MAX_INLINE_IMAGE_BYTES, MIN_STREAM_READ_TIMEOUT_MS, ProxyDecision, ProxySource,
-    build_gemini_request_body, build_model_metadata_url, build_stream_url, classify_http_error,
-    ensure_json_object_response, normalize_proxy_url, parse_retry_after_ms,
-    resolve_proxy_decision, resolve_proxy_decision_with_env, select_inline_history_image_slots,
+    COMPACTED_READ_UI_NOTE, CONNECTIVITY_READ_TIMEOUT_SECS, DEFAULT_ACTIVE_TURN_FULL_READ_UI_KEEP,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_INLINE_HISTORY_IMAGES, GeminiProvider,
+    GeminiSseParser, InlineImageSlot, MAX_INLINE_IMAGE_BYTES, MIN_STREAM_READ_TIMEOUT_MS,
+    ProxyDecision, ProxySource, build_gemini_request_body, build_model_metadata_url,
+    build_stream_url, classify_http_error, compact_read_ui_response, ensure_json_object_response,
+    normalize_proxy_url, parse_retry_after_ms, resolve_proxy_decision,
+    resolve_proxy_decision_with_env, select_full_read_ui_item_indices,
+    select_inline_history_image_slots,
 };
 pub use memory_tools::{ForgetFactTool, RememberFactTool, register_memory_tools};
 pub use mock::{MockLlmProvider, MockStep, MockStreamChunk, RecordedLlmRequest};
@@ -36,7 +38,8 @@ pub use runtime::{
     VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction,
     build_effective_system_instruction_with_foreground,
     build_effective_system_instruction_with_persona_and_memories, canonicalize_json_value,
-    evaluate_tool_approval_requirement, format_audible_interruption_note,
+    evaluate_tool_approval_requirement, evaluate_tool_approval_requirement_with_mode,
+    format_audible_interruption_note,
     format_foreground_context, format_persona_instruction, format_user_memories_block,
     is_turn_input_tainted, should_inject_voice_soft_prompt,
 };
