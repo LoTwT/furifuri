@@ -49,6 +49,11 @@ pub const LIVE_SHUTDOWN_HARD_BUDGET: Duration = Duration::from_millis(25);
 /// Internal graceful WS close wait before aborting the background I/O task.
 const LIVE_GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(16);
 
+/// Bounded drain window after `ActivityEnd` / `ClientContentTurnComplete` while a prior local
+/// barge-in is awaiting the old turn's `interrupted: true` / `turnComplete: true` boundary.
+/// If the server skips `interrupted: true` entirely, this guarantees zero permanent audio silence.
+pub const LIVE_BARGE_IN_DRAIN_FAILSAFE: Duration = Duration::from_millis(280);
+
 /// Bounded uplink command channel capacity.
 const LIVE_CMD_CHANNEL_CAPACITY: usize = 256;
 
@@ -146,6 +151,7 @@ pub struct GeminiLiveSender {
     cmd_tx: mpsc::Sender<LiveOutboundCmd>,
     drop_audio_until_next_turn: Arc<AtomicBool>,
     local_barge_in_pending: Arc<AtomicBool>,
+    new_turn_uplink_sent: Arc<AtomicBool>,
 }
 
 impl GeminiLiveSender {
@@ -259,11 +265,22 @@ impl GeminiLiveSender {
 
     /// Marks a local barge-in so any in-flight downlink audio chunks from the interrupted turn
     /// are immediately discarded until the server closes that interrupted turn (`interrupted: true`
-    /// or `turnComplete: true`), even if the next turn's `activityEnd` is sent in `< 1 RTT`.
+    /// or `turnComplete: true`) or proves entry into the new turn (`inputTranscription` / `toolCall`
+    /// after new-turn uplink), or the bounded drain failsafe expires.
     pub fn mark_local_barge_in(&self) {
+        self.new_turn_uplink_sent.store(false, Ordering::Release);
         self.drop_audio_until_next_turn
             .store(true, Ordering::Release);
         self.local_barge_in_pending.store(true, Ordering::Release);
+    }
+
+    /// Explicitly clears any active local barge-in audio suppression gate (e.g. when the
+    /// coordinator observes new-turn server activity or the bounded drain failsafe fires).
+    pub fn clear_local_barge_in_gate(&self) {
+        self.local_barge_in_pending.store(false, Ordering::Release);
+        self.new_turn_uplink_sent.store(false, Ordering::Release);
+        self.drop_audio_until_next_turn
+            .store(false, Ordering::Release);
     }
 
     /// Returns whether residual downlink audio is currently being dropped after barge-in/interrupt.
@@ -343,6 +360,7 @@ impl GeminiLiveClient {
         let (event_tx, event_rx) = mpsc::channel(LIVE_EVENT_CHANNEL_CAPACITY);
         let drop_audio = Arc::new(AtomicBool::new(false));
         let local_barge_in_pending = Arc::new(AtomicBool::new(false));
+        let new_turn_uplink_sent = Arc::new(AtomicBool::new(false));
         let pre_events = await_setup_complete(
             &mut ws,
             config.setup_timeout,
@@ -350,6 +368,7 @@ impl GeminiLiveClient {
             &secret_refs,
             &drop_audio,
             &local_barge_in_pending,
+            &new_turn_uplink_sent,
         )
         .await?;
 
@@ -362,6 +381,7 @@ impl GeminiLiveClient {
         let loop_cancel = task_cancel.clone();
         let loop_drop_audio = Arc::clone(&drop_audio);
         let loop_barge_in = Arc::clone(&local_barge_in_pending);
+        let loop_new_turn_uplink = Arc::clone(&new_turn_uplink_sent);
 
         let task_handle = tokio::spawn(async move {
             run_live_io_loop(
@@ -370,6 +390,7 @@ impl GeminiLiveClient {
                 event_tx,
                 loop_drop_audio,
                 loop_barge_in,
+                loop_new_turn_uplink,
                 all_secrets,
                 loop_cancel,
             )
@@ -381,6 +402,7 @@ impl GeminiLiveClient {
                 cmd_tx,
                 drop_audio_until_next_turn: drop_audio,
                 local_barge_in_pending,
+                new_turn_uplink_sent,
             },
             event_rx,
             task_cancel,
@@ -432,9 +454,14 @@ impl GeminiLiveClient {
         self.sender.send_tool_responses(responses).await
     }
 
-    /// Marks local barge-in to drop residual downlink audio chunks until the next turn.
+    /// Marks local barge-in to drop residual downlink audio chunks until the old turn closes.
     pub fn mark_local_barge_in(&self) {
         self.sender.mark_local_barge_in();
+    }
+
+    /// Explicitly clears any active local barge-in downlink audio suppression gate.
+    pub fn clear_local_barge_in_gate(&self) {
+        self.sender.clear_local_barge_in_gate();
     }
 
     /// Cancel-safe receive of the next [`LiveSessionEvent`] from the background I/O task.
@@ -627,6 +654,7 @@ async fn await_setup_complete(
     secrets: &[&str],
     drop_audio: &AtomicBool,
     local_barge_in_pending: &AtomicBool,
+    new_turn_uplink_sent: &AtomicBool,
 ) -> Result<Vec<LiveSessionEvent>, VoiceError> {
     let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -655,6 +683,7 @@ async fn await_setup_complete(
                     text.as_str(),
                     drop_audio,
                     local_barge_in_pending,
+                    new_turn_uplink_sent,
                 );
                 let got_setup = events
                     .iter()
@@ -670,6 +699,7 @@ async fn await_setup_complete(
                         text,
                         drop_audio,
                         local_barge_in_pending,
+                        new_turn_uplink_sent,
                     );
                     let got_setup = events
                         .iter()
@@ -708,17 +738,20 @@ async fn await_setup_complete(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_live_io_loop(
     mut ws: ProxyWebSocketStream,
     mut cmd_rx: mpsc::Receiver<LiveOutboundCmd>,
     event_tx: mpsc::Sender<LiveSessionEvent>,
     drop_audio: Arc<AtomicBool>,
     local_barge_in_pending: Arc<AtomicBool>,
+    new_turn_uplink_sent: Arc<AtomicBool>,
     secrets: Vec<String>,
     cancel: CancellationToken,
 ) {
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let mut disconnect_reason: Option<String> = None;
+    let mut barge_in_drain_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -731,9 +764,19 @@ async fn run_live_io_loop(
                 .await;
                 break;
             }
+            _ = sleep_until_opt(barge_in_drain_deadline) => {
+                barge_in_drain_deadline = None;
+                if local_barge_in_pending.swap(false, Ordering::AcqRel) {
+                    new_turn_uplink_sent.store(false, Ordering::Release);
+                    drop_audio.store(false, Ordering::Release);
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(LiveOutboundCmd::JsonText(text)) => {
+                        if local_barge_in_pending.load(Ordering::Acquire) {
+                            new_turn_uplink_sent.store(true, Ordering::Release);
+                        }
                         if let Err(err) = ws.send(WsMessage::Text(text.into())).await {
                             disconnect_reason = Some(redact_secrets(
                                 &format!("write failed: {err}"),
@@ -743,9 +786,11 @@ async fn run_live_io_loop(
                         }
                     }
                     Some(LiveOutboundCmd::ActivityEnd(text)) => {
-                        // Only unblock audio on ActivityEnd when no prior local barge-in is still
-                        // awaiting the server's interrupted/turnComplete boundary for the old turn.
-                        if !local_barge_in_pending.load(Ordering::Acquire) {
+                        if local_barge_in_pending.load(Ordering::Acquire) {
+                            new_turn_uplink_sent.store(true, Ordering::Release);
+                            barge_in_drain_deadline =
+                                Some(tokio::time::Instant::now() + LIVE_BARGE_IN_DRAIN_FAILSAFE);
+                        } else {
                             drop_audio.store(false, Ordering::Release);
                         }
                         if let Err(err) = ws.send(WsMessage::Text(text.into())).await {
@@ -757,7 +802,11 @@ async fn run_live_io_loop(
                         }
                     }
                     Some(LiveOutboundCmd::ClientContentTurnComplete(text)) => {
-                        if !local_barge_in_pending.load(Ordering::Acquire) {
+                        if local_barge_in_pending.load(Ordering::Acquire) {
+                            new_turn_uplink_sent.store(true, Ordering::Release);
+                            barge_in_drain_deadline =
+                                Some(tokio::time::Instant::now() + LIVE_BARGE_IN_DRAIN_FAILSAFE);
+                        } else {
                             drop_audio.store(false, Ordering::Release);
                         }
                         if let Err(err) = ws.send(WsMessage::Text(text.into())).await {
@@ -785,7 +834,11 @@ async fn run_live_io_loop(
                             text.as_str(),
                             &drop_audio,
                             &local_barge_in_pending,
+                            &new_turn_uplink_sent,
                         );
+                        if !local_barge_in_pending.load(Ordering::Acquire) {
+                            barge_in_drain_deadline = None;
+                        }
                         for ev in events {
                             if event_tx.send(ev).await.is_err() {
                                 return;
@@ -798,7 +851,11 @@ async fn run_live_io_loop(
                                 text,
                                 &drop_audio,
                                 &local_barge_in_pending,
+                                &new_turn_uplink_sent,
                             );
+                            if !local_barge_in_pending.load(Ordering::Acquire) {
+                                barge_in_drain_deadline = None;
+                            }
                             for ev in events {
                                 if event_tx.send(ev).await.is_err() {
                                     return;
@@ -838,6 +895,13 @@ async fn run_live_io_loop(
     }
 }
 
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Parses a Gemini Live server JSON message into zero or more typed [`LiveSessionEvent`]s,
 /// enforcing `drop_audio_until_next_turn` across `interrupted` / `turnComplete`.
 pub fn parse_server_json_events(
@@ -845,10 +909,12 @@ pub fn parse_server_json_events(
     drop_audio_until_next_turn: &AtomicBool,
 ) -> Vec<LiveSessionEvent> {
     let no_local_barge_in = AtomicBool::new(false);
+    let no_uplink = AtomicBool::new(false);
     parse_server_json_events_with_barge_in(
         raw_json,
         drop_audio_until_next_turn,
         &no_local_barge_in,
+        &no_uplink,
     )
 }
 
@@ -856,6 +922,7 @@ fn parse_server_json_events_with_barge_in(
     raw_json: &str,
     drop_audio_until_next_turn: &AtomicBool,
     local_barge_in_pending: &AtomicBool,
+    new_turn_uplink_sent: &AtomicBool,
 ) -> Vec<LiveSessionEvent> {
     let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
@@ -879,6 +946,7 @@ fn parse_server_json_events_with_barge_in(
             if local_barge_in_pending.swap(false, Ordering::AcqRel) {
                 // Delayed ack for our local barge-in closes the old turn cleanly; immediately
                 // unblock downlink audio for the new turn that follows!
+                new_turn_uplink_sent.store(false, Ordering::Release);
                 drop_audio_until_next_turn.store(false, Ordering::Release);
             } else {
                 // Server-initiated interruption with no pending local barge-in: drop any residual
@@ -898,6 +966,17 @@ fn parse_server_json_events_with_barge_in(
                 .get("finished")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if !text.trim().is_empty()
+                && local_barge_in_pending.load(Ordering::Acquire)
+                && new_turn_uplink_sent.load(Ordering::Acquire)
+            {
+                // Ordered WS stream proved server entered the new turn (even if server skipped
+                // `interrupted: true`): unblock downlink audio BEFORE parsing `modelTurn` in the
+                // same or subsequent frames!
+                local_barge_in_pending.store(false, Ordering::Release);
+                new_turn_uplink_sent.store(false, Ordering::Release);
+                drop_audio_until_next_turn.store(false, Ordering::Release);
+            }
             if !text.is_empty() || finished {
                 out.push(LiveSessionEvent::InputTranscription { text, finished });
             }
@@ -959,6 +1038,7 @@ fn parse_server_json_events_with_barge_in(
             .unwrap_or(false)
         {
             local_barge_in_pending.store(false, Ordering::Release);
+            new_turn_uplink_sent.store(false, Ordering::Release);
             drop_audio_until_next_turn.store(false, Ordering::Release);
             out.push(LiveSessionEvent::TurnComplete);
         }
@@ -967,6 +1047,14 @@ fn parse_server_json_events_with_barge_in(
     if let Some(tc) = obj.get("toolCall").and_then(Value::as_object)
         && let Some(arr) = tc.get("functionCalls").and_then(Value::as_array)
     {
+        if !arr.is_empty()
+            && local_barge_in_pending.load(Ordering::Acquire)
+            && new_turn_uplink_sent.load(Ordering::Acquire)
+        {
+            local_barge_in_pending.store(false, Ordering::Release);
+            new_turn_uplink_sent.store(false, Ordering::Release);
+            drop_audio_until_next_turn.store(false, Ordering::Release);
+        }
         let mut calls = Vec::with_capacity(arr.len());
         for entry in arr {
             if let Ok(call) = serde_json::from_value::<LiveToolCall>(entry.clone()) {
@@ -1377,6 +1465,127 @@ pub mod test_mock_server {
                                                 "inlineData": {
                                                     "mimeType": "audio/pcm;rate=24000",
                                                     "data": encode_pcm(&[424, -424, 424, -424])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        (ws_url, handle)
+    }
+
+    /// Spawns a mock Gemini Live server for `[Required-R2-1]` testing:
+    /// - `mode_no_interrupted`: Turn 1 starts speaking without `turnComplete`; Turn 2 `activityEnd`
+    ///   receives NO `interrupted: true` — server directly emits Turn 2 `inputTranscription`, audio,
+    ///   `outputTranscription`, `turnComplete`; Turn 3 replies normally as well.
+    /// - `mode_silent_first_turn`: Turn 1 `activityEnd` produces zero server response (silent hold);
+    ///   Turn 2 `activityEnd` emits normal `inputTranscription` + audio + `outputTranscription` + `turnComplete`.
+    pub async fn spawn_r2_no_interrupted_or_silent_hold_server(
+        silent_first_turn: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind r2 mock ws");
+        let addr = listener.local_addr().expect("r2 mock ws addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+
+        let handle = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            if ws.next().await.is_none() {
+                return;
+            }
+            let _ = ws
+                .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await;
+
+            let encode_pcm = |samples: &[i16]| -> String {
+                let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            };
+
+            let mut end_idx = 0u32;
+            while let Some(Ok(WsMsg::Text(msg))) = ws.next().await {
+                let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) else {
+                    continue;
+                };
+                if val.pointer("/realtimeInput/activityEnd").is_some() {
+                    end_idx += 1;
+                    if silent_first_turn {
+                        if end_idx == 1 {
+                            // Silent Hold >= 250ms: server emits nothing for Turn 1.
+                            continue;
+                        }
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "静音松手后的正常提问", "finished": true },
+                                        "outputTranscription": { "text": "正常收到并回复", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[512, -512, 512, -512])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if end_idx == 1 {
+                        // Turn 1 speaking without turnComplete.
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第一轮", "finished": true },
+                                        "outputTranscription": { "text": "第一轮正在播报", "finished": false },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[900, -900, 900, -900])
+                                                }
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else {
+                        // Turn 2 & Turn 3: server NEVER emits `interrupted: true` for Turn 1 —
+                        // directly emits the new turn's inputTranscription + audio + output + turnComplete!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": format!("第{end_idx}轮直出"), "finished": true },
+                                        "outputTranscription": { "text": format!("第{end_idx}轮完整回复"), "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[400, -400, 400, -400])
                                                 }
                                             }]
                                         },
@@ -1917,6 +2126,134 @@ mod tests {
             );
         }
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r2_barge_in_gate_auto_releases_on_new_input_transcription_and_280ms_failsafe() {
+        // Part A: Unit check that non-empty `inputTranscription` after new-turn uplink immediately
+        // unlocks `drop_audio_until_next_turn` BEFORE parsing `modelTurn` in the SAME JSON frame.
+        let drop_audio = AtomicBool::new(true);
+        let local_barge_in = AtomicBool::new(true);
+        let new_turn_uplink = AtomicBool::new(true);
+        let pcm_bytes: Vec<u8> = [777i16, -777i16]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+        let same_frame = json!({
+            "serverContent": {
+                "inputTranscription": { "text": "新一轮转写", "finished": true },
+                "modelTurn": {
+                    "parts": [{
+                        "inlineData": {
+                            "mimeType": "audio/pcm;rate=24000",
+                            "data": b64
+                        }
+                    }]
+                },
+                "turnComplete": true
+            }
+        })
+        .to_string();
+        let evs = parse_server_json_events_with_barge_in(
+            &same_frame,
+            &drop_audio,
+            &local_barge_in,
+            &new_turn_uplink,
+        );
+        assert!(!local_barge_in.load(Ordering::Acquire));
+        assert!(!drop_audio.load(Ordering::Acquire));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            LiveSessionEvent::AudioChunk { pcm_i16, sample_rate_hz: 24_000 }
+                if pcm_i16 == &[777i16, -777i16]
+        )));
+
+        // Part B: Real local Mock WS where server skips BOTH `interrupted: true` AND
+        // `inputTranscription` — the 280ms drain failsafe must still unlock Turn 2 audio!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/ws/failsafe");
+        let b64_clone = b64.clone();
+        let server_task = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            if ws.next().await.is_none() {
+                return;
+            }
+            let _ = ws
+                .send(WsMessage::Text(
+                    json!({"setupComplete": {}}).to_string().into(),
+                ))
+                .await;
+            while let Some(Ok(WsMessage::Text(msg))) = ws.next().await {
+                if msg.contains("activityEnd") {
+                    // Wait slightly past 280ms failsafe, then emit audio with NO interrupted & NO inputTranscription.
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            json!({
+                                "serverContent": {
+                                    "modelTurn": {
+                                        "parts": [{
+                                            "inlineData": {
+                                                "mimeType": "audio/pcm;rate=24000",
+                                                "data": b64_clone
+                                            }
+                                        }]
+                                    },
+                                    "turnComplete": true
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    break;
+                }
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        let mut client = GeminiLiveClient::connect(
+            GeminiLiveConfig {
+                endpoint_url: Some(ws_url),
+                api_key: "AIzaMockFailsafeKey".into(),
+                provider_config: ProviderConfig {
+                    force_direct: true,
+                    ..ProviderConfig::default()
+                },
+                ..GeminiLiveConfig::default()
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client.next_event().await,
+            Some(LiveSessionEvent::SetupComplete)
+        );
+        client.mark_local_barge_in();
+        client.send_activity_start().await.unwrap();
+        client.send_activity_end().await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            LiveSessionEvent::AudioChunk {
+                pcm_i16: vec![777, -777],
+                sample_rate_hz: 24_000,
+            }
+        );
+        client.shutdown().await;
         server_task.abort();
     }
 }

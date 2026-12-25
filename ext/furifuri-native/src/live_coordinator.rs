@@ -22,7 +22,9 @@ use furifuri_core::{
     SegmentKind, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment, UsageStats,
     VoiceTransportMode,
 };
-use furifuri_voice::gemini_live::{GeminiLiveClient, GeminiLiveConfig, LIVE_SHUTDOWN_HARD_BUDGET};
+use furifuri_voice::gemini_live::{
+    GeminiLiveClient, GeminiLiveConfig, LIVE_BARGE_IN_DRAIN_FAILSAFE, LIVE_SHUTDOWN_HARD_BUDGET,
+};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -546,14 +548,17 @@ struct ActorState {
     /// `true` once real speech (VAD / RMS) has been observed in the current Hands-Free turn.
     hands_free_voice_detected: bool,
     activity_open: bool,
-    /// `true` while the server has an active model response turn that has not yet sent
-    /// `turnComplete` or `interrupted`.
+    /// `true` while the server is actively emitting model output (`AudioChunk` / `OutputTranscription`)
+    /// for a response turn that has not yet ended with `turnComplete` or `interrupted`.
     server_turn_in_flight: bool,
     /// `true` after a local barge-in interrupted an in-flight server turn and we are waiting
     /// for the old turn's `interrupted: true` / `turnComplete: true` boundary to arrive.
     awaiting_old_turn_end: bool,
-    /// `true` if a new turn already sent `activityEnd` while `awaiting_old_turn_end` was active.
-    pending_server_turn_after_barge_in: bool,
+    /// `true` once new-turn uplink frames (`audio` / `activityEnd`) have been sent after local barge-in.
+    new_turn_uplink_sent_after_barge_in: bool,
+    /// Bounded failsafe deadline (`280ms` after `activityEnd`) to clear `awaiting_old_turn_end`
+    /// even if the server skips both `interrupted: true` and `inputTranscription`.
+    old_turn_drain_deadline: Option<Instant>,
     turn_epoch: u64,
     uplink_pcm_buf: Vec<i16>,
     active_turn: Option<LiveTurnAccumulator>,
@@ -574,7 +579,8 @@ impl ActorState {
             activity_open: false,
             server_turn_in_flight: false,
             awaiting_old_turn_end: false,
-            pending_server_turn_after_barge_in: false,
+            new_turn_uplink_sent_after_barge_in: false,
+            old_turn_drain_deadline: None,
             turn_epoch: initial_epoch,
             uplink_pcm_buf: Vec::with_capacity(LIVE_UPLINK_BATCH_SAMPLES * 2),
             active_turn: None,
@@ -720,7 +726,7 @@ async fn handle_connect_result(
                         st.activity_open = true;
                     }
                     flush_uplink_pcm(ctx, st).await;
-                    send_activity_end_and_mark_in_flight(st).await;
+                    send_activity_end_if_open(st).await;
                 }
                 ctx.set_state(LiveSessionState::Ready);
                 st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
@@ -762,16 +768,26 @@ async fn handle_connect_result(
     }
 }
 
-async fn send_activity_end_and_mark_in_flight(st: &mut ActorState) {
+fn release_old_turn_barge_in_gate(st: &mut ActorState) {
+    st.awaiting_old_turn_end = false;
+    st.new_turn_uplink_sent_after_barge_in = false;
+    st.old_turn_drain_deadline = None;
+    if let Some(client) = st.client.as_ref() {
+        client.clear_local_barge_in_gate();
+    }
+}
+
+async fn send_activity_end_if_open(st: &mut ActorState) {
     if st.activity_open
         && let Some(client) = st.client.as_ref()
     {
         let _ = client.send_activity_end().await;
         st.activity_open = false;
+        // NEVER blindly mark `server_turn_in_flight = true` before the server actually starts
+        // emitting model output; a silent Hold release must not trigger false barge-in later.
         if st.awaiting_old_turn_end {
-            st.pending_server_turn_after_barge_in = true;
-        } else {
-            st.server_turn_in_flight = true;
+            st.new_turn_uplink_sent_after_barge_in = true;
+            st.old_turn_drain_deadline = Some(Instant::now() + LIVE_BARGE_IN_DRAIN_FAILSAFE);
         }
     }
 }
@@ -898,7 +914,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     st.activity_open = true;
                 }
                 flush_uplink_pcm(ctx, st).await;
-                send_activity_end_and_mark_in_flight(st).await;
+                send_activity_end_if_open(st).await;
 
                 if ctx.get_state() == LiveSessionState::Listening {
                     ctx.set_state(LiveSessionState::Ready);
@@ -974,7 +990,8 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.activity_open = false;
             st.server_turn_in_flight = false;
             st.awaiting_old_turn_end = false;
-            st.pending_server_turn_after_barge_in = false;
+            st.new_turn_uplink_sent_after_barge_in = false;
+            st.old_turn_drain_deadline = None;
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             st.hands_free_silence_deadline = None;
@@ -1005,7 +1022,8 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                 st.activity_open = false;
                 st.server_turn_in_flight = false;
                 st.awaiting_old_turn_end = false;
-                st.pending_server_turn_after_barge_in = false;
+                st.new_turn_uplink_sent_after_barge_in = false;
+                st.old_turn_drain_deadline = None;
                 let was_active_mode = st.input_mode != MODE_IDLE;
                 st.input_mode = MODE_IDLE;
                 ctx.active_mode.store(MODE_IDLE, Ordering::Release);
@@ -1129,6 +1147,12 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
 }
 
 async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSessionEvent) {
+    if st.awaiting_old_turn_end
+        && let Some(deadline) = st.old_turn_drain_deadline
+        && Instant::now() >= deadline
+    {
+        release_old_turn_barge_in_gate(st);
+    }
     let settings = ctx.load_settings();
     match ev {
         LiveSessionEvent::SetupComplete => {
@@ -1185,6 +1209,14 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             }
         }
         LiveSessionEvent::InputTranscription { text, finished } => {
+            if st.awaiting_old_turn_end
+                && st.new_turn_uplink_sent_after_barge_in
+                && !text.trim().is_empty()
+            {
+                // Ordered WS stream proved the server moved on to the new turn (even if it
+                // skipped `interrupted: true`): release the barge-in gate immediately.
+                release_old_turn_barge_in_gate(st);
+            }
             if let Some(turn) = st.active_turn.as_mut() {
                 append_transcript(&mut turn.user_transcript, &text);
                 let conv_id = ctx.active_conv_id();
@@ -1258,10 +1290,8 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
         LiveSessionEvent::TurnComplete => {
             if st.awaiting_old_turn_end {
                 // Old turn completed right as we barged in: consume its boundary cleanly
-                // without touching Turn 2's active_turn or playback!
-                st.awaiting_old_turn_end = false;
-                st.server_turn_in_flight = st.pending_server_turn_after_barge_in;
-                st.pending_server_turn_after_barge_in = false;
+                // without touching Turn 2's active_turn/playback or poisoning `server_turn_in_flight`.
+                release_old_turn_barge_in_gate(st);
                 return;
             }
             st.server_turn_in_flight = false;
@@ -1286,10 +1316,9 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
         LiveSessionEvent::Interrupted => {
             if st.awaiting_old_turn_end {
                 // Delayed ack for our local barge-in: consume old turn boundary cleanly without
-                // destroying Turn 2's active_turn or clearing Turn 2 playback!
-                st.awaiting_old_turn_end = false;
-                st.server_turn_in_flight = st.pending_server_turn_after_barge_in;
-                st.pending_server_turn_after_barge_in = false;
+                // destroying Turn 2's active_turn, clearing Turn 2 playback, or poisoning
+                // `server_turn_in_flight`.
+                release_old_turn_barge_in_gate(st);
                 return;
             }
             st.server_turn_in_flight = false;
@@ -1332,14 +1361,32 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
                 attempt_reconnect_or_fallback(ctx, st, &format!("Live 连接断开：{reason}")).await;
             }
         }
-        // M5-PR1 intentionally does not register Live background delegation tools (M5-PR2a).
-        LiveSessionEvent::ToolCall(_) | LiveSessionEvent::ToolCallCancellation(_) => {}
+        // M5-PR1 intentionally does not register Live background delegation tools (M5-PR2a),
+        // but a non-empty `ToolCall` on the ordered WS stream still proves the server entered
+        // the new turn so we release any pending local barge-in gate immediately.
+        LiveSessionEvent::ToolCall(calls) => {
+            if st.awaiting_old_turn_end
+                && st.new_turn_uplink_sent_after_barge_in
+                && !calls.is_empty()
+            {
+                release_old_turn_barge_in_gate(st);
+            }
+        }
+        LiveSessionEvent::ToolCallCancellation(_) => {}
     }
 }
 
 async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
     let now = Instant::now();
     let settings = ctx.load_settings();
+
+    // 0. Bounded failsafe drain window for local barge-in when server skips `interrupted: true`.
+    if st.awaiting_old_turn_end
+        && let Some(deadline) = st.old_turn_drain_deadline
+        && now >= deadline
+    {
+        release_old_turn_barge_in_gate(st);
+    }
 
     // 1. Hands-Free VAD hangover -> emit `activityEnd` after user pauses speech.
     if st.input_mode == MODE_HANDS_FREE
@@ -1348,7 +1395,7 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
         && now.saturating_duration_since(last_voice) >= ctx.vad_hangover_duration()
     {
         flush_uplink_pcm(ctx, st).await;
-        send_activity_end_and_mark_in_flight(st).await;
+        send_activity_end_if_open(st).await;
         st.hands_free_voice_detected = false;
     }
 
@@ -1381,7 +1428,7 @@ async fn exit_hands_free_to_warm_standby(
     reset_ptt: bool,
 ) {
     flush_uplink_pcm(ctx, st).await;
-    send_activity_end_and_mark_in_flight(st).await;
+    send_activity_end_if_open(st).await;
     ctx.stop_mic_awaited().await;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
@@ -1409,7 +1456,8 @@ async fn enter_idle_sleep(ctx: &LiveActorCtx, st: &mut ActorState) {
     st.activity_open = false;
     st.server_turn_in_flight = false;
     st.awaiting_old_turn_end = false;
-    st.pending_server_turn_after_barge_in = false;
+    st.new_turn_uplink_sent_after_barge_in = false;
+    st.old_turn_drain_deadline = None;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
     ctx.stop_mic_awaited().await;
@@ -1432,8 +1480,10 @@ fn perform_local_barge_in(ctx: &LiveActorCtx, st: &mut ActorState, reason: Inter
         if let Some(client) = st.client.as_ref() {
             client.mark_local_barge_in();
         }
+        st.server_turn_in_flight = false;
         st.awaiting_old_turn_end = true;
-        st.pending_server_turn_after_barge_in = false;
+        st.new_turn_uplink_sent_after_barge_in = false;
+        st.old_turn_drain_deadline = None;
     }
     persist_active_turn(ctx, st, true, Some(reason));
     let conv_id = ctx.active_conv_id();
@@ -1498,6 +1548,7 @@ async fn flush_uplink_pcm(ctx: &LiveActorCtx, st: &mut ActorState) {
         return;
     };
     let all = std::mem::take(&mut st.uplink_pcm_buf);
+    let mut sent_any = false;
     for chunk in all.chunks(LIVE_UPLINK_BATCH_SAMPLES) {
         if let Err(err) = client.send_audio_chunk_16k(chunk).await {
             (ctx.deps.on_notice)(
@@ -1506,6 +1557,10 @@ async fn flush_uplink_pcm(ctx: &LiveActorCtx, st: &mut ActorState) {
             );
             break;
         }
+        sent_any = true;
+    }
+    if sent_any && st.awaiting_old_turn_end {
+        st.new_turn_uplink_sent_after_barge_in = true;
     }
 }
 
@@ -1514,7 +1569,8 @@ async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, 
     st.activity_open = false;
     st.server_turn_in_flight = false;
     st.awaiting_old_turn_end = false;
-    st.pending_server_turn_after_barge_in = false;
+    st.new_turn_uplink_sent_after_barge_in = false;
+    st.old_turn_drain_deadline = None;
 
     if let Some(mut old) = st.client.take() {
         old.shutdown().await;
@@ -1574,13 +1630,14 @@ async fn trigger_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: Strin
     st.activity_open = false;
     st.server_turn_in_flight = false;
     st.awaiting_old_turn_end = false;
-    st.pending_server_turn_after_barge_in = false;
+    st.new_turn_uplink_sent_after_barge_in = false;
+    st.old_turn_drain_deadline = None;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
     st.hands_free_silence_deadline = None;
     st.hands_free_last_voice_at = None;
     st.idle_sleep_deadline = None;
-    st.active_turn = None;
+    let dropped_turn = st.active_turn.take();
 
     // Transfer capture ownership cleanly without async `stop_capture()` races:
     // - If user is still holding PTT, only flip `capturing_live = false` so the 100Hz audio sink
@@ -1604,6 +1661,14 @@ async fn trigger_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: Strin
 
     let conv_id = ctx.active_conv_id();
     if !conv_id.is_empty() {
+        if let Some(turn) = dropped_turn {
+            ctx.deps.runtime.emit_conversation_event(&conv_id, |seq| {
+                AgentEvent::DraftCancelled {
+                    turn_id: turn.turn_id,
+                    seq,
+                }
+            });
+        }
         if !still_capturing {
             ctx.deps.runtime.update_input_axis(&conv_id, InputAxis::Off);
         }
@@ -1650,8 +1715,8 @@ mod tests {
     };
     use furifuri_storage::{JsonSettingsStore, SqliteConversationStore};
     use furifuri_voice::gemini_live::test_mock_server::{
-        spawn_barge_in_interleave_server, spawn_scripted_live_server,
-        spawn_slow_handshake_live_server,
+        spawn_barge_in_interleave_server, spawn_r2_no_interrupted_or_silent_hold_server,
+        spawn_scripted_live_server, spawn_slow_handshake_live_server,
     };
     use std::path::PathBuf;
 
@@ -2343,6 +2408,374 @@ mod tests {
             ptt.simulate_key_down();
             assert_eq!(started_count.load(Ordering::Acquire), 2);
             let _ = ptt.cancel(CancelReason::ExplicitCancel);
+
+            ptt.unsubscribe(sub_id);
+            coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            shutdown.cancel();
+            server_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// [Required-R2-1 Case A] Server NEVER sends `interrupted: true` after local barge-in —
+    /// directly emits Turn 2 `inputTranscription` + audio + `outputTranscription` + `turnComplete`.
+    /// Verifies Turn 1 persists as `Interrupted`, Turn 2 completes cleanly (zero black-holing),
+    /// and Turn 3 also completes with zero cascading deadlock!
+    #[test]
+    fn required_r2_1_no_interrupted_from_server_does_not_deadlock_turn2_or_turn3() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) =
+                spawn_r2_no_interrupted_or_silent_hold_server(false).await;
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("r2-no-interrupted", &handle);
+            fx.coordinator.set_endpoint_override(Some(ws_url));
+
+            // Turn 1: Hold -> speak -> release -> wait for Speaking (server never sends turnComplete).
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[150i16; 640], true, 0.2);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Speaking
+                })
+                .await
+            );
+
+            // Turn 2: Local barge-in -> server skips `interrupted: true` and directly returns Turn 2!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[260i16; 640], true, 0.25);
+            fx.coordinator.on_ptt_ended(false);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 2
+                })
+                .await,
+                "Turn 2 must NOT be black-holed when server omits interrupted: true"
+            );
+
+            // Turn 3: Normal follow-up turn must also succeed without any poisoned server_turn_in_flight!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[310i16; 640], true, 0.25);
+            fx.coordinator.on_ptt_ended(false);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 3
+                })
+                .await,
+                "Turn 3 must complete cleanly with zero cascading silence deadlock"
+            );
+
+            let turns = fx.store.list_turns("conv-live-1").unwrap();
+            assert_eq!(turns[0].status, TurnStatus::Interrupted);
+            assert_eq!(turns[1].status, TurnStatus::Completed);
+            assert_eq!(turns[2].status, TurnStatus::Completed);
+
+            let extract_texts = |turn_id: &str| -> Vec<String> {
+                fx.store
+                    .list_turn_items(turn_id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|i| match i.decode_content().unwrap() {
+                        ItemContent::Text { markdown, .. } => markdown,
+                        other => panic!("unexpected item: {other:?}"),
+                    })
+                    .collect()
+            };
+            assert_eq!(extract_texts(&turns[1].id), vec!["第2轮直出", "第2轮完整回复"]);
+            assert_eq!(extract_texts(&turns[2].id), vec!["第3轮直出", "第3轮完整回复"]);
+
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
+        });
+    }
+
+    /// [Required-R2-1 Case B] Silent Hold (`>= 250ms`, server emits zero reply) released, then
+    /// user presses PTT again for a normal Turn 2 question -> MUST NOT falsely trigger barge-in
+    /// or deadlock Turn 2!
+    #[test]
+    fn required_r2_1_silent_hold_release_does_not_deadlock_next_turn() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) =
+                spawn_r2_no_interrupted_or_silent_hold_server(true).await;
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("r2-silent-hold", &handle);
+            fx.coordinator.set_endpoint_override(Some(ws_url));
+
+            // Turn 1: Silent Hold >= 250ms -> server sends zero output.
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[0i16; 640], false, 0.001);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(1), || {
+                    fx.coordinator.state() == LiveSessionState::Ready
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(fx.store.list_turns("conv-live-1").unwrap().len(), 0);
+
+            // Turn 2: Real spoken question -> MUST NOT trigger false barge-in or silence deadlock!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            fx.coordinator.push_capture_frame(&[400i16; 640], true, 0.25);
+            fx.coordinator.on_ptt_ended(false);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 1
+                })
+                .await,
+                "Turn 2 after silent Hold release must complete cleanly without silence deadlock"
+            );
+            let turns = fx.store.list_turns("conv-live-1").unwrap();
+            assert_eq!(turns[0].status, TurnStatus::Completed);
+            let texts: Vec<String> = fx
+                .store
+                .list_turn_items(&turns[0].id)
+                .unwrap()
+                .into_iter()
+                .map(|i| match i.decode_content().unwrap() {
+                    ItemContent::Text { markdown, .. } => markdown,
+                    other => panic!("unexpected item: {other:?}"),
+                })
+                .collect();
+            assert_eq!(texts, vec!["静音松手后的正常提问", "正常收到并回复"]);
+
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
+        });
+    }
+
+    /// [Required-R2-2] Verifies:
+    /// 1. `trigger_fallback` with an active turn emits `AgentEvent::DraftCancelled`, AND when the
+    ///    user already released Hold before handshake failed, `handoff.utterance_ended == true && !handoff.still_capturing`
+    ///    (so `AgentHost` passes `open_hw_capture: false` with zero hardware mic open);
+    /// 2. Guarded `on_reset_ptt` resets `PttRuntime` from `Latched` -> `Idle` WITHOUT reentering
+    ///    `LiveCommand::PttCancelled`, so an in-flight hands-free turn waiting for server reply is
+    ///    NEVER cancelled!
+    #[test]
+    fn required_r2_2_fallback_emits_draft_cancelled_and_reset_ptt_never_reenters_cancel() {
+        use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime, PttState};
+        let rt = test_rt();
+        rt.block_on(async {
+            // Part A: `trigger_fallback` emits `DraftCancelled` & ended Hold handoff sets
+            // `utterance_ended = true, still_capturing = false` (so Cascade skips hw mic open).
+            // Accept TCP and hold for 120ms before closing so `on_ptt_ended(false)` deterministically
+            // arrives while the async Live handshake is still in progress!
+            let slow_fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let slow_fail_addr = slow_fail_listener.local_addr().unwrap();
+            let slow_fail_server = tokio::spawn(async move {
+                if let Ok((sock, _)) = slow_fail_listener.accept().await {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    drop(sock);
+                }
+            });
+
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("r2-draft-cancel", &handle);
+            fx.coordinator
+                .set_endpoint_override(Some(format!("ws://{slow_fail_addr}/ws/fail-late")));
+            let mut ev_rx = fx.runtime.subscribe_conversation_events();
+
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(1), || {
+                    fx.coordinator.is_capturing_live()
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[500i16; 320], true, 0.2);
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(1), || {
+                    !fx.coordinator.is_capturing_live()
+                })
+                .await
+            );
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Fallback
+                })
+                .await
+            );
+
+            let mut saw_draft_cancelled = false;
+            while let Ok(env) = ev_rx.try_recv() {
+                if matches!(env.event, AgentEvent::DraftCancelled { .. }) {
+                    saw_draft_cancelled = true;
+                }
+            }
+            assert!(
+                saw_draft_cancelled,
+                "trigger_fallback dropping a non-empty active_turn MUST emit AgentEvent::DraftCancelled"
+            );
+            {
+                let fbs = fx.fallbacks.lock().unwrap();
+                assert_eq!(fbs.len(), 1);
+                assert!(
+                    fbs[0].utterance_ended,
+                    "ended Hold fallback must set utterance_ended = true"
+                );
+                assert!(
+                    !fbs[0].still_capturing,
+                    "ended Hold fallback must signal still_capturing = false so Cascade skips hw mic open"
+                );
+                assert_eq!(
+                    fbs[0].buffered_pcm_16k.len(),
+                    320,
+                    "ended Hold fallback must losslessly hand off buffered PCM"
+                );
+            }
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            slow_fail_server.abort();
+
+            // Part B: Hands-free silence timeout calls `on_reset_ptt` while Turn 1 is awaiting
+            // delayed server reply -> suppression guard prevents reentrant `PttCancelled`, so
+            // `PttRuntime` resets to `Idle` AND Turn 1 STILL completes as `Completed`!
+            let (ws_url, server_task) = spawn_scripted_live_server(220).await;
+            let ptt = Arc::new(PttRuntime::new(PttConfig::default()));
+            let suppress_cancel = Arc::new(AtomicBool::new(false));
+            let reentrant_cancels = Arc::new(AtomicU64::new(0));
+
+            let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-live-coord-r2-reenter-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let store = Arc::new(SqliteConversationStore::open(dir.join("live.sqlite")).unwrap());
+            store
+                .create_conversation("conv-r2-hf", "HF Reenter", 1000)
+                .unwrap();
+            let settings = Arc::new(JsonSettingsStore::new(dir.join("settings.json")));
+            let mut app_settings = AppSettings::default();
+            app_settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+            app_settings.provider.force_direct = true;
+            settings.save_settings(&app_settings).unwrap();
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockR2ReenterKey".into(),
+            ))));
+            let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+            let runtime = AgentRuntime::new(
+                Arc::clone(&store) as Arc<dyn ConversationStore>,
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Arc::clone(&secrets),
+                blobs,
+                Arc::new(MockLlmProvider::new()),
+                Arc::new(ToolRegistry::new()),
+                AgentRuntimeConfig::default(),
+            );
+            let audio = Arc::new(AudioEngine::with_no_devices_for_test());
+            let shutdown = CancellationToken::new();
+
+            let ptt_reset = Arc::clone(&ptt);
+            let suppress_reset = Arc::clone(&suppress_cancel);
+            let coordinator = Arc::new(LiveCoordinator::spawn(
+                &tokio::runtime::Handle::current(),
+                LiveCoordinatorDeps {
+                    runtime,
+                    audio,
+                    settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                    secrets,
+                    memory_store: None,
+                    voice_mock_mode: Arc::new(AtomicBool::new(true)),
+                    active_conversation_id: Arc::new(|| "conv-r2-hf".to_owned()),
+                    on_reset_ptt: Arc::new(move || {
+                        suppress_reset.store(true, Ordering::Release);
+                        let _ = ptt_reset.cancel(CancelReason::ExplicitCancel);
+                        suppress_reset.store(false, Ordering::Release);
+                    }),
+                    on_fallback: Arc::new(|_| {}),
+                    on_notice: Arc::new(|_, _| {}),
+                },
+                shutdown.clone(),
+            ));
+            coordinator.set_endpoint_override(Some(ws_url));
+            // VAD hangover 50ms -> sends activityEnd; hands-free silence 120ms -> calls on_reset_ptt
+            // BEFORE the server's 220ms delayed reply arrives!
+            coordinator.set_timing_overrides(
+                None,
+                Some(Duration::from_millis(120)),
+                Some(Duration::from_millis(50)),
+            );
+
+            let coord_sub = Arc::clone(&coordinator);
+            let suppress_sub = Arc::clone(&suppress_cancel);
+            let reenter_sub = Arc::clone(&reentrant_cancels);
+            let sub_id = ptt.subscribe(Arc::new(move |ev| match ev {
+                PttEvent::Started { .. } => coord_sub.on_ptt_started(),
+                PttEvent::Latched { .. } => coord_sub.on_ptt_latched(),
+                PttEvent::Ended { mode, .. } => {
+                    coord_sub.on_ptt_ended(mode == furifuri_ptt::PttSessionMode::TapToLatch);
+                }
+                PttEvent::Cancelled { .. } => {
+                    if suppress_sub.load(Ordering::Acquire) {
+                        return;
+                    }
+                    reenter_sub.fetch_add(1, Ordering::AcqRel);
+                    coord_sub.on_ptt_cancelled();
+                }
+                _ => {}
+            }));
+
+            // Short tap -> Latched hands-free, wait for Listening, speak one phrase!
+            ptt.simulate_key_down();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ptt.simulate_key_up();
+            assert_eq!(ptt.snapshot().state, PttState::Latched);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            coordinator.push_capture_frame(&[280i16; 640], true, 0.25);
+
+            // Silence timeout (120ms) fires while server reply (220ms) is in flight -> resets PttRuntime!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    ptt.snapshot().state == PttState::Idle && !coordinator.is_capturing_live()
+                })
+                .await
+            );
+            // Server's 220ms reply MUST still complete Turn 1 as `Completed` with ZERO reentrant cancels!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    store.list_turns("conv-r2-hf").unwrap().len() == 1
+                })
+                .await,
+                "hands-free turn awaiting server reply must NOT be cancelled by on_reset_ptt"
+            );
+            assert_eq!(
+                reentrant_cancels.load(Ordering::Acquire),
+                0,
+                "on_reset_ptt must NEVER forward a spurious PttCancelled back into LiveCoordinator"
+            );
+            let turns = store.list_turns("conv-r2-hf").unwrap();
+            assert_eq!(turns[0].status, TurnStatus::Completed);
 
             ptt.unsubscribe(sub_id);
             coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;

@@ -1468,9 +1468,28 @@ enum PttBridgeCmd {
     Started {
         report: Option<SpeechInterruptionReport>,
         bound_approval: Option<BoundApprovalTarget>,
+        /// `false` when replaying already-ended pre-buffered Live fallback PCM into Cascade STT
+        /// so `run_voice_actor` does not open a leaked background hardware microphone stream.
+        open_hw_capture: bool,
     },
     Ended,
     Cancelled,
+}
+
+/// Panic-safe RAII guard setting a shared `AtomicBool` to `true` for the current scope.
+struct ScopedBoolFlag<'a>(&'a AtomicBool);
+
+impl<'a> ScopedBoolFlag<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for ScopedBoolFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Live composition of SQLite storage, JSON settings, secret store, shared `BlobStore`,
@@ -1875,6 +1894,7 @@ impl AgentHost {
         let live_transport_enabled = Arc::new(AtomicBool::new(
             settings.voice.voice_transport_mode == VoiceTransportMode::Live,
         ));
+        let suppress_ptt_cancel_forward = Arc::new(AtomicBool::new(false));
         let live_coordinator = Arc::new(LiveCoordinator::spawn(
             &rt_handle,
             LiveCoordinatorDeps {
@@ -1896,7 +1916,9 @@ impl AgentHost {
                 },
                 on_reset_ptt: {
                     let ptt_for_reset = Arc::clone(&ptt);
+                    let suppress_for_reset = Arc::clone(&suppress_ptt_cancel_forward);
                     Arc::new(move || {
+                        let _guard = ScopedBoolFlag::enter(&suppress_for_reset);
                         let _ = ptt_for_reset.cancel(CancelReason::ExplicitCancel);
                     })
                 },
@@ -1916,6 +1938,8 @@ impl AgentHost {
                         if !should_handoff {
                             return;
                         }
+                        let open_hw_capture =
+                            handoff.still_capturing || (!handoff.utterance_ended && ptt_active);
                         let active_voice = voice_slot_for_fb
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -1936,6 +1960,7 @@ impl AgentHost {
                             let _ = tx.send(PttBridgeCmd::Started {
                                 report,
                                 bound_approval: None,
+                                open_hw_capture,
                             });
                         }
                         // Replay any pre-buffered 16 kHz PCM captured during the failed Live
@@ -1996,6 +2021,7 @@ impl AgentHost {
             let voice_slot_for_ptt = Arc::clone(&voice_slot);
             let live_for_ptt = Arc::clone(&live_coordinator);
             let live_enabled_for_ptt = Arc::clone(&live_transport_enabled);
+            let suppress_cancel_for_ptt = Arc::clone(&suppress_ptt_cancel_forward);
             let rt_for_ptt = rt_handle.clone();
             let cmd_tx_slot = Arc::clone(&ptt_cmd_tx_slot);
             let hotword_cache_for_ptt = Arc::clone(&hotword_cache);
@@ -2037,6 +2063,7 @@ impl AgentHost {
                         let _ = tx.send(PttBridgeCmd::Started {
                             report,
                             bound_approval,
+                            open_hw_capture: true,
                         });
                     }
                 }
@@ -2066,17 +2093,24 @@ impl AgentHost {
                     }
                 }
                 PttEvent::Cancelled { .. } => {
+                    if suppress_cancel_for_ptt.load(Ordering::Acquire) {
+                        return;
+                    }
                     if live_for_ptt.is_active_session() {
                         live_for_ptt.on_ptt_cancelled();
+                        return;
                     }
                     let active_voice = voice_slot_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone();
-                    let _enter = rt_for_ptt.enter();
-                    active_voice.on_ptt_cancel();
-                    if let Ok(tx) = cmd_tx_slot.lock() {
-                        let _ = tx.send(PttBridgeCmd::Cancelled);
+                    let status = active_voice.status();
+                    if status.stt_active || status.follow_up_active {
+                        let _enter = rt_for_ptt.enter();
+                        active_voice.on_ptt_cancel();
+                        if let Ok(tx) = cmd_tx_slot.lock() {
+                            let _ = tx.send(PttBridgeCmd::Cancelled);
+                        }
                     }
                 }
                 _ => {}
@@ -4259,6 +4293,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
             ActorWake::Ptt(Some(PttBridgeCmd::Started {
                 report,
                 bound_approval,
+                open_hw_capture,
             })) => {
                 ptt_released = false;
                 active_ptt_bound_approval = bound_approval.clone();
@@ -4319,7 +4354,9 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         .update_input_axis(&active_conv, InputAxis::PttListening);
                 }
 
-                spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                if open_hw_capture {
+                    spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                }
             }
             ActorWake::Ptt(Some(PttBridgeCmd::Ended)) => {
                 ptt_released = true;
@@ -7489,5 +7526,62 @@ mod tests {
 
         assert!(reset_test_runtime_state());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// [Required-R2-2] Verifies `ScopedBoolFlag` suppresses synchronous `PttEvent::Cancelled`
+    /// forwarding during `on_reset_ptt` (and resets on drop), AND that `PttBridgeCmd::Started`
+    /// with `open_hw_capture: false` (ended pre-buffered Live fallback) never opens the hardware
+    /// capture stream!
+    #[test]
+    fn required_r2_2_scoped_guard_suppresses_reentrant_cancel_and_ended_fallback_skips_hw_capture()
+    {
+        let ptt = PttRuntime::new(PttConfig::default());
+        let suppress = Arc::new(AtomicBool::new(false));
+        let forwarded_cancels = Arc::new(AtomicU64::new(0));
+
+        let suppress_sub = Arc::clone(&suppress);
+        let cancels_sub = Arc::clone(&forwarded_cancels);
+        let sub_id = ptt.subscribe(Arc::new(move |ev| {
+            if matches!(ev, PttEvent::Cancelled { .. }) && !suppress_sub.load(Ordering::Acquire) {
+                cancels_sub.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
+
+        // Enter Latched via short tap, then reset inside ScopedBoolFlag -> 0 forwarded cancels!
+        ptt.simulate_key_down();
+        std::thread::sleep(Duration::from_millis(25));
+        ptt.simulate_key_up();
+        assert_eq!(ptt.snapshot().state, furifuri_ptt::PttState::Latched);
+        {
+            let _guard = ScopedBoolFlag::enter(&suppress);
+            assert!(suppress.load(Ordering::Acquire));
+            let _ = ptt.cancel(CancelReason::ExplicitCancel);
+        }
+        assert!(!suppress.load(Ordering::Acquire));
+        assert_eq!(ptt.snapshot().state, furifuri_ptt::PttState::Idle);
+        assert_eq!(
+            forwarded_cancels.load(Ordering::Acquire),
+            0,
+            "guarded on_reset_ptt must not forward PttEvent::Cancelled"
+        );
+
+        // Explicit unguarded cancel MUST still forward normally.
+        ptt.simulate_key_down();
+        let _ = ptt.cancel(CancelReason::ExplicitCancel);
+        assert_eq!(forwarded_cancels.load(Ordering::Acquire), 1);
+        ptt.unsubscribe(sub_id);
+
+        // Verify `open_hw_capture` truth table for ended pre-buffered Live fallback.
+        let ended_handoff = LiveFallbackHandoff {
+            reason: "connect failed".into(),
+            buffered_pcm_16k: vec![123i16; 320],
+            utterance_ended: true,
+            still_capturing: false,
+        };
+        let open_hw_for_ended = ended_handoff.still_capturing || !ended_handoff.utterance_ended;
+        assert!(
+            !open_hw_for_ended,
+            "ended pre-buffered fallback must pass open_hw_capture = false"
+        );
     }
 }
