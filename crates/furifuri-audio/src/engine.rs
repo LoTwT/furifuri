@@ -86,11 +86,9 @@ pub struct AudioEngineOptions {
     /// Internal test mode: simulate a host with zero audio input/output devices.
     pub(crate) simulate_no_devices: bool,
     /// Internal test hook: provide a deterministic virtual output ring without OS audio I/O.
-    #[cfg(test)]
     pub(crate) virtual_output: Option<VirtualOutputConfig>,
 }
 
-#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct VirtualOutputConfig {
     pub(crate) sample_rate_hz: u32,
@@ -99,13 +97,60 @@ pub(crate) struct VirtualOutputConfig {
     pub(crate) rebuilds: Arc<AtomicU64>,
 }
 
-#[cfg(test)]
 impl std::fmt::Debug for VirtualOutputConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VirtualOutputConfig")
             .field("sample_rate_hz", &self.sample_rate_hz)
             .field("ring_capacity", &self.ring_capacity)
             .finish()
+    }
+}
+
+/// Deterministic test handle for draining a virtual playback ring without OS audio hardware.
+#[doc(hidden)]
+pub struct VirtualPlaybackHandle {
+    consumer_slot: Arc<Mutex<Option<RingConsumer>>>,
+    shared: Arc<SharedState>,
+}
+
+impl VirtualPlaybackHandle {
+    /// Pops up to `max_samples` from the virtual playback ring and clears `playing` when empty.
+    pub fn drain_samples(&self, max_samples: usize) -> usize {
+        if max_samples == 0 {
+            return 0;
+        }
+        let mut buf = vec![0.0f32; max_samples];
+        let mut guard = self
+            .consumer_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(consumer) = guard.as_mut() else {
+            self.shared.playing.store(false, Ordering::Release);
+            return 0;
+        };
+        let popped = consumer.pop_slice(&mut buf);
+        if consumer.occupied_len() == 0 {
+            self.shared.playing.store(false, Ordering::Release);
+        }
+        popped
+    }
+
+    /// Drains all currently queued samples from the virtual playback ring.
+    pub fn drain_all(&self) -> usize {
+        let mut total = 0usize;
+        loop {
+            let n = self.drain_samples(4096);
+            total = total.saturating_add(n);
+            if n < 4096 {
+                break;
+            }
+        }
+        total
+    }
+
+    /// Returns the number of times `AudioEngine::flush_playback()` has been invoked.
+    pub fn flush_seq(&self) -> u64 {
+        self.shared.playout_flush_seq.load(Ordering::Acquire)
     }
 }
 
@@ -117,7 +162,6 @@ impl Default for AudioEngineOptions {
             idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
             playout_jitter_ms: 0,
             simulate_no_devices: false,
-            #[cfg(test)]
             virtual_output: None,
         }
     }
@@ -391,9 +435,37 @@ impl AudioEngine {
             idle_output_release_ms: DEFAULT_IDLE_OUTPUT_RELEASE_MS,
             playout_jitter_ms: 0,
             simulate_no_devices: true,
-            #[cfg(test)]
             virtual_output: None,
         })
+    }
+
+    /// Creates an engine backed by a deterministic virtual playback ring without OS audio I/O
+    /// (for cross-crate tests verifying playback drain alignment and `clear_playback()`).
+    #[doc(hidden)]
+    pub fn with_virtual_output_for_test(
+        sample_rate_hz: u32,
+        ring_capacity: usize,
+    ) -> (Self, VirtualPlaybackHandle) {
+        let consumer_slot = Arc::new(Mutex::new(None));
+        let rebuilds = Arc::new(AtomicU64::new(0));
+        let engine = Self::with_options(AudioEngineOptions {
+            meter_interval_ms: DEFAULT_METER_INTERVAL_MS,
+            enable_device_monitor: false,
+            idle_output_release_ms: 0,
+            playout_jitter_ms: 0,
+            simulate_no_devices: true,
+            virtual_output: Some(VirtualOutputConfig {
+                sample_rate_hz,
+                ring_capacity,
+                consumer_slot: Arc::clone(&consumer_slot),
+                rebuilds,
+            }),
+        });
+        let handle = VirtualPlaybackHandle {
+            consumer_slot,
+            shared: Arc::clone(&engine.shared),
+        };
+        (engine, handle)
     }
 
     /// Name of the active OS default-device monitor backend.
@@ -1127,7 +1199,6 @@ fn open_playback_stream(
     options: &AudioEngineOptions,
     initial_epoch: u64,
 ) -> Result<ActivePlayback, AudioError> {
-    #[cfg(test)]
     if let Some(ref virt) = options.virtual_output {
         return Ok(start_virtual_playback(
             Arc::clone(shared),
@@ -1145,7 +1216,6 @@ fn open_playback_stream(
     )
 }
 
-#[cfg(test)]
 fn start_virtual_playback(
     shared: Arc<SharedState>,
     virt: &VirtualOutputConfig,

@@ -17,7 +17,7 @@ use crate::patch_coalescer::{BlockKind, StreamEvent};
 use crate::protocol::{CancelPolicy, InputProvenance};
 use crate::state_axes::{BackgroundTaskSnapshot, StateAxesSnapshot, TaskSummary};
 use crate::storage::{InterruptedTurnInfo, UsageStats};
-use crate::voice::{SpeechCaptionSnapshot, SpeechMode, SpeechSegment};
+use crate::voice::{LiveSessionState, SpeechCaptionSnapshot, SpeechMode, SpeechSegment};
 
 /// Structured failure taxonomy for agent turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +398,11 @@ pub enum AgentEvent {
         seq: u64,
         task: BackgroundTaskSnapshot,
     },
+    LiveSessionStateChanged {
+        turn_id: String,
+        seq: u64,
+        state: LiveSessionState,
+    },
 }
 
 /// Conversation-scoped envelope carrying a control-plane [`AgentEvent`].
@@ -432,7 +437,8 @@ impl AgentEvent {
             | Self::SpeechPlayback { turn_id, .. }
             | Self::SpeechStopped { turn_id, .. }
             | Self::TaskUpdated { turn_id, .. }
-            | Self::BackgroundTaskUpdated { turn_id, .. } => turn_id,
+            | Self::BackgroundTaskUpdated { turn_id, .. }
+            | Self::LiveSessionStateChanged { turn_id, .. } => turn_id,
         }
     }
 
@@ -460,7 +466,8 @@ impl AgentEvent {
             | Self::SpeechPlayback { seq, .. }
             | Self::SpeechStopped { seq, .. }
             | Self::TaskUpdated { seq, .. }
-            | Self::BackgroundTaskUpdated { seq, .. } => *seq,
+            | Self::BackgroundTaskUpdated { seq, .. }
+            | Self::LiveSessionStateChanged { seq, .. } => *seq,
         }
     }
 }
@@ -829,6 +836,17 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
                 turn_id: turn_id.clone(),
                 seq: projected_seq_base(seq_cursor, *seq),
                 task: task.clone(),
+            }]
+        }
+        AgentEvent::LiveSessionStateChanged {
+            turn_id,
+            seq,
+            state,
+        } => {
+            vec![StreamEvent::LiveSessionStateUpdated {
+                turn_id: turn_id.clone(),
+                seq: projected_seq_base(seq_cursor, *seq),
+                state: *state,
             }]
         }
         // High-frequency speech playback progress (`played_ms`) and overlay task summaries

@@ -24,24 +24,26 @@ nsh.lock                    # NSH 模块锁文件（入库）
 App.tsx                     # 薄 TSX 组合根（系统托盘、reopen 与窗口槽位挂载）
 App.test.tsx                # 托盘常驻与显式退出生命周期测试
 crates/
-├── furifuri-core/          # 纯 Rust headless 核心（多模态协议、VoiceSettings/DesktopSettings/PersonaSettings、MemoryRecord/MemoryStore、正交状态轴、事件、存储 Trait、Barge-in 闭环、UiPatchCoalescer、持久化 BlobStore）
+├── furifuri-core/          # 纯 Rust headless 核心（多模态协议、VoiceTransportMode/LiveSessionState/DesktopApprovalMode/VoiceSettings/DesktopSettings/PersonaSettings、MemoryRecord/MemoryStore、正交状态轴与 BackgroundTaskSnapshot、事件、存储 Trait、Barge-in 闭环、UiPatchCoalescer、持久化 BlobStore）
 ├── furifuri-net/           # 共享网络底座（rustls/ring + native roots 零 aws-lc-sys、ProxyDecision、build_http_client、redact_secrets、SseFrameDecoder）
 ├── furifuri-storage/       # SQLite (rusqlite bundled + WAL，Schema v2 含 memories 表) 会话与长期记忆持久化、OS 密钥链（含 secret_probe）与原子 JsonSettingsStore
-├── furifuri-agent/         # 异步 AgentRuntime（语音协同/听觉截断/summarize_tail/ForegroundContext/动态风控矩阵与 SHA-256 防漂移绑定/粘性污染/20 步·3 同参·8 UI 动作熔断/Flash↔Pro 双档切换/人设与 <user_memories> 装配）、ToolRegistry、remember_fact/forget_fact、MockLlmProvider 与 GeminiProvider（零依赖 furifuri-storage 与 furifuri-desktop）
-├── furifuri-voice/         # 语音流水线（STT/TTS Trait、ws_proxy、GeminiLiveSttProvider、GeminiTtsProvider、OsNativeTtsProvider 含 os_tts_probe、SpeakableSanitizer、ProgressiveChunker、ProgressiveSpeechRouter、FollowUpController、VoiceApproval 分类、VoiceOrchestrator；严格零依赖 storage/agent/audio/desktop/nsh-core）
+├── furifuri-agent/         # 异步 AgentRuntime（语音协同/听觉截断/summarize_tail/ForegroundContext/两档全局权限与动态风控矩阵/SHA-256 防漂移绑定/缓存友好 read_ui K=2 压缩/粘性污染与双向 ConversationTaintState/20 步·3 同参·16 加权 UI 动作熔断/严格 1-Card FIFO 与 LiveAppForTurnLease 120s 双因子失效/SharedGuiLease Semaphore(1) 租约/Flash↔Pro 双档切换/人设与 <user_memories> 装配）、gui_lease.rs、ToolRegistry、remember_fact/forget_fact、MockLlmProvider 与 GeminiProvider（零依赖 furifuri-storage 与 furifuri-desktop）
+├── furifuri-voice/         # 语音流水线（STT/TTS Trait、ws_proxy、GeminiLiveClient [gemini_live.rs 含离线 Mock Live WS 测试服务]、GeminiLiveSttProvider、GeminiTtsProvider、OsNativeTtsProvider 含 os_tts_probe、SpeakableSanitizer、ProgressiveChunker、ProgressiveSpeechRouter、FollowUpController、VoiceApproval 分类、VoiceOrchestrator；严格零依赖 storage/agent/audio/desktop/nsh-core）
 ├── furifuri-ptt/           # 跨平台 PTT 钩子、防卡麦看门狗（macOS HIDSystemState 物理探针 + FURIFURI_SYNTH_EVENT_MAGIC 合成事件过滤，含 ptt_probe）
-├── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3、AudioTransport 检测、SegmentPlaybackTracker、外部 MediaActivity 探针、设备热切换（含 audio_probe）
-└── furifuri-desktop/       # 确定性桌面动作（open_app / open_url / reveal_path / quit_app，含 app_index_probe）、macOS 14+ ScreenCaptureKit 单帧截屏（capture_screen，含 screen_capture_probe）、macOS AXUIElement 只读语义树（read_ui，含 ax_tree_probe）、共享 SensitiveAppPolicy、只读高亮指认（highlight_element）及受控语义操控执行器（focus_and_type / press_element / submit_element，含私有 CGEvent + 400ms 人类让渡 + 物理修饰键释放等待）
+├── furifuri-audio/         # cpal 采集/播放、纯 Rust sonora AEC3（含 AEC3 Keepalive、动态 70ms Live 抖动、~2ms 无锁淡出与 flush_playback）、AudioTransport 检测、SegmentPlaybackTracker、外部 MediaActivity 探针、设备热切换（含 audio_probe）
+└── furifuri-desktop/       # 确定性桌面动作（open_app [4s 索引缓存] / open_url / reveal_path / quit_app，含 app_index_probe）、macOS 14+ ScreenCaptureKit 单帧截屏（capture_screen，含 screen_capture_probe）、macOS AXUIElement 只读语义树（read_ui [含 AXWebArea 识别与 (owner_task_id, snapshot_id) 180s 隔离缓存]，含 ax_tree_probe）、共享 SensitiveAppPolicy、只读高亮指认（highlight_element）及受控语义操控执行器（focus_and_type / press_element / submit_element / run_ui_sequence [1..=8 步安全展开器]，含私有 CGEvent + 400ms 人类让渡 + 物理修饰键释放等待）
 ext/furifuri-native/        # 薄 nshm 胶水层，直接或传递依赖上述 8 个纯 Rust crate（其中 furifuri-net 经 furifuri-agent / furifuri-voice 传递复用）
 └── src/
     ├── lib.rs              # #[native_module("furifuri-native")] 固定入口，注册 5 个原生桥接模块
-    ├── agent_host.rs       # 统一可重置宿主（持有 BlobStore、UiPatchCoalescer、AgentRuntime、桌面/记忆工具集、VoiceOrchestrator、AudioEngine、PttRuntime、DirtySignal 30Hz 唤醒与 <= 150ms 并行 shutdown()）
+    ├── agent_host.rs       # 统一可重置宿主（worker_threads(4)，持有 BlobStore、UiPatchCoalescer、AgentRuntime、桌面/记忆工具集、LiveCoordinator、LiveTaskBus、VoiceOrchestrator、AudioEngine、PttRuntime、全双工审批铁壁接线、DirtySignal 30Hz 唤醒、EmergencyStop <= 80ms 与 <= 150ms 并行 shutdown()）
+    ├── live_coordinator.rs # 独立 gemini-live-1 全双工协调器（Hold/Hands-Free 双模、5s 预缓冲、LiveSessionState 实时推送、TurnComplete 播完对齐、45s 休眠、18s 免提退出、断连退避续连与无损 Cascade 回退）
+    ├── live_task_bus.rs    # Live 后台异步任务总线（4 工具机器白名单、防自激、1 GUI + 2 non-GUI 并发限流、SharedGuiLease、双向粘性污染、LiveDelegation 原话溯源、WHEN_IDLE 汇报与 bg-summary-* 摘要持久化）
     ├── voice_adapters.rs   # furifuri-voice Trait 到 AudioEngine/AgentRuntime 的适配器、300ms TTL CachedAudioMediaProbe、敏感度过滤热词构建与 Debug Mock Sinks
-    ├── bridge_ui.rs        # UI 桥接原生导出（窗口快照、前台采集、附件落盘）
-    ├── bridge_agent.rs     # AgentBridge 与多模态/设置/按需看屏/长期记忆 CRUD JS DTO 端到端接线
+    ├── bridge_ui.rs        # UI 桥接原生导出（窗口快照、前台采集、附件落盘、LiveSessionState 与 BackgroundTasks 补丁投影）
+    ├── bridge_agent.rs     # AgentBridge 与多模态/设置/两档权限/按需看屏/长期记忆 CRUD JS DTO 端到端接线
     ├── bridge_ptt.rs       # PTT 原生导出（复用 AgentHost 共享 PttRuntime，无私有 OnceLock）
     ├── bridge_audio.rs     # 音频原生导出（复用 AgentHost 共享 AudioEngine，无私有 OnceLock）
-    └── bridge_voice.rs     # VoiceBridge 原生导出（状态、卡片朗读、停播、Follow-up 取消、音频传输枚举及 Debug 测试钩子）
+    └── bridge_voice.rs     # VoiceBridge 原生导出（状态、liveSessionState、卡片朗读、停播、Follow-up 取消、音频传输枚举及 Debug 测试钩子）
 src/
 ├── tray-state.ts           # L0 托盘 3 档输出安全阀、语音状态与菜单辅助
 ├── components/
@@ -67,7 +69,11 @@ src/
 │   ├── m3-persona-memory-e2e.test.tsx # M3 双平台轻量人设保存与显式长期记忆 CRUD 无头 E2E 测试
 │   ├── m4-risk-and-tier-e2e.test.tsx # M4-PR1 双平台 Flash↔Pro 切换、风险原因徽标与即时保存回滚无头 E2E 测试
 │   ├── m4-overlay-ax-e2e.test.tsx # M4-PR3 双平台辅助功能三态开关、read_ui/highlight_element 与 Overlay 审批预览无头 E2E 测试
-│   └── m4-ui-control-e2e.test.tsx # M4-PR4 & M4-Polish 双平台“桌面操控”/“慢响应语音提示”即时开关、受控 UI 动作 Overlay 审批及“本轮免确认”按钮边界无头 E2E 测试
+│   ├── m4-ui-control-e2e.test.tsx # M4-PR4 / M4-Polish / M5-PR0 双平台桌面操控、慢响应提示、本轮免确认与两档权限 / run_ui_sequence 无头 E2E 测试
+│   ├── m5-live-settings-e2e.test.tsx # M5-PR1 双平台语音引擎（Cascade/Live）即时保存与 liveSessionState 无头 E2E 测试
+│   ├── m5-background-tasks-e2e.test.tsx # M5-PR2a 双平台 BackgroundTasks 投影与 20 项有界淘汰无头 E2E 测试
+│   ├── m5-approval-ironwall-e2e.test.tsx # M5-PR2b 双平台 Live 模式严格 1-Card FIFO 审批队列与 Overlay 联动无头 E2E 测试
+│   └── m5-live-full-e2e.test.tsx # M5-PR3 双平台 Capsule Live 状态实时徽标、极端 420×232 四重同屏布局护栏与 Main+Capsule 后台任务/bg-summary-* 跨会话隔离全链路无头 E2E 测试
 └── dev/
     ├── PttPanel.tsx        # PTT 诊断面板槽位
     └── AudioPanel.tsx      # 音频诊断面板槽位
@@ -180,11 +186,34 @@ cargo run -p furifuri-desktop --example ax_tree_probe -- --request-permission
 2. **Ad-hoc 重编导致 `cdhash` 失效**：未加正式 Developer ID 签名的本地开发构建（ad-hoc signature）在重新编译二进制后 `cdhash` 会变化，可能导致系统设置里“已勾选但实际仍返回 `denied`”。此时可在「系统设置 → 隐私与安全性 → 录屏与系统录音 / 辅助功能」中关闭再重新勾选（或移除后重新添加），必要时执行 `tccutil reset ScreenCapture` 或 `tccutil reset Accessibility` 清理旧条目后重新授权。
 3. **零自动弹窗原则与 macOS 15+ 周期性再确认**：所有启动路径与 `read_ui` / `focus_and_type` / `press_element` / `submit_element` / `capture_screen` 在未开启应用内开关或未授权时均严格使用只读预检（`AXIsProcessTrusted()` / `CGPreflightScreenCaptureAccess()`），绝不静默弹窗；仅当用户显式点击 Settings 中的权限请求按钮或 CLI 附加 `--request-permission` 时才触发系统引导。macOS 15（Sequoia）起系统会按月/周期对屏幕录制权限弹出再确认提示，属系统隐私机制正常行为。
 
-### M4 & M4-Polish 实测单测基线（macOS `aarch64`）
+### M5 离线 Mock Live WS、两档权限与 `run_ui_sequence` 验证说明
 
-- **Rust Workspace（`cargo test --workspace --locked`）**：**`405 / 405 passed`**（`furifuri-core` `57` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `76` [`28` lib + `48` integration] / `furifuri-voice` `77` [`28` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `30` / `furifuri-desktop` `35` / `furifuri-native` `74`）。
-- **NSH 无头测试（`nsh test`）**：**`197 / 197 passed`**（`74` 原生 + `123` TSX，含全套双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
-- **依赖与跨平台门禁**：`Cargo.lock` 零新增 crate 漂移、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
+M5 核心模块均内置离线可复现自动化测试（零真实外网、零 API 消耗、零系统键鼠副作用）：
+
+```sh
+# 1. 验证 furifuri-voice 严格分层（仅依赖 furifuri-core 与 furifuri-net）
+cargo tree -p furifuri-voice --depth 1 --locked
+
+# 2. 离线 Mock Live WS 协议、重连、Barge-in 门控与 25ms 关闭验证（gemini_live.rs）
+cargo test -p furifuri-voice gemini_live --locked
+
+# 3. 两档权限（strict/relaxed）、外部内容/AXWebArea 分类与 run_ui_sequence（16 加权配额）验证
+cargo test -p furifuri-desktop --locked && cargo test -p furifuri-agent --locked
+
+# 4. LiveCoordinator（含实时状态推送、TurnComplete 播完对齐）、LiveTaskBus 与审批铁壁全栈离线验证
+cargo test -p furifuri-native live_ --locked
+
+# 5. 双平台无头 M5 E2E 套件（Live 引擎设置、后台任务投影、1-Card FIFO 审批铁壁、Capsule 420×232 布局护栏）
+nsh test src/windows/m5-live-settings-e2e.test.tsx src/windows/m5-background-tasks-e2e.test.tsx src/windows/m5-approval-ironwall-e2e.test.tsx src/windows/m5-live-full-e2e.test.tsx
+```
+
+- **两档全局权限与 `run_ui_sequence` 约定**：`DesktopSettings.approval_mode` 默认 `strict`；切为 `relaxed` 后仅对非外部内容本地原生应用的非破坏性步骤放宽确认，浏览器/IM/邮件/WebView 及 `AXWebArea` 仍强制确认；`run_ui_sequence` 支持 `1..=8` 步并按 `ui_action_weight` 扣减 `DEFAULT_MAX_UI_ACTIONS_PER_TURN = 16` 加权配额。
+
+### M5 实测单测基线（macOS `aarch64`）
+
+- **Rust Workspace（`cargo test --workspace --locked`）**：**`465 / 465 passed`**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `89` [`31` lib + `58` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `34` / `furifuri-desktop` `40` / `furifuri-native` `102`）。
+- **NSH 无头测试（`nsh test`）**：**`242 / 242 passed`**（`102` 原生 + `140` TSX，含全套 M1–M5 双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
+- **依赖与跨平台门禁**：`Cargo.lock` 全程零新增 crate（0 行改动）、`furifuri-voice` 严格仅依赖 `furifuri-core` + `furifuri-net`、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
 
 ### M2 架构与开发约束（后续迭代须保持）
 

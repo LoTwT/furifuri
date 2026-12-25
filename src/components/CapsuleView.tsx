@@ -10,6 +10,7 @@ import {
 import type {
   AudioMeterSnapshot,
   JsApprovalDecisionInput,
+  JsBackgroundTaskSnapshot,
   JsSpeechCaptionSnapshot,
   JsStateAxesSnapshot,
 } from "furifuri-native";
@@ -372,6 +373,109 @@ export function formatFollowUpCountdown(remainingMs?: number | null): string | n
   return `${seconds}s`;
 }
 
+export interface CapsuleLiveBadgeView {
+  state: string;
+  label: string;
+  containerClass: string;
+  textClass: string;
+  dotClass: string;
+}
+
+/**
+ * Derives the restrained compact Live transport status badge shown in Capsule when
+ * `voiceTransportMode === "live"`. Returns `null` in Cascade mode.
+ */
+export function deriveLiveStatusBadge(
+  voiceTransportMode?: string | null,
+  liveSessionState?: string | null,
+  axes?: JsStateAxesSnapshot | null,
+): CapsuleLiveBadgeView | null {
+  if ((voiceTransportMode ?? "").trim().toLowerCase() !== "live") {
+    return null;
+  }
+  const state = (liveSessionState ?? "disconnected").trim().toLowerCase();
+  const inputState = (axes?.inputState ?? "off").trim().toLowerCase();
+
+  switch (state) {
+    case "fallback":
+      return {
+        state,
+        label: "已回退级联",
+        containerClass:
+          "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40",
+        textClass: "text-amber-600 text-[10px] font-medium",
+        dotClass: "w-1.5 h-1.5 rounded-full bg-amber-500",
+      };
+    case "connecting":
+    case "reconnecting":
+      return {
+        state,
+        label: "Live 连接中",
+        containerClass:
+          "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40",
+        textClass: "text-sky-600 text-[10px] font-medium",
+        dotClass: "w-1.5 h-1.5 rounded-full bg-sky-500",
+      };
+    case "speaking":
+      return {
+        state,
+        label: "Live 播报",
+        containerClass:
+          "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40",
+        textClass: "text-sky-600 text-[10px] font-medium",
+        dotClass: "w-1.5 h-1.5 rounded-full bg-sky-500",
+      };
+    case "listening":
+      if (inputState === "vad_listening") {
+        return {
+          state: "hands_free",
+          label: "Live 免提",
+          containerClass:
+            "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40",
+          textClass: "text-emerald-600 text-[10px] font-medium",
+          dotClass: "w-1.5 h-1.5 rounded-full bg-emerald-500",
+        };
+      }
+      return {
+        state,
+        label: "Live 聆听",
+        containerClass:
+          "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40",
+        textClass: "text-emerald-600 text-[10px] font-medium",
+        dotClass: "w-1.5 h-1.5 rounded-full bg-emerald-500",
+      };
+    case "ready":
+      return {
+        state,
+        label: "Live 在线",
+        containerClass:
+          "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/40",
+        textClass: "text-teal-600 text-[10px] font-medium",
+        dotClass: "w-1.5 h-1.5 rounded-full bg-teal-500",
+      };
+    case "sleeping":
+    case "disconnected":
+    default:
+      return {
+        state: "sleeping",
+        label: "Live 休眠",
+        containerClass:
+          "flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-muted border border-border/70",
+        textClass: "text-muted-foreground text-[10px] font-medium",
+        dotClass: "w-1.5 h-1.5 rounded-full bg-muted-foreground",
+      };
+  }
+}
+
+/** Formats active background task count into a compact badge label (e.g. `"后台 1 项"`). */
+export function formatActiveBackgroundTaskBadge(
+  tasks?: readonly JsBackgroundTaskSnapshot[] | null,
+): string | null {
+  const count = tasks?.length ?? 0;
+  if (count <= 0) return null;
+  return `后台 ${count} 项`;
+}
+
 export interface CapsuleViewProps {
   axes?: MaybeAccessor<JsStateAxesSnapshot | null | undefined>;
   companionPhase?: MaybeAccessor<string | null | undefined>;
@@ -382,6 +486,11 @@ export interface CapsuleViewProps {
   draftText?: MaybeAccessor<string | null | undefined>;
   speechCaption?: MaybeAccessor<JsSpeechCaptionSnapshot | null | undefined>;
   ttsFallbackActive?: MaybeAccessor<boolean | null | undefined>;
+  voiceTransportMode?: MaybeAccessor<string | null | undefined>;
+  liveSessionState?: MaybeAccessor<string | null | undefined>;
+  activeBackgroundTasks?: MaybeAccessor<
+    readonly JsBackgroundTaskSnapshot[] | null | undefined
+  >;
   followUpRemainingMs?: MaybeAccessor<number | null | undefined>;
   screenCaptureNotice?: MaybeAccessor<CapsuleScreenCaptureNotice | null | undefined>;
   pendingApproval?: MaybeAccessor<CapsulePendingApprovalView | null | undefined>;
@@ -415,6 +524,18 @@ export function CapsuleView(props: CapsuleViewProps) {
     props.speechCaption !== undefined ? readMaybe(props.speechCaption) : null;
   const isTtsFallback = () =>
     props.ttsFallbackActive !== undefined ? Boolean(readMaybe(props.ttsFallbackActive)) : false;
+  const currentVoiceTransportMode = () =>
+    props.voiceTransportMode !== undefined
+      ? readMaybe(props.voiceTransportMode)
+      : null;
+  const currentLiveSessionState = () =>
+    props.liveSessionState !== undefined
+      ? readMaybe(props.liveSessionState)
+      : null;
+  const currentActiveBackgroundTasks = () =>
+    props.activeBackgroundTasks !== undefined
+      ? (readMaybe(props.activeBackgroundTasks) ?? [])
+      : [];
   const currentFollowUpRemainingMs = () =>
     props.followUpRemainingMs !== undefined
       ? readMaybe(props.followUpRemainingMs)
@@ -567,6 +688,18 @@ export function CapsuleView(props: CapsuleViewProps) {
     () => currentScreenCaptureNotice() != null && currentPendingApproval() != null,
   );
 
+  const liveBadge = computed(() =>
+    deriveLiveStatusBadge(
+      currentVoiceTransportMode(),
+      currentLiveSessionState(),
+      currentAxes(),
+    ),
+  );
+
+  const bgTaskBadgeLabel = computed(() =>
+    formatActiveBackgroundTaskBadge(currentActiveBackgroundTasks()),
+  );
+
   return (
     <View
       testID={props.testID ?? "capsule-view"}
@@ -575,7 +708,9 @@ export function CapsuleView(props: CapsuleViewProps) {
           ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1.5`
           : isExpanded() || currentPendingApproval() != null || currentScreenCaptureNotice() != null
             ? `w-[388px] rounded-2xl border ${visual().borderColorClass} bg-card/95 px-4 py-3 gap-2`
-            : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
+            : liveBadge() != null || bgTaskBadgeLabel() != null
+              ? `w-[376px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
+              : `w-[336px] rounded-full border ${visual().borderColorClass} bg-card/95 px-3.5 py-2 gap-1`
       }
     >
       {() => {
@@ -698,6 +833,42 @@ export function CapsuleView(props: CapsuleViewProps) {
 
       <View class="flex-row items-center gap-1.5">
         {() => {
+          const badge = liveBadge();
+          if (!badge) return null;
+          return (
+            <View
+              testID="capsule-live-state-badge"
+              class={badge.containerClass}
+            >
+              <View class={badge.dotClass} />
+              <Text
+                testID="capsule-live-state-badge-text"
+                class={badge.textClass}
+              >
+                {badge.label}
+              </Text>
+            </View>
+          );
+        }}
+        {() => {
+          const bgLabel = bgTaskBadgeLabel();
+          if (!bgLabel) return null;
+          return (
+            <View
+              testID="capsule-bg-tasks-badge"
+              class="flex-row items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/40"
+            >
+              <View class="w-1.5 h-1.5 rounded-full bg-violet-500" />
+              <Text
+                testID="capsule-bg-tasks-badge-text"
+                class="text-violet-600 text-[10px] font-medium"
+              >
+                {bgLabel}
+              </Text>
+            </View>
+          );
+        }}
+        {() => {
           const display = captionDisplay();
           if (!display.badge) return null;
           return (
@@ -819,7 +990,7 @@ export function CapsuleView(props: CapsuleViewProps) {
             <Text
               testID="capsule-approval-summary"
               class="text-foreground text-xs"
-              style={{ numberOfLines: 2 }}
+              style={{ numberOfLines: hasDualBannerAndApproval() ? 1 : 2 }}
             >
               {approval.summary}
             </Text>
@@ -951,6 +1122,15 @@ export function CapsuleView(props: CapsuleViewProps) {
                             ? `${t.label} (${t.progress}%)`
                             : t.label,
                         )
+                        .join(", ")}`}
+                    </Text>
+                  ) : currentActiveBackgroundTasks().length > 0 ? (
+                    <Text
+                      testID="capsule-background-tasks"
+                      class="text-muted-foreground text-[11px]"
+                    >
+                      {`后台任务: ${currentActiveBackgroundTasks()
+                        .map((t) => t.label)
                         .join(", ")}`}
                     </Text>
                   ) : null}

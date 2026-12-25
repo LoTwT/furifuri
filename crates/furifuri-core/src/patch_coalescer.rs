@@ -14,7 +14,7 @@ use crate::state_axes::{
     BackgroundTaskSnapshot, CompanionPhase, DEFAULT_MAX_BACKGROUND_TASKS, StateAxesSnapshot,
     derive_companion_phase, upsert_background_task,
 };
-use crate::voice::SpeechCaptionSnapshot;
+use crate::voice::{LiveSessionState, SpeechCaptionSnapshot};
 
 /// Minimum supported coalescing window (~60Hz).
 pub const MIN_COALESCE_WINDOW_MS: u64 = 16;
@@ -102,6 +102,8 @@ pub struct SessionProjection {
     pub speech_caption: Option<SpeechCaptionSnapshot>,
     #[serde(default)]
     pub background_tasks: Vec<BackgroundTaskSnapshot>,
+    #[serde(default)]
+    pub live_session_state: LiveSessionState,
     pub max_blocks: usize,
     pub total_accepted_events: u64,
     pub dropped_stale_events: u64,
@@ -120,6 +122,7 @@ impl Default for SessionProjection {
             draft: None,
             speech_caption: None,
             background_tasks: Vec::new(),
+            live_session_state: LiveSessionState::Disconnected,
             max_blocks: DEFAULT_MAX_BLOCKS,
             total_accepted_events: 0,
             dropped_stale_events: 0,
@@ -205,6 +208,11 @@ pub enum StreamEvent {
         seq: u64,
         task: BackgroundTaskSnapshot,
     },
+    LiveSessionStateUpdated {
+        turn_id: String,
+        seq: u64,
+        state: LiveSessionState,
+    },
 }
 
 impl StreamEvent {
@@ -223,7 +231,8 @@ impl StreamEvent {
             | Self::StateAxesUpdated { turn_id, .. }
             | Self::SpeechCaptionUpdated { turn_id, .. }
             | Self::SpeechCaptionCleared { turn_id, .. }
-            | Self::BackgroundTaskUpdated { turn_id, .. } => turn_id,
+            | Self::BackgroundTaskUpdated { turn_id, .. }
+            | Self::LiveSessionStateUpdated { turn_id, .. } => turn_id,
         }
     }
 
@@ -242,7 +251,8 @@ impl StreamEvent {
             | Self::StateAxesUpdated { seq, .. }
             | Self::SpeechCaptionUpdated { seq, .. }
             | Self::SpeechCaptionCleared { seq, .. }
-            | Self::BackgroundTaskUpdated { seq, .. } => *seq,
+            | Self::BackgroundTaskUpdated { seq, .. }
+            | Self::LiveSessionStateUpdated { seq, .. } => *seq,
         }
     }
 }
@@ -344,6 +354,10 @@ pub enum UiPatchOp {
         task: BackgroundTaskSnapshot,
         last_seq: u64,
     },
+    LiveSessionStateUpdated {
+        state: LiveSessionState,
+        last_seq: u64,
+    },
 }
 
 /// A single coalesced batch spanning `(base_revision, target_revision]`.
@@ -424,6 +438,7 @@ pub struct UiPatchCoalescer {
     last_axes_seq: u64,
     last_caption_seq: u64,
     last_background_task_seq: u64,
+    last_live_state_seq: u64,
     closed_turns: HashSet<String>,
     interrupted_turns: HashSet<String>,
     seen_blocks: HashSet<(String, String)>,
@@ -459,6 +474,7 @@ impl UiPatchCoalescer {
             last_axes_seq: 0,
             last_caption_seq: 0,
             last_background_task_seq: 0,
+            last_live_state_seq: 0,
             closed_turns: HashSet::new(),
             interrupted_turns: HashSet::new(),
             seen_blocks: HashSet::new(),
@@ -490,6 +506,7 @@ impl UiPatchCoalescer {
         self.last_axes_seq = 0;
         self.last_caption_seq = 0;
         self.last_background_task_seq = 0;
+        self.last_live_state_seq = 0;
         self.closed_turns.clear();
         self.interrupted_turns.clear();
         self.seen_blocks.clear();
@@ -524,6 +541,7 @@ impl UiPatchCoalescer {
         background_tasks: Vec<BackgroundTaskSnapshot>,
     ) -> SessionProjection {
         let next_epoch = self.projection.epoch + 1;
+        let preserved_live_state = self.projection.live_session_state;
         if blocks.len() > self.config.max_blocks {
             let overflow = blocks.len() - self.config.max_blocks;
             blocks.drain(0..overflow);
@@ -533,6 +551,7 @@ impl UiPatchCoalescer {
         self.last_axes_seq = 0;
         self.last_caption_seq = 0;
         self.last_background_task_seq = 0;
+        self.last_live_state_seq = 0;
         self.closed_turns.clear();
         self.interrupted_turns.clear();
         self.seen_blocks.clear();
@@ -571,12 +590,20 @@ impl UiPatchCoalescer {
             draft: None,
             speech_caption: None,
             background_tasks: bounded_tasks,
+            live_session_state: preserved_live_state,
             max_blocks: self.config.max_blocks,
             total_accepted_events: 0,
             dropped_stale_events: 0,
         };
 
         self.projection.clone()
+    }
+
+    /// Updates the session-wide `live_session_state` on the authoritative projection
+    /// snapshot (used during conversation hydration so cold-start / switch always mirrors
+    /// the real `LiveCoordinator` state).
+    pub fn set_live_session_state(&mut self, state: LiveSessionState) {
+        self.projection.live_session_state = state;
     }
 
     /// Returns a full authoritative snapshot for initial mount or window reopen recovery.
@@ -702,6 +729,25 @@ impl UiPatchCoalescer {
                 );
                 self.enqueue_coalesced(UiPatchOp::BackgroundTaskUpdated {
                     task,
+                    last_seq: seq,
+                });
+                return IngestResult::Accepted { revision };
+            }
+            StreamEvent::LiveSessionStateUpdated { state, seq, .. } => {
+                if seq <= self.last_live_state_seq {
+                    return self.record_drop(StaleReason::OutOfOrderSeq);
+                }
+                if self.batch_started_at_ms.is_none() {
+                    self.batch_started_at_ms = Some(now_ms);
+                    self.batch_base_revision = self.projection.revision;
+                }
+                self.last_live_state_seq = seq;
+                self.projection.revision += 1;
+                self.projection.total_accepted_events += 1;
+                let revision = self.projection.revision;
+                self.projection.live_session_state = state;
+                self.enqueue_coalesced(UiPatchOp::LiveSessionStateUpdated {
+                    state,
                     last_seq: seq,
                 });
                 return IngestResult::Accepted { revision };
@@ -978,7 +1024,8 @@ impl UiPatchCoalescer {
             StreamEvent::StateAxesUpdated { .. }
             | StreamEvent::SpeechCaptionUpdated { .. }
             | StreamEvent::SpeechCaptionCleared { .. }
-            | StreamEvent::BackgroundTaskUpdated { .. } => unreachable!("handled above"),
+            | StreamEvent::BackgroundTaskUpdated { .. }
+            | StreamEvent::LiveSessionStateUpdated { .. } => unreachable!("handled above"),
         };
 
         self.enqueue_coalesced(op);
@@ -1214,6 +1261,20 @@ impl UiPatchCoalescer {
                 self.pending_ops
                     .push(UiPatchOp::BackgroundTaskUpdated { task, last_seq });
             }
+            UiPatchOp::LiveSessionStateUpdated { state, last_seq } => {
+                if let Some(UiPatchOp::LiveSessionStateUpdated {
+                    state: p_state,
+                    last_seq: p_seq,
+                }) = self.pending_ops.last_mut()
+                {
+                    *p_state = state;
+                    *p_seq = last_seq;
+                    self.batch_coalesced_deltas += 1;
+                    return;
+                }
+                self.pending_ops
+                    .push(UiPatchOp::LiveSessionStateUpdated { state, last_seq });
+            }
             other => self.pending_ops.push(other),
         }
     }
@@ -1403,6 +1464,9 @@ pub fn apply_patch_batch(
                     task.clone(),
                     DEFAULT_MAX_BACKGROUND_TASKS,
                 );
+            }
+            UiPatchOp::LiveSessionStateUpdated { state, .. } => {
+                projection.live_session_state = *state;
             }
         }
     }
@@ -2418,5 +2482,78 @@ mod tests {
             client.background_tasks.iter().any(|t| t.task_id == "done-21"),
             "newest terminal entry done-21 must be retained"
         );
+    }
+
+    #[test]
+    fn live_session_state_updates_coalesce_and_sync_across_patch_batches() {
+        use crate::events::{AgentEvent, project_agent_event};
+
+        let mut coalescer = UiPatchCoalescer::new(CoalescerConfig::clamped(33));
+        let mut client = coalescer.hydrate_conversation(
+            "conv-live-sync",
+            Vec::new(),
+            StateAxesSnapshot::default(),
+        );
+        assert_eq!(client.live_session_state, LiveSessionState::Disconnected);
+
+        let mut seq_cursor = 0u64;
+        for (idx, state) in [
+            LiveSessionState::Connecting,
+            LiveSessionState::Ready,
+            LiveSessionState::Listening,
+            LiveSessionState::Speaking,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ev = AgentEvent::LiveSessionStateChanged {
+                turn_id: String::new(),
+                seq: (idx + 1) as u64,
+                state,
+            };
+            let streams = project_agent_event(&ev, &mut seq_cursor);
+            assert_eq!(streams.len(), 1);
+            assert!(matches!(
+                coalescer.ingest(streams.into_iter().next().unwrap(), 100 + idx as u64),
+                IngestResult::Accepted { .. }
+            ));
+        }
+
+        // Duplicate/regressed seq is rejected cleanly.
+        assert_eq!(
+            coalescer.ingest(
+                StreamEvent::LiveSessionStateUpdated {
+                    turn_id: String::new(),
+                    seq: 2,
+                    state: LiveSessionState::Fallback,
+                },
+                110,
+            ),
+            IngestResult::DroppedStale {
+                reason: StaleReason::OutOfOrderSeq
+            }
+        );
+
+        let batch = coalescer.flush(150).expect("batch");
+        // 4 consecutive live state transitions coalesce into 1 op carrying the latest state.
+        assert_eq!(batch.ops.len(), 1);
+        assert_eq!(
+            batch.ops[0],
+            UiPatchOp::LiveSessionStateUpdated {
+                state: LiveSessionState::Speaking,
+                last_seq: 13,
+            }
+        );
+        apply_patch_batch(&mut client, &batch).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert_eq!(client.live_session_state, LiveSessionState::Speaking);
+
+        // Conversation switch hydration preserves session-wide live_session_state.
+        let hydrated = coalescer.hydrate_conversation(
+            "conv-other",
+            Vec::new(),
+            StateAxesSnapshot::default(),
+        );
+        assert_eq!(hydrated.live_session_state, LiveSessionState::Speaking);
     }
 }

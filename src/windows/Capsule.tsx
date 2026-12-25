@@ -32,6 +32,7 @@ import {
   deriveAutoCapsuleStatus,
   deriveCapsuleSubtitle,
   findPendingCapsuleApproval,
+  getActiveBackgroundTasksForConversation,
   getPendingApprovalId,
   interruptActiveTurn,
   isActiveTurnRunning,
@@ -416,6 +417,17 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
                 voiceStatus().ttsBackend,
               )
             }
+            voiceTransportMode={() =>
+              appSettings().voice?.voiceTransportMode ?? "cascade"
+            }
+            liveSessionState={() =>
+              sessionProjection().liveSessionState ??
+              voiceStatus().liveSessionState ??
+              "disconnected"
+            }
+            activeBackgroundTasks={() =>
+              getActiveBackgroundTasksForConversation(sessionProjection())
+            }
             audioMeter={audioMeter}
             followUpRemainingMs={followUpRemainingMs}
             screenCaptureNotice={screenCaptureNotice}
@@ -446,13 +458,21 @@ export function CapsuleWindow(props: CapsuleWindowProps) {
               return null;
             }
             const vs = voiceStatus();
+            const isLive =
+              (appSettings().voice?.voiceTransportMode ?? "cascade") === "live";
+            const liveState =
+              sessionProjection().liveSessionState ??
+              vs.liveSessionState ??
+              "disconnected";
             return (
               <View
                 testID="capsule-expanded-meta"
                 class="px-3 flex-row items-center justify-between"
               >
                 <Text class="text-muted-foreground text-[10px] font-mono">
-                  {`tts:${vs.ttsBackend} · mode:${vs.speechMode} · in:${formatAudioTransportLabel(vs.inputTransport)}`}
+                  {isLive
+                    ? `live:${liveState} · tts:${vs.ttsBackend} · in:${formatAudioTransportLabel(vs.inputTransport)}`
+                    : `tts:${vs.ttsBackend} · mode:${vs.speechMode} · in:${formatAudioTransportLabel(vs.inputTransport)}`}
                 </Text>
               </View>
             );

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
     BlobRecord, BlobStore, BlobStoreError, BlockKind, BlockRole, BlockSnapshot, DraftSnapshot,
-    ForegroundContext, IngestResult, SessionProjection, StreamEvent, UiPatchBatch,
-    UiPatchCoalescer, UiPatchOp, decode_file_uri,
+    ForegroundContext, IngestResult, LiveSessionState, SessionProjection, StreamEvent,
+    UiPatchBatch, UiPatchCoalescer, UiPatchOp, decode_file_uri,
 };
 use nsh_core::prelude::{JsError, JsObject, Registry, module};
 
@@ -166,6 +166,7 @@ pub struct JsSessionProjection {
     pub companion_phase: Option<String>,
     pub speech_caption: Option<JsSpeechCaptionSnapshot>,
     pub background_tasks: Option<Vec<JsBackgroundTaskSnapshot>>,
+    pub live_session_state: Option<String>,
 }
 
 impl From<SessionProjection> for JsSessionProjection {
@@ -184,6 +185,7 @@ impl From<SessionProjection> for JsSessionProjection {
             companion_phase: Some(value.companion_phase.as_str().to_owned()),
             speech_caption: value.speech_caption.map(Into::into),
             background_tasks: Some(value.background_tasks.into_iter().map(Into::into).collect()),
+            live_session_state: Some(value.live_session_state.as_str().to_owned()),
         }
     }
 }
@@ -207,10 +209,11 @@ pub struct JsStreamEvent {
     pub axes: Option<JsStateAxesSnapshot>,
     pub speech_caption: Option<JsSpeechCaptionSnapshot>,
     pub background_task: Option<JsBackgroundTaskSnapshot>,
+    pub live_session_state: Option<String>,
 }
 
 impl JsStreamEvent {
-    fn into_core(self) -> Result<StreamEvent, JsError> {
+    pub(crate) fn into_core(self) -> Result<StreamEvent, JsError> {
         match self.event_type.as_str() {
             "turn_started" => Ok(StreamEvent::TurnStarted {
                 turn_id: self.turn_id,
@@ -349,6 +352,21 @@ impl JsStreamEvent {
                     task,
                 })
             }
+            "live_session_state_updated" => {
+                let raw = self.live_session_state.ok_or_else(|| {
+                    JsError::Type(
+                        "live_session_state_updated requires liveSessionState".into(),
+                    )
+                })?;
+                let state = LiveSessionState::parse(raw.trim()).ok_or_else(|| {
+                    JsError::Type(format!("unknown liveSessionState `{raw}`"))
+                })?;
+                Ok(StreamEvent::LiveSessionStateUpdated {
+                    turn_id: self.turn_id,
+                    seq: self.seq,
+                    state,
+                })
+            }
             other => Err(JsError::Type(format!("unknown stream eventType `{other}`"))),
         }
     }
@@ -378,6 +396,7 @@ pub struct JsUiPatchOp {
     pub companion_phase: Option<String>,
     pub speech_caption: Option<JsSpeechCaptionSnapshot>,
     pub background_task: Option<JsBackgroundTaskSnapshot>,
+    pub live_session_state: Option<String>,
 }
 
 impl From<UiPatchOp> for JsUiPatchOp {
@@ -397,6 +416,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::TurnCompleted { turn_id, last_seq } => Self {
                 op: "turn_completed".into(),
@@ -412,6 +432,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::TurnInterrupted { turn_id, last_seq } => Self {
                 op: "turn_interrupted".into(),
@@ -427,6 +448,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::BlockStarted {
                 turn_id,
@@ -450,6 +472,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::BlockDelta {
                 turn_id,
@@ -470,6 +493,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::BlockMetaUpdated {
                 turn_id,
@@ -490,6 +514,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::BlockCompleted {
                 turn_id,
@@ -509,6 +534,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::DraftUpdated {
                 turn_id,
@@ -528,6 +554,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::DraftCleared { turn_id } => Self {
                 op: "draft_cleared".into(),
@@ -543,6 +570,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::StateAxesUpdated {
                 axes,
@@ -562,6 +590,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: Some(companion_phase.as_str().to_owned()),
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::SpeechCaptionUpdated { caption, last_seq } => Self {
                 op: "speech_caption_updated".into(),
@@ -577,6 +606,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: Some(caption.into()),
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::SpeechCaptionCleared { turn_id, last_seq } => Self {
                 op: "speech_caption_cleared".into(),
@@ -592,6 +622,7 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             UiPatchOp::BackgroundTaskUpdated { task, last_seq } => Self {
                 op: "background_task_updated".into(),
@@ -607,6 +638,23 @@ impl From<UiPatchOp> for JsUiPatchOp {
                 companion_phase: None,
                 speech_caption: None,
                 background_task: Some(task.into()),
+                live_session_state: None,
+            },
+            UiPatchOp::LiveSessionStateUpdated { state, last_seq } => Self {
+                op: "live_session_state_updated".into(),
+                turn_id: String::new(),
+                block_id: None,
+                kind: None,
+                text: None,
+                provisional_text: None,
+                last_seq: Some(last_seq),
+                role: None,
+                meta: None,
+                axes: None,
+                companion_phase: None,
+                speech_caption: None,
+                background_task: None,
+                live_session_state: Some(state.as_str().to_owned()),
             },
         }
     }
@@ -1310,6 +1358,7 @@ mod tests {
                 axes: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             Some(100),
         )
@@ -1331,6 +1380,7 @@ mod tests {
                 axes: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             Some(105),
         )
@@ -1350,6 +1400,7 @@ mod tests {
                 axes: None,
                 speech_caption: None,
                 background_task: None,
+                live_session_state: None,
             },
             Some(110),
         )

@@ -221,7 +221,35 @@ export function emptyProjection(maxBlocks = 2048): JsSessionProjection {
     companionPhase: "idle",
     speechCaption: null,
     backgroundTasks: [],
+    liveSessionState: "disconnected",
   };
+}
+
+export const ACTIVE_BACKGROUND_TASK_STATUSES = new Set([
+  "queued",
+  "running",
+  "awaiting_approval",
+]);
+
+/**
+ * Filters `projection.backgroundTasks` to active (`queued` / `running` / `awaiting_approval`)
+ * tasks belonging strictly to the currently hydrated `projection.conversationId` (zero
+ * cross-conversation leakage).
+ */
+export function getActiveBackgroundTasksForConversation(
+  projection: JsSessionProjection,
+): JsBackgroundTaskSnapshot[] {
+  const activeConvId = (projection.conversationId ?? "").trim();
+  const tasks = projection.backgroundTasks ?? [];
+  return tasks.filter((task) => {
+    const status = (task.status ?? "").trim().toLowerCase();
+    if (!ACTIVE_BACKGROUND_TASK_STATUSES.has(status)) return false;
+    const taskConvId = (task.conversationId ?? "").trim();
+    if (activeConvId.length > 0 && taskConvId !== activeConvId) {
+      return false;
+    }
+    return true;
+  });
 }
 
 const DEFAULT_MAX_BACKGROUND_TASKS = 20;
@@ -292,6 +320,7 @@ export function applyClientPatchBatch(
   let backgroundTasks: JsBackgroundTaskSnapshot[] | null = current.backgroundTasks
     ? current.backgroundTasks.slice()
     : null;
+  let liveSessionState: string = current.liveSessionState ?? "disconnected";
   const maxBlocks = Math.max(1, batch.maxBlocks || current.maxBlocks || 2048);
 
   // Shallow array copy only; copy individual blocks on write so untouched frozen blocks
@@ -453,6 +482,12 @@ export function applyClientPatchBatch(
           upsertClientBackgroundTask(backgroundTasks, op.backgroundTask);
         }
         break;
+
+      case "live_session_state_updated":
+        if (op.liveSessionState) {
+          liveSessionState = op.liveSessionState;
+        }
+        break;
     }
   }
 
@@ -472,6 +507,7 @@ export function applyClientPatchBatch(
     companionPhase,
     speechCaption,
     backgroundTasks: backgroundTasks ?? [],
+    liveSessionState,
   };
 }
 
@@ -618,12 +654,15 @@ export function shouldAutoShowCapsule(projection: JsSessionProjection): boolean 
   const runAwaitingApproval =
     (axes?.runState ?? "idle").toLowerCase() === "awaiting_approval";
   const hasPendingApproval = getPendingApprovalId(projection) !== null;
+  const liveState = (projection.liveSessionState ?? "disconnected").toLowerCase();
+  const liveConnecting = liveState === "connecting" || liveState === "reconnecting";
   return (
     inputActive ||
     speechActive ||
     projection.speechCaption != null ||
     runAwaitingApproval ||
-    hasPendingApproval
+    hasPendingApproval ||
+    liveConnecting
   );
 }
 
@@ -888,6 +927,8 @@ export function isVoiceAndRunIdle(projection: JsSessionProjection): boolean {
   if (speakingBlockId() !== null) return false;
   if (screenCaptureNotice() !== null) return false;
   if (getPendingApprovalId(projection) !== null) return false;
+  const liveState = (projection.liveSessionState ?? "disconnected").toLowerCase();
+  if (liveState === "connecting" || liveState === "reconnecting") return false;
   const axes = projection.axes;
   if (!axes) return true;
   const input = (axes.inputState || "off").toLowerCase();
@@ -1049,12 +1090,24 @@ export function setCapsuleApprovalGuardMs(ms: number): void {
   capsuleApprovalGuardMs.set(Math.max(0, Math.round(ms)));
 }
 
+function syncVoiceLiveSessionState(nextState?: string | null): void {
+  const normalized = nextState?.trim().toLowerCase();
+  if (!normalized) return;
+  if (untracked(voiceStatus).liveSessionState === normalized) return;
+  voiceStatus.update((prev) =>
+    prev.liveSessionState === normalized
+      ? prev
+      : { ...prev, liveSessionState: normalized },
+  );
+}
+
 /**
  * Pulls the authoritative projection snapshot from Rust (cold start / window reopen recovery).
  */
 export async function syncProjectionSnapshot(): Promise<JsSessionProjection> {
   const snap = await resolveSyncOrAsync(UiBridge.getSnapshot());
   sessionProjection.set(snap);
+  syncVoiceLiveSessionState(snap.liveSessionState);
   if (snap.conversationId) {
     activeConversationId.set(snap.conversationId);
   }
@@ -1653,6 +1706,7 @@ export function handleIncomingPatchBatch(batch: JsUiPatchBatch): void {
   const next = applyClientPatchBatch(prev, batch);
   if (next) {
     sessionProjection.set(next);
+    syncVoiceLiveSessionState(next.liveSessionState);
     if (next.conversationId) {
       activeConversationId.set(next.conversationId);
     }
@@ -1975,6 +2029,7 @@ export async function switchConversation(
     AgentBridge.switchConversation(conversationId),
   );
   sessionProjection.set(projection);
+  syncVoiceLiveSessionState(projection.liveSessionState);
   activeConversationId.set(conversationId);
   syncAutoCapsuleOnVoiceActivity(projection);
   await refreshConversations();

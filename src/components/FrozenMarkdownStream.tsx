@@ -1051,6 +1051,35 @@ function StreamBlockView(props: BlockContentProps) {
           );
         }
 
+        // 7b. Completed Live background task summary card (`bg-summary-*`)
+        if (block.turnId.startsWith("bg-summary-")) {
+          const summarySegments = block.completed
+            ? props.cache.getOrFreeze(block).segments
+            : parseMarkdownSegments(block.content);
+          return (
+            <View
+              testID={wrapperTestID}
+              class="p-2.5 rounded-lg bg-violet-500/5 border border-violet-500/30 gap-1"
+            >
+              <View
+                testID={`bg-summary-card-${block.turnId}`}
+                class="flex-row items-center justify-between gap-2"
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <View class="w-1.5 h-1.5 rounded-full bg-violet-500" />
+                  <Text class="text-violet-600 text-[11px] font-semibold">
+                    后台任务摘要
+                  </Text>
+                </View>
+                <Text class="text-muted-foreground text-[10px] font-mono">
+                  {`seq ${block.lastSeq}`}
+                </Text>
+              </View>
+              {renderMarkdownSegments(summarySegments, props.onOpenLink)}
+            </View>
+          );
+        }
+
         // 8. Assistant / default Markdown block
         const segments = block.completed
           ? props.cache.getOrFreeze(block).segments

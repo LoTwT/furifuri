@@ -4075,7 +4075,12 @@ impl AgentHost {
         r.seq_cursor = 0;
 
         let mut c = self.coalescer.lock().unwrap_or_else(|p| p.into_inner());
-        c.hydrate_conversation_with_tasks(conversation_id.to_owned(), blocks, axes, bg_tasks)
+        let mut snap =
+            c.hydrate_conversation_with_tasks(conversation_id.to_owned(), blocks, axes, bg_tasks);
+        let live_state = self.live_session_state();
+        c.set_live_session_state(live_state);
+        snap.live_session_state = live_state;
+        snap
     }
 
     fn persist_active_conversation_id(&self, active_id: Option<String>) {
@@ -4138,6 +4143,7 @@ fn is_immediate_flush_event(ev: &AgentEvent) -> bool {
             | AgentEvent::DraftCancelled { .. }
             | AgentEvent::StateAxesChanged { .. }
             | AgentEvent::BackgroundTaskUpdated { .. }
+            | AgentEvent::LiveSessionStateChanged { .. }
     )
 }
 
