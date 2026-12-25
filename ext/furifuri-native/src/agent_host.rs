@@ -1529,7 +1529,11 @@ pub(crate) struct AgentHost {
     #[cfg_attr(not(test), allow(dead_code))]
     live_uplink_blocked_for_approval: Arc<AtomicBool>,
     suppress_ptt_cancel_forward: Arc<AtomicBool>,
-    cascade_approval_ptt_active: Arc<AtomicBool>,
+    /// `true` while the active PTT press started on `PttEvent::Started` was routed to Cascade
+    /// `VoiceOrchestrator` rather than `LiveCoordinator` (`Required-3`). Guarantees zero audio
+    /// black hole and paired hardware mic teardown on `PttEvent::Ended` / `Cancelled` even when
+    /// `bound_approval` is `None` or an approval resolves mid-hold.
+    routed_to_cascade_ptt: Arc<AtomicBool>,
     #[cfg_attr(not(test), allow(dead_code))]
     approval_earcon_triggers: Arc<AtomicU64>,
     voice_generation_cancel: Mutex<CancellationToken>,
@@ -2020,7 +2024,7 @@ impl AgentHost {
         ));
 
         let live_uplink_blocked_for_approval = live_coordinator.uplink_blocked_for_approval_flag();
-        let cascade_approval_ptt_active = Arc::new(AtomicBool::new(false));
+        let routed_to_cascade_ptt = Arc::new(AtomicBool::new(false));
         let approval_earcon_triggers = Arc::new(AtomicU64::new(0));
 
         // Wire AgentRuntime approval-gate transitions directly into the Live approval ironwall
@@ -2048,23 +2052,23 @@ impl AgentHost {
 
         // Wire 100Hz CaptureFrameSink with a lock-free zero-allocation approval ironwall gate:
         // when `live_uplink_blocked_for_approval == true`, ZERO 16 kHz PCM frames may reach
-        // `LiveCoordinator` / `GeminiLiveClient`. Physical PTT approval audio flows exclusively
-        // to Cascade `VoiceOrchestrator`.
+        // `LiveCoordinator` / `GeminiLiveClient`. Any PTT press routed to Cascade
+        // (`routed_to_cascade_ptt == true`) flows straight into Cascade `VoiceOrchestrator`
+        // with zero audio black hole even when `bound_approval` is `None` (`Required-3`).
         {
             let voice_slot_for_audio = Arc::clone(&voice_slot);
             let live_for_audio = Arc::clone(&live_coordinator);
             let live_uplink_blocked_for_audio = Arc::clone(&live_uplink_blocked_for_approval);
             let live_enabled_for_audio = Arc::clone(&live_transport_enabled);
-            let cascade_approval_ptt_for_audio = Arc::clone(&cascade_approval_ptt_active);
+            let routed_to_cascade_for_audio = Arc::clone(&routed_to_cascade_ptt);
             let rt_for_audio = rt_handle.clone();
             audio.set_capture_frame_sink(Some(Arc::new(move |frame: &CaptureFrame| {
+                let cascade_owned = routed_to_cascade_for_audio.load(Ordering::Acquire);
                 if live_uplink_blocked_for_audio.load(Ordering::Acquire) {
-                    if !cascade_approval_ptt_for_audio.load(Ordering::Acquire)
-                        && live_enabled_for_audio.load(Ordering::Acquire)
-                    {
+                    if !cascade_owned && live_enabled_for_audio.load(Ordering::Acquire) {
                         return;
                     }
-                } else if live_for_audio.is_capturing_live() {
+                } else if !cascade_owned && live_for_audio.is_capturing_live() {
                     live_for_audio.push_capture_frame(&frame.pcm_i16, frame.vad_active, frame.rms);
                     return;
                 }
@@ -2084,7 +2088,7 @@ impl AgentHost {
             let live_for_ptt = Arc::clone(&live_coordinator);
             let live_enabled_for_ptt = Arc::clone(&live_transport_enabled);
             let live_uplink_blocked_for_ptt = Arc::clone(&live_uplink_blocked_for_approval);
-            let cascade_approval_ptt_for_ptt = Arc::clone(&cascade_approval_ptt_active);
+            let routed_to_cascade_for_ptt = Arc::clone(&routed_to_cascade_ptt);
             let suppress_cancel_for_ptt = Arc::clone(&suppress_ptt_cancel_forward);
             let ptt_for_latch_reject = Arc::clone(&ptt);
             let notices_for_ptt = Arc::clone(&voice_notices);
@@ -2113,12 +2117,14 @@ impl AgentHost {
                     let blocked_for_approval = bound_approval.is_some()
                         || live_uplink_blocked_for_ptt.load(Ordering::Acquire);
                     if !blocked_for_approval && is_live_mode && !live_for_ptt.is_in_fallback() {
+                        routed_to_cascade_for_ptt.store(false, Ordering::Release);
                         live_for_ptt.on_ptt_started();
                         return;
                     }
-                    if bound_approval.is_some() {
-                        cascade_approval_ptt_for_ptt.store(true, Ordering::Release);
-                    }
+                    // Required-3: Unconditionally mark this PTT press as Cascade-owned whenever
+                    // it does not enter LiveCoordinator, preventing audio black holes and paired
+                    // hardware mic leaks even if `bound_approval` is None or resolves mid-hold.
+                    routed_to_cascade_for_ptt.store(true, Ordering::Release);
                     let hotwords = hotword_cache_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -2140,7 +2146,7 @@ impl AgentHost {
                     }
                 }
                 PttEvent::HoldEngaged { .. } => {
-                    if cascade_approval_ptt_for_ptt.load(Ordering::Acquire)
+                    if routed_to_cascade_for_ptt.load(Ordering::Acquire)
                         || live_uplink_blocked_for_ptt.load(Ordering::Acquire)
                     {
                         return;
@@ -2154,10 +2160,8 @@ impl AgentHost {
                     // Tap-to-Latch hands-free entry (< 250ms tap), cancel the tentative STT
                     // capture so no HandsFree transcript can resolve the approval, and silently
                     // reset PttRuntime back to Idle without forwarding a spurious PttCancelled.
-                    if cascade_approval_ptt_for_ptt.load(Ordering::Acquire)
-                        || live_uplink_blocked_for_ptt.load(Ordering::Acquire)
-                    {
-                        cascade_approval_ptt_for_ptt.store(false, Ordering::Release);
+                    if live_uplink_blocked_for_ptt.load(Ordering::Acquire) {
+                        routed_to_cascade_for_ptt.store(false, Ordering::Release);
                         let active_voice = voice_slot_for_ptt
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -2184,14 +2188,17 @@ impl AgentHost {
                         );
                         return;
                     }
+                    if routed_to_cascade_for_ptt.load(Ordering::Acquire) {
+                        return;
+                    }
                     if live_for_ptt.is_active_session() {
                         live_for_ptt.on_ptt_latched();
                     }
                 }
                 PttEvent::Ended { mode, .. } => {
-                    let was_cascade_approval =
-                        cascade_approval_ptt_for_ptt.swap(false, Ordering::AcqRel);
-                    if !was_cascade_approval
+                    let was_cascade_ptt =
+                        routed_to_cascade_for_ptt.swap(false, Ordering::AcqRel);
+                    if !was_cascade_ptt
                         && !live_uplink_blocked_for_ptt.load(Ordering::Acquire)
                         && live_for_ptt.is_active_session()
                     {
@@ -2212,9 +2219,9 @@ impl AgentHost {
                     if suppress_cancel_for_ptt.load(Ordering::Acquire) {
                         return;
                     }
-                    let was_cascade_approval =
-                        cascade_approval_ptt_for_ptt.swap(false, Ordering::AcqRel);
-                    if !was_cascade_approval && live_for_ptt.is_active_session() {
+                    let was_cascade_ptt =
+                        routed_to_cascade_for_ptt.swap(false, Ordering::AcqRel);
+                    if !was_cascade_ptt && live_for_ptt.is_active_session() {
                         live_for_ptt.on_ptt_cancelled();
                         return;
                     }
@@ -2256,6 +2263,7 @@ impl AgentHost {
             runtime.clone(),
             Arc::clone(&voice_slot),
             Arc::clone(&routing),
+            Arc::clone(&live_transport_enabled),
             shutdown_token.clone(),
         ));
 
@@ -2308,7 +2316,7 @@ impl AgentHost {
             live_transport_enabled,
             live_uplink_blocked_for_approval,
             suppress_ptt_cancel_forward,
-            cascade_approval_ptt_active,
+            routed_to_cascade_ptt,
             approval_earcon_triggers,
             voice_generation_cancel: Mutex::new(voice_generation_cancel),
             #[cfg(debug_assertions)]
@@ -3282,6 +3290,12 @@ impl AgentHost {
             }
         };
 
+        // Follow-up-1: Any new user foreground turn (typed / QuickAsk / voice) invalidates
+        // prior Live `AppForTurn` leases consistently across input modalities.
+        if input.concurrency_policy != ConcurrencyPolicy::Background {
+            self.runtime.advance_live_utterance_epoch();
+        }
+
         let settings = self.get_settings();
         let is_voice_turn = matches!(
             input.provenance,
@@ -3551,20 +3565,39 @@ impl AgentHost {
     /// atomically hard-aborts all active/queued foreground turns and running background tasks
     /// within a bounded [`EMERGENCY_STOP_CAP`] (`<= 80ms`) engine-thread budget.
     pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
-        let started = Instant::now();
+        // Required-5: Single unified hard deadline (<= 80ms) governing ALL stages including
+        // speech interruption persistence and runtime turn closure (zero unbounded 30s waits).
+        let deadline = Instant::now() + EMERGENCY_STOP_CAP;
+        let bg_before: HashSet<String> = self
+            .runtime
+            .active_background_task_ids()
+            .into_iter()
+            .collect();
+        let live_was_speaking = self.live_coordinator.is_speaking_or_playing();
+
+        // 0. Immediate synchronous non-blocking hard-stops:
+        //    - clear overlay, cancel Live tasks, hard-stop LiveCoordinator (uplink/audio/jitter/keepalive);
+        //    - fire `cancel_all_turns_immediate` FIRST so `hard_abort_token` is tripped on any
+        //      `MustComplete` tools BEFORE `record_speech_interruption` runs, and pending/queued
+        //      approvals + `approval_gate_active = false` + idle axes converge immediately even
+        //      if the subsequent bounded wait times out!
         let _ = self.overlay.clear_all();
         let live_bus_cancelled = self
             .live_task_bus
             .cancel_all_active_tasks("已由紧急停止取消后台任务。");
-        let live_was_speaking = self.live_coordinator.is_speaking_or_playing();
+        self.routed_to_cascade_ptt.store(false, Ordering::Release);
+        let stop_waiters = self
+            .runtime
+            .cancel_all_turns_immediate(InterruptReason::UserCancel, true);
+        // Call `on_emergency_stop()` AFTER `cancel_all_turns_immediate()` so any `cb(false)`
+        // (`ApprovalResume`) is queued strictly before `LiveCommand::EmergencyStop`.
         self.live_coordinator.on_emergency_stop();
-        self.cascade_approval_ptt_active
-            .store(false, Ordering::Release);
+
         let mut stopped_speech = self.voice().status().tts_active || live_was_speaking;
         self.voice().clear_paused_turn_speech();
-        if let Some(report) = self.stop_speech_sync() {
+        let speech_report = self.stop_speech_sync();
+        if speech_report.is_some() {
             stopped_speech = true;
-            self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
 
         // F4 + R2-2: silently reset PttRuntime (including TapToLatch) to Idle inside
@@ -3595,27 +3628,49 @@ impl AgentHost {
         }
         let _ = self.audio.clear_playback();
 
-        let bg_before: HashSet<String> = self
-            .runtime
-            .active_background_task_ids()
-            .into_iter()
-            .collect();
+        // 1. Bounded async closeout strictly within `deadline` (zero `.max(5ms)` overshoot).
         let runtime = self.runtime.clone();
-        // Required-3: strictly bound total `emergency_stop()` wall time to <= 80ms by reserving
-        // headroom for post-join axis convergence; `runtime.emergency_stop()` fires all
-        // cancellation tokens, hard_abort flags, and lease revocations upfront before `join_all`.
-        let remaining_budget = EMERGENCY_STOP_CAP
-            .saturating_sub(started.elapsed().saturating_add(Duration::from_millis(8)))
-            .max(Duration::from_millis(5));
-        let summaries = self
-            .block_on(async move {
-                tokio::time::timeout(remaining_budget, runtime.emergency_stop())
+        let speech_conv_id = speech_report
+            .as_ref()
+            .map(|r| self.resolve_turn_conversation(&r.turn_id))
+            .unwrap_or_default();
+        let summaries = if deadline > Instant::now() {
+            self.block_on(async move {
+                if let Some(rep) = speech_report
+                    && !speech_conv_id.is_empty()
+                {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let speech_cap = rem.min(Duration::from_millis(15));
+                    if !speech_cap.is_zero() {
+                        let _ = tokio::time::timeout(
+                            speech_cap,
+                            runtime.record_speech_interruption(
+                                &speech_conv_id,
+                                &rep.turn_id,
+                                rep.spoken_until,
+                                rep.spoken_text,
+                                rep.spoken_extras,
+                                InterruptReason::UserCancel,
+                            ),
+                        )
+                        .await;
+                    }
+                }
+
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Vec::new();
+                }
+                tokio::time::timeout(rem, runtime.await_stop_waiters(stop_waiters, true))
                     .await
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_default()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut stopped_turns = 0usize;
         let mut stopped_background_tasks = 0usize;
@@ -4006,10 +4061,9 @@ impl AgentHost {
         conversation_id: &str,
         blocks: Vec<furifuri_core::BlockSnapshot>,
     ) -> SessionProjection {
-        let mut axes = self.runtime.state_axes();
-        if conversation_id.is_empty() || self.runtime.active_turn_id(conversation_id).is_none() {
-            axes.run = RunAxis::Idle;
-        }
+        // Required-1: Filter BOTH `axes.overlay` (BackgroundTasks) AND `axes.run` strictly to
+        // `conversation_id` so foreign approvals/tasks never leak into Capsule after switching.
+        let axes = self.runtime.state_axes_for_conversation(conversation_id);
 
         // Always lock `routing` BEFORE `coalescer` to match `ingest_routed_event` lock order
         // and guarantee zero cross-conversation event leakage across switches.
@@ -4097,6 +4151,7 @@ fn coalescer_has_pending(coalescer: &Arc<Mutex<UiPatchCoalescer>>) -> bool {
 
 fn ingest_routed_event(
     conv_ev: &ConversationAgentEvent,
+    runtime: &AgentRuntime,
     coalescer: &Arc<Mutex<UiPatchCoalescer>>,
     routing: &Arc<Mutex<ProjectionRoutingState>>,
 ) -> (bool, u64) {
@@ -4111,7 +4166,23 @@ fn ingest_routed_event(
         return (false, furifuri_core::DEFAULT_COALESCE_WINDOW_MS);
     }
 
-    let stream_events = project_agent_event(&conv_ev.event, &mut r.seq_cursor);
+    // Required-1: Filter `StateAxesChanged` snapshots strictly to `active_conversation_id`
+    // so foreign conversations' `OverlayAxis::BackgroundTasks` or `RunAxis::AwaitingApproval`
+    // can never contaminate the active UI projection.
+    let filtered_event;
+    let effective_event = match &conv_ev.event {
+        AgentEvent::StateAxesChanged { turn_id, seq, axes } => {
+            filtered_event = AgentEvent::StateAxesChanged {
+                turn_id: turn_id.clone(),
+                seq: *seq,
+                axes: runtime.filter_axes_for_conversation(&r.active_conversation_id, axes.clone()),
+            };
+            &filtered_event
+        }
+        other => other,
+    };
+
+    let stream_events = project_agent_event(effective_event, &mut r.seq_cursor);
     if stream_events.is_empty() {
         return (false, furifuri_core::DEFAULT_COALESCE_WINDOW_MS);
     }
@@ -4243,7 +4314,7 @@ async fn run_event_pump(
         match wake {
             Wake::Shutdown => {
                 while let Ok(ev) = event_rx.try_recv() {
-                    ingest_routed_event(&ev, &coalescer, &routing);
+                    ingest_routed_event(&ev, &runtime, &coalescer, &routing);
                 }
                 if coalescer_has_pending(&coalescer) {
                     notify_patch_signal();
@@ -4262,7 +4333,7 @@ async fn run_event_pump(
                     sync_overlay_from_event(&ev);
                     let immediate = is_immediate_flush_event(&ev.event);
                     let (accepted_any, window_ms) =
-                        ingest_routed_event(&ev, &coalescer, &routing);
+                        ingest_routed_event(&ev, &runtime, &coalescer, &routing);
                     if !accepted_any {
                         continue;
                     }
@@ -4318,6 +4389,7 @@ async fn run_voice_event_forwarder(
     runtime: AgentRuntime,
     voice_slot: Arc<Mutex<Arc<VoiceOrchestrator>>>,
     routing: Arc<Mutex<ProjectionRoutingState>>,
+    live_transport_enabled: Arc<AtomicBool>,
     shutdown: CancellationToken,
 ) {
     loop {
@@ -4329,6 +4401,15 @@ async fn run_voice_event_forwarder(
         match next {
             Ok(conv_ev) => {
                 if !should_forward_to_voice(&conv_ev.event) {
+                    continue;
+                }
+                // Follow-up-2: In Live mode, deterministic `EarconKind::ApprovalPrompt` +
+                // authoritative Rust card solely notify approvals — skip Cascade TTS approval
+                // speech even under `VoiceFirst` to avoid overlapping audio prompts.
+                if let AgentEvent::ApprovalRequested { ref request_id, .. } = conv_ev.event
+                    && live_transport_enabled.load(Ordering::Acquire)
+                {
+                    let _ = runtime.notify_approval_prompt_finished(request_id);
                     continue;
                 }
                 let turn_id = conv_ev.event.turn_id().to_owned();
@@ -4789,6 +4870,10 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 continue;
                             }
                             VoiceApprovalDecision::SupersedeNewTurn => {
+                                // Follow-up-1: Superseding with a new spoken instruction always
+                                // advances the Live utterance epoch so any prior Live AppForTurn
+                                // lease is invalidated consistently across modalities.
+                                ctx.runtime.advance_live_utterance_epoch();
                                 // Phoenix R2: Only supersede foreground approvals (`!bound.is_background`).
                                 // When a background task is queued awaiting approval and the user speaks a
                                 // long foreground instruction, keep the background approval pending and
@@ -7804,15 +7889,34 @@ mod tests {
         pred()
     }
 
-    fn m5_pr2b_unique_dir(label: &str) -> PathBuf {
-        let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "furifuri-test-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// RAII temporary directory guard guaranteeing zero leftover test directories even on panic (`Follow-up-3`).
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let nonce = GLOBAL_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-test-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn m5_pr2b_unique_dir(label: &str) -> TempTestDir {
+        TempTestDir::new(label)
     }
 
     /// Helper: builds a 10ms speech CaptureFrame (160 samples @ 16kHz) with non-zero PCM.
@@ -7973,7 +8077,7 @@ mod tests {
         }));
 
         let host = install_test_host_with_cleanup(
-            dir.clone(),
+            dir.path(),
             Arc::new(InMemorySecretStore::new()),
             Arc::new(mock_llm),
             registry,
@@ -8224,7 +8328,7 @@ mod tests {
         host.ptt.unsubscribe(spy_sub);
         server_task.abort();
         assert!(reset_test_runtime_state());
-        let _ = fs::remove_dir_all(&dir);
+        drop(dir);
     }
 
     /// M5-PR2b Deliverable 3 (Live Physical PTT Exclusive Cascade Voice Approval Routing):
@@ -8379,7 +8483,7 @@ mod tests {
         }));
 
         let host = install_test_host_with_cleanup(
-            dir.clone(),
+            dir.path(),
             Arc::new(InMemorySecretStore::new()),
             Arc::new(mock_llm),
             registry,
@@ -8394,7 +8498,7 @@ mod tests {
         // Step 0 is cancelled by the short-tap (<250ms) Hands-Free rejection, followed by
         // 5 real Physical PTT holds: ambiguous, "允许", "这个应用都允许", "拒绝", "停止".
         configure_test_voice_runtime(TestVoiceRuntimeOptions {
-            data_dir: Some(dir.to_string_lossy().to_string()),
+            data_dir: Some(dir.path().to_string_lossy().to_string()),
             stt_finals: vec![
                 "允许".to_owned(), // cancelled by short-tap rejection!
                 "嗯让我想想".to_owned(),
@@ -8609,7 +8713,7 @@ mod tests {
 
         server_task.abort();
         assert!(reset_test_runtime_state());
-        let _ = fs::remove_dir_all(&dir);
+        drop(dir);
     }
 
     /// M5-PR2b Deliverable 5 (`EmergencyStop <= 80ms` Triple-Concurrency Latency & Full Cleanup):
@@ -8760,7 +8864,7 @@ mod tests {
         registry.register(Arc::new(EstopPendingApprovalTool));
 
         let host = install_test_host_with_cleanup(
-            dir.clone(),
+            dir.path(),
             Arc::new(InMemorySecretStore::new()),
             Arc::new(mock_llm),
             registry,
@@ -8914,6 +9018,664 @@ mod tests {
         host.ptt.unsubscribe(spy_sub);
         server_task.abort();
         assert!(reset_test_runtime_state());
-        let _ = fs::remove_dir_all(&dir);
+        drop(dir);
+    }
+
+    /// M5-PR2b Required-1 + Follow-up-1 Regression:
+    /// 1. When Conv A and Conv B BOTH have concurrent pending background approvals, switching to
+    ///    Conv B filters `SessionProjection.axes.overlay` strictly to Conv B (zero Conv A tasks),
+    ///    points `OverlayHighlightManager`, `bind_pending_approval_target`, and
+    ///    `active_pending_approval_for_conversation` 100% at Conv B's `req_b`, and switching to
+    ///    idle Conv C shows `OverlayAxis::None` / `RunAxis::Idle` / `None` overlay & PTT target;
+    /// 2. Submitting a typed foreground turn (`AgentHost::send_turn`) immediately advances the
+    ///    Live utterance epoch and invalidates prior Live `AppForTurn` leases (`Follow-up-1`).
+    #[test]
+    fn m5_pr2b_r1_multi_conversation_state_axes_capsule_overlay_ptt_isolation_and_typed_turn_lease_expiry()
+    {
+        use furifuri_agent::{
+            AgentTool, MockLlmProvider, MockStep, MockStreamChunk, ToolAssessmentContext,
+            ToolContext, ToolOutput,
+        };
+        use furifuri_core::{
+            ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+            ActionScope, ApprovalPolicy, CancelPolicy, OverlayAxis, OverlayHighlightKind,
+        };
+        use serde_json::{Value, json};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct MultiConvApprovalTool;
+        impl AgentTool for MultiConvApprovalTool {
+            fn name(&self) -> &str {
+                "multi_conv_approval_probe"
+            }
+            fn description(&self) -> &str {
+                "Tool emitting distinct per-conversation rect & label approvals"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn approval_policy(&self) -> ApprovalPolicy {
+                ApprovalPolicy::Always
+            }
+            fn approval_summary(&self, args: &Value) -> String {
+                args.get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("action")
+                    .to_owned()
+            }
+            fn action_risk(&self) -> ActionRisk {
+                ActionRisk {
+                    reversibility: ActionReversibility::Reversible,
+                    egress: ActionEgress::None,
+                    scope: ActionScope::App,
+                }
+            }
+            fn assess_call(
+                &self,
+                args: &Value,
+                _ctx: &ToolAssessmentContext,
+            ) -> ActionRiskAssessment {
+                let x = args.get("x").and_then(Value::as_i64).unwrap_or(100) as i32;
+                let label = self.approval_summary(args);
+                ActionRiskAssessment {
+                    risk: self.action_risk(),
+                    phase: ActionPhase::Stage,
+                    target_app: Some("Calculator".to_owned()),
+                    target_app_id: Some("com.apple.calculator".to_owned()),
+                    target_summary: Some(label),
+                    text_payload: None,
+                    high_risk_sink: false,
+                    external_content_app: false,
+                    approval_binding_hash: None,
+                    target_rect: OverlayRect::new(x, 120, 140, 40),
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(ToolOutput {
+                        response: json!({ "ok": true }),
+                        is_error: false,
+                        attachments: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let _lock = test_bridge_lock();
+        assert!(reset_test_runtime_state());
+        let dir = m5_pr2b_unique_dir("m5-pr2b-r1-multiconv");
+
+        let mock_llm = MockLlmProvider::new();
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "mc-a",
+            "multi_conv_approval_probe",
+            json!({ "label": "CONV_A_ACTION", "x": 111 }),
+            None,
+        )]));
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "mc-b",
+            "multi_conv_approval_probe",
+            json!({ "label": "CONV_B_ACTION", "x": 222 }),
+            None,
+        )]));
+        mock_llm.push_text_reply("Typed turn finished.");
+        mock_llm.push_text_reply("Conv A finished.");
+        mock_llm.push_text_reply("Conv B finished.");
+
+        let mut registry = ToolRegistry::with_builtin_tools();
+        registry.register(Arc::new(MultiConvApprovalTool));
+
+        let host = install_test_host_with_cleanup(
+            dir.path(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(mock_llm),
+            registry,
+            None,
+            Some(20),
+            BLOB_GC_STAGING_GRACE,
+            false,
+        )
+        .unwrap();
+
+        let conv_a = host.create_conversation(Some("Conv A".into())).unwrap();
+        let conv_b = host.create_conversation(Some("Conv B".into())).unwrap();
+        let conv_c = host.create_conversation(Some("Conv C".into())).unwrap();
+        let _ = host.switch_conversation(&conv_a.id).unwrap();
+
+        // Start background approval in Conv A and Conv B concurrently.
+        let mut bg_a = TurnInput::text("bg conv a", InputProvenance::UserTyped);
+        bg_a.concurrency_policy = ConcurrencyPolicy::Background;
+        let _ = host.send_turn(Some(conv_a.id.clone()), bg_a).unwrap();
+
+        let mut req_a = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            req_a = host
+                .runtime
+                .active_pending_approval_for_conversation(&conv_a.id)
+                .map(|i| i.request_id);
+            req_a.is_some()
+        }));
+        let req_a = req_a.unwrap();
+
+        let mut bg_b = TurnInput::text("bg conv b", InputProvenance::UserTyped);
+        bg_b.concurrency_policy = ConcurrencyPolicy::Background;
+        let _ = host.send_turn(Some(conv_b.id.clone()), bg_b).unwrap();
+
+        let mut req_b = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            req_b = host
+                .runtime
+                .active_pending_approval_for_conversation(&conv_b.id)
+                .map(|i| i.request_id);
+            req_b.is_some()
+        }));
+        let req_b = req_b.unwrap();
+
+        // Wait briefly for event pump to register both overlays.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Switch to Conv B: Capsule axes, Overlay, and PTT target MUST ALL point strictly to Conv B!
+        let proj_b = host.switch_conversation(&conv_b.id).unwrap();
+        match &proj_b.axes.overlay {
+            OverlayAxis::BackgroundTasks { tasks } => {
+                assert_eq!(tasks.len(), 1, "Conv B projection must contain ONLY Conv B tasks");
+                assert_eq!(tasks[0].conversation_id, conv_b.id);
+                assert_eq!(tasks[0].pending_approval_id.as_deref(), Some(req_b.as_str()));
+            }
+            other => panic!("expected Conv B BackgroundTasks overlay, got {other:?}"),
+        }
+        let ov_b = host
+            .overlay_manager()
+            .current()
+            .expect("Conv B overlay must be active");
+        assert_eq!(ov_b.kind, OverlayHighlightKind::ApprovalPreview);
+        assert_eq!(ov_b.request_id.as_deref(), Some(req_b.as_str()));
+        assert_eq!(ov_b.rect.x, 222);
+
+        let ptt_target_b = bind_pending_approval_target(&host.runtime, &host.routing, false)
+            .expect("Conv B PTT target must resolve to req_b");
+        assert_eq!(ptt_target_b.request_id, req_b);
+        assert_eq!(ptt_target_b.conversation_id, conv_b.id);
+
+        // Switch to idle Conv C: ZERO tasks, ZERO overlay, ZERO PTT target!
+        let proj_c = host.switch_conversation(&conv_c.id).unwrap();
+        assert_eq!(proj_c.axes.run, RunAxis::Idle);
+        assert!(matches!(proj_c.axes.overlay, OverlayAxis::None));
+        assert!(host.overlay_manager().current().is_none());
+        assert!(bind_pending_approval_target(&host.runtime, &host.routing, false).is_none());
+
+        // Follow-up-1: Typed foreground turn advances Live utterance epoch immediately!
+        let epoch_before_typed = host.runtime.current_live_utterance_epoch();
+        let _ = host
+            .send_turn(
+                Some(conv_c.id.clone()),
+                TurnInput::text("typed turn invalidates epoch", InputProvenance::UserTyped),
+            )
+            .unwrap();
+        assert!(
+            host.runtime.current_live_utterance_epoch() > epoch_before_typed,
+            "typed foreground turn must advance live_utterance_epoch to expire Live leases"
+        );
+
+        let _ = host.resolve_approval(&req_a, false, None);
+        let _ = host.resolve_approval(&req_b, false, None);
+        assert!(reset_test_runtime_state());
+        drop(dir);
+    }
+
+    /// M5-PR2b Required-3 Regression:
+    /// When `live_uplink_blocked_for_approval == true` (e.g. pending approval in Conv A) while
+    /// active Conv B has `bind_pending_approval_target == None`:
+    /// 1. Physical `PttEvent::Started` unconditionally sets `routed_to_cascade_ptt = true`;
+    /// 2. `CaptureFrameSink` routes 16kHz frames to Cascade STT (zero audio black hole, 0 frames
+    ///    leaked to Mock Live WS);
+    /// 3. When Conv A's approval resolves MID-HOLD (clearing `live_uplink_blocked_for_approval`),
+    ///    releasing PTT (`PttEvent::Ended`) STILL pairs cleanly with Cascade STT & mic teardown
+    ///    rather than misrouting to LiveCoordinator!
+    #[test]
+    #[cfg(debug_assertions)]
+    fn m5_pr2b_r3_ptt_during_foreign_approval_routes_to_cascade_zero_black_hole_and_closes_mic_on_mid_hold_resolve()
+    {
+        use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk};
+        use furifuri_ptt::PttState;
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2b_ironwall_live_server;
+        use serde_json::json;
+
+        let _lock = test_bridge_lock();
+        assert!(reset_test_runtime_state());
+        let dir = m5_pr2b_unique_dir("m5-pr2b-r3-cascade-ptt");
+
+        let mock_llm = MockLlmProvider::new();
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "r3-bg-a",
+            "read_environment_summary",
+            json!({ "section": "host" }),
+            None,
+        )]));
+        mock_llm.push_text_reply("Conv B cascade voice reply ok.");
+        mock_llm.push_text_reply("Conv A bg denied.");
+
+        let host = install_test_host_with_cleanup(
+            dir.path(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(mock_llm),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(20),
+            BLOB_GC_STAGING_GRACE,
+            false,
+        )
+        .unwrap();
+
+        configure_test_voice_runtime(TestVoiceRuntimeOptions {
+            data_dir: Some(dir.path().to_string_lossy().to_string()),
+            stt_finals: vec!["你好请帮我查一下".to_owned()],
+            stt_language_code: Some("zh-CN".to_owned()),
+            tts_chunk_duration_ms: Some(15),
+            input_transport: Some(AudioTransport::BuiltIn),
+            output_transport: Some(AudioTransport::BuiltIn),
+            media_activity: Some(MediaActivity::Inactive),
+            auto_finish_playback: Some(true),
+            ..TestVoiceRuntimeOptions::default()
+        })
+        .unwrap();
+
+        host.secrets
+            .set_secret(SecretKey::GeminiApiKey, "AIzaSyM5Pr2bR3Key")
+            .unwrap();
+        let mut settings = host.get_settings();
+        settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+        settings.provider.force_direct = true;
+        host.save_settings(settings).unwrap();
+
+        let conv_a = host.create_conversation(Some("R3 Conv A".into())).unwrap();
+        let conv_b = host.create_conversation(Some("R3 Conv B".into())).unwrap();
+        let _ = host.switch_conversation(&conv_a.id).unwrap();
+
+        let (ws_url, _server_push_tx, recorded, server_task) = host
+            .block_on(spawn_m5_pr2b_ironwall_live_server())
+            .unwrap();
+        host.live_coordinator().set_endpoint_override(Some(ws_url));
+
+        // 1. Trigger pending approval in Conv A -> live_uplink_blocked_for_approval == true.
+        let mut bg_a = TurnInput::text("bg a approval", InputProvenance::UserTyped);
+        bg_a.concurrency_policy = ConcurrencyPolicy::Background;
+        let _ = host.send_turn(Some(conv_a.id.clone()), bg_a).unwrap();
+
+        let mut req_a = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            req_a = host
+                .runtime
+                .active_pending_approval_for_conversation(&conv_a.id)
+                .map(|i| i.request_id);
+            req_a.is_some() && host.live_uplink_blocked_for_approval()
+        }));
+        let req_a = req_a.unwrap();
+
+        // 2. Switch to Conv B (`bind_pending_approval_target == None`, while `live_uplink_blocked == true`).
+        let _ = host.switch_conversation(&conv_b.id).unwrap();
+        assert!(bind_pending_approval_target(&host.runtime, &host.routing, false).is_none());
+
+        // 3. Press & hold PTT -> MUST route to Cascade (`routed_to_cascade_ptt == true`, `stt_active == true`)!
+        let speech_frame = make_speech_capture_frame(2400, 0.35);
+        host.ptt.simulate_key_down();
+        assert!(host.routed_to_cascade_ptt.load(Ordering::Acquire));
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.voice().status().stt_active
+        }));
+
+        // Dispatch real audio frames via CaptureFrameSink -> MUST reach Cascade STT (0 frames to Live WS!).
+        for _ in 0..8 {
+            host.audio.dispatch_capture_frame(&speech_frame);
+        }
+        assert_eq!(recorded.lock().unwrap().audio_chunk_count, 0);
+
+        // 4. Resolve Conv A's approval MID-HOLD so `live_uplink_blocked_for_approval` flips `false`
+        //    WHILE the user is STILL holding PTT!
+        host.resolve_approval(&req_a, false, None).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            !host.live_uplink_blocked_for_approval()
+        }));
+
+        // 5. Release PTT (>= 270ms) -> `PttEvent::Ended` MUST still pair with Cascade (finalizing
+        //    STT and closing capture cleanly) rather than misrouting to Live!
+        std::thread::sleep(Duration::from_millis(270));
+        host.ptt.simulate_key_up();
+        assert_eq!(host.ptt.snapshot().state, PttState::Idle);
+        assert!(!host.routed_to_cascade_ptt.load(Ordering::Acquire));
+        assert!(wait_until(Duration::from_secs(3), || {
+            !host.voice().status().stt_active
+                && host
+                    .store()
+                    .list_turns(&conv_b.id)
+                    .ok()
+                    .is_some_and(|turns| !turns.is_empty())
+        }));
+        assert_eq!(
+            recorded.lock().unwrap().audio_chunk_count,
+            0,
+            "ZERO PCM frames may leak to Live WS for a Cascade-owned PTT session"
+        );
+        assert!(!host.live_coordinator().is_capturing_live());
+
+        server_task.abort();
+        assert!(reset_test_runtime_state());
+        drop(dir);
+    }
+
+    /// M5-PR2b Required-4 Regression:
+    /// 1. `LiveCommand::ApprovalPause` does NOT perform a redundant second `clear_playback()`
+    ///    after `stop_mic_awaited()`, preserving `EarconKind::ApprovalPrompt` playback epoch;
+    /// 2. If user is mid-utterance (`activity_open == true`) in Live Hold mode when an approval
+    ///    triggers `enter_approval_pause()`, Live sends `realtimeInput.activityEnd` to close the
+    ///    server's manual activity frame WITHOUT falsely incrementing `user_utterance_seq`.
+    #[test]
+    fn m5_pr2b_r4_approval_pause_preserves_earcon_and_closes_open_activity_end() {
+        use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk};
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2b_ironwall_live_server;
+        use serde_json::json;
+
+        let _lock = test_bridge_lock();
+        assert!(reset_test_runtime_state());
+        let dir = m5_pr2b_unique_dir("m5-pr2b-r4-earcon-actend");
+
+        let mock_llm = MockLlmProvider::new();
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "r4-apr-1",
+            "read_environment_summary",
+            json!({ "section": "host" }),
+            None,
+        )]));
+        mock_llm.push_text_reply("R4 denied.");
+
+        let host = install_test_host_with_cleanup(
+            dir.path(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(mock_llm),
+            ToolRegistry::with_builtin_tools(),
+            None,
+            Some(20),
+            BLOB_GC_STAGING_GRACE,
+            false,
+        )
+        .unwrap();
+
+        host.secrets
+            .set_secret(SecretKey::GeminiApiKey, "AIzaSyM5Pr2bR4Key")
+            .unwrap();
+        let mut settings = host.get_settings();
+        settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+        settings.provider.force_direct = true;
+        host.save_settings(settings).unwrap();
+
+        let conv = host.create_conversation(Some("R4 Conv".into())).unwrap();
+        let _ = host.switch_conversation(&conv.id).unwrap();
+
+        let (ws_url, _server_push_tx, recorded, server_task) = host
+            .block_on(spawn_m5_pr2b_ironwall_live_server())
+            .unwrap();
+        host.live_coordinator().set_endpoint_override(Some(ws_url));
+        host.live_coordinator().set_timing_overrides(
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_millis(80)),
+        );
+
+        // 1. User starts holding PTT in Live mode -> opens manual `activityStart` (`activity_open == true`).
+        let speech_frame = make_speech_capture_frame(2400, 0.35);
+        host.ptt.simulate_key_down();
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.live_coordinator().state() == LiveSessionState::Listening
+        }));
+        std::thread::sleep(Duration::from_millis(270));
+        for _ in 0..6 {
+            host.audio.dispatch_capture_frame(&speech_frame);
+        }
+        assert!(wait_until(Duration::from_secs(2), || {
+            recorded
+                .lock()
+                .unwrap()
+                .all_client_frames
+                .iter()
+                .any(|f| f.pointer("/realtimeInput/activityStart").is_some())
+        }));
+        let seq_before_approval = host.live_task_bus().user_utterance_seq();
+        assert_eq!(seq_before_approval, 0);
+
+        // 2. While user is STILL mid-utterance (`activity_open == true`), trigger a background
+        //    approval -> `enter_approval_pause()` synchronously clears playback ONCE (before
+        //    `ApprovalPrompt` earcon) and queues `LiveCommand::ApprovalPause`!
+        let mut bg = TurnInput::text("bg mid speech approval", InputProvenance::UserTyped);
+        bg.concurrency_policy = ConcurrencyPolicy::Background;
+        let _ = host.send_turn(Some(conv.id.clone()), bg).unwrap();
+
+        let mut req_id = None;
+        assert!(wait_until(Duration::from_secs(2), || {
+            req_id = host
+                .runtime
+                .active_pending_approval_for_conversation(&conv.id)
+                .map(|i| i.request_id);
+            req_id.is_some()
+                && host.approval_earcon_triggers() >= 1
+                && host.live_coordinator().state() == LiveSessionState::Ready
+        }));
+        let req_id = req_id.unwrap();
+
+        // Capture playback_epoch immediately after `enter_approval_pause` + `ApprovalPrompt`:
+        // give the Live actor plenty of time to finish `LiveCommand::ApprovalPause` and verify
+        // playback_epoch NEVER bumped a second time (proving ApprovalPrompt earcon is preserved!)
+        let epoch_after_earcon = host.audio.playback_epoch();
+        assert!(wait_until(Duration::from_secs(2), || {
+            recorded
+                .lock()
+                .unwrap()
+                .all_client_frames
+                .iter()
+                .any(|f| f.pointer("/realtimeInput/activityEnd").is_some())
+        }));
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            host.audio.playback_epoch(),
+            epoch_after_earcon,
+            "LiveCommand::ApprovalPause must NOT call a redundant second clear_playback() that wipes ApprovalPrompt earcon"
+        );
+        assert_eq!(
+            host.live_task_bus().user_utterance_seq(),
+            seq_before_approval,
+            "closing an interrupted mid-speech activityStart on approval pause must NOT falsely bump user_utterance_seq"
+        );
+
+        let _ = host.resolve_approval(&req_id, false, None);
+        server_task.abort();
+        assert!(reset_test_runtime_state());
+        drop(dir);
+    }
+
+    /// M5-PR2b Required-5 Regression:
+    /// Under simultaneous Cascade TTS active speech (`stop_speech_sync` returns a real
+    /// `SpeechInterruptionReport`), a running 5s `CancelPolicy::MustComplete` tool, and an active
+    /// pending approval:
+    /// 1. `AgentHost::emergency_stop()` still returns in **`<= 80ms`** (never blocking 30s in
+    ///    `record_speech_interruption_sync` or overshooting via `.max(5ms)`);
+    /// 2. Immediately triggering a SECOND approval right after `emergency_stop()` STILL engages
+    ///    the approval ironwall (`live_uplink_blocked_for_approval == true` &
+    ///    `is_approval_paused() == true`), proving `approval_gate_active` was never stuck `true`!
+    #[test]
+    #[cfg(debug_assertions)]
+    fn m5_pr2b_r5_emergency_stop_under_80ms_with_must_complete_speech_and_next_ironwall_works() {
+        use furifuri_agent::{
+            AgentTool, MockLlmProvider, MockStep, MockStreamChunk, ToolContext, ToolOutput,
+        };
+        use furifuri_core::{
+            ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy,
+            CancelPolicy,
+        };
+        use serde_json::{Value, json};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct R5SlowMustCompleteTool;
+        impl AgentTool for R5SlowMustCompleteTool {
+            fn name(&self) -> &str {
+                "r5_slow_must_complete"
+            }
+            fn description(&self) -> &str {
+                "Slow MustComplete tool for Required-5 EmergencyStop regression"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::MustComplete
+            }
+            fn approval_policy(&self) -> ApprovalPolicy {
+                ApprovalPolicy::Never
+            }
+            fn action_risk(&self) -> ActionRisk {
+                ActionRisk {
+                    reversibility: ActionReversibility::ReadOnly,
+                    egress: ActionEgress::None,
+                    scope: ActionScope::Session,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(ToolOutput {
+                        response: json!({ "ok": true }),
+                        is_error: false,
+                        attachments: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let _lock = test_bridge_lock();
+        assert!(reset_test_runtime_state());
+        let dir = m5_pr2b_unique_dir("m5-pr2b-r5-estop-rearm");
+
+        let mock_llm = MockLlmProvider::new();
+        // Step 1 (FG voice turn): emits speech + launches slow 5s MustComplete tool!
+        mock_llm.push_step(MockStep::new(vec![
+            MockStreamChunk::Text("正在播报并执行一个耗时五秒的不可中断工具。".into()),
+            MockStreamChunk::function_call("r5-mc-1", "r5_slow_must_complete", json!({}), None),
+        ]));
+        // Step 2 (BG task 1): suspends on approval -> engages ironwall #1.
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "r5-apr-1",
+            "read_environment_summary",
+            json!({ "section": "first" }),
+            None,
+        )]));
+        // Step 3 (BG task 2 AFTER emergency_stop): suspends on approval -> MUST re-engage ironwall #2!
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "r5-apr-2",
+            "read_environment_summary",
+            json!({ "section": "second" }),
+            None,
+        )]));
+        mock_llm.push_text_reply("Second approval denied cleanly.");
+
+        let mut registry = ToolRegistry::with_builtin_tools();
+        registry.register(Arc::new(R5SlowMustCompleteTool));
+
+        let host = install_test_host_with_cleanup(
+            dir.path(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(mock_llm),
+            registry,
+            None,
+            Some(20),
+            BLOB_GC_STAGING_GRACE,
+            false,
+        )
+        .unwrap();
+
+        configure_test_voice_runtime(TestVoiceRuntimeOptions {
+            data_dir: Some(dir.path().to_string_lossy().to_string()),
+            tts_chunk_duration_ms: Some(400),
+            input_transport: Some(AudioTransport::BuiltIn),
+            output_transport: Some(AudioTransport::BuiltIn),
+            media_activity: Some(MediaActivity::Inactive),
+            auto_finish_playback: Some(false),
+            ..TestVoiceRuntimeOptions::default()
+        })
+        .unwrap();
+
+        let conv = host.create_conversation(Some("R5 Estop".into())).unwrap();
+        let _ = host.switch_conversation(&conv.id).unwrap();
+
+        // 1. Start FG voice turn (speaks via Cascade TTS + runs 5s MustComplete tool).
+        let _ = host
+            .send_turn(
+                Some(conv.id.clone()),
+                TurnInput::text("语音触发慢工具", InputProvenance::UserVoice),
+            )
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.voice().status().tts_active && host.runtime.active_turn_id(&conv.id).is_some()
+        }));
+
+        // 2. Start BG task 1 suspending on approval -> ironwall #1 engaged!
+        let mut bg1 = TurnInput::text("bg apr 1", InputProvenance::UserTyped);
+        bg1.concurrency_policy = ConcurrencyPolicy::Background;
+        let _ = host.send_turn(Some(conv.id.clone()), bg1).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.runtime
+                .active_pending_approval_for_conversation(&conv.id)
+                .is_some()
+                && host.live_uplink_blocked_for_approval()
+        }));
+
+        // 3. Call `emergency_stop()` -> MUST complete in <= 80ms even with active TTS + 5s MustComplete!
+        let t0 = Instant::now();
+        let report = host.emergency_stop();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed <= Duration::from_millis(80),
+            "emergency_stop with active TTS + MustComplete must stay <= 80ms, took {elapsed:?}"
+        );
+        assert!(report.stopped_speech);
+        assert!(!host.live_uplink_blocked_for_approval());
+        assert!(!host.live_coordinator().is_approval_paused());
+        assert!(!host.runtime.has_pending_or_queued_approvals());
+
+        // 4. Immediately trigger a SECOND approval after emergency_stop -> approval ironwall MUST
+        //    re-engage cleanly (proving `approval_gate_active` was not left stuck `true`)!
+        let mut bg2 = TurnInput::text("bg apr 2 after estop", InputProvenance::UserTyped);
+        bg2.concurrency_policy = ConcurrencyPolicy::Background;
+        let _ = host.send_turn(Some(conv.id.clone()), bg2).unwrap();
+
+        let mut req2 = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            req2 = host
+                .runtime
+                .active_pending_approval_for_conversation(&conv.id)
+                .map(|i| i.request_id);
+            req2.is_some()
+                && host.live_uplink_blocked_for_approval()
+                && host.live_coordinator().is_approval_paused()
+        }));
+        let req2 = req2.unwrap();
+        host.resolve_approval(&req2, false, None).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            !host.live_uplink_blocked_for_approval()
+                && !host.live_coordinator().is_approval_paused()
+        }));
+
+        assert!(reset_test_runtime_state());
+        drop(dir);
     }
 }

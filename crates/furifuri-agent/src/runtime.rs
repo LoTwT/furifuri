@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use furifuri_core::{
     ActionEgress, ActionPhase, ActionReversibility, ActionRiskAssessment, AgentEvent,
@@ -916,6 +916,22 @@ struct ForegroundScheduler {
     reserved_turn_ids: HashSet<String>,
 }
 
+/// Process-global monotonic nonce shared across all `AgentRuntime` instances so two runtimes
+/// created within the same millisecond (e.g. crash-recovery / restart tests) never collide on
+/// `turn-{ms}-{nonce}` primary keys (`Follow-up-3`).
+static GLOBAL_RUNTIME_ID_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic process-uptime origin for default Live `AppForTurn` lease TTL evaluation
+/// (immune to NTP wall-clock step-backs, `Follow-up-2`).
+static MONOTONIC_LEASE_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_lease_now_ms() -> u64 {
+    MONOTONIC_LEASE_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// Hard maximum TTL (`2 minutes`) for an `ApprovalGrantScope::AppForTurn` lease issued to a
 /// Live-delegated background task (`InputProvenance::LiveDelegation`). In addition to this
 /// wall-clock ceiling, any new user voice utterance epoch immediately invalidates the lease.
@@ -979,6 +995,10 @@ struct RuntimeInner {
     /// Per-conversation strict 1-card FIFO approval presentation queues. Only the front slot of
     /// each conversation is allowed to surface an `ApprovalRequested` card and `OverlayPreview`.
     approval_presentation_queues: Mutex<HashMap<String, VecDeque<QueuedApprovalWaiter>>>,
+    /// Serializes approval-gate state sampling, transition detection, and callback dispatch so
+    /// concurrent `true`/`false` notifications can never reorder (`Required-2`).
+    /// Strict lock DAG: `approval_gate_lock` -> (`pending_approvals` | `approval_presentation_queues` | `approval_gate_callback`).
+    approval_gate_lock: Mutex<()>,
     approval_gate_active: AtomicBool,
     approval_gate_callback: Mutex<Option<ApprovalGateCallback>>,
     /// Monotonic user voice utterance epoch synchronized from `LiveTaskBus::begin_user_utterance()`.
@@ -987,7 +1007,6 @@ struct RuntimeInner {
     live_app_leases: Mutex<Vec<LiveAppForTurnLease>>,
     live_lease_clock: Mutex<RuntimeClock>,
     turn_alloc_lock: Mutex<()>,
-    next_id_nonce: AtomicU64,
 }
 
 impl RuntimeInner {
@@ -1009,7 +1028,13 @@ impl RuntimeInner {
 
     /// Recomputes whether any approval is currently pending or queued in FIFO presentation
     /// order, and invokes the registered [`ApprovalGateCallback`] ONLY on transitions.
+    /// Serialized by `approval_gate_lock` so concurrent transitions never deliver out-of-order
+    /// `true`/`false` callbacks (`Required-2`).
     fn sync_approval_gate_state(&self) {
+        let _gate_guard = self
+            .approval_gate_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let active = self.has_pending_or_queued_approvals();
         let prev = self.approval_gate_active.swap(active, Ordering::AcqRel);
         if prev != active {
@@ -1022,6 +1047,48 @@ impl RuntimeInner {
                 cb(active);
             }
         }
+    }
+
+    /// Drains all pending approval channels and FIFO presentation queues, wakes every queued
+    /// waiter, and synchronizes the approval gate cleanly back to `false` (`Required-5`).
+    fn clear_all_pending_approvals_and_sync_gate(&self) {
+        {
+            let mut order = self
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut pending = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.clear();
+            pending.clear();
+        }
+        let waiters: Vec<Arc<Notify>> = {
+            let mut queues = self
+                .approval_presentation_queues
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut out = Vec::new();
+            for (_cid, mut q) in queues.drain() {
+                while let Some(w) = q.pop_front() {
+                    out.push(w.notify);
+                }
+            }
+            out
+        };
+        for notify in waiters {
+            notify.notify_waiters();
+        }
+        self.sync_approval_gate_state();
+    }
+
+    fn converge_axes_idle_for_hard_abort(&self) {
+        let mut axes = self.axes.lock().unwrap_or_else(|p| p.into_inner());
+        axes.run = RunAxis::Idle;
+        axes.input = InputAxis::Off;
+        axes.speech = SpeechAxis::Silent;
+        axes.overlay = OverlayAxis::None;
     }
 
     fn live_lease_now_ms(&self) -> u64 {
@@ -1157,7 +1224,7 @@ impl RuntimeInner {
     }
 
     fn next_nonce(&self) -> u64 {
-        self.next_id_nonce.fetch_add(1, Ordering::Relaxed)
+        GLOBAL_RUNTIME_ID_NONCE.fetch_add(1, Ordering::Relaxed)
     }
 
     fn model_tier(&self) -> ModelTier {
@@ -1512,13 +1579,13 @@ impl AgentRuntime {
                 pending_approvals: Mutex::new(HashMap::new()),
                 pending_approval_order: Mutex::new(VecDeque::new()),
                 approval_presentation_queues: Mutex::new(HashMap::new()),
+                approval_gate_lock: Mutex::new(()),
                 approval_gate_active: AtomicBool::new(false),
                 approval_gate_callback: Mutex::new(None),
                 live_utterance_epoch: AtomicU64::new(0),
                 live_app_leases: Mutex::new(Vec::new()),
-                live_lease_clock: Mutex::new(Arc::new(now_unix_ms)),
+                live_lease_clock: Mutex::new(Arc::new(monotonic_lease_now_ms)),
                 turn_alloc_lock: Mutex::new(()),
-                next_id_nonce: AtomicU64::new(1),
             }),
         }
     }
@@ -1708,6 +1775,211 @@ impl AgentRuntime {
             .get(request_id)
             .map(|ch| ch.info.clone())
     }
+
+    /// Returns a snapshot of all four orthogonal state axes strictly filtered to
+    /// `conversation_id` (`Required-1`), ensuring neither foreign `OverlayAxis::BackgroundTasks`
+    /// nor foreign `RunAxis::AwaitingApproval` can leak across conversations.
+    pub fn filter_axes_for_conversation(
+        &self,
+        conversation_id: &str,
+        mut axes: StateAxesSnapshot,
+    ) -> StateAxesSnapshot {
+        let conv = conversation_id.trim();
+        if conv.is_empty() {
+            axes.run = RunAxis::Idle;
+            if matches!(axes.overlay, OverlayAxis::BackgroundTasks { .. }) {
+                axes.overlay = OverlayAxis::None;
+            }
+            return axes;
+        }
+
+        if let OverlayAxis::BackgroundTasks { ref mut tasks } = axes.overlay {
+            tasks.retain(|t| t.conversation_id == conv);
+            if tasks.is_empty() {
+                axes.overlay = OverlayAxis::None;
+            }
+        }
+
+        let has_active_fg = self.active_turn_id(conv).is_some();
+        if !has_active_fg {
+            axes.run = RunAxis::Idle;
+        } else if let RunAxis::AwaitingApproval { ref request_id } = axes.run
+            && !self
+                .pending_approval_info(request_id)
+                .is_some_and(|info| info.conversation_id == conv)
+        {
+            axes.run = RunAxis::Idle;
+        }
+        axes
+    }
+
+    /// Returns the current [`StateAxesSnapshot`] filtered strictly for `conversation_id`.
+    pub fn state_axes_for_conversation(&self, conversation_id: &str) -> StateAxesSnapshot {
+        self.filter_axes_for_conversation(conversation_id, self.state_axes())
+    }
+}
+
+/// Captured cancellation completion receivers returned by
+/// [`AgentRuntime::cancel_all_turns_immediate`] so callers can fire synchronous hard-abort
+/// immediately and then await closure inside a strict bounded deadline (`Required-5`).
+pub struct ImmediateStopWaiters {
+    active_waiters: Vec<(String, watch::Receiver<Option<InterruptSummary>>)>,
+    bg_waiters: Vec<(String, watch::Receiver<Option<InterruptSummary>>)>,
+    queued_waiters: Vec<watch::Receiver<Option<InterruptSummary>>>,
+}
+
+/// Immediately cancels all queued foreground turns, active foreground turns, and active
+/// background tasks synchronously (without awaiting closure), revokes all Live leases,
+/// drains pending/queued approvals & synchronizes the approval gate back to `false`, and
+/// converges axes on `hard_abort` (`Required-5`).
+impl AgentRuntime {
+    pub fn cancel_all_turns_immediate(
+        &self,
+        reason: InterruptReason,
+        hard_abort: bool,
+    ) -> ImmediateStopWaiters {
+        self.inner.clear_live_app_leases(None);
+        let mut queued_waiters = Vec::new();
+        let mut active_waiters: Vec<(String, watch::Receiver<Option<InterruptSummary>>)> =
+            Vec::new();
+        {
+            let mut sched = self
+                .inner
+                .scheduler
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (_conv_id, mut q) in sched.queues.drain() {
+                while let Some(entry) = q.pop_front() {
+                    if hard_abort {
+                        entry.control.hard_abort_token.cancel();
+                    }
+                    set_interrupt_metadata(
+                        &entry.control.interrupt_metadata,
+                        InterruptMetadata::reason_only(reason),
+                    );
+                    entry.control.cancel_token.cancel();
+                    queued_waiters.push(entry.control.closed_rx);
+                }
+            }
+            for ctrl in sched.active.values() {
+                if hard_abort {
+                    ctrl.hard_abort_token.cancel();
+                }
+                set_interrupt_metadata(
+                    &ctrl.interrupt_metadata,
+                    InterruptMetadata::reason_only(reason),
+                );
+                ctrl.cancel_token.cancel();
+                active_waiters.push((ctrl.turn_id.clone(), ctrl.closed_rx.clone()));
+            }
+        }
+        let mut bg_waiters: Vec<(String, watch::Receiver<Option<InterruptSummary>>)> = Vec::new();
+        {
+            let order = self
+                .inner
+                .background_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let map = self
+                .inner
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for task_id in order.iter() {
+                if let Some(ctrl) = map.get(task_id) {
+                    if hard_abort {
+                        ctrl.hard_abort_token.cancel();
+                    }
+                    set_interrupt_metadata(
+                        &ctrl.interrupt_metadata,
+                        InterruptMetadata::reason_only(reason),
+                    );
+                    ctrl.cancel_token.cancel();
+                    bg_waiters.push((task_id.clone(), ctrl.closed_rx.clone()));
+                }
+            }
+        }
+        self.inner.clear_all_pending_approvals_and_sync_gate();
+        if hard_abort {
+            self.inner.converge_axes_idle_for_hard_abort();
+        }
+        ImmediateStopWaiters {
+            active_waiters,
+            bg_waiters,
+            queued_waiters,
+        }
+    }
+
+    /// Awaits all closure handles captured by [`Self::cancel_all_turns_immediate`] concurrently,
+    /// guarded by an RAII cleanup drop guard so even a caller timeout drop leaves zero dirty
+    /// approvals, ironwall state, or axes (`Required-5`).
+    pub async fn await_stop_waiters(
+        &self,
+        waiters: ImmediateStopWaiters,
+        hard_abort: bool,
+    ) -> Result<Vec<InterruptSummary>, AgentError> {
+        struct StopAllTurnsCleanupGuard<'a> {
+            inner: &'a RuntimeInner,
+            hard_abort: bool,
+        }
+
+        impl Drop for StopAllTurnsCleanupGuard<'_> {
+            fn drop(&mut self) {
+                self.inner.clear_all_pending_approvals_and_sync_gate();
+                if self.hard_abort {
+                    self.inner.converge_axes_idle_for_hard_abort();
+                }
+            }
+        }
+
+        let _cleanup_guard = StopAllTurnsCleanupGuard {
+            inner: &self.inner,
+            hard_abort,
+        };
+
+        let wait_summary = |(turn_id, mut rx): (String, watch::Receiver<Option<InterruptSummary>>)| async move {
+            loop {
+                if let Some(summary) = rx.borrow().clone() {
+                    return summary;
+                }
+                if rx.changed().await.is_err() {
+                    return InterruptSummary {
+                        interrupted: false,
+                        turn_id: Some(turn_id),
+                        synthetic_tool_results: 0,
+                        closed_approvals: 0,
+                        closure: None,
+                    };
+                }
+            }
+        };
+
+        let wait_queued = |mut rx: watch::Receiver<Option<InterruptSummary>>| async move {
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let (fg_summaries, bg_summaries, _queued_done) = tokio::join!(
+            join_all(waiters.active_waiters.into_iter().map(wait_summary)),
+            join_all(waiters.bg_waiters.into_iter().map(wait_summary)),
+            join_all(waiters.queued_waiters.into_iter().map(wait_queued)),
+        );
+
+        let mut summaries = fg_summaries;
+        for summary in bg_summaries {
+            if summary.turn_id.is_some() {
+                summaries.push(summary);
+            }
+        }
+
+        Ok(summaries)
+    }
+}
+
+impl AgentRuntime {
 
     /// Returns the strictly conversation-isolated active pending approval for `conversation_id`:
     /// 1. Foreground pending approval in `conversation_id` (FIFO);
@@ -2271,6 +2543,7 @@ impl AgentRuntime {
             || self.inner.conversation_taint().is_tainted(&conversation_id);
         let initial_summary = TaskSummary {
             task_id: turn_id.clone(),
+            conversation_id: conversation_id.clone(),
             label,
             progress: Some(0),
             status: TaskStatus::Running,
@@ -3241,161 +3514,8 @@ impl AgentRuntime {
         reason: InterruptReason,
         hard_abort: bool,
     ) -> Result<Vec<InterruptSummary>, AgentError> {
-        // 0. On hard emergency stop or app quit, immediately revoke all Live AppForTurn leases
-        //    and wake any FIFO-queued approval waiters so nothing can linger or race.
-        self.inner.clear_live_app_leases(None);
-        {
-            let queues = self
-                .inner
-                .approval_presentation_queues
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            for queue in queues.values() {
-                for waiter in queue {
-                    waiter.notify.notify_waiters();
-                }
-            }
-        }
-
-        // 1. Signal cancellation concurrently across ALL queued foreground turns, ALL active
-        //    foreground turns, and ALL active background tasks before awaiting any closure.
-        let mut queued_waiters = Vec::new();
-        let mut active_waiters: Vec<(String, watch::Receiver<Option<InterruptSummary>>)> =
-            Vec::new();
-        {
-            let mut sched = self
-                .inner
-                .scheduler
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            for (_conv_id, mut q) in sched.queues.drain() {
-                while let Some(entry) = q.pop_front() {
-                    if hard_abort {
-                        entry.control.hard_abort_token.cancel();
-                    }
-                    set_interrupt_metadata(
-                        &entry.control.interrupt_metadata,
-                        InterruptMetadata::reason_only(reason),
-                    );
-                    entry.control.cancel_token.cancel();
-                    queued_waiters.push(entry.control.closed_rx);
-                }
-            }
-            for ctrl in sched.active.values() {
-                if hard_abort {
-                    ctrl.hard_abort_token.cancel();
-                }
-                set_interrupt_metadata(
-                    &ctrl.interrupt_metadata,
-                    InterruptMetadata::reason_only(reason),
-                );
-                ctrl.cancel_token.cancel();
-                active_waiters.push((ctrl.turn_id.clone(), ctrl.closed_rx.clone()));
-            }
-        }
-
-        let mut bg_waiters: Vec<(String, watch::Receiver<Option<InterruptSummary>>)> = Vec::new();
-        {
-            let order = self
-                .inner
-                .background_order
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let map = self
-                .inner
-                .background_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            for task_id in order.iter() {
-                if let Some(ctrl) = map.get(task_id) {
-                    if hard_abort {
-                        ctrl.hard_abort_token.cancel();
-                    }
-                    set_interrupt_metadata(
-                        &ctrl.interrupt_metadata,
-                        InterruptMetadata::reason_only(reason),
-                    );
-                    ctrl.cancel_token.cancel();
-                    bg_waiters.push((task_id.clone(), ctrl.closed_rx.clone()));
-                }
-            }
-        }
-
-        // 2. Await all active foreground, background, and queued closures CONCURRENTLY via
-        //    `join_all` so wall-clock latency never stacks serially across turns/tasks.
-        let wait_summary = |(turn_id, mut rx): (String, watch::Receiver<Option<InterruptSummary>>)| async move {
-            loop {
-                if let Some(summary) = rx.borrow().clone() {
-                    return summary;
-                }
-                if rx.changed().await.is_err() {
-                    return InterruptSummary {
-                        interrupted: false,
-                        turn_id: Some(turn_id),
-                        synthetic_tool_results: 0,
-                        closed_approvals: 0,
-                        closure: None,
-                    };
-                }
-            }
-        };
-
-        let wait_queued = |mut rx: watch::Receiver<Option<InterruptSummary>>| async move {
-            while rx.borrow().is_none() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
-
-        let (fg_summaries, bg_summaries, _queued_done) = tokio::join!(
-            join_all(active_waiters.into_iter().map(wait_summary)),
-            join_all(bg_waiters.into_iter().map(wait_summary)),
-            join_all(queued_waiters.into_iter().map(wait_queued)),
-        );
-
-        let mut summaries = fg_summaries;
-        for summary in bg_summaries {
-            if summary.turn_id.is_some() {
-                summaries.push(summary);
-            }
-        }
-
-        // Drain any orphaned approval entries and converge RunAxis / OverlayAxis cleanly on
-        // emergency stop so state axes and the approval ironwall are guaranteed to return to idle.
-        {
-            let mut order = self
-                .inner
-                .pending_approval_order
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut pending = self
-                .inner
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            order.clear();
-            pending.clear();
-        }
-        self.inner.sync_approval_gate_state();
-
-        if hard_abort {
-            let mut axes = self.inner.axes.lock().unwrap_or_else(|p| p.into_inner());
-            axes.run = RunAxis::Idle;
-            axes.input = InputAxis::Off;
-            axes.speech = SpeechAxis::Silent;
-            let no_bg = self
-                .inner
-                .background_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty();
-            if no_bg {
-                axes.overlay = OverlayAxis::None;
-            }
-        }
-
-        Ok(summaries)
+        let waiters = self.cancel_all_turns_immediate(reason, hard_abort);
+        self.await_stop_waiters(waiters, hard_abort).await
     }
 
     /// Executes a lightweight connectivity probe against the configured provider using the
@@ -4045,6 +4165,45 @@ impl Drop for ApprovalPresentationSlotGuard<'_> {
     }
 }
 
+/// RAII guard owning one `request_id` entry in `pending_approval_order` / `pending_approvals`.
+/// Always declared AFTER [`ApprovalPresentationSlotGuard`] so on panic/abort/early-return,
+/// Rust LIFO drop removes the pending entry FIRST and then `_presentation_guard` pops the FIFO
+/// slot, wakes card #2, and calls `sync_approval_gate_state()` (`Required-2`).
+struct PendingApprovalEntryGuard<'a> {
+    inner: &'a RuntimeInner,
+    request_id: String,
+    conversation_id: String,
+    turn_id: String,
+    is_background: bool,
+}
+
+impl Drop for PendingApprovalEntryGuard<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut order = self
+                .inner
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut map = self
+                .inner
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.retain(|id| id != &self.request_id);
+            map.remove(&self.request_id).is_some()
+        };
+        if removed && self.is_background {
+            self.inner
+                .mutate_background_summary(&self.turn_id, &self.conversation_id, |task| {
+                    if task.pending_approval_id.as_deref() == Some(self.request_id.as_str()) {
+                        task.pending_approval_id = None;
+                    }
+                });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tool_approval_gate(
     inner: &RuntimeInner,
@@ -4226,6 +4385,16 @@ async fn run_tool_approval_gate(
                 },
             );
         }
+        // Required-2: RAII guard declared AFTER `_presentation_guard` so on panic/abort,
+        // `pending_approvals` is cleaned FIRST before `_presentation_guard` wakes card #2
+        // and runs `sync_approval_gate_state()`.
+        let _pending_entry_guard = PendingApprovalEntryGuard {
+            inner,
+            request_id: request_id.clone(),
+            conversation_id: conversation_id.clone(),
+            turn_id: turn_id.clone(),
+            is_background: tracker.is_background,
+        };
 
         let remove_pending = |req_id: &str| {
             let mut order = inner

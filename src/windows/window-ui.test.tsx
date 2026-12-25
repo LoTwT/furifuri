@@ -1318,3 +1318,78 @@ test("M3-PR3: window-store saveSettings preserves persisted persona when next.pe
     AgentBridge.resetTestRuntime();
   }
 });
+
+test("M5-PR2b Required-1: findPendingCapsuleApproval strictly filters backgroundTasks by conversationId without synthesizing foreign degraded cards", () => {
+  const convBProj = {
+    ...emptyProjection(),
+    conversationId: "conv-b",
+    axes: {
+      ...emptyProjection().axes!,
+      runState: "idle",
+      overlayState: "background_tasks",
+      backgroundTasks: [
+        {
+          taskId: "bg-a",
+          conversationId: "conv-a",
+          label: "Foreign Conv A Task",
+          progress: 50,
+          status: "awaiting_approval",
+          pendingApprovalId: "req-a",
+          tainted: false,
+        },
+        {
+          taskId: "bg-unattributed",
+          label: "Legacy Unattributed Task",
+          progress: 50,
+          status: "awaiting_approval",
+          pendingApprovalId: "req-legacy",
+          tainted: false,
+        },
+        {
+          taskId: "bg-b",
+          conversationId: "conv-b",
+          label: "Active Conv B Task",
+          progress: 30,
+          status: "awaiting_approval",
+          pendingApprovalId: "req-b",
+          tainted: false,
+        },
+      ],
+    },
+    blocks: [
+      {
+        blockId: "blk-b",
+        turnId: "bg-b",
+        kind: "artifact_card",
+        content: "操作会话 B 的计算器",
+        completed: false,
+        lastSeq: 1,
+        role: "system",
+        meta: {
+          metaType: "approval",
+          requestId: "req-b",
+          toolName: "press_element",
+          summary: "操作会话 B 的计算器",
+          argsJson: "{\"id\":\"btn-b\"}",
+          status: "pending",
+        },
+      },
+    ],
+  };
+
+  expect(findPendingCapsuleApproval(convBProj)).toMatchObject({
+    requestId: "req-b",
+    toolName: "press_element",
+    summary: "操作会话 B 的计算器",
+    isBackground: true,
+    taskLabel: "Active Conv B Task",
+  });
+
+  // When Conv B has NO matching task or block, foreign Conv A tasks MUST yield null (never synthesize background_tool).
+  const convCProj = {
+    ...convBProj,
+    conversationId: "conv-c",
+    blocks: [],
+  };
+  expect(findPendingCapsuleApproval(convCProj)).toBeNull();
+});

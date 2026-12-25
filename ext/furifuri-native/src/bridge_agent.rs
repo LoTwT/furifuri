@@ -96,6 +96,7 @@ impl TryFrom<JsBackgroundTaskSnapshot> for BackgroundTaskSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
 pub struct JsTaskSummary {
     pub task_id: String,
+    pub conversation_id: Option<String>,
     pub label: String,
     pub progress: Option<u32>,
     /// `"running" | "awaiting_approval" | "completed" | "interrupted" | "failed"`
@@ -113,8 +114,11 @@ impl From<TaskSummary> for JsTaskSummary {
             TaskSource::Internal => (Some("internal".to_owned()), None),
             TaskSource::External { agent } => (Some("external".to_owned()), Some(agent)),
         };
+        let conversation_id = (!value.conversation_id.trim().is_empty())
+            .then_some(value.conversation_id);
         Self {
             task_id: value.task_id,
+            conversation_id,
             label: value.label,
             progress: value.progress.map(u32::from),
             status: Some(value.status.as_str().to_owned()),
@@ -141,6 +145,7 @@ impl From<JsTaskSummary> for TaskSummary {
         };
         Self {
             task_id: value.task_id,
+            conversation_id: value.conversation_id.unwrap_or_default(),
             label: value.label,
             progress: value.progress.map(|p| p.min(100) as u8),
             status,

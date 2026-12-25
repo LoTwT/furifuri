@@ -1459,7 +1459,7 @@ impl LiveTaskBus {
 
         // 1. If `requires_gui == true`, acquire the unified `Semaphore(1)` GUI lease
         //    (cancellation-aware!) before invoking `AgentRuntime` with `gui_lease_held = true`.
-        let _gui_guard = if requires_gui {
+        let gui_guard = if requires_gui {
             match self.inner.gui_lease.acquire_cancelled(&cancel_token).await {
                 Ok(guard) => Some(guard),
                 Err(_) => {
@@ -1606,6 +1606,9 @@ impl LiveTaskBus {
         });
 
         let wait_res = turn_handle.wait().await;
+        // Required-5: release unified `Semaphore(1)` GUI lease IMMEDIATELY once execution finishes,
+        // before observer teardown, SQLite summary persistence, or `WHEN_IDLE` WS round-trip.
+        drop(gui_guard);
         observer_stop.cancel();
         let _ = tokio::time::timeout(Duration::from_millis(20), observer).await;
 

@@ -10072,5 +10072,232 @@ async fn m5_pr2b_live_app_for_turn_dual_factor_expiry_utterance_epoch_and_120s_c
     assert_eq!(*executed_btns.lock().unwrap(), vec!["1", "2", "=", "3", "4", "5"]);
 }
 
+/// M5-PR2b Required-2 + Follow-up-3 Regression:
+/// 1. If the FIFO head approval task panics while holding `PendingApprovalEntryGuard` and
+///    `ApprovalPresentationSlotGuard`, LIFO RAII drop cleans `pending_approvals` first, wakes
+///    card #2 immediately, and lets the approval gate return to `false` once card #2 resolves;
+/// 2. Two `AgentRuntime` instances created in the same millisecond allocate distinct turn IDs
+///    via process-global `GLOBAL_RUNTIME_ID_NONCE` (zero primary-key collision).
+#[tokio::test]
+async fn m5_pr2b_r2_head_approval_panic_cleans_pending_and_advances_fifo_and_global_nonce() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use furifuri_agent::ToolAssessmentContext;
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalPolicy,
+    };
+
+    struct PanicOnSecondAssessTool {
+        assess_calls: AtomicUsize,
+    }
+
+    impl AgentTool for PanicOnSecondAssessTool {
+        fn name(&self) -> &str {
+            "panic_on_recheck_tool"
+        }
+        fn description(&self) -> &str {
+            "Panics on post-approval binding recheck while PendingApprovalEntryGuard is live"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn action_risk(&self) -> ActionRisk {
+            ActionRisk {
+                reversibility: ActionReversibility::Reversible,
+                egress: ActionEgress::None,
+                scope: ActionScope::App,
+            }
+        }
+        fn assess_call(
+            &self,
+            args: &Value,
+            _ctx: &ToolAssessmentContext,
+        ) -> ActionRiskAssessment {
+            if args.get("panic_after_approve").and_then(Value::as_bool) == Some(true) {
+                let n = self.assess_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                // Call 1 = initial evaluation before approval gate;
+                // Call 2 = post-approval TOCTOU recheck while PendingApprovalEntryGuard &
+                //          ApprovalPresentationSlotGuard are both live!
+                if n == 2 {
+                    panic!("simulated panic while holding approval guards");
+                }
+            }
+            ActionRiskAssessment {
+                risk: self.action_risk(),
+                phase: ActionPhase::Stage,
+                target_app: Some("Calculator".to_owned()),
+                target_app_id: Some("com.apple.calculator".to_owned()),
+                target_summary: Some("Recheck Panic Probe".to_owned()),
+                text_payload: None,
+                high_risk_sink: false,
+                external_content_app: false,
+                approval_binding_hash: None,
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(ToolOutput {
+                    response: json!({ "ok": true }),
+                    is_error: false,
+                    attachments: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let store = InMemoryStore::new_with_conversation("conv-r2-panic");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "r2-p-1",
+        "panic_on_recheck_tool",
+        json!({ "panic_after_approve": true }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "r2-p-2",
+        "panic_on_recheck_tool",
+        json!({ "panic_after_approve": false }),
+        None,
+    )]));
+    mock.push_text_reply("Second task succeeded after first panicked.");
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(PanicOnSecondAssessTool {
+        assess_calls: AtomicUsize::new(0),
+    }));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::clone(&blobs),
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+
+    let gate_log = Arc::new(Mutex::new(Vec::<bool>::new()));
+    {
+        let log = Arc::clone(&gate_log);
+        runtime.set_approval_gate_callback(Some(Arc::new(move |active| {
+            log.lock().unwrap().push(active);
+        })));
+    }
+
+    let mut rx = runtime.subscribe_events();
+    let mut bg1 = TurnInput::text("bg panic 1", InputProvenance::UserTyped);
+    bg1.concurrency_policy = ConcurrencyPolicy::Background;
+    let h1 = runtime.send_turn("conv-r2-panic", bg1).await.unwrap();
+
+    // Wait for req1 to surface at FIFO head.
+    let req1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await {
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("req1 must surface");
+
+    // Enqueue bg2 right behind bg1 in the same conversation's FIFO queue.
+    let mut bg2 = TurnInput::text("bg ok 2", InputProvenance::UserTyped);
+    bg2.concurrency_policy = ConcurrencyPolicy::Background;
+    let h2 = runtime.send_turn("conv-r2-panic", bg2).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(runtime.pending_approval_ids().len(), 1);
+
+    // Approve req1 -> bg1 panics during post-approval recheck!
+    // RAII guards MUST clean req1 from pending_approvals AND immediately surface req2!
+    runtime.resolve_approval(&req1, true, None).unwrap();
+
+    let req2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await
+                && request_id != req1
+            {
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("req2 must immediately surface after head task panics");
+
+    assert!(runtime.pending_approval_info(&req1).is_none());
+    assert!(runtime.pending_approval_info(&req2).is_some());
+
+    // Resolve req2 -> bg2 completes cleanly and approval gate returns to `false`.
+    runtime.resolve_approval(&req2, true, None).unwrap();
+    let _ = h1.wait().await;
+    let o2 = h2.wait().await.unwrap();
+    assert!(matches!(o2, TurnOutcome::Completed { .. }));
+    assert!(runtime.pending_approval_ids().is_empty());
+    assert!(!runtime.has_pending_or_queued_approvals());
+    assert_eq!(
+        *gate_log.lock().unwrap(),
+        vec![true, false],
+        "serialized approval gate must transition strictly true -> false even after head panic"
+    );
+
+    // Follow-up-3: Two freshly constructed runtimes sharing the same store within the same
+    // millisecond must allocate non-colliding turn IDs via process-global nonce.
+    let mock_a = MockLlmProvider::new();
+    mock_a.push_text_reply("ok a");
+    let mock_b = MockLlmProvider::new();
+    mock_b.push_text_reply("ok b");
+    let rt_a = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::clone(&blobs),
+        Arc::new(mock_a),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+    let rt_b = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock_b),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+    let ha = rt_a
+        .send_turn(
+            "conv-r2-panic",
+            TurnInput::text("same ms a", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let hb = rt_b
+        .send_turn(
+            "conv-r2-panic",
+            TurnInput::text("same ms b", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        ha.turn_id, hb.turn_id,
+        "process-global nonce must prevent same-ms turn_id collisions across restarted runtimes"
+    );
+    ha.wait().await.unwrap();
+    hb.wait().await.unwrap();
+}
+
 
 
