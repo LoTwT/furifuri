@@ -1929,6 +1929,97 @@ pub mod test_mock_server {
 
         (ws_url, handle)
     }
+
+    /// Recorded client-to-server wire traffic captured by [`spawn_m5_pr2b_ironwall_live_server`].
+    #[derive(Debug, Default)]
+    pub struct M5Pr2bRecordedTraffic {
+        pub all_client_frames: Vec<Value>,
+        pub audio_chunk_count: usize,
+        pub client_content_frames: Vec<Value>,
+        pub tool_response_frames: Vec<Value>,
+    }
+
+    /// Spawns a controllable local Mock Gemini Live WebSocket server for `M5-PR2b` full-duplex
+    /// approval ironwall, physical PTT routing, and `EmergencyStop <= 80ms` tests.
+    ///
+    /// Automatically replies `{"setupComplete": {}}` to the client's `setup` frame, records all
+    /// client frames (audio chunks, `clientContent`, `toolResponse`), and forwards any JSON
+    /// server frames pushed over the returned unbounded channel directly to the Live client.
+    pub async fn spawn_m5_pr2b_ironwall_live_server() -> (
+        String,
+        tokio::sync::mpsc::UnboundedSender<Value>,
+        std::sync::Arc<std::sync::Mutex<M5Pr2bRecordedTraffic>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind m5-pr2b ironwall mock ws");
+        let addr = listener.local_addr().expect("m5-pr2b ironwall mock ws addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+
+        let (server_push_tx, mut server_push_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(M5Pr2bRecordedTraffic::default()));
+        let rec_clone = std::sync::Arc::clone(&recorded);
+
+        let handle = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            if let Some(Ok(WsMsg::Text(setup_msg))) = ws.next().await
+                && let Ok(val) = serde_json::from_str::<Value>(setup_msg.as_str())
+            {
+                rec_clone
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .all_client_frames
+                    .push(val);
+            }
+            let _ = ws
+                .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await;
+
+            loop {
+                tokio::select! {
+                    maybe_out = server_push_rx.recv() => {
+                        match maybe_out {
+                            Some(payload) => {
+                                if ws.send(WsMsg::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_in = ws.next() => {
+                        match maybe_in {
+                            Some(Ok(WsMsg::Text(msg))) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) {
+                                    let mut rec = rec_clone.lock().unwrap_or_else(|p| p.into_inner());
+                                    if val.pointer("/realtimeInput/audio").is_some() {
+                                        rec.audio_chunk_count += 1;
+                                    }
+                                    if val.get("clientContent").is_some() {
+                                        rec.client_content_frames.push(val.clone());
+                                    }
+                                    if val.get("toolResponse").is_some() {
+                                        rec.tool_response_frames.push(val.clone());
+                                    }
+                                    rec.all_client_frames.push(val);
+                                }
+                            }
+                            Some(Ok(WsMsg::Close(_))) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        (ws_url, server_push_tx, recorded, handle)
+    }
 }
 
 #[cfg(test)]

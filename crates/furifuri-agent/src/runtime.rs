@@ -7,7 +7,7 @@
 //! `SettingsStore`, `SecretStore`, `BlobStore`) — zero dependency on `furifuri-storage`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,7 +32,7 @@ use futures_util::StreamExt;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -916,6 +916,36 @@ struct ForegroundScheduler {
     reserved_turn_ids: HashSet<String>,
 }
 
+/// Hard maximum TTL (`2 minutes`) for an `ApprovalGrantScope::AppForTurn` lease issued to a
+/// Live-delegated background task (`InputProvenance::LiveDelegation`). In addition to this
+/// wall-clock ceiling, any new user voice utterance epoch immediately invalidates the lease.
+pub const LIVE_APP_FOR_TURN_MAX_TTL: Duration = Duration::from_secs(120);
+
+/// Injectable millisecond clock source supporting deterministic offline TTL testing.
+pub type RuntimeClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Callback notified whenever the runtime transitions between having zero pending/queued
+/// approvals (`false`) and having at least one active/queued approval (`true`).
+pub type ApprovalGateCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Dual-factor scoped `AppForTurn` lease for Live-delegated background tasks.
+/// Expires immediately when EITHER:
+/// 1. `live_utterance_epoch` advances (new user voice turn via `begin_user_utterance()`), OR
+/// 2. `now_ms - granted_at_ms >= LIVE_APP_FOR_TURN_MAX_TTL` (`120s` hard ceiling).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAppForTurnLease {
+    pub conversation_id: String,
+    pub target_app_id: String,
+    pub granted_utterance_epoch: u64,
+    pub granted_at_ms: u64,
+}
+
+#[derive(Clone)]
+struct QueuedApprovalWaiter {
+    slot_id: u64,
+    notify: Arc<Notify>,
+}
+
 struct BackgroundTaskControl {
     conversation_id: String,
     summary: TaskSummary,
@@ -946,11 +976,172 @@ struct RuntimeInner {
     background_order: Mutex<Vec<String>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalChannel>>,
     pending_approval_order: Mutex<VecDeque<String>>,
+    /// Per-conversation strict 1-card FIFO approval presentation queues. Only the front slot of
+    /// each conversation is allowed to surface an `ApprovalRequested` card and `OverlayPreview`.
+    approval_presentation_queues: Mutex<HashMap<String, VecDeque<QueuedApprovalWaiter>>>,
+    approval_gate_active: AtomicBool,
+    approval_gate_callback: Mutex<Option<ApprovalGateCallback>>,
+    /// Monotonic user voice utterance epoch synchronized from `LiveTaskBus::begin_user_utterance()`.
+    live_utterance_epoch: AtomicU64,
+    /// Active dual-factor expiring `AppForTurn` leases scoped to Live-delegated background tasks.
+    live_app_leases: Mutex<Vec<LiveAppForTurnLease>>,
+    live_lease_clock: Mutex<RuntimeClock>,
     turn_alloc_lock: Mutex<()>,
     next_id_nonce: AtomicU64,
 }
 
 impl RuntimeInner {
+    fn has_pending_or_queued_approvals(&self) -> bool {
+        let has_pending = !self
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        if has_pending {
+            return true;
+        }
+        self.approval_presentation_queues
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|q| !q.is_empty())
+    }
+
+    /// Recomputes whether any approval is currently pending or queued in FIFO presentation
+    /// order, and invokes the registered [`ApprovalGateCallback`] ONLY on transitions.
+    fn sync_approval_gate_state(&self) {
+        let active = self.has_pending_or_queued_approvals();
+        let prev = self.approval_gate_active.swap(active, Ordering::AcqRel);
+        if prev != active {
+            let cb = self
+                .approval_gate_callback
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(cb) = cb {
+                cb(active);
+            }
+        }
+    }
+
+    fn live_lease_now_ms(&self) -> u64 {
+        let clock = self
+            .live_lease_clock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        clock()
+    }
+
+    fn current_live_utterance_epoch(&self) -> u64 {
+        self.live_utterance_epoch.load(Ordering::Acquire)
+    }
+
+    fn prune_expired_live_leases_locked(
+        leases: &mut Vec<LiveAppForTurnLease>,
+        cur_epoch: u64,
+        now_ms: u64,
+    ) {
+        let max_ttl_ms = LIVE_APP_FOR_TURN_MAX_TTL.as_millis() as u64;
+        leases.retain(|lease| {
+            lease.granted_utterance_epoch == cur_epoch
+                && now_ms.saturating_sub(lease.granted_at_ms) < max_ttl_ms
+        });
+    }
+
+    fn sync_live_utterance_epoch(&self, epoch: u64) -> u64 {
+        let prev = self.live_utterance_epoch.fetch_max(epoch, Ordering::AcqRel);
+        let next = prev.max(epoch);
+        let now_ms = self.live_lease_now_ms();
+        let mut leases = self
+            .live_app_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_live_leases_locked(&mut leases, next, now_ms);
+        next
+    }
+
+    fn advance_live_utterance_epoch(&self) -> u64 {
+        let next = self
+            .live_utterance_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let now_ms = self.live_lease_now_ms();
+        let mut leases = self
+            .live_app_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_live_leases_locked(&mut leases, next, now_ms);
+        next
+    }
+
+    fn grant_live_app_lease(&self, conversation_id: &str, target_app_id: String) {
+        let conv = conversation_id.trim();
+        if conv.is_empty() || target_app_id.trim().is_empty() {
+            return;
+        }
+        let cur_epoch = self.current_live_utterance_epoch();
+        let now_ms = self.live_lease_now_ms();
+        let mut leases = self
+            .live_app_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_live_leases_locked(&mut leases, cur_epoch, now_ms);
+        if let Some(existing) = leases
+            .iter_mut()
+            .find(|l| l.conversation_id == conv && l.target_app_id == target_app_id)
+        {
+            existing.granted_utterance_epoch = cur_epoch;
+            existing.granted_at_ms = now_ms;
+        } else {
+            leases.push(LiveAppForTurnLease {
+                conversation_id: conv.to_owned(),
+                target_app_id,
+                granted_utterance_epoch: cur_epoch,
+                granted_at_ms: now_ms,
+            });
+        }
+    }
+
+    fn has_valid_live_app_lease(&self, conversation_id: &str, target_app_id: &str) -> bool {
+        let conv = conversation_id.trim();
+        let app = target_app_id.trim();
+        if conv.is_empty() || app.is_empty() {
+            return false;
+        }
+        let cur_epoch = self.current_live_utterance_epoch();
+        let now_ms = self.live_lease_now_ms();
+        let mut leases = self
+            .live_app_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_live_leases_locked(&mut leases, cur_epoch, now_ms);
+        leases
+            .iter()
+            .any(|l| l.conversation_id == conv && l.target_app_id == app)
+    }
+
+    fn clear_live_app_leases(&self, conversation_id: Option<&str>) {
+        let mut leases = self
+            .live_app_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => leases.retain(|l| l.conversation_id != cid),
+            None => leases.clear(),
+        }
+    }
+
+    fn live_app_lease_count(&self) -> usize {
+        let cur_epoch = self.current_live_utterance_epoch();
+        let now_ms = self.live_lease_now_ms();
+        let mut leases = self
+            .live_app_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::prune_expired_live_leases_locked(&mut leases, cur_epoch, now_ms);
+        leases.len()
+    }
     fn gui_lease(&self) -> SharedGuiLease {
         self.gui_lease
             .lock()
@@ -1320,6 +1511,12 @@ impl AgentRuntime {
                 background_order: Mutex::new(Vec::new()),
                 pending_approvals: Mutex::new(HashMap::new()),
                 pending_approval_order: Mutex::new(VecDeque::new()),
+                approval_presentation_queues: Mutex::new(HashMap::new()),
+                approval_gate_active: AtomicBool::new(false),
+                approval_gate_callback: Mutex::new(None),
+                live_utterance_epoch: AtomicU64::new(0),
+                live_app_leases: Mutex::new(Vec::new()),
+                live_lease_clock: Mutex::new(Arc::new(now_unix_ms)),
                 turn_alloc_lock: Mutex::new(()),
                 next_id_nonce: AtomicU64::new(1),
             }),
@@ -1512,14 +1709,19 @@ impl AgentRuntime {
             .map(|ch| ch.info.clone())
     }
 
-    /// Selects the highest-priority currently pending approval for `conversation_id`:
+    /// Returns the strictly conversation-isolated active pending approval for `conversation_id`:
     /// 1. Foreground pending approval in `conversation_id` (FIFO);
     /// 2. Queued background pending approval in `conversation_id` (FIFO);
-    /// 3. Any other queued pending approval across conversations (FIFO).
-    pub fn find_pending_approval_for_conversation(
+    ///
+    /// NEVER leaks or falls back to another conversation's pending approval (`ordered.first()`).
+    pub fn active_pending_approval_for_conversation(
         &self,
         conversation_id: &str,
     ) -> Option<PendingApprovalInfo> {
+        let target_conv = conversation_id.trim();
+        if target_conv.is_empty() {
+            return None;
+        }
         let order = self
             .inner
             .pending_approval_order
@@ -1533,23 +1735,110 @@ impl AgentRuntime {
         let ordered: Vec<&PendingApprovalInfo> = order
             .iter()
             .filter_map(|id| map.get(id).map(|ch| &ch.info))
+            .filter(|info| info.conversation_id == target_conv)
             .collect();
 
-        if !conversation_id.is_empty() {
-            if let Some(fg) = ordered
-                .iter()
-                .find(|info| info.conversation_id == conversation_id && !info.is_background)
-            {
-                return Some((*fg).clone());
-            }
-            if let Some(bg) = ordered
-                .iter()
-                .find(|info| info.conversation_id == conversation_id && info.is_background)
-            {
-                return Some((*bg).clone());
-            }
+        if let Some(fg) = ordered.iter().find(|info| !info.is_background) {
+            return Some((*fg).clone());
         }
         ordered.first().map(|info| (*info).clone())
+    }
+
+    /// Returns all currently presented pending approvals strictly belonging to `conversation_id`
+    /// in FIFO arrival order.
+    pub fn pending_approvals_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Vec<PendingApprovalInfo> {
+        let target_conv = conversation_id.trim();
+        if target_conv.is_empty() {
+            return Vec::new();
+        }
+        let order = self
+            .inner
+            .pending_approval_order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let map = self
+            .inner
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        order
+            .iter()
+            .filter_map(|id| map.get(id).map(|ch| &ch.info))
+            .filter(|info| info.conversation_id == target_conv)
+            .cloned()
+            .collect()
+    }
+
+    /// Alias preserving call-site compatibility while enforcing strict conversation isolation
+    /// (never falls back across conversations via `ordered.first()`).
+    pub fn find_pending_approval_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Option<PendingApprovalInfo> {
+        self.active_pending_approval_for_conversation(conversation_id)
+    }
+
+    /// Returns `true` when any approval is currently active or queued in the FIFO gate.
+    pub fn has_pending_or_queued_approvals(&self) -> bool {
+        self.inner.has_pending_or_queued_approvals()
+    }
+
+    /// Installs or clears the host callback notified on `false <-> true` approval-gate
+    /// transitions (drives Live full-duplex approval ironwall pause/resume with zero race gap).
+    pub fn set_approval_gate_callback(&self, callback: Option<ApprovalGateCallback>) {
+        *self
+            .inner
+            .approval_gate_callback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = callback;
+    }
+
+    /// Returns the current Live voice utterance epoch.
+    pub fn current_live_utterance_epoch(&self) -> u64 {
+        self.inner.current_live_utterance_epoch()
+    }
+
+    /// Synchronizes the runtime's Live utterance epoch monotonically from
+    /// `LiveTaskBus::begin_user_utterance()`, immediately invalidating all older Live
+    /// `AppForTurn` leases.
+    pub fn sync_live_utterance_epoch(&self, epoch: u64) -> u64 {
+        self.inner.sync_live_utterance_epoch(epoch)
+    }
+
+    /// Advances the Live utterance epoch by 1 and immediately invalidates all prior Live
+    /// `AppForTurn` leases.
+    pub fn advance_live_utterance_epoch(&self) -> u64 {
+        self.inner.advance_live_utterance_epoch()
+    }
+
+    /// Replaces the clock used to evaluate `LIVE_APP_FOR_TURN_MAX_TTL` (`120s` hard ceiling),
+    /// enabling deterministic offline millisecond-precision lease expiration tests.
+    pub fn set_live_lease_clock(&self, clock: RuntimeClock) {
+        *self
+            .inner
+            .live_lease_clock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = clock;
+    }
+
+    /// Checks whether a valid, unexpired Live `AppForTurn` lease exists for
+    /// `(conversation_id, target_app_id)` at the current utterance epoch and clock time.
+    pub fn has_valid_live_app_lease(&self, conversation_id: &str, target_app_id: &str) -> bool {
+        self.inner
+            .has_valid_live_app_lease(conversation_id, target_app_id)
+    }
+
+    /// Returns the count of currently valid (unexpired) Live `AppForTurn` leases.
+    pub fn live_app_lease_count(&self) -> usize {
+        self.inner.live_app_lease_count()
+    }
+
+    /// Clears all Live `AppForTurn` leases globally (`None`) or scoped to a conversation (`Some`).
+    pub fn clear_live_app_leases(&self, conversation_id: Option<&str>) {
+        self.inner.clear_live_app_leases(conversation_id);
     }
 
     /// Signals that the spoken approval prompt for `request_id` has finished playing (or was
@@ -1925,6 +2214,7 @@ impl AgentRuntime {
             force_strict_approval: req.hands_free
                 || req.provenance == InputProvenance::UserVoiceHandsFree,
             gui_lease_held: req.gui_lease_held,
+            is_live_delegation: true,
             external_cancel_token: req.external_cancel_token,
         };
 
@@ -2951,6 +3241,22 @@ impl AgentRuntime {
         reason: InterruptReason,
         hard_abort: bool,
     ) -> Result<Vec<InterruptSummary>, AgentError> {
+        // 0. On hard emergency stop or app quit, immediately revoke all Live AppForTurn leases
+        //    and wake any FIFO-queued approval waiters so nothing can linger or race.
+        self.inner.clear_live_app_leases(None);
+        {
+            let queues = self
+                .inner
+                .approval_presentation_queues
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for queue in queues.values() {
+                for waiter in queue {
+                    waiter.notify.notify_waiters();
+                }
+            }
+        }
+
         // 1. Signal cancellation concurrently across ALL queued foreground turns, ALL active
         //    foreground turns, and ALL active background tasks before awaiting any closure.
         let mut queued_waiters = Vec::new();
@@ -3052,6 +3358,40 @@ impl AgentRuntime {
         for summary in bg_summaries {
             if summary.turn_id.is_some() {
                 summaries.push(summary);
+            }
+        }
+
+        // Drain any orphaned approval entries and converge RunAxis / OverlayAxis cleanly on
+        // emergency stop so state axes and the approval ironwall are guaranteed to return to idle.
+        {
+            let mut order = self
+                .inner
+                .pending_approval_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut pending = self
+                .inner
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            order.clear();
+            pending.clear();
+        }
+        self.inner.sync_approval_gate_state();
+
+        if hard_abort {
+            let mut axes = self.inner.axes.lock().unwrap_or_else(|p| p.into_inner());
+            axes.run = RunAxis::Idle;
+            axes.input = InputAxis::Off;
+            axes.speech = SpeechAxis::Silent;
+            let no_bg = self
+                .inner
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty();
+            if no_bg {
+                axes.overlay = OverlayAxis::None;
             }
         }
 
@@ -3283,6 +3623,7 @@ struct BackgroundTurnLaunchOptions {
     pre_tainted: bool,
     force_strict_approval: bool,
     gui_lease_held: bool,
+    is_live_delegation: bool,
     external_cancel_token: Option<CancellationToken>,
 }
 
@@ -3291,6 +3632,10 @@ struct TurnExecutionTracker {
     turn_id: String,
     is_background: bool,
     gui_lease_held: bool,
+    /// `true` when this turn originated from Live delegation (`InputProvenance::LiveDelegation`
+    /// or `send_live_delegated_turn`), causing any `AppForTurn` lease to be stored in the
+    /// dual-factor expiring Live lease store (new utterance epoch OR `120s` hard ceiling).
+    is_live_delegation: bool,
     /// Snapshot of `DesktopSettings::approval_mode` taken at turn start for TOCTOU defense:
     /// every tool evaluation uses `turn_start_approval_mode.stricter(live_mode)` so tightening
     /// `Relaxed -> Strict` applies immediately while relaxing `Strict -> Relaxed` takes effect
@@ -3332,6 +3677,7 @@ impl TurnExecutionTracker {
         turn_id: String,
         is_background: bool,
         gui_lease_held: bool,
+        is_live_delegation: bool,
         turn_start_approval_mode: DesktopApprovalMode,
         tainted_by_input_or_tool: bool,
         pre_tainted_from_session: bool,
@@ -3343,6 +3689,7 @@ impl TurnExecutionTracker {
             turn_id,
             is_background,
             gui_lease_held,
+            is_live_delegation,
             turn_start_approval_mode,
             tainted_by_input_or_tool,
             pre_tainted_from_session,
@@ -3457,6 +3804,7 @@ async fn execute_foreground_turn(
         turn_record.id.clone(),
         false,
         false,
+        initial_input.provenance == InputProvenance::LiveDelegation,
         turn_start_approval_mode,
         initial_tainted,
         pre_tainted_from_session,
@@ -3536,11 +3884,14 @@ async fn execute_background_turn(
     if initial_tainted {
         inner.conversation_taint().mark_tainted(&conversation_id);
     }
+    let is_live_delegation =
+        opts.is_live_delegation || initial_input.provenance == InputProvenance::LiveDelegation;
     let mut tracker = TurnExecutionTracker::new(
         conversation_id,
         turn_record.id.clone(),
         true,
         opts.gui_lease_held,
+        is_live_delegation,
         turn_start_approval_mode,
         initial_tainted,
         pre_tainted_from_session,
@@ -3633,15 +3984,65 @@ fn maybe_escalate_repeated_tainted_stage_text(
 }
 
 /// Returns `true` when `eval` is eligible for a per-turn ordinary-app lease AND its
-/// structured canonical lease key matches a lease already granted in `approved_apps_for_turn`.
-fn is_covered_by_app_for_turn_lease(
+/// structured canonical lease key matches a valid lease:
+/// - For Live-delegated turns (`tracker.is_live_delegation`): checks the dual-factor expiring
+///   Live lease store (`same conversation_id` + `same target_app_id` + `same utterance_epoch` +
+///   `< 120s` hard ceiling).
+/// - For regular Cascade turns: checks `tracker.approved_apps_for_turn` (exact existing behavior).
+fn is_covered_by_app_for_turn_lease_for_tracker(
+    inner: &RuntimeInner,
+    tracker: &TurnExecutionTracker,
     eval: &ApprovalEvaluation,
-    approved_apps_for_turn: &HashSet<String>,
 ) -> bool {
     if !is_eligible_for_app_for_turn_lease(&eval.assessment) {
         return false;
     }
-    resolve_app_lease_key(&eval.assessment).is_some_and(|key| approved_apps_for_turn.contains(&key))
+    let Some(key) = resolve_app_lease_key(&eval.assessment) else {
+        return false;
+    };
+    if tracker.is_live_delegation {
+        inner.has_valid_live_app_lease(&tracker.conversation_id, &key)
+    } else {
+        tracker.approved_apps_for_turn.contains(&key)
+    }
+}
+
+/// RAII guard owning one FIFO slot in `RuntimeInner::approval_presentation_queues`.
+/// Guarantees that whenever the head approval resolves, expires, or is cancelled (or a queued
+/// waiter is cancelled before surfacing), the slot is removed, the next FIFO waiter wakes
+/// immediately, and `sync_approval_gate_state()` updates the Live approval ironwall cleanly.
+struct ApprovalPresentationSlotGuard<'a> {
+    inner: &'a RuntimeInner,
+    conversation_id: String,
+    slot_id: u64,
+}
+
+impl Drop for ApprovalPresentationSlotGuard<'_> {
+    fn drop(&mut self) {
+        let next_front = {
+            let mut queues = self
+                .inner
+                .approval_presentation_queues
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut wake = None;
+            if let Some(q) = queues.get_mut(&self.conversation_id) {
+                let was_front = q.front().is_some_and(|w| w.slot_id == self.slot_id);
+                q.retain(|w| w.slot_id != self.slot_id);
+                if was_front {
+                    wake = q.front().map(|w| Arc::clone(&w.notify));
+                }
+                if q.is_empty() {
+                    queues.remove(&self.conversation_id);
+                }
+            }
+            wake
+        };
+        if let Some(notify) = next_front {
+            notify.notify_one();
+        }
+        self.inner.sync_approval_gate_state();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3661,6 +4062,84 @@ async fn run_tool_approval_gate(
     let args_json = fc.args.to_string();
     let mut current_eval = initial_eval;
     let mut drift_reconfirm_count = 0usize;
+
+    // Strict 1-card FIFO presentation gate: enqueue our slot in `conversation_id`, engage the
+    // approval ironwall immediately, and wait until we are the exact FIFO head before emitting
+    // `ApprovalRequested` or surfacing an `OverlayHighlightKind::ApprovalPreview`.
+    let slot_id = inner.next_nonce();
+    let slot_notify = Arc::new(Notify::new());
+    {
+        let mut queues = inner
+            .approval_presentation_queues
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        queues
+            .entry(conversation_id.clone())
+            .or_default()
+            .push_back(QueuedApprovalWaiter {
+                slot_id,
+                notify: Arc::clone(&slot_notify),
+            });
+    }
+    let _presentation_guard = ApprovalPresentationSlotGuard {
+        inner,
+        conversation_id: conversation_id.clone(),
+        slot_id,
+    };
+    inner.sync_approval_gate_state();
+
+    let mut waited_in_fifo = false;
+    loop {
+        let is_head = {
+            let queues = inner
+                .approval_presentation_queues
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queues
+                .get(&conversation_id)
+                .and_then(VecDeque::front)
+                .is_some_and(|w| w.slot_id == slot_id)
+        };
+        if is_head {
+            break;
+        }
+        waited_in_fifo = true;
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Ok(ApprovalGateOutcome::Interrupted(
+                    finalize_interrupted_best_effort(inner, tracker, interrupt_metadata),
+                ));
+            }
+            _ = slot_notify.notified() => {}
+        }
+    }
+
+    // If this request waited behind an earlier approval in the FIFO queue, re-check fast
+    // preflight and AppForTurn lease coverage right before surfacing a card.
+    if waited_in_fifo {
+        if let Some(preflight_out) = tool.preflight_before_approval_with_ctx(&fc.args, assessment_ctx)
+        {
+            return Ok(ApprovalGateOutcome::Denied(preflight_out));
+        }
+        let effective_mode =
+            resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
+        let refreshed_assessment = tool.assess_call(&fc.args, assessment_ctx);
+        let refreshed_eval = evaluate_tool_approval_requirement_with_mode(
+            tool.name(),
+            tool.approval_policy(),
+            refreshed_assessment,
+            effective_tainted,
+            &tracker.user_utterance,
+            effective_mode,
+        );
+        if !refreshed_eval.requires_approval
+            || is_covered_by_app_for_turn_lease_for_tracker(inner, tracker, &refreshed_eval)
+        {
+            return Ok(ApprovalGateOutcome::Approved(refreshed_eval.binding_hash));
+        }
+        current_eval = refreshed_eval;
+    }
 
     loop {
         let request_id = format!("{}-apr-{}", turn_id, inner.next_nonce());
@@ -4007,7 +4486,11 @@ async fn run_tool_approval_gate(
                             && is_eligible_for_app_for_turn_lease(&recheck_eval.assessment)
                             && let Some(app_key) = resolve_app_lease_key(&recheck_eval.assessment)
                         {
-                            tracker.approved_apps_for_turn.insert(app_key);
+                            if tracker.is_live_delegation {
+                                inner.grant_live_app_lease(&conversation_id, app_key);
+                            } else {
+                                tracker.approved_apps_for_turn.insert(app_key);
+                            }
                         }
                         return Ok(ApprovalGateOutcome::Approved(approved_binding_hash));
                     }
@@ -4716,7 +5199,7 @@ async fn run_turn_body(
                 tracker,
             );
             let covered_by_lease = eval.requires_approval
-                && is_covered_by_app_for_turn_lease(&eval, &tracker.approved_apps_for_turn);
+                && is_covered_by_app_for_turn_lease_for_tracker(inner, tracker, &eval);
             if !eval.requires_approval || covered_by_lease {
                 if tool.taints_context() {
                     effective_tainted = true;
@@ -4799,7 +5282,7 @@ async fn run_turn_body(
                 tracker,
             );
             let covered_by_lease = eval.requires_approval
-                && is_covered_by_app_for_turn_lease(&eval, &tracker.approved_apps_for_turn);
+                && is_covered_by_app_for_turn_lease_for_tracker(inner, tracker, &eval);
             if eval.requires_approval && !covered_by_lease {
                 any_approval_awaited = true;
                 match run_tool_approval_gate(
@@ -4886,9 +5369,10 @@ async fn run_turn_body(
                             break;
                         }
                         None if recheck_eval.requires_approval
-                            && !is_covered_by_app_for_turn_lease(
+                            && !is_covered_by_app_for_turn_lease_for_tracker(
+                                inner,
+                                tracker,
                                 &recheck_eval,
-                                &tracker.approved_apps_for_turn,
                             ) =>
                         {
                             drifted = Some((pos, None, recheck_eval));

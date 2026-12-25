@@ -563,7 +563,7 @@ export function findPendingCapsuleApproval(
     }
   }
 
-  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+  for (let i = 0; i < blocks.length; i += 1) {
     const b = blocks[i];
     if (b.meta?.metaType !== "approval") continue;
     const reqId = b.meta.requestId?.trim() ?? "";

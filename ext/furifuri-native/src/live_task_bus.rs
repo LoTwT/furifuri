@@ -657,6 +657,12 @@ pub(crate) struct LiveTaskBus {
     inner: Arc<LiveTaskBusInner>,
 }
 
+struct DeferredLiveToolResponse {
+    ws_session_gen: u64,
+    call_id: String,
+    response: LiveToolResponse,
+}
+
 struct LiveTaskBusInner {
     whitelist: LiveToolWhitelist,
     runtime: AgentRuntime,
@@ -664,6 +670,8 @@ struct LiveTaskBusInner {
     gui_lease: SharedGuiLease,
     conversation_taint: ConversationTaintState,
     live_session_taint: AtomicBool,
+    approval_paused: AtomicBool,
+    deferred_tool_responses: Mutex<Vec<DeferredLiveToolResponse>>,
     memory_store: Option<Arc<dyn MemoryStore>>,
     active_ws: Mutex<Option<(u64, GeminiLiveSender)>>,
     state: Mutex<TaskBusState>,
@@ -687,11 +695,74 @@ impl LiveTaskBus {
                 gui_lease,
                 conversation_taint,
                 live_session_taint: AtomicBool::new(false),
+                approval_paused: AtomicBool::new(false),
+                deferred_tool_responses: Mutex::new(Vec::new()),
                 memory_store,
                 active_ws: Mutex::new(None),
                 state: Mutex::new(TaskBusState::default()),
                 on_notice,
             }),
+        }
+    }
+
+    /// Engages or releases the approval-pause barrier for proactive `WHEN_IDLE` responses so
+    /// zero `toolResponse` frames reach `gemini-live-1` while any approval card is active.
+    pub(crate) fn set_approval_paused(&self, paused: bool) {
+        self.inner.approval_paused.store(paused, Ordering::Release);
+    }
+
+    /// Flushes any `WHEN_IDLE` completion responses deferred during an approval pause once
+    /// the approval ironwall clears (still validating `ws_session_gen` and cancellation).
+    pub(crate) async fn flush_deferred_tool_responses(&self) {
+        if self.inner.approval_paused.load(Ordering::Acquire) {
+            return;
+        }
+        let deferred = {
+            let mut q = self
+                .inner
+                .deferred_tool_responses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for item in deferred {
+            if self.inner.approval_paused.load(Ordering::Acquire) {
+                self.inner
+                    .deferred_tool_responses
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(item);
+                break;
+            }
+            let cancelled = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.take_cancelled_call_id(&item.call_id)
+            };
+            if cancelled {
+                continue;
+            }
+            let sender_opt = {
+                let slot = self
+                    .inner
+                    .active_ws
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match slot.as_ref() {
+                    Some((cur_gen, sender)) if *cur_gen == item.ws_session_gen => {
+                        Some(sender.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(sender) = sender_opt {
+                self.record_tool_response_sent(true);
+                if let Err(err) = sender.send_tool_responses(vec![item.response]).await {
+                    (self.inner.on_notice)(
+                        "live_tool_response_failed".to_owned(),
+                        format!("发送 Live 后台任务结果失败：{err}"),
+                    );
+                }
+            }
         }
     }
 
@@ -723,16 +794,29 @@ impl LiveTaskBus {
         };
         if should_clear {
             *slot = None;
+            let mut deferred = self
+                .inner
+                .deferred_tool_responses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match expected_gen {
+                Some(gen_id) => deferred.retain(|d| d.ws_session_gen != gen_id),
+                None => deferred.clear(),
+            }
         }
     }
 
     /// Marks the start of a fresh local voice capture utterance by advancing `utterance_epoch`
-    /// and clearing `raw_user_transcript`. Only a fresh `utterance_epoch` can bump
-    /// `user_utterance_seq` (at most once per epoch).
+    /// and clearing `raw_user_transcript`. Also synchronizes `AgentRuntime`'s Live utterance
+    /// epoch so any prior Live-delegated `AppForTurn` lease is invalidated immediately.
     pub(crate) fn begin_user_utterance(&self) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.causal.utterance_epoch = st.causal.utterance_epoch.saturating_add(1);
-        st.causal.raw_user_transcript.clear();
+        let next_epoch = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.causal.utterance_epoch = st.causal.utterance_epoch.saturating_add(1);
+            st.causal.raw_user_transcript.clear();
+            st.causal.utterance_epoch
+        };
+        self.inner.runtime.sync_live_utterance_epoch(next_epoch);
     }
 
     /// Records `activityEnd` for a user voice capture turn. Increments `user_utterance_seq`
@@ -972,6 +1056,15 @@ impl LiveTaskBus {
                     cancelled_task_ids.push(tid);
                 }
             }
+        }
+
+        {
+            let mut deferred = self
+                .inner
+                .deferred_tool_responses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            deferred.retain(|d| !ids.iter().any(|id| id.trim() == d.call_id));
         }
 
         for (conv_id, snap) in cancelled_tasks {
@@ -1670,6 +1763,18 @@ impl LiveTaskBus {
                 response: payload,
                 scheduling: Some(LiveToolScheduling::WhenIdle),
             };
+            if self.inner.approval_paused.load(Ordering::Acquire) {
+                self.inner
+                    .deferred_tool_responses
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(DeferredLiveToolResponse {
+                        ws_session_gen,
+                        call_id: call_id.to_owned(),
+                        response,
+                    });
+                return;
+            }
             self.record_tool_response_sent(true);
             if let Err(err) = sender.send_tool_responses(vec![response]).await {
                 (self.inner.on_notice)(

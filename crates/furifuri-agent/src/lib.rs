@@ -33,13 +33,13 @@ pub use provider::{
     ProviderFunctionCall, ProviderStreamEvent, ToolDeclaration,
 };
 pub use runtime::{
-    AgentRuntime, AgentRuntimeConfig, ApprovalEvaluation, ApprovalResolution,
+    AgentRuntime, AgentRuntimeConfig, ApprovalEvaluation, ApprovalGateCallback, ApprovalResolution,
     BackgroundTaskSummaryPersistRequest, DEFAULT_CONSECUTIVE_IDENTICAL_CALL_LIMIT,
     DEFAULT_MAX_TOOL_STEPS, DEFAULT_MAX_UI_ACTIONS_PER_TURN, DEFAULT_PERSONA_STYLE_GUIDE,
-    InterruptSummary, LiveDelegatedTurnRequest, LiveTurnPersistRequest, LiveTurnPersistResult,
-    MAX_PROMPT_MEMORIES, MAX_PROMPT_MEMORIES_CHARS, PendingApprovalInfo, TurnHandle, TurnOutcome,
-    VOICE_ALITE_SOFT_PROMPT, build_effective_system_instruction,
-    build_effective_system_instruction_with_foreground,
+    InterruptSummary, LIVE_APP_FOR_TURN_MAX_TTL, LiveAppForTurnLease, LiveDelegatedTurnRequest,
+    LiveTurnPersistRequest, LiveTurnPersistResult, MAX_PROMPT_MEMORIES, MAX_PROMPT_MEMORIES_CHARS,
+    PendingApprovalInfo, RuntimeClock, TurnHandle, TurnOutcome, VOICE_ALITE_SOFT_PROMPT,
+    build_effective_system_instruction, build_effective_system_instruction_with_foreground,
     build_effective_system_instruction_with_persona_and_memories, canonicalize_json_value,
     evaluate_tool_approval_requirement, evaluate_tool_approval_requirement_with_mode,
     format_audible_interruption_note, format_foreground_context, format_persona_instruction,
