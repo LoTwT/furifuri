@@ -51,8 +51,9 @@ pub use protocol::{
     is_user_utterance_substring, normalize_app_lease_key, resolve_app_lease_key,
 };
 pub use state_axes::{
-    CompanionPhase, InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSource,
-    TaskStatus, TaskSummary, derive_companion_phase,
+    BackgroundTaskSnapshot, BackgroundTaskStatus, CompanionPhase, DEFAULT_MAX_BACKGROUND_TASKS,
+    InputAxis, OverlayAxis, RunAxis, SpeechAxis, StateAxesSnapshot, TaskSource, TaskStatus,
+    TaskSummary, derive_companion_phase, upsert_background_task,
 };
 pub use storage::{
     AppSettings, BlobRefRecord, CancelCheck, ConversationItem, ConversationRecord,
@@ -71,8 +72,8 @@ pub use storage::{
     MIN_NEAR_FIELD_RMS_RATIO, MemoryRecord, MemoryStore, ModelTier, PersonaSettings,
     ProviderConfig, PttKeySetting, SecretKey, SecretSource, SecretStatus, SecretStore,
     SettingsStore, StorageError, TtsBackendKind, TurnRecord, TurnStatus, TurnStatusUpdate,
-    UsageStats, VoiceSettings, mask_secret_hint, normalize_memory_key, project_items_to_blocks,
-    sanitize_multiline_text, sanitize_single_line_text,
+    UsageStats, VoiceSettings, is_live_delegated_turn_id, mask_secret_hint, normalize_memory_key,
+    project_items_to_blocks, sanitize_multiline_text, sanitize_single_line_text,
 };
 pub use voice::{
     AudioTransport, FollowUpEnvironment, LiveFunctionDeclaration, LiveSessionEvent,

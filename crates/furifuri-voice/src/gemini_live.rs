@@ -1603,6 +1603,332 @@ pub mod test_mock_server {
 
         (ws_url, handle)
     }
+
+    /// Recorded frames captured by [`spawn_m5_pr2a_delegation_e2e_server`].
+    #[derive(Debug, Default)]
+    pub struct DelegationE2eRecording {
+        pub setup_frame: Option<Value>,
+        pub tool_responses: Vec<Value>,
+        pub activity_ends: usize,
+    }
+
+    /// Spawns a local mock Gemini Live WS server exercising the full M5-PR2a async loop:
+    /// 1. Captures initial `setup` frame (for validating the 4 whitelisted Live tools & prompt);
+    /// 2. Utterance #1 `activityEnd` -> emits `inputTranscription("帮我打开计算器")` +
+    ///    `toolCall([delegate_task(call_id="call-bg-a", requires_gui=true)])` + brief ack audio + `turnComplete`;
+    /// 3. Utterance #2 `activityEnd` (Task B while Task A runs!) -> immediately replies
+    ///    `inputTranscription("顺便聊下今天天气")` + `outputTranscription("今天天气很不错")` + `turnComplete`;
+    /// 4. When client sends `toolResponse(id="call-bg-a", scheduling="WHEN_IDLE")` ->
+    ///    first sends a self-excitation trap `toolCall([delegate_task(call_id="call-self-excite")])`
+    ///    (expecting immediate `SILENT` rejection `self_excitation_blocked`), then emits proactive
+    ///    spoken summary `outputTranscription("后台任务已经帮你完成啦")` + `turnComplete`.
+    pub async fn spawn_m5_pr2a_delegation_e2e_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<DelegationE2eRecording>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind m5-pr2a mock ws");
+        let addr = listener.local_addr().expect("m5-pr2a mock ws addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+        let recording = std::sync::Arc::new(std::sync::Mutex::new(
+            DelegationE2eRecording::default(),
+        ));
+        let rec_clone = std::sync::Arc::clone(&recording);
+
+        let handle = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+
+            // Read setup frame
+            if let Some(Ok(WsMsg::Text(setup_msg))) = ws.next().await
+                && let Ok(val) = serde_json::from_str::<Value>(setup_msg.as_str())
+            {
+                rec_clone.lock().unwrap().setup_frame = Some(val);
+            }
+            let _ = ws
+                .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await;
+
+            let encode_pcm = |samples: &[i16]| -> String {
+                let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            };
+
+            let mut utterance_idx = 0usize;
+            while let Some(Ok(WsMsg::Text(msg))) = ws.next().await {
+                let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) else {
+                    continue;
+                };
+
+                if val.pointer("/realtimeInput/activityEnd").is_some() {
+                    utterance_idx += 1;
+                    rec_clone.lock().unwrap().activity_ends = utterance_idx;
+                    if utterance_idx == 1 {
+                        // Task A: emit inputTranscription, then NON_BLOCKING delegate_task, then brief spoken ack.
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "帮我打开计算器算一下", "finished": true }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "toolCall": {
+                                        "functionCalls": [{
+                                            "id": "call-bg-a",
+                                            "name": "delegate_task",
+                                            "args": {
+                                                "goal": "打开计算器并完成计算任务",
+                                                "requires_gui": true,
+                                                "label": "计算器后台任务"
+                                            }
+                                        }]
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "outputTranscription": { "text": "好的，我后台帮你处理，我们可以继续聊。", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[300, -300, 300, -300])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if utterance_idx == 2 {
+                        // Task B: concurrent free chat while Task A is still running in background!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "顺便聊下今天天气", "finished": true },
+                                        "outputTranscription": { "text": "今天天气很不错，适合散步。", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[400, -400, 400, -400])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                } else if let Some(fr_list) =
+                    val.pointer("/toolResponse/functionResponses").and_then(Value::as_array)
+                {
+                    rec_clone.lock().unwrap().tool_responses.push(val.clone());
+
+                    let is_bg_a_result = fr_list.iter().any(|fr| {
+                        fr.get("id").and_then(Value::as_str) == Some("call-bg-a")
+                    });
+                    let is_self_excite_reply = fr_list.iter().any(|fr| {
+                        fr.get("id").and_then(Value::as_str) == Some("call-self-excite")
+                    });
+
+                    if is_bg_a_result {
+                        // Simulate a model trying to self-excite right after WHEN_IDLE toolResponse!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "toolCall": {
+                                        "functionCalls": [{
+                                            "id": "call-self-excite",
+                                            "name": "delegate_task",
+                                            "args": {
+                                                "goal": "自激重复任务",
+                                                "requires_gui": false
+                                            }
+                                        }]
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if is_self_excite_reply {
+                        // After self-excitation is blocked, proactively announce Task A completion!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "outputTranscription": { "text": "后台任务已经帮你完成啦。", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[500, -500, 500, -500])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        (ws_url, recording, handle)
+    }
+
+    /// Spawns a mock Gemini Live WS server for `M5-PR2a Required-1` barge-in regression:
+    /// 1. Turn 1 `activityEnd` -> emits Turn 1 audio + output (no turnComplete) so client enters Speaking;
+    /// 2. On Turn 2 `activityStart` (BEFORE Turn 2 `activityEnd` / uplink), server injects a stale
+    ///    Turn 1 `inputTranscription("旧轮残留原话")` followed by `interrupted: true`;
+    /// 3. On Turn 2 `activityEnd`, server emits Turn 2 `inputTranscription("第二轮干净原话")` +
+    ///    `outputTranscription("收到第二轮")` + `turnComplete`.
+    pub async fn spawn_m5_pr2a_r1_barge_in_stale_input_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind r1 barge-in mock ws");
+        let addr = listener.local_addr().expect("r1 barge-in mock ws addr");
+        let ws_url = format!("ws://{addr}/ws/live");
+
+        let handle = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            if ws.next().await.is_none() {
+                return;
+            }
+            let _ = ws
+                .send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await;
+
+            let encode_pcm = |samples: &[i16]| -> String {
+                let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            };
+
+            let mut start_count = 0usize;
+            let mut end_count = 0usize;
+            while let Some(Ok(WsMsg::Text(msg))) = ws.next().await {
+                let Ok(val) = serde_json::from_str::<Value>(msg.as_str()) else {
+                    continue;
+                };
+                if val.pointer("/realtimeInput/activityStart").is_some() {
+                    start_count += 1;
+                    // start #1 = silent Hold, start #2 = 10ms HF click, start #3 = Turn 1 speech,
+                    // start #4 = Turn 2 local barge-in!
+                    if start_count == 4 {
+                        // Inject stale Turn 1 inputTranscription BEFORE Turn 2 uplink/activityEnd!
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "旧轮残留原话", "finished": true }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "interrupted": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                } else if val.pointer("/realtimeInput/activityEnd").is_some() {
+                    end_count += 1;
+                    // end #1 = pure silent Hold (server emits nothing),
+                    // end #2 = 10ms transient HF click (server emits nothing),
+                    // end #3 = real Turn 1 speech, end #4 = real Turn 2 speech.
+                    if end_count == 3 {
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第一轮语音", "finished": true },
+                                        "outputTranscription": { "text": "正在播报第一轮", "finished": false },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[800, -800, 800, -800])
+                                                }
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if end_count == 4 {
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                json!({
+                                    "serverContent": {
+                                        "inputTranscription": { "text": "第二轮干净原话", "finished": true },
+                                        "outputTranscription": { "text": "收到第二轮", "finished": true },
+                                        "modelTurn": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/pcm;rate=24000",
+                                                    "data": encode_pcm(&[500, -500, 500, -500])
+                                                }
+                                            }]
+                                        },
+                                        "turnComplete": true
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        (ws_url, handle)
+    }
 }
 
 #[cfg(test)]

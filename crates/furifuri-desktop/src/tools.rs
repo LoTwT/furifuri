@@ -288,6 +288,10 @@ impl AgentTool for OpenAppTool {
         "open_app"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Opens a locally installed desktop application by name or bundle identifier. If multiple applications match closely, returns candidate choices for clarification instead of guessing."
     }
@@ -653,6 +657,10 @@ impl AgentTool for OpenUrlTool {
         "open_url"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Opens a standard http:// or https:// web URL in the user's default browser."
     }
@@ -765,6 +773,10 @@ impl RevealPathTool {
 impl AgentTool for RevealPathTool {
     fn name(&self) -> &str {
         "reveal_path"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -935,6 +947,10 @@ impl CaptureScreenTool {
 impl AgentTool for CaptureScreenTool {
     fn name(&self) -> &str {
         "capture_screen"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -1226,6 +1242,10 @@ impl QuitAppTool {
 impl AgentTool for QuitAppTool {
     fn name(&self) -> &str {
         "quit_app"
+    }
+
+    fn requires_gui_lease(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -1565,6 +1585,10 @@ impl AgentTool for ReadUiTool {
         "read_ui"
     }
 
+    fn requires_gui_lease(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Reads a pruned, read-only semantic Accessibility (AX) element tree of the currently focused desktop window (roles, labels, frames in logical Points, and safe values with password fields always redacted). Does not perform any clicks or edits."
     }
@@ -1881,6 +1905,13 @@ fn parse_explicit_overlay_rect(val: &Value) -> Option<OverlayRect> {
 impl AgentTool for HighlightElementTool {
     fn name(&self) -> &str {
         "highlight_element"
+    }
+
+    /// Intentionally exempt from [`SharedGuiLease`]: `highlight_element` renders a pure
+    /// click-through visual pointer without stealing OS focus or mutating AX/input state, and
+    /// `OverlayHighlightManager` always gives approval preview highlights higher priority.
+    fn requires_gui_lease(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::desktop::OverlayRect;
 use crate::patch_coalescer::{BlockKind, StreamEvent};
 use crate::protocol::{CancelPolicy, InputProvenance};
-use crate::state_axes::{StateAxesSnapshot, TaskSummary};
+use crate::state_axes::{BackgroundTaskSnapshot, StateAxesSnapshot, TaskSummary};
 use crate::storage::{InterruptedTurnInfo, UsageStats};
 use crate::voice::{SpeechCaptionSnapshot, SpeechMode, SpeechSegment};
 
@@ -393,6 +393,11 @@ pub enum AgentEvent {
         task: TaskSummary,
         completed: bool,
     },
+    BackgroundTaskUpdated {
+        turn_id: String,
+        seq: u64,
+        task: BackgroundTaskSnapshot,
+    },
 }
 
 /// Conversation-scoped envelope carrying a control-plane [`AgentEvent`].
@@ -426,7 +431,8 @@ impl AgentEvent {
             | Self::SpeechSegmentReady { turn_id, .. }
             | Self::SpeechPlayback { turn_id, .. }
             | Self::SpeechStopped { turn_id, .. }
-            | Self::TaskUpdated { turn_id, .. } => turn_id,
+            | Self::TaskUpdated { turn_id, .. }
+            | Self::BackgroundTaskUpdated { turn_id, .. } => turn_id,
         }
     }
 
@@ -453,7 +459,8 @@ impl AgentEvent {
             | Self::SpeechSegmentReady { seq, .. }
             | Self::SpeechPlayback { seq, .. }
             | Self::SpeechStopped { seq, .. }
-            | Self::TaskUpdated { seq, .. } => *seq,
+            | Self::TaskUpdated { seq, .. }
+            | Self::BackgroundTaskUpdated { seq, .. } => *seq,
         }
     }
 }
@@ -817,7 +824,14 @@ pub fn project_agent_event(event: &AgentEvent, seq_cursor: &mut u64) -> Vec<Stre
             turn_id: turn_id.clone(),
             seq: projected_seq_base(seq_cursor, *seq),
         }],
-        // High-frequency speech playback progress (`played_ms`) and background task summaries
+        AgentEvent::BackgroundTaskUpdated { turn_id, seq, task } => {
+            vec![StreamEvent::BackgroundTaskUpdated {
+                turn_id: turn_id.clone(),
+                seq: projected_seq_base(seq_cursor, *seq),
+                task: task.clone(),
+            }]
+        }
+        // High-frequency speech playback progress (`played_ms`) and overlay task summaries
         // are intentionally excluded from `SessionProjection` / `UiPatchCoalescer`.
         AgentEvent::SpeechPlayback { .. } | AgentEvent::TaskUpdated { .. } => Vec::new(),
     }

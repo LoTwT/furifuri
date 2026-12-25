@@ -35,6 +35,9 @@ pub struct ToolContext {
     /// Whether the active LLM context for this tool step is tainted (e.g. screenshot,
     /// `UserPaste`, rolling-window historical image, or parallel tainting tool).
     pub is_context_tainted: bool,
+    /// Whether the enclosing turn/task already holds the shared process-wide GUI lease
+    /// (`SharedGuiLease`), allowing internal GUI/AX tools to re-enter without deadlocking.
+    pub gui_lease_held: bool,
 }
 
 /// Read-only context supplied to [`AgentTool::assess_call`] for dynamic per-call M4 risk
@@ -254,6 +257,12 @@ pub trait AgentTool: Send + Sync {
     /// (`focus_and_type`, `press_element`, `submit_element`, `run_ui_sequence`) counted toward
     /// the per-turn UI action circuit breaker (`DEFAULT_MAX_UI_ACTIONS_PER_TURN`).
     fn counts_as_ui_action(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when this tool interacts with desktop GUI / Accessibility / screen
+    /// state and must be serialized through [`crate::SharedGuiLease`] (`Semaphore(1)`).
+    fn requires_gui_lease(&self) -> bool {
         false
     }
 

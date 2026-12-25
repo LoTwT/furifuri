@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use furifuri_agent::{
     AgentError, AgentLlmProvider, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
-    ConnectivityReport, GeminiProvider, InterruptSummary, PendingApprovalInfo, ToolRegistry,
-    redact_secrets, register_memory_tools,
+    ConnectivityReport, ConversationTaintState, GeminiProvider, InterruptSummary,
+    PendingApprovalInfo, SharedGuiLease, ToolRegistry, redact_secrets, register_memory_tools,
 };
 #[cfg(debug_assertions)]
 use furifuri_agent::{MockLlmProvider, MockStep, MockStreamChunk, RecordTurnCheckpointTool};
@@ -97,6 +97,7 @@ use tokio::sync::{broadcast, mpsc as tokio_mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::live_coordinator::{LiveCoordinator, LiveCoordinatorDeps, LiveFallbackHandoff};
+use crate::live_task_bus::LiveTaskBus;
 use crate::voice_adapters::{
     AgentTailSummarizer, AudioPlaybackSink, CachedAudioMediaProbe, DynamicTtsProvider,
     build_filtered_hotword_set, collect_host_secrets,
@@ -1518,6 +1519,7 @@ pub(crate) struct AgentHost {
     ptt_sub_id: Mutex<Option<u64>>,
     dynamic_tts: Arc<DynamicTtsProvider>,
     voice_slot: Arc<Mutex<Arc<VoiceOrchestrator>>>,
+    live_task_bus: LiveTaskBus,
     live_coordinator: Arc<LiveCoordinator>,
     live_transport_enabled: Arc<AtomicBool>,
     voice_generation_cancel: Mutex<CancellationToken>,
@@ -1801,6 +1803,8 @@ impl AgentHost {
             );
         }
 
+        let shared_gui_lease = SharedGuiLease::new();
+        let conversation_taint = ConversationTaintState::new();
         let runtime = AgentRuntime::new(
             Arc::clone(&store) as Arc<dyn ConversationStore>,
             Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
@@ -1810,7 +1814,9 @@ impl AgentHost {
             Arc::new(tools),
             runtime_config,
         )
-        .with_memory_store(Arc::clone(&store) as Arc<dyn MemoryStore>);
+        .with_memory_store(Arc::clone(&store) as Arc<dyn MemoryStore>)
+        .with_gui_lease(shared_gui_lease)
+        .with_conversation_taint(conversation_taint);
 
         // Unified AudioEngine & PttRuntime (lazy zero-capture / zero-hook on startup;
         // desktop auto-start runs on the platform main thread via `Ptt::configure_and_start_desktop`).
@@ -1895,10 +1901,32 @@ impl AgentHost {
             settings.voice.voice_transport_mode == VoiceTransportMode::Live,
         ));
         let suppress_ptt_cancel_forward = Arc::new(AtomicBool::new(false));
+        let live_notice_cb: Arc<dyn Fn(String, String) + Send + Sync> = {
+            let notices_for_live = Arc::clone(&voice_notices);
+            let settings_for_live = Arc::clone(&settings_store);
+            let secrets_for_live = Arc::clone(&secrets);
+            Arc::new(move |code: String, msg: String| {
+                push_redacted_voice_notice(
+                    &notices_for_live,
+                    &settings_for_live,
+                    secrets_for_live.as_ref(),
+                    RuntimeNoticeLevel::Warning,
+                    code,
+                    msg,
+                );
+            })
+        };
+        let live_task_bus = LiveTaskBus::new(
+            runtime.clone(),
+            Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
+            Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+            Arc::clone(&live_notice_cb),
+        );
         let live_coordinator = Arc::new(LiveCoordinator::spawn(
             &rt_handle,
             LiveCoordinatorDeps {
                 runtime: runtime.clone(),
+                task_bus: live_task_bus.clone(),
                 audio: Arc::clone(&audio),
                 settings: Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
                 secrets: Arc::clone(&secrets),
@@ -1976,21 +2004,7 @@ impl AgentHost {
                         }
                     })
                 },
-                on_notice: {
-                    let notices_for_live = Arc::clone(&voice_notices);
-                    let settings_for_live = Arc::clone(&settings_store);
-                    let secrets_for_live = Arc::clone(&secrets);
-                    Arc::new(move |code: String, msg: String| {
-                        push_redacted_voice_notice(
-                            &notices_for_live,
-                            &settings_for_live,
-                            secrets_for_live.as_ref(),
-                            RuntimeNoticeLevel::Warning,
-                            code,
-                            msg,
-                        );
-                    })
-                },
+                on_notice: live_notice_cb,
             },
             shutdown_token.clone(),
         ));
@@ -2181,6 +2195,7 @@ impl AgentHost {
             ptt_sub_id: Mutex::new(Some(ptt_sub_id)),
             dynamic_tts,
             voice_slot,
+            live_task_bus,
             live_coordinator,
             live_transport_enabled,
             voice_generation_cancel: Mutex::new(voice_generation_cancel),
@@ -3022,17 +3037,29 @@ impl AgentHost {
     }
 
     pub(crate) fn delete_conversation(&self, conversation_id: &str) -> bool {
-        // Stop any active speech + foreground turn in the target conversation before deleting it.
+        self.runtime.clear_conversation_taint(conversation_id);
+        let _ = self
+            .live_task_bus
+            .cancel_tasks_for_conversation(conversation_id, "会话已删除，后台任务已取消。");
+        // Stop any active speech + foreground turn + background tasks in the target conversation before deleting it.
         if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserCancel);
         }
-        if self.runtime.active_turn_id(conversation_id).is_some() {
+        {
             let rt = self.runtime.clone();
             let cid = conversation_id.to_owned();
+            let has_fg = rt.active_turn_id(&cid).is_some();
             let _ = self.block_on(async move {
+                if has_fg {
+                    let _ = tokio::time::timeout(
+                        SHUTDOWN_TURN_CLOSE_CAP,
+                        rt.interrupt_turn(&cid, InterruptReason::UserCancel),
+                    )
+                    .await;
+                }
                 let _ = tokio::time::timeout(
                     SHUTDOWN_TURN_CLOSE_CAP,
-                    rt.interrupt_turn(&cid, InterruptReason::UserCancel),
+                    rt.cancel_background_tasks_for_conversation(&cid, InterruptReason::UserCancel),
                 )
                 .await;
             });
@@ -3392,6 +3419,9 @@ impl AgentHost {
     /// within a bounded [`EMERGENCY_STOP_CAP`] (`<= 80ms`) engine-thread budget.
     pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
         let _ = self.overlay.clear_all();
+        let live_bus_cancelled = self
+            .live_task_bus
+            .cancel_all_active_tasks("已由紧急停止取消后台任务。");
         self.live_coordinator.on_emergency_stop();
         let mut stopped_speech = self.voice().status().tts_active;
         self.voice().clear_paused_turn_speech();
@@ -3474,7 +3504,7 @@ impl AgentHost {
 
         EmergencyStopReport {
             stopped_turns,
-            stopped_background_tasks,
+            stopped_background_tasks: stopped_background_tasks.max(live_bus_cancelled),
             stopped_speech,
         }
     }
@@ -3683,9 +3713,13 @@ impl AgentHost {
         let remaining = || deadline.saturating_duration_since(Instant::now());
 
         // 0. Immediate O(1) disconnects: cancel shutdown_token FIRST so lock-guarded overlay
-        //    mutations can never write back after clear_all(), detach PTT listener & capture sink,
-        //    clear playback ring, and cancel voice generation token.
+        //    mutations can never write back after clear_all(), cancel all active Live-delegated
+        //    background tasks, detach PTT listener & capture sink, clear playback ring, and
+        //    cancel voice generation token.
         self.shutdown_token.cancel();
+        let _ = self
+            .live_task_bus
+            .cancel_all_active_tasks("应用正在关闭，后台任务已取消。");
         let _ = self.overlay.clear_all();
         if let Some(sub_id) = self
             .ptt_sub_id
@@ -3835,12 +3869,15 @@ impl AgentHost {
 
         // Always lock `routing` BEFORE `coalescer` to match `ingest_routed_event` lock order
         // and guarantee zero cross-conversation event leakage across switches.
+        let bg_tasks = self
+            .live_task_bus
+            .list_snapshots_for_conversation(conversation_id);
         let mut r = self.routing.lock().unwrap_or_else(|p| p.into_inner());
         r.active_conversation_id = conversation_id.to_owned();
         r.seq_cursor = 0;
 
         let mut c = self.coalescer.lock().unwrap_or_else(|p| p.into_inner());
-        c.hydrate_conversation(conversation_id.to_owned(), blocks, axes)
+        c.hydrate_conversation_with_tasks(conversation_id.to_owned(), blocks, axes, bg_tasks)
     }
 
     fn persist_active_conversation_id(&self, active_id: Option<String>) {
@@ -3902,6 +3939,7 @@ fn is_immediate_flush_event(ev: &AgentEvent) -> bool {
             | AgentEvent::DraftCommitted { .. }
             | AgentEvent::DraftCancelled { .. }
             | AgentEvent::StateAxesChanged { .. }
+            | AgentEvent::BackgroundTaskUpdated { .. }
     )
 }
 

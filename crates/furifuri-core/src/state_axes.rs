@@ -135,6 +135,97 @@ impl TaskStatus {
     }
 }
 
+/// Default bounded number of Live/async background task entries retained in [`crate::SessionProjection`].
+pub const DEFAULT_MAX_BACKGROUND_TASKS: usize = 20;
+
+/// Lifecycle status of a Live-delegated async background task projected into [`crate::SessionProjection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    #[default]
+    Queued,
+    Running,
+    AwaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl BackgroundTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "awaiting_approval" => Some(Self::AwaitingApproval),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Low-frequency projection snapshot of an asynchronous background task (emitted only on state transitions).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BackgroundTaskSnapshot {
+    pub task_id: String,
+    pub call_id: String,
+    #[serde(default)]
+    pub conversation_id: String,
+    pub label: String,
+    pub goal: String,
+    #[serde(default)]
+    pub requires_gui: bool,
+    #[serde(default)]
+    pub status: BackgroundTaskStatus,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+}
+
+/// Upserts `task` into `tasks` by `task_id` and enforces a bounded retention ceiling `max_entries`,
+/// evicting the oldest terminal entries first so active tasks are preserved whenever possible.
+pub fn upsert_background_task(
+    tasks: &mut Vec<BackgroundTaskSnapshot>,
+    task: BackgroundTaskSnapshot,
+    max_entries: usize,
+) {
+    let cap = max_entries.max(1);
+    if let Some(existing) = tasks.iter_mut().find(|t| t.task_id == task.task_id) {
+        *existing = task;
+    } else {
+        tasks.push(task);
+    }
+
+    while tasks.len() > cap {
+        if let Some(idx) = tasks.iter().position(|t| t.status.is_terminal()) {
+            tasks.remove(idx);
+        } else {
+            tasks.remove(0);
+        }
+    }
+}
+
 /// Compact descriptor for an active background task surfaced on the overlay axis.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TaskSummary {

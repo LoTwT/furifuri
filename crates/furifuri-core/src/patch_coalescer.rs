@@ -10,7 +10,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{BlockMeta, BlockRole};
-use crate::state_axes::{CompanionPhase, StateAxesSnapshot, derive_companion_phase};
+use crate::state_axes::{
+    BackgroundTaskSnapshot, CompanionPhase, DEFAULT_MAX_BACKGROUND_TASKS, StateAxesSnapshot,
+    derive_companion_phase, upsert_background_task,
+};
 use crate::voice::SpeechCaptionSnapshot;
 
 /// Minimum supported coalescing window (~60Hz).
@@ -97,6 +100,8 @@ pub struct SessionProjection {
     pub draft: Option<DraftSnapshot>,
     #[serde(default)]
     pub speech_caption: Option<SpeechCaptionSnapshot>,
+    #[serde(default)]
+    pub background_tasks: Vec<BackgroundTaskSnapshot>,
     pub max_blocks: usize,
     pub total_accepted_events: u64,
     pub dropped_stale_events: u64,
@@ -114,6 +119,7 @@ impl Default for SessionProjection {
             blocks: Vec::new(),
             draft: None,
             speech_caption: None,
+            background_tasks: Vec::new(),
             max_blocks: DEFAULT_MAX_BLOCKS,
             total_accepted_events: 0,
             dropped_stale_events: 0,
@@ -194,6 +200,11 @@ pub enum StreamEvent {
         turn_id: String,
         seq: u64,
     },
+    BackgroundTaskUpdated {
+        turn_id: String,
+        seq: u64,
+        task: BackgroundTaskSnapshot,
+    },
 }
 
 impl StreamEvent {
@@ -211,7 +222,8 @@ impl StreamEvent {
             | Self::DraftCleared { turn_id, .. }
             | Self::StateAxesUpdated { turn_id, .. }
             | Self::SpeechCaptionUpdated { turn_id, .. }
-            | Self::SpeechCaptionCleared { turn_id, .. } => turn_id,
+            | Self::SpeechCaptionCleared { turn_id, .. }
+            | Self::BackgroundTaskUpdated { turn_id, .. } => turn_id,
         }
     }
 
@@ -229,7 +241,8 @@ impl StreamEvent {
             | Self::DraftCleared { seq, .. }
             | Self::StateAxesUpdated { seq, .. }
             | Self::SpeechCaptionUpdated { seq, .. }
-            | Self::SpeechCaptionCleared { seq, .. } => *seq,
+            | Self::SpeechCaptionCleared { seq, .. }
+            | Self::BackgroundTaskUpdated { seq, .. } => *seq,
         }
     }
 }
@@ -327,6 +340,10 @@ pub enum UiPatchOp {
         turn_id: String,
         last_seq: u64,
     },
+    BackgroundTaskUpdated {
+        task: BackgroundTaskSnapshot,
+        last_seq: u64,
+    },
 }
 
 /// A single coalesced batch spanning `(base_revision, target_revision]`.
@@ -406,6 +423,7 @@ pub struct UiPatchCoalescer {
     last_seq_by_turn: HashMap<String, u64>,
     last_axes_seq: u64,
     last_caption_seq: u64,
+    last_background_task_seq: u64,
     closed_turns: HashSet<String>,
     interrupted_turns: HashSet<String>,
     seen_blocks: HashSet<(String, String)>,
@@ -440,6 +458,7 @@ impl UiPatchCoalescer {
             last_seq_by_turn: HashMap::new(),
             last_axes_seq: 0,
             last_caption_seq: 0,
+            last_background_task_seq: 0,
             closed_turns: HashSet::new(),
             interrupted_turns: HashSet::new(),
             seen_blocks: HashSet::new(),
@@ -470,6 +489,7 @@ impl UiPatchCoalescer {
         self.last_seq_by_turn.clear();
         self.last_axes_seq = 0;
         self.last_caption_seq = 0;
+        self.last_background_task_seq = 0;
         self.closed_turns.clear();
         self.interrupted_turns.clear();
         self.seen_blocks.clear();
@@ -488,8 +508,20 @@ impl UiPatchCoalescer {
     pub fn hydrate_conversation(
         &mut self,
         conversation_id: impl Into<String>,
+        blocks: Vec<BlockSnapshot>,
+        axes: StateAxesSnapshot,
+    ) -> SessionProjection {
+        self.hydrate_conversation_with_tasks(conversation_id, blocks, axes, Vec::new())
+    }
+
+    /// Hydrates the projection for a conversation switch or initial load while restoring any
+    /// active/recent `background_tasks` scoped to that conversation.
+    pub fn hydrate_conversation_with_tasks(
+        &mut self,
+        conversation_id: impl Into<String>,
         mut blocks: Vec<BlockSnapshot>,
         axes: StateAxesSnapshot,
+        background_tasks: Vec<BackgroundTaskSnapshot>,
     ) -> SessionProjection {
         let next_epoch = self.projection.epoch + 1;
         if blocks.len() > self.config.max_blocks {
@@ -500,6 +532,7 @@ impl UiPatchCoalescer {
         self.last_seq_by_turn.clear();
         self.last_axes_seq = 0;
         self.last_caption_seq = 0;
+        self.last_background_task_seq = 0;
         self.closed_turns.clear();
         self.interrupted_turns.clear();
         self.seen_blocks.clear();
@@ -521,6 +554,11 @@ impl UiPatchCoalescer {
             }
         }
 
+        let mut bounded_tasks = Vec::new();
+        for task in background_tasks {
+            upsert_background_task(&mut bounded_tasks, task, DEFAULT_MAX_BACKGROUND_TASKS);
+        }
+
         let companion_phase = derive_companion_phase(&axes);
         self.projection = SessionProjection {
             conversation_id: conversation_id.into(),
@@ -532,6 +570,7 @@ impl UiPatchCoalescer {
             blocks,
             draft: None,
             speech_caption: None,
+            background_tasks: bounded_tasks,
             max_blocks: self.config.max_blocks,
             total_accepted_events: 0,
             dropped_stale_events: 0,
@@ -640,6 +679,29 @@ impl UiPatchCoalescer {
                 }
                 self.enqueue_coalesced(UiPatchOp::SpeechCaptionCleared {
                     turn_id,
+                    last_seq: seq,
+                });
+                return IngestResult::Accepted { revision };
+            }
+            StreamEvent::BackgroundTaskUpdated { task, seq, .. } => {
+                if seq <= self.last_background_task_seq {
+                    return self.record_drop(StaleReason::OutOfOrderSeq);
+                }
+                if self.batch_started_at_ms.is_none() {
+                    self.batch_started_at_ms = Some(now_ms);
+                    self.batch_base_revision = self.projection.revision;
+                }
+                self.last_background_task_seq = seq;
+                self.projection.revision += 1;
+                self.projection.total_accepted_events += 1;
+                let revision = self.projection.revision;
+                upsert_background_task(
+                    &mut self.projection.background_tasks,
+                    task.clone(),
+                    DEFAULT_MAX_BACKGROUND_TASKS,
+                );
+                self.enqueue_coalesced(UiPatchOp::BackgroundTaskUpdated {
+                    task,
                     last_seq: seq,
                 });
                 return IngestResult::Accepted { revision };
@@ -915,7 +977,8 @@ impl UiPatchCoalescer {
             }
             StreamEvent::StateAxesUpdated { .. }
             | StreamEvent::SpeechCaptionUpdated { .. }
-            | StreamEvent::SpeechCaptionCleared { .. } => unreachable!("handled above"),
+            | StreamEvent::SpeechCaptionCleared { .. }
+            | StreamEvent::BackgroundTaskUpdated { .. } => unreachable!("handled above"),
         };
 
         self.enqueue_coalesced(op);
@@ -1134,6 +1197,23 @@ impl UiPatchCoalescer {
                 self.pending_ops
                     .push(UiPatchOp::SpeechCaptionUpdated { caption, last_seq });
             }
+            UiPatchOp::BackgroundTaskUpdated { task, last_seq } => {
+                for pending in self.pending_ops.iter_mut().rev() {
+                    if let UiPatchOp::BackgroundTaskUpdated {
+                        task: p_task,
+                        last_seq: p_seq,
+                    } = pending
+                        && p_task.task_id == task.task_id
+                    {
+                        *p_task = task;
+                        *p_seq = last_seq;
+                        self.batch_coalesced_deltas += 1;
+                        return;
+                    }
+                }
+                self.pending_ops
+                    .push(UiPatchOp::BackgroundTaskUpdated { task, last_seq });
+            }
             other => self.pending_ops.push(other),
         }
     }
@@ -1316,6 +1396,13 @@ pub fn apply_patch_batch(
                 {
                     projection.speech_caption = None;
                 }
+            }
+            UiPatchOp::BackgroundTaskUpdated { task, .. } => {
+                upsert_background_task(
+                    &mut projection.background_tasks,
+                    task.clone(),
+                    DEFAULT_MAX_BACKGROUND_TASKS,
+                );
             }
         }
     }
@@ -2207,5 +2294,129 @@ mod tests {
         apply_patch_batch(&mut client, &batch3).unwrap();
         assert_eq!(client, coalescer.get_snapshot());
         assert!(client.speech_caption.is_none());
+    }
+
+    #[test]
+    fn background_tasks_projection_coalesces_by_task_id_and_evicts_oldest_terminal_at_20() {
+        use crate::state_axes::{BackgroundTaskSnapshot, BackgroundTaskStatus};
+
+        let mut coalescer = UiPatchCoalescer::default();
+        let mut client = coalescer.get_snapshot();
+
+        // Same-task rapid transitions inside one batch coalesce to the latest state.
+        let mk_task = |id: &str, status: BackgroundTaskStatus, summary: Option<&str>| {
+            BackgroundTaskSnapshot {
+                task_id: id.to_owned(),
+                call_id: format!("call-{id}"),
+                conversation_id: "conv-bg".to_owned(),
+                label: format!("Task {id}"),
+                goal: format!("Goal {id}"),
+                requires_gui: false,
+                status,
+                summary: summary.map(ToOwned::to_owned),
+                error: None,
+                started_at_ms: 100,
+                finished_at_ms: status.is_terminal().then_some(200),
+            }
+        };
+
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::BackgroundTaskUpdated {
+                    turn_id: "bg-1".into(),
+                    seq: 1,
+                    task: mk_task("bg-1", BackgroundTaskStatus::Queued, None),
+                },
+                10,
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::BackgroundTaskUpdated {
+                    turn_id: "bg-1".into(),
+                    seq: 2,
+                    task: mk_task("bg-1", BackgroundTaskStatus::Running, None),
+                },
+                12,
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        assert!(matches!(
+            coalescer.ingest(
+                StreamEvent::BackgroundTaskUpdated {
+                    turn_id: "bg-2".into(),
+                    seq: 3,
+                    task: mk_task("bg-2", BackgroundTaskStatus::AwaitingApproval, None),
+                },
+                14,
+            ),
+            IngestResult::Accepted { .. }
+        ));
+        // Duplicate/regressed seq is rejected cleanly.
+        assert_eq!(
+            coalescer.ingest(
+                StreamEvent::BackgroundTaskUpdated {
+                    turn_id: "bg-2".into(),
+                    seq: 3,
+                    task: mk_task("bg-2", BackgroundTaskStatus::Running, None),
+                },
+                15,
+            ),
+            IngestResult::DroppedStale {
+                reason: StaleReason::OutOfOrderSeq
+            }
+        );
+
+        let batch1 = coalescer.flush(50).expect("batch1");
+        // bg-1's two updates coalesced into 1 op; bg-2 stayed separate -> 2 ops total.
+        assert_eq!(batch1.ops.len(), 2);
+        apply_patch_batch(&mut client, &batch1).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert_eq!(client.background_tasks.len(), 2);
+        assert_eq!(client.background_tasks[0].status, BackgroundTaskStatus::Running);
+        assert_eq!(
+            client.background_tasks[1].status,
+            BackgroundTaskStatus::AwaitingApproval
+        );
+
+        // Push 22 completed tasks -> bounded at DEFAULT_MAX_BACKGROUND_TASKS (20), while active
+        // tasks (`bg-1`, `bg-2`) are preserved and oldest terminal tasks are evicted first.
+        let mut seq = 10u64;
+        for i in 0..22 {
+            seq += 1;
+            let id = format!("done-{i}");
+            assert!(matches!(
+                coalescer.ingest(
+                    StreamEvent::BackgroundTaskUpdated {
+                        turn_id: id.clone(),
+                        seq,
+                        task: mk_task(&id, BackgroundTaskStatus::Completed, Some("ok")),
+                    },
+                    100 + seq,
+                ),
+                IngestResult::Accepted { .. }
+            ));
+        }
+        let batch2 = coalescer.flush(300).expect("batch2");
+        apply_patch_batch(&mut client, &batch2).unwrap();
+        assert_eq!(client, coalescer.get_snapshot());
+        assert_eq!(client.background_tasks.len(), DEFAULT_MAX_BACKGROUND_TASKS);
+        assert!(
+            client.background_tasks.iter().any(|t| t.task_id == "bg-1"),
+            "active bg-1 must be preserved over oldest terminal entries"
+        );
+        assert!(
+            client.background_tasks.iter().any(|t| t.task_id == "bg-2"),
+            "active bg-2 must be preserved over oldest terminal entries"
+        );
+        assert!(
+            !client.background_tasks.iter().any(|t| t.task_id == "done-0"),
+            "oldest terminal entry done-0 must be evicted"
+        );
+        assert!(
+            client.background_tasks.iter().any(|t| t.task_id == "done-21"),
+            "newest terminal entry done-21 must be retained"
+        );
     }
 }

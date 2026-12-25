@@ -30,6 +30,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::live_task_bus::{
+    LIVE_DELEGATION_SYSTEM_GUIDANCE, LiveTaskBus, LiveToolDispatchContext,
+};
 use crate::voice_adapters::collect_host_secrets;
 
 /// Batch target for 16 kHz uplink frames (~40ms = 640 samples) before sending a WS audio frame.
@@ -43,6 +46,14 @@ const DEFAULT_HANDS_FREE_VAD_HANGOVER: Duration = Duration::from_millis(800);
 
 /// Default cleaned-frame RMS threshold for Hands-Free speech onset & local barge-in.
 const DEFAULT_HANDS_FREE_RMS_THRESHOLD: f32 = 0.035;
+
+/// Minimum RMS threshold (with non-zero PCM) for a Hold frame to count as real speech
+/// rather than pure digital silence (`rms == 0.0` / all-zero PCM).
+const LIVE_HOLD_MIN_SPEECH_RMS: f32 = 0.005;
+
+/// Minimum effective speech duration in Hands-Free mode (`30ms @ 16kHz = 480 samples`,
+/// equivalent to `>= 3` consecutive 10ms frames) to filter single-frame transient clicks.
+const LIVE_HANDS_FREE_MIN_SPEECH_SAMPLES: usize = 480;
 
 /// Bounded reconnect backoff delays on `GoAway` / transient disconnect before Cascade fallback.
 const LIVE_RECONNECT_BACKOFFS_MS: [u64; 2] = [150, 400];
@@ -90,6 +101,7 @@ pub(crate) struct LiveFallbackHandoff {
 /// Callback dependencies injected by `AgentHost` (or offline test harnesses) into [`LiveCoordinator`].
 pub(crate) struct LiveCoordinatorDeps {
     pub(crate) runtime: AgentRuntime,
+    pub(crate) task_bus: LiveTaskBus,
     pub(crate) audio: Arc<AudioEngine>,
     pub(crate) settings: Arc<dyn SettingsStore>,
     pub(crate) secrets: Arc<dyn SecretStore>,
@@ -112,6 +124,8 @@ pub(crate) struct LiveCoordinator {
     fallback_active: Arc<AtomicBool>,
     capturing_live: Arc<AtomicBool>,
     active_mode: Arc<AtomicU8>,
+    #[cfg(test)]
+    task_bus: LiveTaskBus,
     #[cfg(test)]
     resumption_handle: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
@@ -152,6 +166,8 @@ impl LiveCoordinator {
         let (audio_tx, audio_rx) = tokio_mpsc::channel(256);
 
         let audio = Arc::clone(&deps.audio);
+        #[cfg(test)]
+        let task_bus = deps.task_bus.clone();
         let actor_ctx = LiveActorCtx {
             deps,
             state: Arc::clone(&state),
@@ -173,6 +189,8 @@ impl LiveCoordinator {
             fallback_active,
             capturing_live,
             active_mode,
+            #[cfg(test)]
+            task_bus,
             #[cfg(test)]
             resumption_handle,
             #[cfg(test)]
@@ -225,6 +243,12 @@ impl LiveCoordinator {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Returns a handle to the coordinator's [`LiveTaskBus`] (used by tests).
+    #[cfg(test)]
+    pub(crate) fn task_bus(&self) -> LiveTaskBus {
+        self.task_bus.clone()
     }
 
     /// Overrides the WebSocket endpoint URL (used by offline Mock Live WS tests).
@@ -459,14 +483,20 @@ impl LiveActorCtx {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
-        let memories = self
-            .deps
-            .memory_store
-            .as_ref()
-            .and_then(|ms| ms.list_memories().ok())
-            .unwrap_or_default();
+        let memories = if settings.persona.memory_enabled {
+            self.deps
+                .memory_store
+                .as_ref()
+                .and_then(|ms| ms.list_memories().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let base_live_instruction = format!(
+            "请使用简洁、自然的口语回答，适合全双工实时语音交流。\n\n{LIVE_DELEGATION_SYSTEM_GUIDANCE}"
+        );
         let system_instruction = build_effective_system_instruction_with_persona_and_memories(
-            Some("请使用简洁、自然的口语回答，适合全双工实时语音交流。"),
+            Some(&base_live_instruction),
             &settings.persona,
             &memories,
             OutputSafetyMode::VoiceFirst,
@@ -486,7 +516,7 @@ impl LiveActorCtx {
             voice_name: Some(settings.voice.tts_voice.clone()),
             system_instruction,
             resumption_handle,
-            tools: Vec::new(),
+            tools: self.deps.task_bus.tool_declarations(),
             provider_config: settings.provider.clone(),
             connect_timeout: Duration::from_secs(8),
             setup_timeout: Duration::from_secs(8),
@@ -538,6 +568,7 @@ struct PendingConnect {
 
 struct ActorState {
     client: Option<GeminiLiveClient>,
+    ws_session_gen: u64,
     pending_connect: Option<PendingConnect>,
     input_mode: u8,
     /// `true` once `PttHoldEngaged` (`>= 250ms`) confirms Hold mode (prevents blind
@@ -547,6 +578,11 @@ struct ActorState {
     pending_hold_ended: bool,
     /// `true` once real speech (VAD / RMS) has been observed in the current Hands-Free turn.
     hands_free_voice_detected: bool,
+    /// Total effective speech samples (non-zero PCM above energy/VAD gate) observed in the
+    /// current activity window (`M5-PR2a Required-1`).
+    effective_speech_samples_in_activity: usize,
+    /// Whether the current activity window was captured in Hands-Free mode.
+    activity_is_hands_free: bool,
     activity_open: bool,
     /// `true` while the server is actively emitting model output (`AudioChunk` / `OutputTranscription`)
     /// for a response turn that has not yet ended with `turnComplete` or `interrupted`.
@@ -571,11 +607,14 @@ impl ActorState {
     fn new(initial_epoch: u64) -> Self {
         Self {
             client: None,
+            ws_session_gen: 0,
             pending_connect: None,
             input_mode: MODE_IDLE,
             hold_confirmed: false,
             pending_hold_ended: false,
             hands_free_voice_detected: false,
+            effective_speech_samples_in_activity: 0,
+            activity_is_hands_free: false,
             activity_open: false,
             server_turn_in_flight: false,
             awaiting_old_turn_end: false,
@@ -610,6 +649,9 @@ async fn run_live_actor(
         tokio::select! {
             _ = ctx.shutdown.cancelled() => {
                 st.cancel_pending_connect();
+                ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
+                ctx.deps.task_bus.cancel_all_active_tasks("Live 会话关闭，后台任务已取消。");
+                ctx.deps.task_bus.reset_live_session_taint();
                 if let Some(mut client) = st.client.take() {
                     client.shutdown().await;
                 }
@@ -709,6 +751,10 @@ async fn handle_connect_result(
 ) {
     match result {
         Ok(client) => {
+            st.ws_session_gen = st.ws_session_gen.saturating_add(1);
+            ctx.deps
+                .task_bus
+                .attach_ws_session(st.ws_session_gen, client.sender());
             st.client = Some(client);
             let settings = ctx.load_settings();
 
@@ -726,7 +772,7 @@ async fn handle_connect_result(
                         st.activity_open = true;
                     }
                     flush_uplink_pcm(ctx, st).await;
-                    send_activity_end_if_open(st).await;
+                    send_activity_end_if_open(ctx, st).await;
                 }
                 ctx.set_state(LiveSessionState::Ready);
                 st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
@@ -777,12 +823,24 @@ fn release_old_turn_barge_in_gate(st: &mut ActorState) {
     }
 }
 
-async fn send_activity_end_if_open(st: &mut ActorState) {
+async fn send_activity_end_if_open(ctx: &LiveActorCtx, st: &mut ActorState) {
     if st.activity_open
         && let Some(client) = st.client.as_ref()
     {
         let _ = client.send_activity_end().await;
         st.activity_open = false;
+        let speech_samples = st.effective_speech_samples_in_activity;
+        let is_hf = st.activity_is_hands_free;
+        st.effective_speech_samples_in_activity = 0;
+        st.activity_is_hands_free = false;
+        let had_effective_speech = if is_hf {
+            speech_samples >= LIVE_HANDS_FREE_MIN_SPEECH_SAMPLES
+        } else {
+            speech_samples > 0
+        };
+        ctx.deps
+            .task_bus
+            .observe_user_activity_end(had_effective_speech);
         // NEVER blindly mark `server_turn_in_flight = true` before the server actually starts
         // emitting model output; a silent Hold release must not trigger false barge-in later.
         if st.awaiting_old_turn_end {
@@ -803,9 +861,12 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.hold_confirmed = false;
             st.pending_hold_ended = false;
             st.hands_free_voice_detected = false;
+            st.effective_speech_samples_in_activity = 0;
+            st.activity_is_hands_free = false;
             st.uplink_pcm_buf.clear();
             st.input_mode = MODE_HOLD;
             ctx.active_mode.store(MODE_HOLD, Ordering::Release);
+            ctx.deps.task_bus.begin_user_utterance();
 
             // Local barge-in if model is currently speaking or a server turn is in flight.
             if ctx.get_state() == LiveSessionState::Speaking
@@ -866,6 +927,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             }
             let settings = ctx.load_settings();
             st.input_mode = MODE_HANDS_FREE;
+            st.activity_is_hands_free = true;
             ctx.active_mode.store(MODE_HANDS_FREE, Ordering::Release);
             if let Some(turn) = st.active_turn.as_mut() {
                 turn.provenance = InputProvenance::UserVoiceHandsFree;
@@ -883,6 +945,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.hands_free_silence_deadline = Some(now + ctx.hands_free_silence_duration(&settings));
             let conv_id = ctx.active_conv_id();
             if !conv_id.is_empty() {
+                ctx.deps.task_bus.mark_live_session_tainted(&conv_id);
                 ctx.deps
                     .runtime
                     .update_input_axis(&conv_id, InputAxis::VadListening);
@@ -914,7 +977,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     st.activity_open = true;
                 }
                 flush_uplink_pcm(ctx, st).await;
-                send_activity_end_if_open(st).await;
+                send_activity_end_if_open(ctx, st).await;
 
                 if ctx.get_state() == LiveSessionState::Listening {
                     ctx.set_state(LiveSessionState::Ready);
@@ -999,6 +1062,11 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.idle_sleep_deadline = None;
             ctx.stop_mic_awaited().await;
             (ctx.deps.on_reset_ptt)();
+            ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
+            ctx.deps
+                .task_bus
+                .cancel_all_active_tasks("已由紧急停止取消后台任务。");
+            ctx.deps.task_bus.reset_live_session_taint();
             perform_local_barge_in(ctx, st, InterruptReason::UserCancel);
             if let Some(mut client) = st.client.take() {
                 client.shutdown().await;
@@ -1062,6 +1130,8 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     });
                 }
 
+                ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
+                ctx.deps.task_bus.reset_live_session_taint();
                 if let Some(mut client) = st.client.take() {
                     client.shutdown().await;
                 }
@@ -1075,12 +1145,21 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
     if st.input_mode == MODE_IDLE {
         return;
     }
-    let speech_detected = frame.vad_active || frame.rms >= DEFAULT_HANDS_FREE_RMS_THRESHOLD;
+    let has_nonzero_pcm = frame.pcm_i16.iter().any(|&s| s != 0);
+    let speech_detected =
+        has_nonzero_pcm && (frame.vad_active || frame.rms >= DEFAULT_HANDS_FREE_RMS_THRESHOLD);
+    let hold_speech_detected =
+        has_nonzero_pcm && (frame.vad_active || frame.rms >= LIVE_HOLD_MIN_SPEECH_RMS);
 
     match st.input_mode {
         MODE_HOLD => {
             if speech_detected {
                 st.hands_free_voice_detected = true;
+            }
+            if hold_speech_detected {
+                st.effective_speech_samples_in_activity = st
+                    .effective_speech_samples_in_activity
+                    .saturating_add(frame.pcm_i16.len());
             }
             st.uplink_pcm_buf.extend_from_slice(&frame.pcm_i16);
             if st.uplink_pcm_buf.len() > LIVE_MAX_PREBUFFER_SAMPLES {
@@ -1094,6 +1173,7 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
                 && client.send_activity_start().await.is_ok()
             {
                 st.activity_open = true;
+                st.activity_is_hands_free = false;
             }
             if st.activity_open && st.uplink_pcm_buf.len() >= LIVE_UPLINK_BATCH_SAMPLES {
                 flush_uplink_pcm(ctx, st).await;
@@ -1123,12 +1203,18 @@ async fn handle_audio_frame(ctx: &LiveActorCtx, st: &mut ActorState, frame: Live
                 if st.client.is_some() && !st.activity_open {
                     st.turn_epoch = ctx.deps.audio.playback_epoch();
                     ctx.set_state(LiveSessionState::Listening);
+                    ctx.deps.task_bus.begin_user_utterance();
+                    st.effective_speech_samples_in_activity = 0;
+                    st.activity_is_hands_free = true;
                     if let Some(client) = st.client.as_ref()
                         && client.send_activity_start().await.is_ok()
                     {
                         st.activity_open = true;
                     }
                 }
+                st.effective_speech_samples_in_activity = st
+                    .effective_speech_samples_in_activity
+                    .saturating_add(frame.pcm_i16.len());
             }
 
             if st.activity_open || (st.pending_connect.is_some() && st.hands_free_voice_detected) {
@@ -1209,6 +1295,13 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             }
         }
         LiveSessionEvent::InputTranscription { text, finished } => {
+            // Required-1: drop stale old-turn transcription arriving during local barge-in before
+            // new-turn uplink was sent, and ignore late unsolicited transcription with no active turn.
+            if (st.awaiting_old_turn_end && !st.new_turn_uplink_sent_after_barge_in)
+                || st.active_turn.is_none()
+            {
+                return;
+            }
             if st.awaiting_old_turn_end
                 && st.new_turn_uplink_sent_after_barge_in
                 && !text.trim().is_empty()
@@ -1217,6 +1310,7 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
                 // skipped `interrupted: true`): release the barge-in gate immediately.
                 release_old_turn_barge_in_gate(st);
             }
+            ctx.deps.task_bus.observe_input_transcription(&text);
             if let Some(turn) = st.active_turn.as_mut() {
                 append_transcript(&mut turn.user_transcript, &text);
                 let conv_id = ctx.active_conv_id();
@@ -1295,6 +1389,7 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
                 return;
             }
             st.server_turn_in_flight = false;
+            ctx.deps.task_bus.on_server_turn_boundary();
             // Release any sub-70ms playout jitter tail immediately.
             ctx.deps.audio.flush_playback();
             persist_active_turn(ctx, st, false, None);
@@ -1322,6 +1417,7 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
                 return;
             }
             st.server_turn_in_flight = false;
+            ctx.deps.task_bus.on_server_turn_boundary();
             let _ = ctx.deps.audio.clear_playback();
             st.turn_epoch = ctx.deps.audio.playback_epoch();
             persist_active_turn(ctx, st, true, Some(InterruptReason::UserBargeIn));
@@ -1361,9 +1457,6 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
                 attempt_reconnect_or_fallback(ctx, st, &format!("Live 连接断开：{reason}")).await;
             }
         }
-        // M5-PR1 intentionally does not register Live background delegation tools (M5-PR2a),
-        // but a non-empty `ToolCall` on the ordered WS stream still proves the server entered
-        // the new turn so we release any pending local barge-in gate immediately.
         LiveSessionEvent::ToolCall(calls) => {
             if st.awaiting_old_turn_end
                 && st.new_turn_uplink_sent_after_barge_in
@@ -1371,8 +1464,35 @@ async fn handle_live_event(ctx: &LiveActorCtx, st: &mut ActorState, ev: LiveSess
             {
                 release_old_turn_barge_in_gate(st);
             }
+            if calls.is_empty() {
+                return;
+            }
+            let dispatch_ctx = LiveToolDispatchContext {
+                conversation_id: ctx.active_conv_id(),
+                ws_session_gen: st.ws_session_gen,
+                hands_free: st.input_mode == MODE_HANDS_FREE,
+            };
+            let responses = ctx
+                .deps
+                .task_bus
+                .dispatch_tool_calls(calls, dispatch_ctx)
+                .await;
+            if !responses.is_empty()
+                && let Some(client) = st.client.as_ref()
+                && let Err(err) = client.send_tool_responses(responses).await
+            {
+                (ctx.deps.on_notice)(
+                    "live_tool_response_failed".to_owned(),
+                    format!("发送 Live 工具响应失败：{err}"),
+                );
+            }
         }
-        LiveSessionEvent::ToolCallCancellation(_) => {}
+        LiveSessionEvent::ToolCallCancellation(cancellation) => {
+            let _ = ctx
+                .deps
+                .task_bus
+                .handle_tool_call_cancellation(&cancellation.ids);
+        }
     }
 }
 
@@ -1395,7 +1515,7 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
         && now.saturating_duration_since(last_voice) >= ctx.vad_hangover_duration()
     {
         flush_uplink_pcm(ctx, st).await;
-        send_activity_end_if_open(st).await;
+        send_activity_end_if_open(ctx, st).await;
         st.hands_free_voice_detected = false;
     }
 
@@ -1428,7 +1548,7 @@ async fn exit_hands_free_to_warm_standby(
     reset_ptt: bool,
 ) {
     flush_uplink_pcm(ctx, st).await;
-    send_activity_end_if_open(st).await;
+    send_activity_end_if_open(ctx, st).await;
     ctx.stop_mic_awaited().await;
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
@@ -1461,7 +1581,7 @@ async fn enter_idle_sleep(ctx: &LiveActorCtx, st: &mut ActorState) {
     st.input_mode = MODE_IDLE;
     ctx.active_mode.store(MODE_IDLE, Ordering::Release);
     ctx.stop_mic_awaited().await;
-
+    ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
     if let Some(mut client) = st.client.take() {
         client.shutdown().await;
     }
@@ -1572,6 +1692,7 @@ async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, 
     st.new_turn_uplink_sent_after_barge_in = false;
     st.old_turn_drain_deadline = None;
 
+    ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
     if let Some(mut old) = st.client.take() {
         old.shutdown().await;
     }
@@ -1589,6 +1710,10 @@ async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, 
             break;
         };
         if let Ok(client) = GeminiLiveClient::connect(live_cfg, ctx.shutdown.clone()).await {
+            st.ws_session_gen = st.ws_session_gen.saturating_add(1);
+            ctx.deps
+                .task_bus
+                .attach_ws_session(st.ws_session_gen, client.sender());
             st.client = Some(client);
             if was_activity_open && st.input_mode != MODE_IDLE {
                 if let Some(c) = st.client.as_ref()
@@ -1616,6 +1741,7 @@ async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, 
 
 async fn trigger_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: String) {
     st.cancel_pending_connect();
+    ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
     if let Some(mut client) = st.client.take() {
         client.shutdown().await;
     }
@@ -1814,10 +1940,20 @@ mod tests {
             let fb_clone = Arc::clone(&fallbacks);
             let reset_clone = Arc::clone(&ptt_resets);
             let notice_clone = Arc::clone(&notices);
+            let notice_for_bus = Arc::clone(&notices);
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+                Arc::new(move |code, msg| {
+                    notice_for_bus.lock().unwrap().push((code, msg));
+                }),
+            );
             let coordinator = LiveCoordinator::spawn(
                 rt_handle,
                 LiveCoordinatorDeps {
                     runtime: runtime.clone(),
+                    task_bus,
                     audio: Arc::clone(&audio),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
@@ -2348,10 +2484,17 @@ mod tests {
             let shutdown = CancellationToken::new();
 
             let ptt_for_reset = Arc::clone(&ptt);
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                None,
+                Arc::new(|_, _| {}),
+            );
             let coordinator = Arc::new(LiveCoordinator::spawn(
                 &tokio::runtime::Handle::current(),
                 LiveCoordinatorDeps {
                     runtime,
+                    task_bus,
                     audio,
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
@@ -2693,10 +2836,17 @@ mod tests {
 
             let ptt_reset = Arc::clone(&ptt);
             let suppress_reset = Arc::clone(&suppress_cancel);
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                None,
+                Arc::new(|_, _| {}),
+            );
             let coordinator = Arc::new(LiveCoordinator::spawn(
                 &tokio::runtime::Handle::current(),
                 LiveCoordinatorDeps {
                     runtime,
+                    task_bus,
                     audio,
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
@@ -2782,6 +2932,397 @@ mod tests {
             shutdown.cancel();
             server_task.abort();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// M5-PR2a End-to-End Mock Live WS Test:
+    /// 1. Validates `setup.tools` registers all 4 safe Live tools (`delegate_task` = `NON_BLOCKING`,
+    ///    `task_status` / `cancel_task` / `recall_user_memories` = `BLOCKING`) & `systemInstruction`;
+    /// 2. User Utterance #1 triggers `delegate_task` (Task A, `requires_gui = true`) asynchronously
+    ///    while User Utterance #2 (Task B) completes a concurrent chat turn with Live;
+    /// 3. Task A finishes -> `BackgroundTasks` projection updates (`Completed`), SQLite persists
+    ///    all turns + completion summary card with monotonic `ord`, and Live WS receives
+    ///    `toolResponse(id="call-bg-a", scheduling="WHEN_IDLE")`;
+    /// 4. Server simulates model self-excitation (`delegate_task` after `toolResponse`) -> Rust
+    ///    blocks it with `SILENT` `self_excitation_blocked`, then server emits proactive summary!
+    #[test]
+    fn m5_pr2a_e2e_async_delegation_concurrent_chat_when_idle_and_anti_self_excitation() {
+        use furifuri_agent::{AgentTool, MockStep, MockStreamChunk, ToolContext, ToolOutput};
+        use furifuri_core::{BackgroundTaskStatus, CancelPolicy};
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2a_delegation_e2e_server;
+        use serde_json::{Value, json};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct SlowCalcGuiTool;
+        impl AgentTool for SlowCalcGuiTool {
+            fn name(&self) -> &str {
+                "calc_gui_sim"
+            }
+            fn description(&self) -> &str {
+                "Simulated GUI calculator tool."
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({"type": "object", "properties": {}})
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn requires_gui_lease(&self) -> bool {
+                true
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, furifuri_agent::AgentError>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    Ok(ToolOutput::ok(json!({ "result": "42" })))
+                })
+            }
+        }
+
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, recording, server_task) = spawn_m5_pr2a_delegation_e2e_server().await;
+            let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-m5-pr2a-e2e-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let store = Arc::new(SqliteConversationStore::open(dir.join("e2e.sqlite")).unwrap());
+            store
+                .create_conversation("conv-e2e-bus", "M5-PR2a E2E", 1000)
+                .unwrap();
+            let settings = Arc::new(JsonSettingsStore::new(dir.join("settings.json")));
+            let mut app_settings = AppSettings::default();
+            app_settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+            app_settings.provider.force_direct = true;
+            settings.save_settings(&app_settings).unwrap();
+
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockLiveE2eKey123".into(),
+            ))));
+            let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+            let mock_llm = MockLlmProvider::new();
+            // Thinker step for Task A: invoke slow GUI tool (180ms), then produce final summary!
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "thinker-c1",
+                "calc_gui_sim",
+                json!({}),
+                None,
+            )]));
+            mock_llm.push_text_reply("计算器已完成计算，结果是 42。");
+
+            let mut registry = ToolRegistry::new();
+            registry.register(Arc::new(SlowCalcGuiTool));
+
+            let runtime = AgentRuntime::new(
+                Arc::clone(&store) as Arc<dyn ConversationStore>,
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Arc::clone(&secrets),
+                blobs,
+                Arc::new(mock_llm),
+                Arc::new(registry),
+                AgentRuntimeConfig::default(),
+            );
+            let audio = Arc::new(AudioEngine::with_no_devices_for_test());
+            let shutdown = CancellationToken::new();
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+                Arc::new(|_, _| {}),
+            );
+            let coordinator = LiveCoordinator::spawn(
+                &tokio::runtime::Handle::current(),
+                LiveCoordinatorDeps {
+                    runtime: runtime.clone(),
+                    task_bus: task_bus.clone(),
+                    audio,
+                    settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                    secrets,
+                    memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+                    voice_mock_mode: Arc::new(AtomicBool::new(true)),
+                    active_conversation_id: Arc::new(|| "conv-e2e-bus".to_owned()),
+                    on_reset_ptt: Arc::new(|| {}),
+                    on_fallback: Arc::new(|_| {}),
+                    on_notice: Arc::new(|_, _| {}),
+                },
+                shutdown.clone(),
+            );
+            coordinator.set_endpoint_override(Some(ws_url));
+
+            // 1. Utterance #1 -> triggers Task A (`delegate_task`, requires_gui=true)
+            coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            coordinator.on_ptt_hold_engaged();
+            coordinator.push_capture_frame(&[200i16; 640], true, 0.22);
+            coordinator.on_ptt_ended(false);
+
+            // Wait until Task A is queued/running in LiveTaskBus!
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.task_bus().active_task_count() == 1
+                })
+                .await,
+                "Task A must be active in LiveTaskBus"
+            );
+
+            // Verify setup frame declared all 4 safe Live tools and system guidance.
+            {
+                let rec = recording.lock().unwrap();
+                let setup = rec.setup_frame.as_ref().expect("setup frame recorded");
+                let decls = setup
+                    .pointer("/setup/tools/0/functionDeclarations")
+                    .and_then(Value::as_array)
+                    .expect("functionDeclarations present in setup");
+                assert_eq!(decls.len(), 4);
+                assert_eq!(decls[0]["name"], json!("delegate_task"));
+                assert_eq!(decls[0]["behavior"], json!("NON_BLOCKING"));
+                let sys_text = setup
+                    .pointer("/setup/systemInstruction/parts/0/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                assert!(sys_text.contains("delegate_task"));
+                assert!(sys_text.contains("requires_gui"));
+            }
+
+            // 2. Utterance #2 (Task B) — concurrent chat while Task A is STILL running!
+            coordinator.on_ptt_started();
+            coordinator.on_ptt_hold_engaged();
+            coordinator.push_capture_frame(&[240i16; 640], true, 0.25);
+            coordinator.on_ptt_ended(false);
+
+            // Wait for BOTH toolResponse(WHEN_IDLE for Task A) AND self-excitation block
+            // AND proactive spoken announcement turn!
+            assert!(
+                wait_until(Duration::from_secs(4), || {
+                    let rec = recording.lock().unwrap();
+                    rec.tool_responses.len() >= 2 && coordinator.task_bus().active_task_count() == 0
+                })
+                .await,
+                "expected WHEN_IDLE toolResponse + SILENT self-excitation block"
+            );
+
+            // Verify recorded toolResponses on the wire.
+            {
+                let rec = recording.lock().unwrap();
+                let first_fr = &rec.tool_responses[0]["toolResponse"]["functionResponses"][0];
+                assert_eq!(first_fr["id"], json!("call-bg-a"));
+                assert_eq!(first_fr["name"], json!("delegate_task"));
+                assert_eq!(first_fr["scheduling"], json!("WHEN_IDLE"));
+                assert_eq!(first_fr["response"]["ok"], json!(true));
+                assert!(
+                    first_fr["response"]["summary"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("42")
+                );
+
+                let second_fr = &rec.tool_responses[1]["toolResponse"]["functionResponses"][0];
+                assert_eq!(second_fr["id"], json!("call-self-excite"));
+                assert_eq!(second_fr["scheduling"], json!("SILENT"));
+                assert_eq!(
+                    second_fr["response"]["error"],
+                    json!("self_excitation_blocked")
+                );
+            }
+
+            // Verify BackgroundTasks snapshot reached Completed with summary.
+            let snaps = coordinator.task_bus().list_snapshots();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0].status, BackgroundTaskStatus::Completed);
+            assert!(snaps[0].summary.as_deref().unwrap_or("").contains("42"));
+
+            // Wait for proactive spoken announcement turn to persist into SQLite cleanly.
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    store
+                        .list_turns("conv-e2e-bus")
+                        .unwrap()
+                        .iter()
+                        .any(|t| t.id.starts_with("bg-summary-"))
+                        && store.list_turns("conv-e2e-bus").unwrap().len() >= 5
+                })
+                .await,
+                "SQLite must persist Live turns, Task A turn, summary card, and proactive announcement"
+            );
+
+            // Verify strictly monotonic unique `ord` across all interleaved turns!
+            let turns = store.list_turns("conv-e2e-bus").unwrap();
+            let ords: Vec<u64> = turns.iter().map(|t| t.ord).collect();
+            for pair in ords.windows(2) {
+                assert!(
+                    pair[1] > pair[0],
+                    "turn ords must be strictly increasing with zero collisions: {ords:?}"
+                );
+            }
+
+            coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            shutdown.cancel();
+            server_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// M5-PR2a Required-1 Adversarial Regression:
+    /// 1. Barge-in window stale `InputTranscription("旧轮残留原话")` arriving BEFORE Turn 2 uplink
+    ///    must be dropped completely and NEVER pollute Turn 2's `raw_user_transcript` or bump
+    ///    `user_utterance_seq`;
+    /// 2. Pure silent Hold (`&[0i16; 640]`, `vad_active=false`, `rms=0.0`) release MUST NOT
+    ///    increment `user_utterance_seq`;
+    /// 3. Single-frame 10ms transient noise (`160` samples < `480`) in Hands-Free mode MUST NOT
+    ///    increment `user_utterance_seq`.
+    #[test]
+    fn required1_barge_in_drops_stale_input_transcription_and_silent_hold_does_not_bump_utterance_seq()
+    {
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2a_r1_barge_in_stale_input_server;
+
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) = spawn_m5_pr2a_r1_barge_in_stale_input_server().await;
+            let handle = tokio::runtime::Handle::current();
+            let fx = TestFixture::new("m5-r1-guard", &handle);
+            fx.coordinator.set_endpoint_override(Some(ws_url));
+            fx.coordinator.set_timing_overrides(
+                None,
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_millis(50)),
+            );
+
+            // 1. Pure silent Hold (all-zero PCM, rms=0.0, vad=false) -> MUST NOT bump user_utterance_seq!
+            fx.coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Listening
+                        && fx.coordinator.is_capturing_live()
+                })
+                .await
+            );
+            fx.coordinator.on_ptt_hold_engaged();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fx.coordinator.push_capture_frame(&[0i16; 640], false, 0.0);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                fx.coordinator.task_bus().user_utterance_seq(),
+                0,
+                "pure silent Hold (rms == 0.0) MUST NOT increment user_utterance_seq"
+            );
+
+            // 2. Single-frame 10ms transient click in Hands-Free (160 samples < 480) -> MUST NOT bump!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.is_capturing_live()
+                        && fx.coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[300i16; 160], false, 0.08);
+            // Wait for 50ms VAD hangover to emit activityEnd.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(
+                fx.coordinator.task_bus().user_utterance_seq(),
+                0,
+                "10ms single-frame transient click in Hands-Free MUST NOT increment user_utterance_seq"
+            );
+            fx.coordinator.on_ptt_ended(true);
+            assert!(
+                wait_until(Duration::from_secs(2), || !fx.coordinator.is_capturing_live()).await
+            );
+
+            // 3. Real Turn 1 speech -> enters Speaking -> barge-in starts Turn 2 (activityStart triggers
+            //    stale Turn 1 InputTranscription("旧轮残留原话") BEFORE Turn 2 sends uplink!)
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.is_capturing_live()
+                        && fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            fx.coordinator.push_capture_frame(&[400i16; 640], true, 0.25);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.state() == LiveSessionState::Speaking
+                })
+                .await
+            );
+            let seq_after_t1 = fx.coordinator.task_bus().user_utterance_seq();
+            assert_eq!(seq_after_t1, 1);
+
+            // Local barge-in: send activityStart ONLY (no audio yet) -> wait briefly for server's
+            // stale Turn 1 InputTranscription("旧轮残留原话") to arrive and be DROPPED!
+            fx.coordinator.on_ptt_started();
+            fx.coordinator.on_ptt_hold_engaged();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.coordinator.is_capturing_live()
+                        && fx.coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(
+                fx.coordinator.task_bus().raw_user_transcript(),
+                "",
+                "stale Turn 1 InputTranscription during barge-in window MUST be dropped"
+            );
+            assert_eq!(
+                fx.coordinator.task_bus().user_utterance_seq(),
+                1,
+                "stale Turn 1 InputTranscription MUST NOT prematurely bump Turn 2 utterance_seq"
+            );
+
+            // Now speak Turn 2 and release -> Turn 2's clean InputTranscription persists without stale contamination!
+            fx.coordinator.push_capture_frame(&[420i16; 640], true, 0.28);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            fx.coordinator.on_ptt_ended(false);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    fx.store.list_turns("conv-live-1").unwrap().len() == 2
+                })
+                .await
+            );
+            assert_eq!(fx.coordinator.task_bus().user_utterance_seq(), 2);
+            assert_eq!(
+                fx.coordinator.task_bus().raw_user_transcript(),
+                "第二轮干净原话"
+            );
+            let turns = fx.store.list_turns("conv-live-1").unwrap();
+            let t2_items = fx.store.list_turn_items(&turns[1].id).unwrap();
+            let user_text = match t2_items[0].decode_content().unwrap() {
+                ItemContent::Text { markdown, .. } => markdown,
+                other => panic!("unexpected: {other:?}"),
+            };
+            assert_eq!(user_text, "第二轮干净原话");
+            assert!(
+                !user_text.contains("旧轮残留原话"),
+                "Turn 2 user transcript must have zero stale Turn 1 contamination"
+            );
+
+            fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            server_task.abort();
         });
     }
 }

@@ -145,6 +145,7 @@ mod tests {
             call_id: "call-1".to_owned(),
             cancel_token: CancellationToken::new(),
             is_context_tainted: false,
+            gui_lease_held: false,
         }
     }
 
@@ -629,6 +630,7 @@ mod tests {
                 call_id: "call-cancel".to_owned(),
                 cancel_token,
                 is_context_tainted: false,
+                gui_lease_held: false,
             };
             let started = Instant::now();
             let err = open_app
@@ -1009,6 +1011,7 @@ mod tests {
             call_id: "call-sc-cancel".into(),
             cancel_token,
             is_context_tainted: false,
+            gui_lease_held: false,
         };
         let started = Instant::now();
         let err = tool.execute(json!({}), ctx).await.unwrap_err();
@@ -1298,6 +1301,7 @@ mod tests {
                     call_id: "call-q".into(),
                     cancel_token,
                     is_context_tainted: false,
+                    gui_lease_held: false,
                 },
             )
             .await
@@ -1807,6 +1811,7 @@ mod tests {
                     call_id: "call-ax-cancel".into(),
                     cancel_token,
                     is_context_tainted: false,
+                    gui_lease_held: false,
                 },
             )
             .await
@@ -1945,6 +1950,7 @@ mod tests {
                         call_id: "call-req1".into(),
                         cancel_token,
                         is_context_tainted: false,
+                        gui_lease_held: false,
                     },
                 )
                 .await
@@ -2407,6 +2413,7 @@ mod tests {
                     call_id: "call-cancel-hl".into(),
                     cancel_token: cancelled_token,
                     is_context_tainted: false,
+                    gui_lease_held: false,
                 },
             )
             .await
@@ -3004,6 +3011,7 @@ mod tests {
                     call_id: "call-f2".into(),
                     cancel_token,
                     is_context_tainted: false,
+                    gui_lease_held: false,
                 },
             )
             .await

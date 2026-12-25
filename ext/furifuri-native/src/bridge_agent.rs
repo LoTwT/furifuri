@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use furifuri_agent::ConnectivityReport;
 use furifuri_core::{
-    AppSettings, ApprovalGrantScope, ApprovalPolicy, ApprovalStatus, BlockMeta, CancelPolicy,
-    ConcurrencyPolicy, ContentPart, ConversationSummary, DEFAULT_MEMORY_CATEGORY,
-    DesktopApprovalMode, DesktopSettings,
+    AppSettings, ApprovalGrantScope, ApprovalPolicy, ApprovalStatus, BackgroundTaskSnapshot,
+    BackgroundTaskStatus, BlockMeta, CancelPolicy, ConcurrencyPolicy, ContentPart,
+    ConversationSummary, DEFAULT_MEMORY_CATEGORY, DesktopApprovalMode, DesktopSettings,
     ForegroundContext, InputAxis, InputProvenance, InterruptReason, MemoryRecord, ModelTier,
     OutputSafetyMode, OverlayAxis, OverlayHighlightState, OverlayRect, PersonaSettings,
     ProviderConfig, PttKeySetting, RunAxis, SecretStatus, SensitivityLevel, SpeechAxis,
@@ -29,6 +29,67 @@ use crate::bridge_voice::JsVoiceSettingsView;
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.module::<AgentBridge>();
+}
+
+/// Live/async background task snapshot projected inside [`JsSessionProjection`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+pub struct JsBackgroundTaskSnapshot {
+    pub task_id: String,
+    pub call_id: String,
+    pub conversation_id: Option<String>,
+    pub label: String,
+    pub goal: String,
+    pub requires_gui: bool,
+    /// `"queued" | "running" | "awaiting_approval" | "completed" | "failed" | "cancelled"`
+    pub status: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+}
+
+impl From<BackgroundTaskSnapshot> for JsBackgroundTaskSnapshot {
+    fn from(value: BackgroundTaskSnapshot) -> Self {
+        Self {
+            task_id: value.task_id,
+            call_id: value.call_id,
+            conversation_id: (!value.conversation_id.is_empty()).then_some(value.conversation_id),
+            label: value.label,
+            goal: value.goal,
+            requires_gui: value.requires_gui,
+            status: value.status.as_str().to_owned(),
+            summary: value.summary,
+            error: value.error,
+            started_at_ms: value.started_at_ms,
+            finished_at_ms: value.finished_at_ms,
+        }
+    }
+}
+
+impl TryFrom<JsBackgroundTaskSnapshot> for BackgroundTaskSnapshot {
+    type Error = JsError;
+
+    fn try_from(value: JsBackgroundTaskSnapshot) -> Result<Self, Self::Error> {
+        let status = BackgroundTaskStatus::parse(&value.status).ok_or_else(|| {
+            JsError::Type(format!(
+                "unknown backgroundTask status `{}`",
+                value.status
+            ))
+        })?;
+        Ok(Self {
+            task_id: value.task_id,
+            call_id: value.call_id,
+            conversation_id: value.conversation_id.unwrap_or_default(),
+            label: value.label,
+            goal: value.goal,
+            requires_gui: value.requires_gui,
+            status,
+            summary: value.summary,
+            error: value.error,
+            started_at_ms: value.started_at_ms,
+            finished_at_ms: value.finished_at_ms,
+        })
+    }
 }
 
 /// Background task summary exposed inside [`JsStateAxesSnapshot`].
