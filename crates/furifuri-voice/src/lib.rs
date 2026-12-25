@@ -11,6 +11,7 @@ pub mod approval;
 pub mod chunker;
 pub mod error;
 pub mod follow_up;
+pub mod gemini_live;
 pub mod gemini_stt;
 pub mod gemini_tts;
 pub mod mock;

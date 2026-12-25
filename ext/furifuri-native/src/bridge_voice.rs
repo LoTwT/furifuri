@@ -6,8 +6,9 @@
 //! `AudioEngine`, `PttRuntime`, `AgentRuntime`, and shared 30Hz `UiPatchCoalescer`).
 
 use furifuri_core::{
-    AudioTransport, MediaActivity, SegmentKind, SpeechCaptionSnapshot, SpeechMode, TtsBackendKind,
-    VoiceSettings,
+    AudioTransport, DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS, DEFAULT_LIVE_IDLE_SLEEP_SECS,
+    DEFAULT_LIVE_MODEL, LiveSessionState, MediaActivity, SegmentKind, SpeechCaptionSnapshot,
+    SpeechMode, TtsBackendKind, VoiceSettings, VoiceTransportMode,
 };
 use furifuri_voice::orchestrator::{VoiceActionResult, VoiceOrchestratorStatus};
 use nsh_core::prelude::{JsError, JsObject, Registry, module};
@@ -38,6 +39,14 @@ pub struct JsVoiceSettingsView {
     pub hotwords_enabled: bool,
     /// Enables lightweight spoken status hint when model response takes >= 3.5s (default `true`).
     pub status_hints_enabled: Option<bool>,
+    /// Selected voice dialogue transport (`"cascade"` default | `"live"` experimental).
+    pub voice_transport_mode: Option<String>,
+    /// Gemini Live model identifier (default `"gemini-live-1"`).
+    pub live_model: Option<String>,
+    /// Live idle standby sleep timeout in seconds (`10..=300`, default `45`).
+    pub live_idle_sleep_secs: Option<u64>,
+    /// Live hands-free continuous silence exit timeout in seconds (`5..=60`, default `18`).
+    pub live_hands_free_silence_secs: Option<u64>,
 }
 
 impl Default for JsVoiceSettingsView {
@@ -64,6 +73,10 @@ impl From<VoiceSettings> for JsVoiceSettingsView {
             speech_budget_chars: value.speech_budget_chars.min(u32::MAX as usize) as u32,
             hotwords_enabled: value.hotwords_enabled,
             status_hints_enabled: Some(value.status_hints_enabled),
+            voice_transport_mode: Some(value.voice_transport_mode.as_str().to_owned()),
+            live_model: Some(value.live_model),
+            live_idle_sleep_secs: Some(value.live_idle_sleep_secs),
+            live_hands_free_silence_secs: Some(value.live_hands_free_silence_secs),
         }
     }
 }
@@ -75,6 +88,14 @@ impl TryFrom<JsVoiceSettingsView> for VoiceSettings {
         let tts_backend = TtsBackendKind::parse(&value.tts_backend).ok_or_else(|| {
             JsError::Type(format!("unknown ttsBackend `{}`", value.tts_backend))
         })?;
+        let voice_transport_mode = match value.voice_transport_mode.as_deref() {
+            Some(raw) => VoiceTransportMode::parse(raw).ok_or_else(|| {
+                JsError::Type(format!(
+                    "unknown voiceTransportMode `{raw}`; expected `cascade` or `live`"
+                ))
+            })?,
+            None => VoiceTransportMode::Cascade,
+        };
         if !value.near_field_rms_ratio.is_finite() {
             return Err(JsError::Type(
                 "nearFieldRmsRatio must be a finite number".to_owned(),
@@ -97,6 +118,17 @@ impl TryFrom<JsVoiceSettingsView> for VoiceSettings {
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
 
+        let live_model = value
+            .live_model
+            .map(|m| m.trim().to_owned())
+            .unwrap_or_else(|| DEFAULT_LIVE_MODEL.to_owned());
+        let live_idle_sleep_secs = value
+            .live_idle_sleep_secs
+            .unwrap_or(DEFAULT_LIVE_IDLE_SLEEP_SECS);
+        let live_hands_free_silence_secs = value
+            .live_hands_free_silence_secs
+            .unwrap_or(DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS);
+
         let parsed = Self {
             api_base_url,
             stt_model: value.stt_model.trim().to_owned(),
@@ -113,6 +145,10 @@ impl TryFrom<JsVoiceSettingsView> for VoiceSettings {
             speech_budget_chars: value.speech_budget_chars as usize,
             hotwords_enabled: value.hotwords_enabled,
             status_hints_enabled: value.status_hints_enabled.unwrap_or(true),
+            voice_transport_mode,
+            live_model,
+            live_idle_sleep_secs,
+            live_hands_free_silence_secs,
         };
         parsed.validate().map_err(JsError::Type)?;
         Ok(parsed)
@@ -181,6 +217,8 @@ pub struct JsVoiceStatus {
     pub output_transport: String,
     /// `"active" | "inactive" | "unknown"`
     pub media_activity: String,
+    /// Read-only Gemini Live session state (`"disconnected" | "connecting" | "ready" | "listening" | "speaking" | "sleeping" | "reconnecting" | "fallback"`).
+    pub live_session_state: Option<String>,
 }
 
 impl Default for JsVoiceStatus {
@@ -198,6 +236,7 @@ impl Default for JsVoiceStatus {
             input_transport: AudioTransport::Unknown.as_str().to_owned(),
             output_transport: AudioTransport::Unknown.as_str().to_owned(),
             media_activity: MediaActivity::Unknown.as_str().to_owned(),
+            live_session_state: Some(LiveSessionState::Disconnected.as_str().to_owned()),
         }
     }
 }
@@ -217,6 +256,7 @@ impl From<VoiceOrchestratorStatus> for JsVoiceStatus {
             input_transport: value.input_transport.as_str().to_owned(),
             output_transport: value.output_transport.as_str().to_owned(),
             media_activity: value.media_activity.as_str().to_owned(),
+            live_session_state: Some(LiveSessionState::Disconnected.as_str().to_owned()),
         }
     }
 }
@@ -303,8 +343,21 @@ impl VoiceBridge {
     /// Returns the live voice orchestrator control-plane status snapshot.
     pub(crate) fn get_voice_status() -> JsVoiceStatus {
         match agent_host::ensure_host() {
-            Ok(host) => host.voice_status().into(),
+            Ok(host) => {
+                let mut status: JsVoiceStatus = host.voice_status().into();
+                status.live_session_state =
+                    Some(host.live_session_state().as_str().to_owned());
+                status
+            }
             Err(_) => JsVoiceStatus::default(),
+        }
+    }
+
+    /// Returns the read-only Gemini Live session state (`"disconnected" | "connecting" | ...`).
+    pub(crate) fn get_live_session_state() -> String {
+        match agent_host::ensure_host() {
+            Ok(host) => host.live_session_state().as_str().to_owned(),
+            Err(_) => LiveSessionState::Disconnected.as_str().to_owned(),
         }
     }
 
@@ -605,6 +658,56 @@ mod tests {
             VoiceSettings::try_from(low_window),
             Err(JsError::Type(_))
         ));
+
+        let invalid_transport = JsVoiceSettingsView {
+            voice_transport_mode: Some("websocket_magic".to_owned()),
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(invalid_transport),
+            Err(JsError::Type(_))
+        ));
+
+        let bad_sleep = JsVoiceSettingsView {
+            live_idle_sleep_secs: Some(3),
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(bad_sleep),
+            Err(JsError::Type(_))
+        ));
+
+        let bad_silence = JsVoiceSettingsView {
+            live_hands_free_silence_secs: Some(90),
+            ..JsVoiceSettingsView::default()
+        };
+        assert!(matches!(
+            VoiceSettings::try_from(bad_silence),
+            Err(JsError::Type(_))
+        ));
+
+        let valid_live = JsVoiceSettingsView {
+            voice_transport_mode: Some("live".to_owned()),
+            live_model: Some("gemini-live-1".to_owned()),
+            live_idle_sleep_secs: Some(60),
+            live_hands_free_silence_secs: Some(20),
+            ..JsVoiceSettingsView::default()
+        };
+        let parsed_live = VoiceSettings::try_from(valid_live).unwrap();
+        assert_eq!(parsed_live.voice_transport_mode, VoiceTransportMode::Live);
+        assert_eq!(parsed_live.live_model, "gemini-live-1");
+        assert_eq!(parsed_live.live_idle_sleep_secs, 60);
+        assert_eq!(parsed_live.live_hands_free_silence_secs, 20);
+        let roundtrip_view = JsVoiceSettingsView::from(parsed_live);
+        assert_eq!(roundtrip_view.voice_transport_mode.as_deref(), Some("live"));
+        assert_eq!(roundtrip_view.live_idle_sleep_secs, Some(60));
+        assert_eq!(roundtrip_view.live_hands_free_silence_secs, Some(20));
+
+        let status_default = JsVoiceStatus::default();
+        assert_eq!(
+            status_default.live_session_state.as_deref(),
+            Some("disconnected")
+        );
 
         let zero_min = JsVoiceSettingsView {
             first_sentence_min_chars: 0,

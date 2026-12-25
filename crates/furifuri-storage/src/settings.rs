@@ -18,7 +18,7 @@ use std::time::Duration;
 use furifuri_core::{
     AppSettings, ApprovalPolicy, DesktopApprovalMode, DesktopSettings, OutputSafetyMode,
     PersonaSettings, ProviderConfig, PttKeySetting, SettingsStore, StorageError, TtsBackendKind,
-    VoiceSettings,
+    VoiceSettings, VoiceTransportMode,
 };
 use serde::Deserialize;
 
@@ -285,6 +285,10 @@ struct BackwardCompatibleVoiceSettings {
     speech_budget_chars: usize,
     hotwords_enabled: bool,
     status_hints_enabled: bool,
+    voice_transport_mode: VoiceTransportMode,
+    live_model: String,
+    live_idle_sleep_secs: u64,
+    live_hands_free_silence_secs: u64,
 }
 
 impl Default for BackwardCompatibleVoiceSettings {
@@ -306,6 +310,10 @@ impl Default for BackwardCompatibleVoiceSettings {
             speech_budget_chars: d.speech_budget_chars,
             hotwords_enabled: d.hotwords_enabled,
             status_hints_enabled: d.status_hints_enabled,
+            voice_transport_mode: d.voice_transport_mode,
+            live_model: d.live_model,
+            live_idle_sleep_secs: d.live_idle_sleep_secs,
+            live_hands_free_silence_secs: d.live_hands_free_silence_secs,
         }
     }
 }
@@ -333,6 +341,10 @@ impl BackwardCompatibleVoiceSettings {
             speech_budget_chars: self.speech_budget_chars,
             hotwords_enabled: self.hotwords_enabled,
             status_hints_enabled: self.status_hints_enabled,
+            voice_transport_mode: self.voice_transport_mode,
+            live_model: self.live_model,
+            live_idle_sleep_secs: self.live_idle_sleep_secs,
+            live_hands_free_silence_secs: self.live_hands_free_silence_secs,
         }
         .normalized()
     }
@@ -733,6 +745,48 @@ mod tests {
         );
         assert_eq!(normalized.voice.first_sentence_min_chars, 24);
         assert_eq!(normalized.voice.speech_budget_chars, 24);
+        assert_eq!(
+            normalized.voice.voice_transport_mode,
+            VoiceTransportMode::Cascade
+        );
+        assert_eq!(normalized.voice.live_model, defaults.voice.live_model);
+        assert_eq!(
+            normalized.voice.live_idle_sleep_secs,
+            defaults.voice.live_idle_sleep_secs
+        );
+        assert_eq!(
+            normalized.voice.live_hands_free_silence_secs,
+            defaults.voice.live_hands_free_silence_secs
+        );
+
+        // Live voice settings clamp out-of-range sleep / silence timeouts and replace blank model.
+        fs::write(
+            &path,
+            r#"{
+                "voice": {
+                    "voice_transport_mode": "live",
+                    "live_model": "   ",
+                    "live_idle_sleep_secs": 9999,
+                    "live_hands_free_silence_secs": 1
+                }
+            }"#,
+        )
+        .unwrap();
+        let live_clamped = store.load_settings().expect("load clamped live voice settings");
+        assert!(live_clamped.voice.validate().is_ok());
+        assert_eq!(
+            live_clamped.voice.voice_transport_mode,
+            VoiceTransportMode::Live
+        );
+        assert_eq!(live_clamped.voice.live_model, furifuri_core::DEFAULT_LIVE_MODEL);
+        assert_eq!(
+            live_clamped.voice.live_idle_sleep_secs,
+            furifuri_core::MAX_LIVE_IDLE_SLEEP_SECS
+        );
+        assert_eq!(
+            live_clamped.voice.live_hands_free_silence_secs,
+            furifuri_core::MIN_LIVE_HANDS_FREE_SILENCE_SECS
+        );
 
         // Empty JSON object `{}` resolves cleanly to full defaults.
         fs::write(&path, "{}").unwrap();

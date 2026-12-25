@@ -38,7 +38,8 @@ pub use transport::{
 pub use types::{
     AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioMeterSnapshot, CAPTURE_FRAME_SAMPLES,
     CAPTURE_SAMPLE_RATE_HZ, CaptureConfig, CaptureFrame, CaptureStartReport, CaptureStopReport,
-    DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS, PlaybackClearReport, f32_to_i16,
+    DEFAULT_DECLICK_FADE_MS, DEFAULT_IDLE_OUTPUT_RELEASE_MS, DEFAULT_METER_INTERVAL_MS,
+    DEFAULT_PLAYOUT_JITTER_MS, PlaybackClearReport, f32_to_i16,
 };
 
 #[cfg(test)]

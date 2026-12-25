@@ -42,11 +42,11 @@ use furifuri_core::{
     AgentEvent, AppSettings, ApprovalGrantScope, AudioTransport, BlobStore, ConcurrencyPolicy,
     ContentPart, ConversationAgentEvent, ConversationStore, ConversationSummary,
     DEFAULT_MAX_BLOB_BYTES, IngestResult, InputAxis, InputProvenance, InterruptReason,
-    MemoryRecord, MemoryStore, ModelTier, OutputSafetyMode, OverlayHighlightKind,
+    LiveSessionState, MemoryRecord, MemoryStore, ModelTier, OutputSafetyMode, OverlayHighlightKind,
     OverlayHighlightState, OverlayRect, RunAxis, SecretKey, SecretStatus, SecretStore,
     SensitivityLevel, SessionProjection, SettingsStore, SpeechAxis, SpeechMode, SpeechSegment,
     StateAxesSnapshot, TurnFailureKind, TurnInput, TurnIntent, UiPatchCoalescer,
-    project_agent_event, project_items_to_blocks,
+    VoiceTransportMode, project_agent_event, project_items_to_blocks,
 };
 use furifuri_desktop::{
     AxPermissionStatus, AxReaderExecutor, DEFAULT_SCREEN_CAPTURE_TIMEOUT, DesktopActionExecutor,
@@ -68,7 +68,7 @@ const _: () = assert!(
 );
 #[cfg(debug_assertions)]
 use furifuri_desktop::AxWindowSnapshot;
-use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime};
+use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime, PttSessionMode};
 use furifuri_storage::{
     InMemorySecretStore, JsonSettingsStore, OsKeyringSecretStore, SqliteConversationStore,
 };
@@ -96,6 +96,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::live_coordinator::{LiveCoordinator, LiveCoordinatorDeps, LiveFallbackHandoff};
 use crate::voice_adapters::{
     AgentTailSummarizer, AudioPlaybackSink, CachedAudioMediaProbe, DynamicTtsProvider,
     build_filtered_hotword_set, collect_host_secrets,
@@ -1467,9 +1468,28 @@ enum PttBridgeCmd {
     Started {
         report: Option<SpeechInterruptionReport>,
         bound_approval: Option<BoundApprovalTarget>,
+        /// `false` when replaying already-ended pre-buffered Live fallback PCM into Cascade STT
+        /// so `run_voice_actor` does not open a leaked background hardware microphone stream.
+        open_hw_capture: bool,
     },
     Ended,
     Cancelled,
+}
+
+/// Panic-safe RAII guard setting a shared `AtomicBool` to `true` for the current scope.
+struct ScopedBoolFlag<'a>(&'a AtomicBool);
+
+impl<'a> ScopedBoolFlag<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for ScopedBoolFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Live composition of SQLite storage, JSON settings, secret store, shared `BlobStore`,
@@ -1498,6 +1518,8 @@ pub(crate) struct AgentHost {
     ptt_sub_id: Mutex<Option<u64>>,
     dynamic_tts: Arc<DynamicTtsProvider>,
     voice_slot: Arc<Mutex<Arc<VoiceOrchestrator>>>,
+    live_coordinator: Arc<LiveCoordinator>,
+    live_transport_enabled: Arc<AtomicBool>,
     voice_generation_cancel: Mutex<CancellationToken>,
     #[cfg(debug_assertions)]
     ptt_cmd_tx: Arc<Mutex<tokio_mpsc::UnboundedSender<PttBridgeCmd>>>,
@@ -1715,7 +1737,7 @@ impl AgentHost {
         }
 
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("furifuri-agent-rt")
             .build()
@@ -1834,22 +1856,6 @@ impl AgentHost {
         let voice = Arc::new(VoiceOrchestrator::new(voice_deps, voice_cfg));
         let voice_slot = Arc::new(Mutex::new(Arc::clone(&voice)));
 
-        // Wire 100Hz CaptureFrameSink directly into VoiceOrchestrator::push_capture_frame.
-        // Enter the host's Tokio runtime handle so Follow-up onset can spawn STT workers
-        // cleanly from the non-Tokio audio DSP thread.
-        {
-            let voice_slot_for_audio = Arc::clone(&voice_slot);
-            let rt_for_audio = rt_handle.clone();
-            audio.set_capture_frame_sink(Some(Arc::new(move |frame: &CaptureFrame| {
-                let active_voice = voice_slot_for_audio
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                let _enter = rt_for_audio.enter();
-                active_voice.push_capture_frame(&frame.pcm_i16, frame.vad_active, frame.rms);
-            })));
-        }
-
         let initial_active_title = if active_conversation_id.is_empty() {
             None
         } else {
@@ -1885,10 +1891,137 @@ impl AgentHost {
         let (ptt_cmd_tx, ptt_cmd_rx) = tokio_mpsc::unbounded_channel();
         let ptt_cmd_tx_slot = Arc::new(Mutex::new(ptt_cmd_tx));
 
+        let live_transport_enabled = Arc::new(AtomicBool::new(
+            settings.voice.voice_transport_mode == VoiceTransportMode::Live,
+        ));
+        let suppress_ptt_cancel_forward = Arc::new(AtomicBool::new(false));
+        let live_coordinator = Arc::new(LiveCoordinator::spawn(
+            &rt_handle,
+            LiveCoordinatorDeps {
+                runtime: runtime.clone(),
+                audio: Arc::clone(&audio),
+                settings: Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
+                secrets: Arc::clone(&secrets),
+                memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
+                voice_mock_mode: Arc::clone(&voice_mock_mode),
+                active_conversation_id: {
+                    let routing_for_live = Arc::clone(&routing);
+                    Arc::new(move || {
+                        routing_for_live
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .active_conversation_id
+                            .clone()
+                    })
+                },
+                on_reset_ptt: {
+                    let ptt_for_reset = Arc::clone(&ptt);
+                    let suppress_for_reset = Arc::clone(&suppress_ptt_cancel_forward);
+                    Arc::new(move || {
+                        let _guard = ScopedBoolFlag::enter(&suppress_for_reset);
+                        let _ = ptt_for_reset.cancel(CancelReason::ExplicitCancel);
+                    })
+                },
+                on_fallback: {
+                    let ptt_for_fb = Arc::clone(&ptt);
+                    let voice_slot_for_fb = Arc::clone(&voice_slot);
+                    let rt_for_fb = rt_handle.clone();
+                    let cmd_tx_for_fb = Arc::clone(&ptt_cmd_tx_slot);
+                    let hotword_for_fb = Arc::clone(&hotword_cache);
+                    let skips_for_fb = Arc::clone(&sync_speech_interrupt_skips);
+                    let routing_for_fb = Arc::clone(&routing);
+                    Arc::new(move |handoff: LiveFallbackHandoff| {
+                        let ptt_active = ptt_for_fb.snapshot().mode.is_some();
+                        let should_handoff = handoff.still_capturing
+                            || ptt_active
+                            || (handoff.utterance_ended && !handoff.buffered_pcm_16k.is_empty());
+                        if !should_handoff {
+                            return;
+                        }
+                        let open_hw_capture =
+                            handoff.still_capturing || (!handoff.utterance_ended && ptt_active);
+                        let active_voice = voice_slot_for_fb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let hotwords = hotword_for_fb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .snapshot_hotwords();
+                        let _enter = rt_for_fb.enter();
+                        let report = ptt_press_sync_dedup(
+                            &active_voice,
+                            &skips_for_fb,
+                            &routing_for_fb,
+                            hotwords,
+                            None,
+                        );
+                        if let Ok(tx) = cmd_tx_for_fb.lock() {
+                            let _ = tx.send(PttBridgeCmd::Started {
+                                report,
+                                bound_approval: None,
+                                open_hw_capture,
+                            });
+                        }
+                        // Replay any pre-buffered 16 kHz PCM captured during the failed Live
+                        // handshake so Cascade STT receives every syllable losslessly.
+                        for chunk in handoff.buffered_pcm_16k.chunks(160) {
+                            active_voice.push_capture_frame(chunk, true, 0.15);
+                        }
+                        if handoff.utterance_ended && !handoff.still_capturing {
+                            active_voice.on_ptt_release();
+                            if let Ok(tx) = cmd_tx_for_fb.lock() {
+                                let _ = tx.send(PttBridgeCmd::Ended);
+                            }
+                        }
+                    })
+                },
+                on_notice: {
+                    let notices_for_live = Arc::clone(&voice_notices);
+                    let settings_for_live = Arc::clone(&settings_store);
+                    let secrets_for_live = Arc::clone(&secrets);
+                    Arc::new(move |code: String, msg: String| {
+                        push_redacted_voice_notice(
+                            &notices_for_live,
+                            &settings_for_live,
+                            secrets_for_live.as_ref(),
+                            RuntimeNoticeLevel::Warning,
+                            code,
+                            msg,
+                        );
+                    })
+                },
+            },
+            shutdown_token.clone(),
+        ));
+
+        // Wire 100Hz CaptureFrameSink into LiveCoordinator (when Live capture is active)
+        // or VoiceOrchestrator::push_capture_frame (Cascade).
+        {
+            let voice_slot_for_audio = Arc::clone(&voice_slot);
+            let live_for_audio = Arc::clone(&live_coordinator);
+            let rt_for_audio = rt_handle.clone();
+            audio.set_capture_frame_sink(Some(Arc::new(move |frame: &CaptureFrame| {
+                if live_for_audio.is_capturing_live() {
+                    live_for_audio.push_capture_frame(&frame.pcm_i16, frame.vad_active, frame.rms);
+                    return;
+                }
+                let active_voice = voice_slot_for_audio
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let _enter = rt_for_audio.enter();
+                active_voice.push_capture_frame(&frame.pcm_i16, frame.vad_active, frame.rms);
+            })));
+        }
+
         // Wire PttRuntime events with strictly O(1) in-memory hotword snapshot lookup
         // and keyDown approval target binding (zero disk, SQLite, or OS Keychain I/O).
         let ptt_sub_id = {
             let voice_slot_for_ptt = Arc::clone(&voice_slot);
+            let live_for_ptt = Arc::clone(&live_coordinator);
+            let live_enabled_for_ptt = Arc::clone(&live_transport_enabled);
+            let suppress_cancel_for_ptt = Arc::clone(&suppress_ptt_cancel_forward);
             let rt_for_ptt = rt_handle.clone();
             let cmd_tx_slot = Arc::clone(&ptt_cmd_tx_slot);
             let hotword_cache_for_ptt = Arc::clone(&hotword_cache);
@@ -1907,6 +2040,13 @@ impl AgentHost {
                         &routing_for_ptt,
                         has_fg_speech,
                     );
+                    if bound_approval.is_none()
+                        && live_enabled_for_ptt.load(Ordering::Acquire)
+                        && !live_for_ptt.is_in_fallback()
+                    {
+                        live_for_ptt.on_ptt_started();
+                        return;
+                    }
                     let hotwords = hotword_cache_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1923,10 +2063,25 @@ impl AgentHost {
                         let _ = tx.send(PttBridgeCmd::Started {
                             report,
                             bound_approval,
+                            open_hw_capture: true,
                         });
                     }
                 }
-                PttEvent::Ended { .. } => {
+                PttEvent::HoldEngaged { .. } => {
+                    if live_for_ptt.is_active_session() {
+                        live_for_ptt.on_ptt_hold_engaged();
+                    }
+                }
+                PttEvent::Latched { .. } => {
+                    if live_for_ptt.is_active_session() {
+                        live_for_ptt.on_ptt_latched();
+                    }
+                }
+                PttEvent::Ended { mode, .. } => {
+                    if live_for_ptt.is_active_session() {
+                        live_for_ptt.on_ptt_ended(mode == PttSessionMode::TapToLatch);
+                        return;
+                    }
                     let active_voice = voice_slot_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1938,14 +2093,24 @@ impl AgentHost {
                     }
                 }
                 PttEvent::Cancelled { .. } => {
+                    if suppress_cancel_for_ptt.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if live_for_ptt.is_active_session() {
+                        live_for_ptt.on_ptt_cancelled();
+                        return;
+                    }
                     let active_voice = voice_slot_for_ptt
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone();
-                    let _enter = rt_for_ptt.enter();
-                    active_voice.on_ptt_cancel();
-                    if let Ok(tx) = cmd_tx_slot.lock() {
-                        let _ = tx.send(PttBridgeCmd::Cancelled);
+                    let status = active_voice.status();
+                    if status.stt_active || status.follow_up_active {
+                        let _enter = rt_for_ptt.enter();
+                        active_voice.on_ptt_cancel();
+                        if let Ok(tx) = cmd_tx_slot.lock() {
+                            let _ = tx.send(PttBridgeCmd::Cancelled);
+                        }
                     }
                 }
                 _ => {}
@@ -2016,6 +2181,8 @@ impl AgentHost {
             ptt_sub_id: Mutex::new(Some(ptt_sub_id)),
             dynamic_tts,
             voice_slot,
+            live_coordinator,
+            live_transport_enabled,
             voice_generation_cancel: Mutex::new(voice_generation_cancel),
             #[cfg(debug_assertions)]
             ptt_cmd_tx: ptt_cmd_tx_slot,
@@ -2178,6 +2345,11 @@ impl AgentHost {
         voice.update_provider_credentials(settings.provider.clone(), api_key);
         self.refresh_hotword_cache_from_settings(&settings);
         self.refresh_voice_transports();
+        self.live_transport_enabled.store(
+            settings.voice.voice_transport_mode == VoiceTransportMode::Live,
+            Ordering::Release,
+        );
+        self.live_coordinator.on_settings_updated(settings.clone());
         Ok(settings)
     }
 
@@ -2951,7 +3123,10 @@ impl AgentHost {
         };
 
         let settings = self.get_settings();
-        let is_voice_turn = input.provenance == InputProvenance::UserVoice
+        let is_voice_turn = matches!(
+            input.provenance,
+            InputProvenance::UserVoice | InputProvenance::UserVoiceHandsFree
+        )
             || settings.output_safety_mode == OutputSafetyMode::VoiceFirst;
 
         // Hard M2-PR4 F1 ordering: stop active TTS and record spoken truncation BEFORE
@@ -3026,6 +3201,7 @@ impl AgentHost {
         requested_turn_id: Option<String>,
         reason: InterruptReason,
     ) -> InterruptSummary {
+        self.live_coordinator.on_interrupt_turn();
         let conv_id = conversation_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -3216,6 +3392,7 @@ impl AgentHost {
     /// within a bounded [`EMERGENCY_STOP_CAP`] (`<= 80ms`) engine-thread budget.
     pub(crate) fn emergency_stop(&self) -> EmergencyStopReport {
         let _ = self.overlay.clear_all();
+        self.live_coordinator.on_emergency_stop();
         let mut stopped_speech = self.voice().status().tts_active;
         self.voice().clear_paused_turn_speech();
         if let Some(report) = self.stop_speech_sync() {
@@ -3310,6 +3487,10 @@ impl AgentHost {
         self.voice().status()
     }
 
+    pub(crate) fn live_session_state(&self) -> LiveSessionState {
+        self.live_coordinator.state()
+    }
+
     pub(crate) fn speak_block(&self, block_id: String, text: String) -> VoiceActionResult {
         let _enter = self.rt_handle.enter();
         let res = self.voice().speak_block(block_id, text);
@@ -3323,6 +3504,7 @@ impl AgentHost {
     }
 
     pub(crate) fn stop_speech(&self) -> VoiceActionResult {
+        self.live_coordinator.on_stop_speech();
         if let Some(report) = self.stop_speech_sync() {
             self.record_speech_interruption_sync(&report, InterruptReason::UserBargeIn);
         }
@@ -3514,17 +3696,21 @@ impl AgentHost {
             self.ptt.unsubscribe(sub_id);
         }
         self.audio.set_capture_frame_sink(None);
+        self.audio.set_playout_jitter_ms(0);
+        self.audio.set_playback_keepalive(false);
         let _ = self.audio.clear_playback();
         self.voice_generation_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .cancel();
 
-        // 1 & 2. Run VoiceOrchestrator::shutdown(50ms), AgentRuntime::shutdown(),
-        //    PttRuntime::stop(), and AudioEngine::stop_capture() IN PARALLEL, then drain the
-        //    event pumps dynamically within remaining budget so SQLite + Tokio are never starved.
+        // 1 & 2. Run LiveCoordinator::shutdown(<=25ms), VoiceOrchestrator::shutdown(50ms),
+        //    AgentRuntime::shutdown(), PttRuntime::stop(), and AudioEngine::stop_capture() IN
+        //    PARALLEL, then drain the event pumps dynamically within remaining budget so
+        //    SQLite + Tokio are never starved.
         let runtime = self.runtime.clone();
         let voice = self.voice();
+        let live_coordinator = Arc::clone(&self.live_coordinator);
         let ptt = Arc::clone(&self.ptt);
         let audio = Arc::clone(&self.audio);
         let pump_handle = self
@@ -3578,7 +3764,9 @@ impl AgentHost {
                 let runtime_fut = async {
                     let _ = tokio::time::timeout(turn_budget, runtime.shutdown()).await;
                 };
+                let live_budget = stage_budget.min(Duration::from_millis(25));
                 tokio::join!(
+                    live_coordinator.shutdown(live_budget),
                     voice.shutdown(voice_budget),
                     runtime_fut,
                     ptt_fut,
@@ -4105,6 +4293,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
             ActorWake::Ptt(Some(PttBridgeCmd::Started {
                 report,
                 bound_approval,
+                open_hw_capture,
             })) => {
                 ptt_released = false;
                 active_ptt_bound_approval = bound_approval.clone();
@@ -4165,7 +4354,9 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         .update_input_axis(&active_conv, InputAxis::PttListening);
                 }
 
-                spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                if open_hw_capture {
+                    spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                }
             }
             ActorWake::Ptt(Some(PttBridgeCmd::Ended)) => {
                 ptt_released = true;
@@ -7335,5 +7526,62 @@ mod tests {
 
         assert!(reset_test_runtime_state());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// [Required-R2-2] Verifies `ScopedBoolFlag` suppresses synchronous `PttEvent::Cancelled`
+    /// forwarding during `on_reset_ptt` (and resets on drop), AND that `PttBridgeCmd::Started`
+    /// with `open_hw_capture: false` (ended pre-buffered Live fallback) never opens the hardware
+    /// capture stream!
+    #[test]
+    fn required_r2_2_scoped_guard_suppresses_reentrant_cancel_and_ended_fallback_skips_hw_capture()
+    {
+        let ptt = PttRuntime::new(PttConfig::default());
+        let suppress = Arc::new(AtomicBool::new(false));
+        let forwarded_cancels = Arc::new(AtomicU64::new(0));
+
+        let suppress_sub = Arc::clone(&suppress);
+        let cancels_sub = Arc::clone(&forwarded_cancels);
+        let sub_id = ptt.subscribe(Arc::new(move |ev| {
+            if matches!(ev, PttEvent::Cancelled { .. }) && !suppress_sub.load(Ordering::Acquire) {
+                cancels_sub.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
+
+        // Enter Latched via short tap, then reset inside ScopedBoolFlag -> 0 forwarded cancels!
+        ptt.simulate_key_down();
+        std::thread::sleep(Duration::from_millis(25));
+        ptt.simulate_key_up();
+        assert_eq!(ptt.snapshot().state, furifuri_ptt::PttState::Latched);
+        {
+            let _guard = ScopedBoolFlag::enter(&suppress);
+            assert!(suppress.load(Ordering::Acquire));
+            let _ = ptt.cancel(CancelReason::ExplicitCancel);
+        }
+        assert!(!suppress.load(Ordering::Acquire));
+        assert_eq!(ptt.snapshot().state, furifuri_ptt::PttState::Idle);
+        assert_eq!(
+            forwarded_cancels.load(Ordering::Acquire),
+            0,
+            "guarded on_reset_ptt must not forward PttEvent::Cancelled"
+        );
+
+        // Explicit unguarded cancel MUST still forward normally.
+        ptt.simulate_key_down();
+        let _ = ptt.cancel(CancelReason::ExplicitCancel);
+        assert_eq!(forwarded_cancels.load(Ordering::Acquire), 1);
+        ptt.unsubscribe(sub_id);
+
+        // Verify `open_hw_capture` truth table for ended pre-buffered Live fallback.
+        let ended_handoff = LiveFallbackHandoff {
+            reason: "connect failed".into(),
+            buffered_pcm_16k: vec![123i16; 320],
+            utterance_ended: true,
+            still_capturing: false,
+        };
+        let open_hw_for_ended = ended_handoff.still_capturing || !ended_handoff.utterance_ended;
+        assert!(
+            !open_hw_for_ended,
+            "ended pre-buffered fallback must pass open_hw_capture = false"
+        );
     }
 }

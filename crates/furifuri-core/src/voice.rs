@@ -178,6 +178,203 @@ pub struct FollowUpEnvironment {
     pub last_ptt_rms: Option<f32>,
 }
 
+/// Selected voice conversation transport engine (`cascade` default vs experimental `live`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTransportMode {
+    #[default]
+    Cascade,
+    Live,
+}
+
+impl VoiceTransportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cascade => "cascade",
+            Self::Live => "live",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cascade" => Some(Self::Cascade),
+            "live" => Some(Self::Live),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of the full-duplex Gemini Live session coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveSessionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Ready,
+    Listening,
+    Speaking,
+    Sleeping,
+    Reconnecting,
+    Fallback,
+}
+
+impl LiveSessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::Connecting => "connecting",
+            Self::Ready => "ready",
+            Self::Listening => "listening",
+            Self::Speaking => "speaking",
+            Self::Sleeping => "sleeping",
+            Self::Reconnecting => "reconnecting",
+            Self::Fallback => "fallback",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "disconnected" => Some(Self::Disconnected),
+            "connecting" => Some(Self::Connecting),
+            "ready" => Some(Self::Ready),
+            "listening" => Some(Self::Listening),
+            "speaking" => Some(Self::Speaking),
+            "sleeping" => Some(Self::Sleeping),
+            "reconnecting" => Some(Self::Reconnecting),
+            "fallback" => Some(Self::Fallback),
+            _ => None,
+        }
+    }
+}
+
+/// Execution behavior declared for a Gemini Live function declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LiveToolBehavior {
+    #[default]
+    Blocking,
+    NonBlocking,
+}
+
+impl LiveToolBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocking => "BLOCKING",
+            Self::NonBlocking => "NON_BLOCKING",
+        }
+    }
+}
+
+/// Delivery scheduling hint attached to a Gemini Live `toolResponse` function response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LiveToolScheduling {
+    #[default]
+    Interrupt,
+    WhenIdle,
+    Silent,
+}
+
+impl LiveToolScheduling {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interrupt => "INTERRUPT",
+            Self::WhenIdle => "WHEN_IDLE",
+            Self::Silent => "SILENT",
+        }
+    }
+}
+
+/// Wire DTO for a Gemini Live `setup.tools[].functionDeclarations[]` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveFunctionDeclaration {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<LiveToolBehavior>,
+}
+
+/// Wire DTO for an incoming `toolCall.functionCalls[]` request from Gemini Live.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveToolCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// Wire DTO for an incoming `toolCallCancellation` frame from Gemini Live.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveToolCallCancellation {
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// Wire DTO for an outgoing `toolResponse.functionResponses[]` payload sent to Gemini Live.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveToolResponse {
+    pub id: String,
+    pub name: String,
+    pub response: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<LiveToolScheduling>,
+}
+
+/// Wire DTO for Gemini Live `usageMetadata` token accounting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveUsageMetadata {
+    #[serde(default)]
+    pub prompt_token_count: u64,
+    #[serde(default)]
+    pub response_token_count: u64,
+    #[serde(default)]
+    pub total_token_count: u64,
+    #[serde(default)]
+    pub cached_content_token_count: u64,
+}
+
+/// Unified typed event emitted by `GeminiLiveClient` over its bounded event channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum LiveSessionEvent {
+    SetupComplete,
+    AudioChunk {
+        pcm_i16: Vec<i16>,
+        sample_rate_hz: u32,
+    },
+    InputTranscription {
+        text: String,
+        finished: bool,
+    },
+    OutputTranscription {
+        text: String,
+        finished: bool,
+    },
+    TurnComplete,
+    Interrupted,
+    ToolCall(Vec<LiveToolCall>),
+    ToolCallCancellation(LiveToolCallCancellation),
+    SessionResumptionUpdate {
+        new_handle: Option<String>,
+        resumable: bool,
+    },
+    GoAway {
+        time_left_ms: Option<u64>,
+    },
+    UsageMetadata(LiveUsageMetadata),
+    Disconnected {
+        reason: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +438,121 @@ mod tests {
         let env_json = serde_json::to_string(&env).unwrap();
         let parsed_env: FollowUpEnvironment = serde_json::from_str(&env_json).unwrap();
         assert_eq!(parsed_env, env);
+    }
+
+    #[test]
+    fn live_voice_enums_and_wire_dtos_roundtrip() {
+        assert_eq!(VoiceTransportMode::default(), VoiceTransportMode::Cascade);
+        for mode in [VoiceTransportMode::Cascade, VoiceTransportMode::Live] {
+            assert_eq!(VoiceTransportMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(VoiceTransportMode::parse("invalid"), None);
+
+        for state in [
+            LiveSessionState::Disconnected,
+            LiveSessionState::Connecting,
+            LiveSessionState::Ready,
+            LiveSessionState::Listening,
+            LiveSessionState::Speaking,
+            LiveSessionState::Sleeping,
+            LiveSessionState::Reconnecting,
+            LiveSessionState::Fallback,
+        ] {
+            assert_eq!(LiveSessionState::parse(state.as_str()), Some(state));
+        }
+
+        assert_eq!(
+            serde_json::to_string(&LiveToolBehavior::Blocking).unwrap(),
+            "\"BLOCKING\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LiveToolBehavior::NonBlocking).unwrap(),
+            "\"NON_BLOCKING\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LiveToolScheduling::Interrupt).unwrap(),
+            "\"INTERRUPT\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LiveToolScheduling::WhenIdle).unwrap(),
+            "\"WHEN_IDLE\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LiveToolScheduling::Silent).unwrap(),
+            "\"SILENT\""
+        );
+
+        let decl = LiveFunctionDeclaration {
+            name: "delegate_task".into(),
+            description: "Run background agent task".into(),
+            parameters: Some(serde_json::json!({"type": "OBJECT"})),
+            behavior: Some(LiveToolBehavior::NonBlocking),
+        };
+        let decl_json = serde_json::to_string(&decl).unwrap();
+        assert!(decl_json.contains("\"NON_BLOCKING\""));
+        assert_eq!(
+            serde_json::from_str::<LiveFunctionDeclaration>(&decl_json).unwrap(),
+            decl
+        );
+
+        let resp = LiveToolResponse {
+            id: "call-1".into(),
+            name: "delegate_task".into(),
+            response: serde_json::json!({"ok": true}),
+            scheduling: Some(LiveToolScheduling::WhenIdle),
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert!(resp_json.contains("\"WHEN_IDLE\""));
+        assert_eq!(
+            serde_json::from_str::<LiveToolResponse>(&resp_json).unwrap(),
+            resp
+        );
+
+        let events = vec![
+            LiveSessionEvent::SetupComplete,
+            LiveSessionEvent::AudioChunk {
+                pcm_i16: vec![1, -2, 300],
+                sample_rate_hz: 24_000,
+            },
+            LiveSessionEvent::InputTranscription {
+                text: "你好".into(),
+                finished: true,
+            },
+            LiveSessionEvent::OutputTranscription {
+                text: "在的".into(),
+                finished: false,
+            },
+            LiveSessionEvent::TurnComplete,
+            LiveSessionEvent::Interrupted,
+            LiveSessionEvent::ToolCall(vec![LiveToolCall {
+                id: "tc-1".into(),
+                name: "open_app".into(),
+                args: serde_json::json!({"app": "Safari"}),
+            }]),
+            LiveSessionEvent::ToolCallCancellation(LiveToolCallCancellation {
+                ids: vec!["tc-1".into()],
+            }),
+            LiveSessionEvent::SessionResumptionUpdate {
+                new_handle: Some("h-123".into()),
+                resumable: true,
+            },
+            LiveSessionEvent::GoAway {
+                time_left_ms: Some(15_000),
+            },
+            LiveSessionEvent::UsageMetadata(LiveUsageMetadata {
+                prompt_token_count: 10,
+                response_token_count: 20,
+                total_token_count: 30,
+                cached_content_token_count: 4,
+            }),
+            LiveSessionEvent::Disconnected {
+                reason: "closed".into(),
+            },
+        ];
+        for ev in events {
+            let encoded = serde_json::to_string(&ev).unwrap();
+            let decoded: LiveSessionEvent = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, ev);
+        }
     }
 }

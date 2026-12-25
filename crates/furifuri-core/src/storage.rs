@@ -17,6 +17,7 @@ use crate::desktop::{BlobAttachment, OverlayRect};
 use crate::events::{ApprovalStatus, BlockMeta, BlockRole, ToolCallStatus, TurnFailureKind};
 use crate::patch_coalescer::{BlockKind, BlockSnapshot};
 use crate::protocol::{ApprovalPolicy, CancelPolicy, OutputSafetyMode};
+use crate::voice::VoiceTransportMode;
 
 /// Default Gemini API base URL.
 pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -54,6 +55,20 @@ pub const DEFAULT_FIRST_SENTENCE_MIN_CHARS: usize = 12;
 pub const MIN_FIRST_SENTENCE_MIN_CHARS: usize = 1;
 /// Default per-turn soft spoken character budget before switching to Tail Handoff.
 pub const DEFAULT_SPEECH_BUDGET_CHARS: usize = 120;
+/// Default Gemini Live full-duplex model identifier.
+pub const DEFAULT_LIVE_MODEL: &str = "gemini-live-1";
+/// Default Live idle sleep timeout in seconds before closing the warm WS and audio keepalive.
+pub const DEFAULT_LIVE_IDLE_SLEEP_SECS: u64 = 45;
+/// Minimum allowed Live idle sleep timeout in seconds.
+pub const MIN_LIVE_IDLE_SLEEP_SECS: u64 = 10;
+/// Maximum allowed Live idle sleep timeout in seconds.
+pub const MAX_LIVE_IDLE_SLEEP_SECS: u64 = 300;
+/// Default Live hands-free continuous silence timeout in seconds before exiting latch mode.
+pub const DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS: u64 = 18;
+/// Minimum allowed Live hands-free silence timeout in seconds.
+pub const MIN_LIVE_HANDS_FREE_SILENCE_SECS: u64 = 5;
+/// Maximum allowed Live hands-free silence timeout in seconds.
+pub const MAX_LIVE_HANDS_FREE_SILENCE_SECS: u64 = 60;
 /// Default AI companion display name persisted inside [`PersonaSettings`].
 pub const DEFAULT_COMPANION_NAME: &str = "Furifuri";
 /// Maximum Unicode scalar values allowed in [`PersonaSettings::companion_name`].
@@ -1321,6 +1336,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_live_model() -> String {
+    DEFAULT_LIVE_MODEL.to_owned()
+}
+
+fn default_live_idle_sleep_secs() -> u64 {
+    DEFAULT_LIVE_IDLE_SLEEP_SECS
+}
+
+fn default_live_hands_free_silence_secs() -> u64 {
+    DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS
+}
+
 /// Non-secret voice pipeline configuration persisted inside [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1345,6 +1372,18 @@ pub struct VoiceSettings {
     /// Enables a lightweight spoken status hint when model response takes >= 3.5s (max 1 per turn).
     #[serde(default = "default_true")]
     pub status_hints_enabled: bool,
+    /// Selected voice dialogue transport (`cascade` default vs experimental `live`).
+    #[serde(default)]
+    pub voice_transport_mode: VoiceTransportMode,
+    /// Model identifier used when `voice_transport_mode == VoiceTransportMode::Live`.
+    #[serde(default = "default_live_model")]
+    pub live_model: String,
+    /// Idle warm-standby timeout in seconds before Live closes its WebSocket and audio keepalive.
+    #[serde(default = "default_live_idle_sleep_secs")]
+    pub live_idle_sleep_secs: u64,
+    /// Continuous silence timeout in seconds before Live Tap-to-Latch hands-free exits to warm standby.
+    #[serde(default = "default_live_hands_free_silence_secs")]
+    pub live_hands_free_silence_secs: u64,
 }
 
 impl VoiceSettings {
@@ -1393,6 +1432,23 @@ impl VoiceSettings {
                 "speechBudgetChars must be greater than or equal to firstSentenceMinChars"
                     .to_owned(),
             );
+        }
+        if self.live_model.trim().is_empty() {
+            return Err("liveModel must not be empty".to_owned());
+        }
+        if !(MIN_LIVE_IDLE_SLEEP_SECS..=MAX_LIVE_IDLE_SLEEP_SECS)
+            .contains(&self.live_idle_sleep_secs)
+        {
+            return Err(format!(
+                "liveIdleSleepSecs must be within {MIN_LIVE_IDLE_SLEEP_SECS}..={MAX_LIVE_IDLE_SLEEP_SECS}"
+            ));
+        }
+        if !(MIN_LIVE_HANDS_FREE_SILENCE_SECS..=MAX_LIVE_HANDS_FREE_SILENCE_SECS)
+            .contains(&self.live_hands_free_silence_secs)
+        {
+            return Err(format!(
+                "liveHandsFreeSilenceSecs must be within {MIN_LIVE_HANDS_FREE_SILENCE_SECS}..={MAX_LIVE_HANDS_FREE_SILENCE_SECS}"
+            ));
         }
         Ok(())
     }
@@ -1449,6 +1505,19 @@ impl VoiceSettings {
         self.speech_budget_chars = self
             .speech_budget_chars
             .max(self.first_sentence_min_chars);
+        let live_model = self.live_model.trim();
+        self.live_model = if live_model.is_empty() {
+            DEFAULT_LIVE_MODEL.to_owned()
+        } else {
+            live_model.to_owned()
+        };
+        self.live_idle_sleep_secs = self
+            .live_idle_sleep_secs
+            .clamp(MIN_LIVE_IDLE_SLEEP_SECS, MAX_LIVE_IDLE_SLEEP_SECS);
+        self.live_hands_free_silence_secs = self.live_hands_free_silence_secs.clamp(
+            MIN_LIVE_HANDS_FREE_SILENCE_SECS,
+            MAX_LIVE_HANDS_FREE_SILENCE_SECS,
+        );
         self
     }
 }
@@ -1471,6 +1540,10 @@ impl Default for VoiceSettings {
             speech_budget_chars: DEFAULT_SPEECH_BUDGET_CHARS,
             hotwords_enabled: true,
             status_hints_enabled: true,
+            voice_transport_mode: VoiceTransportMode::Cascade,
+            live_model: DEFAULT_LIVE_MODEL.to_owned(),
+            live_idle_sleep_secs: DEFAULT_LIVE_IDLE_SLEEP_SECS,
+            live_hands_free_silence_secs: DEFAULT_LIVE_HANDS_FREE_SILENCE_SECS,
         }
     }
 }

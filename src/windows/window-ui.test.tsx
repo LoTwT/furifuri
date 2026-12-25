@@ -418,6 +418,24 @@ test("applyClientPatchBatch supports M1 ops, epoch/conversation mismatch resync,
       null,
     ),
   ).toBe("interrupt_turn_or_speech");
+  expect(
+    classifyEscapeAction(
+      {
+        ...idleProj,
+        axes: { ...idleProj.axes!, inputState: "vad_listening" },
+      },
+      null,
+    ),
+  ).toBe("interrupt_turn_or_speech");
+  expect(
+    classifyEscapeAction(
+      {
+        ...idleProj,
+        axes: { ...idleProj.axes!, inputState: "ptt_listening" },
+      },
+      null,
+    ),
+  ).toBe("interrupt_turn_or_speech");
   expect(classifyEscapeAction(idleProj, null)).toBe("fallback");
 });
 
