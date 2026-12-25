@@ -30,6 +30,8 @@ pub enum EarconKind {
     PttStop,
     /// Soft descending double-tone cue when PTT or playback is cancelled.
     Cancel,
+    /// Deterministic gentle attention chime when a tool approval card surfaces (never Live TTS).
+    ApprovalPrompt,
 }
 
 /// Monotonic consumer-ring sample span occupied by a [`PlaybackTag::Speech`] segment.
@@ -296,6 +298,8 @@ pub fn synthesize_earcon_pcm(kind: EarconKind, sample_rate_hz: u32) -> Vec<f32> 
         EarconKind::PttStop => (75u32, 659.25f32, 440.00f32, 1.5f32, 0.13f32),
         // Soft descending cancel cue (G4 -> D4)
         EarconKind::Cancel => (85u32, 392.00f32, 293.66f32, 1.25f32, 0.12f32),
+        // Deterministic attention chime (C5 -> G5 + fifth harmonic) for approval cards
+        EarconKind::ApprovalPrompt => (95u32, 523.25f32, 783.99f32, 1.5f32, 0.14f32),
     };
 
     let total_samples = ((rate * duration_ms as f32) / 1_000.0).round() as usize;
@@ -531,7 +535,12 @@ mod tests {
 
     #[test]
     fn synthesize_earcon_pcm_produces_bounded_click_free_waveforms() {
-        for kind in [EarconKind::PttStart, EarconKind::PttStop, EarconKind::Cancel] {
+        for kind in [
+            EarconKind::PttStart,
+            EarconKind::PttStop,
+            EarconKind::Cancel,
+            EarconKind::ApprovalPrompt,
+        ] {
             let pcm = synthesize_earcon_pcm(kind, 24_000);
             assert!(pcm.len() >= 1_500 && pcm.len() <= 2_500);
             assert!(pcm.first().copied().unwrap().abs() < 1e-4);

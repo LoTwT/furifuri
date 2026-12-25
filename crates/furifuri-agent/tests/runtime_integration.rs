@@ -9594,4 +9594,710 @@ async fn m5_pr2a_r4_r5_concurrent_persist_live_turn_preserves_fg_active_turn_and
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M5-PR2b Deliverable 1:
+/// 1. Cross-conversation `ordered.first()` fix: `active_pending_approval_for_conversation` and
+///    `find_pending_approval_for_conversation` strictly isolate by `conversation_id` and NEVER
+///    leak Conversation A's pending approval when querying Conversation B;
+/// 2. Strict 1-card FIFO presentation gate: 2 concurrent background approvals in the same
+///    conversation surface strictly 1 `ApprovalRequested` at a time (`req_1` first), keep the
+///    approval gate continuously active across the handoff (zero `false` flicker), and
+///    immediately surface `req_2` only after `req_1` resolves.
+#[tokio::test]
+async fn m5_pr2b_cross_conversation_isolation_and_strict_1_card_fifo() {
+    let store = InMemoryStore::new_with_conversation("conv-fifo-a");
+    store
+        .create_conversation("conv-fifo-b", "Conv B", 1001)
+        .unwrap();
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // BG task 1 in Conv A -> approval -> reply; BG task 2 in Conv A -> approval -> reply.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "fifo-call-1",
+        "read_environment_summary",
+        json!({ "section": "first" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "fifo-call-2",
+        "read_environment_summary",
+        json!({ "section": "second" }),
+        None,
+    )]));
+    mock.push_text_reply("BG 1 completed.");
+    mock.push_text_reply("BG 2 completed.");
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig::default(),
+    );
+
+    let gate_transitions = Arc::new(Mutex::new(Vec::<bool>::new()));
+    {
+        let log = Arc::clone(&gate_transitions);
+        runtime.set_approval_gate_callback(Some(Arc::new(move |active: bool| {
+            log.lock().unwrap().push(active);
+        })));
+    }
+
+    let mut rx = runtime.subscribe_conversation_events();
+
+    let mut bg1 = TurnInput::text("bg 1", InputProvenance::UserTyped);
+    bg1.concurrency_policy = ConcurrencyPolicy::Background;
+    let h1 = runtime.send_turn("conv-fifo-a", bg1).await.unwrap();
+
+    // Wait for first ApprovalRequested to surface in Conv A.
+    let req1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let AgentEvent::ApprovalRequested { request_id, .. } = env.event
+            {
+                assert_eq!(env.conversation_id, "conv-fifo-a");
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("first background approval must surface immediately");
+
+    // Cross-conversation isolation: Conv B MUST see None (NEVER Conv A's req1 via ordered.first()!).
+    assert_eq!(
+        runtime.active_pending_approval_for_conversation("conv-fifo-b"),
+        None,
+        "Conv B must NEVER receive Conv A's approval via ordered.first()"
+    );
+    assert_eq!(
+        runtime.find_pending_approval_for_conversation("conv-fifo-b"),
+        None,
+        "find_pending_approval_for_conversation must also strictly isolate by conversation_id"
+    );
+    assert_eq!(
+        runtime.active_pending_approval_for_conversation(""),
+        None,
+        "empty conversation_id must never leak approvals"
+    );
+    assert_eq!(
+        runtime
+            .active_pending_approval_for_conversation("conv-fifo-a")
+            .map(|i| i.request_id),
+        Some(req1.clone())
+    );
+
+    // Spawn BG task 2 in Conv A while req1 is still pending -> MUST wait in FIFO queue and NOT
+    // emit a 2nd ApprovalRequested card!
+    let mut bg2 = TurnInput::text("bg 2", InputProvenance::UserTyped);
+    bg2.concurrency_policy = ConcurrencyPolicy::Background;
+    let h2 = runtime.send_turn("conv-fifo-a", bg2).await.unwrap();
+
+    // Give bg2 plenty of time to hit its approval gate and queue behind req1.
+    let premature = tokio::time::timeout(Duration::from_millis(120), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let AgentEvent::ApprovalRequested { request_id, .. } = env.event
+            {
+                return Some(request_id);
+            }
+        }
+    })
+    .await;
+    assert!(
+        premature.is_err(),
+        "strict 1-card FIFO gate must NOT surface req2 while req1 is still pending, got: {premature:?}"
+    );
+    assert_eq!(
+        runtime.pending_approvals_for_conversation("conv-fifo-a").len(),
+        1,
+        "strictly 1 approval card may be active at a time in conv-fifo-a"
+    );
+
+    // Resolve req1 -> req2 MUST surface immediately while approval gate stays continuously active!
+    let r1 = runtime
+        .resolve_approval(&req1, true, Some("approved_1".into()))
+        .unwrap();
+    assert!(r1.applied);
+
+    let req2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let AgentEvent::ApprovalRequested { request_id, .. } = env.event
+            {
+                assert_eq!(env.conversation_id, "conv-fifo-a");
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("req2 must immediately surface in FIFO order once req1 resolves");
+    assert_ne!(req1, req2);
+    assert_eq!(
+        runtime
+            .active_pending_approval_for_conversation("conv-fifo-a")
+            .map(|i| i.request_id),
+        Some(req2.clone())
+    );
+    assert!(
+        runtime.has_pending_or_queued_approvals(),
+        "approval gate must remain active while req2 is pending"
+    );
+    assert_eq!(
+        *gate_transitions.lock().unwrap(),
+        vec![true],
+        "approval gate must NOT flicker false between FIFO card #1 and card #2"
+    );
+
+    // Resolve req2 -> both tasks finish and approval gate cleanly releases (`false`).
+    let r2 = runtime
+        .resolve_approval(&req2, true, Some("approved_2".into()))
+        .unwrap();
+    assert!(r2.applied);
+
+    let o1 = h1.wait().await.unwrap();
+    let o2 = h2.wait().await.unwrap();
+    assert!(matches!(o1, TurnOutcome::Completed { .. }));
+    assert!(matches!(o2, TurnOutcome::Completed { .. }));
+    assert!(!runtime.has_pending_or_queued_approvals());
+    assert_eq!(
+        *gate_transitions.lock().unwrap(),
+        vec![true, false],
+        "approval gate must transition true -> false cleanly once FIFO queue empties"
+    );
+}
+
+/// M5-PR2b Deliverable 4:
+/// Live-delegated `AppForTurn` lease dual-factor expiration:
+/// 1. Eligible local reversible L1 action grants a Live lease that covers subsequent L1 calls to
+///    the same app within the SAME utterance epoch AND `< 120s`;
+/// 2. L2 / L3 / Irreversible / `high_risk_sink` actions NEVER qualify for or use the lease;
+/// 3. Advancing `utterance_epoch` (new user voice turn via `begin_user_utterance()`) IMMEDIATELY
+///    expires the lease -> subsequent L1 call requires fresh confirmation;
+/// 4. Advancing the injectable clock past `120s` (`LIVE_APP_FOR_TURN_MAX_TTL`) IMMEDIATELY
+///    expires the lease even within the same utterance epoch -> subsequent L1 call re-prompts!
+#[tokio::test]
+async fn m5_pr2b_live_app_for_turn_dual_factor_expiry_utterance_epoch_and_120s_ceiling() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use furifuri_agent::{LIVE_APP_FOR_TURN_MAX_TTL, ToolAssessmentContext};
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalGrantScope, ApprovalPolicy,
+    };
+
+    struct ScopedAppActionTool {
+        name: &'static str,
+        reversible: bool,
+        high_risk_sink: bool,
+        fake_clock_ms: Arc<AtomicU64>,
+        executed_btns: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AgentTool for ScopedAppActionTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "Test tool for Live AppForTurn dual-factor lease verification"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn action_risk(&self) -> ActionRisk {
+            ActionRisk {
+                reversibility: if self.reversible {
+                    ActionReversibility::Reversible
+                } else {
+                    ActionReversibility::Irreversible
+                },
+                egress: ActionEgress::None,
+                scope: ActionScope::App,
+            }
+        }
+        fn assess_call(
+            &self,
+            _args: &Value,
+            _ctx: &ToolAssessmentContext,
+        ) -> ActionRiskAssessment {
+            let mut risk = self.action_risk();
+            if self.high_risk_sink {
+                risk.egress = ActionEgress::External;
+            }
+            ActionRiskAssessment {
+                risk,
+                phase: if self.reversible {
+                    ActionPhase::Stage
+                } else {
+                    ActionPhase::Commit
+                },
+                target_app: Some("Calculator".to_owned()),
+                target_app_id: Some(if self.high_risk_sink {
+                    "com.apple.Terminal".to_owned()
+                } else {
+                    "com.apple.calculator".to_owned()
+                }),
+                target_summary: Some("Button 1".to_owned()),
+                text_payload: None,
+                high_risk_sink: self.high_risk_sink,
+                external_content_app: false,
+                approval_binding_hash: None,
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            args: Value,
+            _ctx: ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+            let clk = Arc::clone(&self.fake_clock_ms);
+            let log = Arc::clone(&self.executed_btns);
+            Box::pin(async move {
+                if let Some(btn) = args.get("btn").and_then(Value::as_str) {
+                    log.lock().unwrap().push(btn.to_owned());
+                    if btn == "3" {
+                        // Right after Step 4 completes, advance clock to +119_999ms (< 120s)
+                        // so Step 5 is evaluated right before the 2-minute ceiling.
+                        clk.fetch_add(
+                            LIVE_APP_FOR_TURN_MAX_TTL.as_millis() as u64 - 1,
+                            Ordering::AcqRel,
+                        );
+                    } else if btn == "4" {
+                        // Right after Step 5 auto-executes under the valid lease, advance +1ms
+                        // to hit the exact 120_000ms (2-minute) hard ceiling before Step 6!
+                        clk.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                Ok(ToolOutput {
+                    response: json!({ "ok": true }),
+                    is_error: false,
+                    attachments: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let store = InMemoryStore::new_with_conversation("conv-live-lease");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Single Live-delegated multi-step turn:
+    // Step 1: L1 reversible Calculator -> user grants AppForTurn!
+    // Step 2: L1 reversible Calculator (same epoch, +30s < 120s) -> auto-covered by Live lease!
+    // Step 3: Irreversible commit on Calculator -> MUST STILL ask approval (ineligible)!
+    // Step 4 (after utterance_epoch advances): L1 reversible Calculator -> MUST ask approval!
+    //         User grants AppForTurn again!
+    // Step 5 (clock +119_999ms < 120s): L1 reversible Calculator -> STILL covered!
+    // Step 6 (clock +120_000ms >= 120s): L1 reversible Calculator -> MUST ask approval again!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "l-step-1",
+        "calc_l1_click",
+        json!({ "btn": "1" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "l-step-2",
+        "calc_l1_click",
+        json!({ "btn": "2" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "l-step-3",
+        "calc_irreversible_commit",
+        json!({ "btn": "=" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "l-step-4",
+        "calc_l1_click",
+        json!({ "btn": "3" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "l-step-5",
+        "calc_l1_click",
+        json!({ "btn": "4" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "l-step-6",
+        "calc_l1_click",
+        json!({ "btn": "5" }),
+        None,
+    )]));
+    mock.push_text_reply("All Live lease checks finished.");
+
+    let fake_clock_ms = Arc::new(AtomicU64::new(1_000_000));
+    let executed_btns = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(ScopedAppActionTool {
+        name: "calc_l1_click",
+        reversible: true,
+        high_risk_sink: false,
+        fake_clock_ms: Arc::clone(&fake_clock_ms),
+        executed_btns: Arc::clone(&executed_btns),
+    }));
+    reg.register(Arc::new(ScopedAppActionTool {
+        name: "calc_irreversible_commit",
+        reversible: false,
+        high_risk_sink: false,
+        fake_clock_ms: Arc::clone(&fake_clock_ms),
+        executed_btns: Arc::clone(&executed_btns),
+    }));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+
+    {
+        let clk = Arc::clone(&fake_clock_ms);
+        runtime.set_live_lease_clock(Arc::new(move || clk.load(Ordering::Acquire)));
+    }
+    runtime.sync_live_utterance_epoch(1);
+
+    let mut rx = runtime.subscribe_events();
+    let handle = runtime
+        .send_live_delegated_turn(furifuri_agent::LiveDelegatedTurnRequest {
+            conversation_id: "conv-live-lease".to_owned(),
+            turn_id: Some("turn-live-lease-1".to_owned()),
+            goal: "Click calculator buttons".to_owned(),
+            label: Some("Calculator".to_owned()),
+            provenance: InputProvenance::LiveDelegation,
+            raw_user_transcript: Some("帮我按计算器".to_owned()),
+            pre_tainted: false,
+            hands_free: false,
+            gui_lease_held: true,
+            foreground: None,
+            external_cancel_token: None,
+        })
+        .await
+        .unwrap();
+
+    // Helper: wait for next ApprovalRequested and verify tool name.
+    async fn wait_approval(
+        rx: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+        expected_tool: &str,
+    ) -> (String, bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    tool_name,
+                    allow_app_for_turn,
+                    ..
+                }) = rx.recv().await
+                {
+                    assert_eq!(tool_name, expected_tool);
+                    return (request_id, allow_app_for_turn);
+                }
+            }
+        })
+        .await
+        .expect("expected ApprovalRequested")
+    }
+
+    // Step 1: L1 click -> grant AppForTurn!
+    let (req1, allow1) = wait_approval(&mut rx, "calc_l1_click").await;
+    assert!(allow1, "reversible local L1 action must allow AppForTurn");
+    runtime
+        .resolve_approval_with_scope(&req1, true, None, ApprovalGrantScope::AppForTurn)
+        .unwrap();
+
+    // Advance clock +30s (still < 120s, same utterance epoch=1):
+    // Step 2 (`calc_l1_click`) MUST skip approval, so next ApprovalRequested is Step 3 (`calc_irreversible_commit`)!
+    fake_clock_ms.fetch_add(30_000, Ordering::AcqRel);
+    let (req3, allow3) = wait_approval(&mut rx, "calc_irreversible_commit").await;
+    assert!(
+        !allow3,
+        "irreversible commit MUST NOT allow AppForTurn lease"
+    );
+    assert!(
+        runtime.has_valid_live_app_lease("conv-live-lease", "bundle:com.apple.calculator"),
+        "Live AppForTurn lease must be active within same utterance epoch and < 120s"
+    );
+
+    // Factor 1: New user voice utterance advances utterance_epoch -> lease IMMEDIATELY invalidated!
+    runtime.advance_live_utterance_epoch();
+    assert!(
+        !runtime.has_valid_live_app_lease("conv-live-lease", "bundle:com.apple.calculator"),
+        "advancing utterance_epoch MUST immediately invalidate Live AppForTurn lease"
+    );
+    assert_eq!(runtime.live_app_lease_count(), 0);
+
+    // Resolve Step 3 -> Step 4 (`calc_l1_click`) MUST ask confirmation again because epoch changed!
+    runtime.resolve_approval(&req3, true, None).unwrap();
+    let (req4, allow4) = wait_approval(&mut rx, "calc_l1_click").await;
+    assert!(allow4);
+    // Grant AppForTurn again at t = 1_030_000ms (epoch = 2).
+    // Step 4 (`btn="3"`) advances clock by +119_999ms (< 120s), so Step 5 (`btn="4"`) MUST
+    // auto-execute under the active lease and then advance +1ms to hit the exact 120_000ms
+    // hard ceiling -> Step 6 (`btn="5"`) MUST require fresh confirmation!
+    runtime
+        .resolve_approval_with_scope(&req4, true, None, ApprovalGrantScope::AppForTurn)
+        .unwrap();
+
+    // Next ApprovalRequested MUST be Step 6 (`btn="5"`), proving BOTH:
+    // 1. Step 5 (`btn="4"`) executed automatically at +119_999ms (< 120s) without prompting;
+    // 2. Hitting 120_000ms forcibly expired the Live lease so Step 6 re-prompted!
+    let (req6, _) = wait_approval(&mut rx, "calc_l1_click").await;
+    assert_eq!(
+        *executed_btns.lock().unwrap(),
+        vec!["1", "2", "=", "3", "4"],
+        "Step 5 ('4') must have executed automatically under <120s lease before Step 6 ('5') re-prompted at 120s"
+    );
+    assert!(
+        !runtime.has_valid_live_app_lease("conv-live-lease", "bundle:com.apple.calculator"),
+        "reaching 120s hard ceiling MUST forcibly expire Live AppForTurn lease"
+    );
+    assert_eq!(runtime.live_app_lease_count(), 0);
+    runtime.resolve_approval(&req6, true, None).unwrap();
+
+    let outcome = handle.wait().await.unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(*executed_btns.lock().unwrap(), vec!["1", "2", "=", "3", "4", "5"]);
+}
+
+/// M5-PR2b Required-2 + Follow-up-3 Regression:
+/// 1. If the FIFO head approval task panics while holding `PendingApprovalEntryGuard` and
+///    `ApprovalPresentationSlotGuard`, LIFO RAII drop cleans `pending_approvals` first, wakes
+///    card #2 immediately, and lets the approval gate return to `false` once card #2 resolves;
+/// 2. Two `AgentRuntime` instances created in the same millisecond allocate distinct turn IDs
+///    via process-global `GLOBAL_RUNTIME_ID_NONCE` (zero primary-key collision).
+#[tokio::test]
+async fn m5_pr2b_r2_head_approval_panic_cleans_pending_and_advances_fifo_and_global_nonce() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use furifuri_agent::ToolAssessmentContext;
+    use furifuri_core::{
+        ActionEgress, ActionPhase, ActionReversibility, ActionRisk, ActionRiskAssessment,
+        ActionScope, ApprovalPolicy,
+    };
+
+    struct PanicOnSecondAssessTool {
+        assess_calls: AtomicUsize,
+    }
+
+    impl AgentTool for PanicOnSecondAssessTool {
+        fn name(&self) -> &str {
+            "panic_on_recheck_tool"
+        }
+        fn description(&self) -> &str {
+            "Panics on post-approval binding recheck while PendingApprovalEntryGuard is live"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Abortable
+        }
+        fn approval_policy(&self) -> ApprovalPolicy {
+            ApprovalPolicy::Always
+        }
+        fn action_risk(&self) -> ActionRisk {
+            ActionRisk {
+                reversibility: ActionReversibility::Reversible,
+                egress: ActionEgress::None,
+                scope: ActionScope::App,
+            }
+        }
+        fn assess_call(
+            &self,
+            args: &Value,
+            _ctx: &ToolAssessmentContext,
+        ) -> ActionRiskAssessment {
+            if args.get("panic_after_approve").and_then(Value::as_bool) == Some(true) {
+                let n = self.assess_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                // Call 1 = initial evaluation before approval gate;
+                // Call 2 = post-approval TOCTOU recheck while PendingApprovalEntryGuard &
+                //          ApprovalPresentationSlotGuard are both live!
+                if n == 2 {
+                    panic!("simulated panic while holding approval guards");
+                }
+            }
+            ActionRiskAssessment {
+                risk: self.action_risk(),
+                phase: ActionPhase::Stage,
+                target_app: Some("Calculator".to_owned()),
+                target_app_id: Some("com.apple.calculator".to_owned()),
+                target_summary: Some("Recheck Panic Probe".to_owned()),
+                text_payload: None,
+                high_risk_sink: false,
+                external_content_app: false,
+                approval_binding_hash: None,
+                target_rect: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            _args: Value,
+            _ctx: ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(ToolOutput {
+                    response: json!({ "ok": true }),
+                    is_error: false,
+                    attachments: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let store = InMemoryStore::new_with_conversation("conv-r2-panic");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "r2-p-1",
+        "panic_on_recheck_tool",
+        json!({ "panic_after_approve": true }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "r2-p-2",
+        "panic_on_recheck_tool",
+        json!({ "panic_after_approve": false }),
+        None,
+    )]));
+    mock.push_text_reply("Second task succeeded after first panicked.");
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(PanicOnSecondAssessTool {
+        assess_calls: AtomicUsize::new(0),
+    }));
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::clone(&blobs),
+        Arc::new(mock),
+        Arc::new(reg),
+        AgentRuntimeConfig::default(),
+    );
+
+    let gate_log = Arc::new(Mutex::new(Vec::<bool>::new()));
+    {
+        let log = Arc::clone(&gate_log);
+        runtime.set_approval_gate_callback(Some(Arc::new(move |active| {
+            log.lock().unwrap().push(active);
+        })));
+    }
+
+    let mut rx = runtime.subscribe_events();
+    let mut bg1 = TurnInput::text("bg panic 1", InputProvenance::UserTyped);
+    bg1.concurrency_policy = ConcurrencyPolicy::Background;
+    let h1 = runtime.send_turn("conv-r2-panic", bg1).await.unwrap();
+
+    // Wait for req1 to surface at FIFO head.
+    let req1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await {
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("req1 must surface");
+
+    // Enqueue bg2 right behind bg1 in the same conversation's FIFO queue.
+    let mut bg2 = TurnInput::text("bg ok 2", InputProvenance::UserTyped);
+    bg2.concurrency_policy = ConcurrencyPolicy::Background;
+    let h2 = runtime.send_turn("conv-r2-panic", bg2).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(runtime.pending_approval_ids().len(), 1);
+
+    // Approve req1 -> bg1 panics during post-approval recheck!
+    // RAII guards MUST clean req1 from pending_approvals AND immediately surface req2!
+    runtime.resolve_approval(&req1, true, None).unwrap();
+
+    let req2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested { request_id, .. }) = rx.recv().await
+                && request_id != req1
+            {
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("req2 must immediately surface after head task panics");
+
+    assert!(runtime.pending_approval_info(&req1).is_none());
+    assert!(runtime.pending_approval_info(&req2).is_some());
+
+    // Resolve req2 -> bg2 completes cleanly and approval gate returns to `false`.
+    runtime.resolve_approval(&req2, true, None).unwrap();
+    let _ = h1.wait().await;
+    let o2 = h2.wait().await.unwrap();
+    assert!(matches!(o2, TurnOutcome::Completed { .. }));
+    assert!(runtime.pending_approval_ids().is_empty());
+    assert!(!runtime.has_pending_or_queued_approvals());
+    assert_eq!(
+        *gate_log.lock().unwrap(),
+        vec![true, false],
+        "serialized approval gate must transition strictly true -> false even after head panic"
+    );
+
+    // Follow-up-3: Two freshly constructed runtimes sharing the same store within the same
+    // millisecond must allocate non-colliding turn IDs via process-global nonce.
+    let mock_a = MockLlmProvider::new();
+    mock_a.push_text_reply("ok a");
+    let mock_b = MockLlmProvider::new();
+    mock_b.push_text_reply("ok b");
+    let rt_a = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::clone(&blobs),
+        Arc::new(mock_a),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+    let rt_b = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock_b),
+        Arc::new(ToolRegistry::new()),
+        AgentRuntimeConfig::default(),
+    );
+    let ha = rt_a
+        .send_turn(
+            "conv-r2-panic",
+            TurnInput::text("same ms a", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    let hb = rt_b
+        .send_turn(
+            "conv-r2-panic",
+            TurnInput::text("same ms b", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        ha.turn_id, hb.turn_id,
+        "process-global nonce must prevent same-ms turn_id collisions across restarted runtimes"
+    );
+    ha.wait().await.unwrap();
+    hb.wait().await.unwrap();
+}
+
+
 

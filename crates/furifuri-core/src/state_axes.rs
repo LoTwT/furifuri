@@ -230,6 +230,8 @@ pub fn upsert_background_task(
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub task_id: String,
+    #[serde(default)]
+    pub conversation_id: String,
     pub label: String,
     pub progress: Option<u8>,
     #[serde(default)]

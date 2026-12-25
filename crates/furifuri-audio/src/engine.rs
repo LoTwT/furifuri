@@ -471,6 +471,22 @@ impl AudioEngine {
         }
     }
 
+    /// Invokes the currently registered [`CaptureFrameSink`] directly with a synthetic
+    /// 10 ms frame (enabling deterministic end-to-end verification of lock-free
+    /// `CaptureFrameSink` gating without real OS microphone hardware).
+    #[doc(hidden)]
+    pub fn dispatch_capture_frame(&self, frame: &CaptureFrame) {
+        let sink = self
+            .shared
+            .capture_sink
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(sink) = sink {
+            sink(frame);
+        }
+    }
+
     /// Reads the latest 20–30 Hz audio meter snapshot.
     pub fn meter_snapshot(&self) -> AudioMeterSnapshot {
         self.shared.meter_bus.latest()

@@ -496,6 +496,7 @@ export function findPendingCapsuleApproval(
 ): PendingCapsuleApproval | null {
   const axes = projection.axes;
   const blocks = projection.blocks ?? [];
+  const activeConvId = projection.conversationId?.trim() ?? "";
 
   const findApprovalBlockById = (requestId: string): JsBlockSnapshot | null => {
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
@@ -536,6 +537,12 @@ export function findPendingCapsuleApproval(
 
   const bgTasks = axes?.backgroundTasks ?? [];
   for (const task of bgTasks) {
+    const taskConvId = task.conversationId?.trim() ?? "";
+    // Required-1: Never synthesize a degraded approval card from a foreign or unattributed
+    // background task when an active conversation is hydrated.
+    if (activeConvId.length > 0 && taskConvId !== activeConvId) {
+      continue;
+    }
     const reqId = task.pendingApprovalId?.trim() ?? "";
     const status = (task.status ?? "").toLowerCase();
     if (reqId.length > 0 || status === "awaiting_approval") {
@@ -563,7 +570,7 @@ export function findPendingCapsuleApproval(
     }
   }
 
-  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+  for (let i = 0; i < blocks.length; i += 1) {
     const b = blocks[i];
     if (b.meta?.metaType !== "approval") continue;
     const reqId = b.meta.requestId?.trim() ?? "";
