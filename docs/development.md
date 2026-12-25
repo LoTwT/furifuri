@@ -204,7 +204,7 @@ cargo test -p furifuri-desktop --locked && cargo test -p furifuri-agent --locked
 cargo test -p furifuri-native live_ --locked
 
 # 5. 双平台无头 M5 E2E 套件（Live 引擎设置、后台任务投影、1-Card FIFO 审批铁壁、Capsule 420×232 布局护栏）
-nsh test src/windows/m5-live-settings-e2e.test.tsx src/windows/m5-background-tasks-e2e.test.tsx src/windows/m5-approval-ironwall-e2e.test.tsx src/windows/m5-live-full-e2e.test.tsx
+for f in src/windows/m5-live-settings-e2e.test.tsx src/windows/m5-background-tasks-e2e.test.tsx src/windows/m5-approval-ironwall-e2e.test.tsx src/windows/m5-live-full-e2e.test.tsx; do nsh test "$f"; done
 ```
 
 - **两档全局权限与 `run_ui_sequence` 约定**：`DesktopSettings.approval_mode` 默认 `strict`；切为 `relaxed` 后仅对非外部内容本地原生应用的非破坏性步骤放宽确认，浏览器/IM/邮件/WebView 及 `AXWebArea` 仍强制确认；`run_ui_sequence` 支持 `1..=8` 步并按 `ui_action_weight` 扣减 `DEFAULT_MAX_UI_ACTIONS_PER_TURN = 16` 加权配额。

@@ -1252,6 +1252,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                 return;
             }
             st.approval_paused = false;
+            let was_awaiting_drain = st.awaiting_playback_drain;
             st.clear_playback_drain_wait();
             release_old_turn_barge_in_gate(st);
             st.turn_epoch = ctx.deps.audio.playback_epoch();
@@ -1259,7 +1260,10 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             ctx.capturing_live.store(false, Ordering::Release);
-            if !st.server_turn_in_flight && !ctx.deps.audio.playback_cursor().is_playing {
+            if was_awaiting_drain
+                && !st.server_turn_in_flight
+                && !ctx.deps.audio.playback_cursor().is_playing
+            {
                 let conv_id = ctx.active_conv_id();
                 if !conv_id.is_empty() {
                     ctx.deps
@@ -4678,6 +4682,47 @@ mod tests {
                 })
                 .await
             );
+
+            // --- Part C (Required-R2-1): ApprovalResume when !was_awaiting_drain MUST NOT
+            // clobber Cascade SpeechAxis::Synthesizing or emit a spurious SpeechStopped ---
+            let mut ev_rx = fx.runtime.subscribe_events();
+            fx.coordinator.enter_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        if matches!(ev, AgentEvent::SpeechStopped { .. }) {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await,
+                "ApprovalPause should process and emit SpeechStopped before resuming"
+            );
+            // Drain any remaining pause events, then simulate Cascade TTS synthesis starting.
+            while ev_rx.try_recv().is_ok() {}
+            fx.runtime
+                .update_speech_axis("conv-live-1", SpeechAxis::Synthesizing);
+            fx.coordinator.exit_approval_pause();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!fx.coordinator.is_approval_paused());
+            assert_eq!(
+                fx.runtime.state_axes().speech,
+                SpeechAxis::Synthesizing,
+                "ApprovalResume without awaiting_playback_drain must not overwrite Cascade Synthesizing"
+            );
+            let mut spurious_speech_stopped = false;
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, AgentEvent::SpeechStopped { .. }) {
+                    spurious_speech_stopped = true;
+                }
+            }
+            assert!(
+                !spurious_speech_stopped,
+                "ApprovalResume without awaiting_playback_drain must not emit spurious SpeechStopped"
+            );
+            fx.runtime
+                .update_speech_axis("conv-live-1", SpeechAxis::Silent);
 
             fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
             server_task.abort();

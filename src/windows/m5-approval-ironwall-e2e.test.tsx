@@ -164,7 +164,9 @@ for (const platform of ["macos", "windows"] as const) {
           activePending.length === 1 &&
           activePending[0].meta?.requestId === secondReqId &&
           app.shows("id:capsule-approval-card") &&
-          app.shows("FIFO-CARD-TWO")
+          app.shows("FIFO-CARD-TWO") &&
+          !app.shows("FIFO-CARD-ONE") &&
+          !app.shows("处理中…")
         );
       });
 
