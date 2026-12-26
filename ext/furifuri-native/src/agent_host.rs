@@ -3800,10 +3800,12 @@ impl AgentHost {
                 .unwrap_or_else(|p| p.into_inner())
                 .active_conversation_id
                 .clone();
-            if !self.voice().status().stt_active {
+            if !self.voice().status().stt_active && !self.live_coordinator.is_capturing_live() {
                 self.runtime.update_input_axis(&conv_id, InputAxis::Off);
-                if !self.voice_mock_mode.load(Ordering::Acquire) && self.audio.is_capturing() {
+                if !self.voice_mock_mode.load(Ordering::Acquire) {
                     let audio = Arc::clone(&self.audio);
+                    let live = Arc::clone(&self.live_coordinator);
+                    let lock = Arc::clone(&self.capture_lifecycle_lock);
                     let handle_opt = self
                         .tokio_rt
                         .lock()
@@ -3812,7 +3814,10 @@ impl AgentHost {
                         .map(|rt| rt.handle().clone());
                     if let Some(handle) = handle_opt {
                         handle.spawn_blocking(move || {
-                            let _ = audio.stop_capture();
+                            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if !live.is_capturing_live() && audio.is_capturing() {
+                                let _ = audio.stop_capture();
+                            }
                         });
                     }
                 }
