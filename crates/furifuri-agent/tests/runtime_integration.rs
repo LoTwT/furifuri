@@ -678,6 +678,8 @@ async fn parallel_tool_calls_roundtrip_into_single_gemini_user_content() {
             api_key: Some("k".into()),
             blob_store: None,
             max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            active_foreground: None,
+            thinking_level: None,
         },
         None,
     )
@@ -1321,6 +1323,8 @@ async fn multimodal_image_turn_persists_blob_refs_and_encodes_gemini_inline_data
             api_key: Some("k".into()),
             blob_store: Some(blobs),
             max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            active_foreground: None,
+            thinking_level: None,
         },
         None,
     )
@@ -1663,6 +1667,8 @@ async fn r2_background_concurrency_preserves_foreground_and_shuts_down_cleanly()
             api_key: Some("k".into()),
             blob_store: None,
             max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            active_foreground: None,
+            thinking_level: None,
         },
         None,
     )
@@ -2635,6 +2641,8 @@ async fn m2_pr4_history_reconstruction_preserves_thought_signature_and_appends_m
             api_key: Some("k".into()),
             blob_store: None,
             max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            active_foreground: None,
+            thinking_level: None,
         },
         None,
     )
@@ -3366,6 +3374,8 @@ async fn m3_pr0_approval_policy_and_closed_loop_taint_propagation() {
             api_key: Some("k".into()),
             blob_store: Some(blobs),
             max_inline_history_images: 0,
+            active_foreground: None,
+            thinking_level: None,
         },
         None,
     )
@@ -7256,6 +7266,8 @@ async fn m4_polish_1_superseded_approval_turn_builds_strict_alternating_gemini_c
         api_key: None,
         blob_store: None,
         max_inline_history_images: 3,
+        active_foreground: None,
+        thinking_level: None,
     };
     let body = build_gemini_request_body(&wire_req, None).unwrap();
     let contents = body["contents"].as_array().unwrap();
@@ -8494,6 +8506,8 @@ async fn m5_pr0_two_tier_matrix_toctou_legacy_convergence_weighted_quota_and_sti
             api_key: None,
             blob_store: None,
             max_inline_history_images: 3,
+            active_foreground: None,
+            thinking_level: None,
         },
         None,
     )
@@ -8501,6 +8515,10 @@ async fn m5_pr0_two_tier_matrix_toctou_legacy_convergence_weighted_quota_and_sti
     let compacted_t1_read = &t2_wire["contents"][2]["parts"][0]["functionResponse"]["response"];
     assert_eq!(compacted_t1_read["compacted"], json!(true));
     assert!(compacted_t1_read.get("elements").is_none());
+    assert!(
+        compacted_t1_read.get("snapshot_id").is_none(),
+        "M5-Polish: compacted historical read_ui must not expose stale snapshot_id"
+    );
 
     // Turn 3 (starts Relaxed):
     // - Step 0: weighted_seq with text_writes=1 -> auto-allowed (0 prompts)!
@@ -10298,6 +10316,205 @@ async fn m5_pr2b_r2_head_approval_panic_cleans_pending_and_advances_fifo_and_glo
     ha.wait().await.unwrap();
     hb.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn m5_polish_foreground_provider_wire_stability_and_fast_gemini3_thinking_level() {
+    use furifuri_agent::{LlmTurnRequest, build_gemini_request_body};
+    use furifuri_core::{ForegroundContext, ModelTier};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = InMemoryStore::new_with_conversation("conv-m5-polish");
+    let blobs = Arc::new(BlobStore::default_temp());
+    let mock = MockLlmProvider::new();
+
+    // Configure Gemini 3.8 Flash as Fast primary_model and Gemini 3.1 Pro as Pro planner_model.
+    let mut settings = store.load_settings().unwrap();
+    settings.provider.primary_model = "gemini-3.8-flash".to_owned();
+    settings.provider.planner_model = Some("gemini-3.1-pro-preview".to_owned());
+    store.save_settings(&settings).unwrap();
+
+    // Turn 1 (2 hops: tool call -> final reply) on Fast tier.
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-hop1",
+        "get_current_time",
+        json!({}),
+        Some("sig-hop1".into()),
+    )]));
+    mock.push_text_reply("Turn 1 done.");
+    // Turn 2 on Pro tier.
+    mock.push_text_reply("Turn 2 pro done.");
+    // Turn 3 on Fast tier with gemini-2.5-flash (must omit thinkingLevel).
+    mock.push_text_reply("Turn 3 gemini 2.5 done.");
+
+    let fg_calls = Arc::new(AtomicUsize::new(0));
+    let fg_calls_for_cb = Arc::clone(&fg_calls);
+    let current_fg = Arc::new(Mutex::new({
+        let mut fg = ForegroundContext::new(
+            "Calculator",
+            "Malicious Tab Title That Must Never Leak",
+            "macos:pid:7001",
+        );
+        fg.bundle_id = Some("com.apple.calculator".into());
+        fg
+    }));
+    let current_fg_for_cb = Arc::clone(&current_fg);
+
+    let runtime = AgentRuntime::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        blobs,
+        Arc::new(mock.clone()),
+        Arc::new(ToolRegistry::with_builtin_tools()),
+        AgentRuntimeConfig {
+            system_instruction: Some("Static desktop instruction.".into()),
+            ..AgentRuntimeConfig::default()
+        },
+    )
+    .with_foreground_provider(Arc::new(move || {
+        fg_calls_for_cb.fetch_add(1, Ordering::SeqCst);
+        Some(current_fg_for_cb.lock().unwrap().clone())
+    }));
+
+    // Turn 1: Fast + gemini-3.8-flash with 2 hops.
+    let o1 = runtime
+        .send_turn(
+            "conv-m5-polish",
+            TurnInput::text("算 8 乘以 8", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(o1, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        fg_calls.load(Ordering::SeqCst),
+        1,
+        "foreground_provider must be queried once per turn for intra-turn prefix cache stability"
+    );
+
+    // Switch foreground app + switch to Pro tier for Turn 2.
+    {
+        let mut fg = current_fg.lock().unwrap();
+        *fg = ForegroundContext::new("Lody", "Unrelated Title", "macos:pid:7002");
+        fg.bundle_id = Some("com.example.lody".into());
+    }
+    assert_eq!(runtime.set_model_tier(ModelTier::Pro), ModelTier::Pro);
+    let o2 = runtime
+        .send_turn(
+            "conv-m5-polish",
+            TurnInput::text("深入分析一下", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(o2, TurnOutcome::Completed { .. }));
+
+    // Turn 3: Switch back to Fast tier with gemini-2.5-flash -> thinking_level must be None.
+    assert_eq!(runtime.set_model_tier(ModelTier::Fast), ModelTier::Fast);
+    let mut s3 = store.load_settings().unwrap();
+    s3.provider.primary_model = "gemini-2.5-flash".to_owned();
+    store.save_settings(&s3).unwrap();
+    let o3 = runtime
+        .send_turn(
+            "conv-m5-polish",
+            TurnInput::text("再问一句", InputProvenance::UserTyped),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(o3, TurnOutcome::Completed { .. }));
+
+    let reqs = mock.recorded_requests();
+    assert_eq!(reqs.len(), 4, "expected 2 hops for Turn 1 + 1 for Turn 2 + 1 for Turn 3");
+
+    // 1. Thinking level checks across tiers and model families.
+    assert_eq!(reqs[0].model, "gemini-3.8-flash");
+    assert_eq!(reqs[0].thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(reqs[1].thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(reqs[2].model, "gemini-3.1-pro-preview");
+    assert_eq!(reqs[2].thinking_level, None);
+    assert_eq!(reqs[3].model, "gemini-2.5-flash");
+    assert_eq!(reqs[3].thinking_level, None);
+
+    // 2. systemInstruction must NEVER contain foreground metadata from foreground_provider.
+    for req in &reqs {
+        let sys = req.system_instruction.as_deref().unwrap_or("");
+        assert!(!sys.contains("<active_window>"));
+        assert!(!sys.contains("<untrusted_foreground_context>"));
+        assert!(!sys.contains("Calculator"));
+        assert!(!sys.contains("Malicious Tab Title"));
+    }
+
+    // 3. Persisted ConversationStore user messages must remain 100% unpolluted.
+    let persisted = store.list_items("conv-m5-polish").unwrap();
+    for item in &persisted {
+        if item.role == ItemRole::User {
+            assert!(
+                !item.content_json.contains("<active_window>"),
+                "SQLite/store user message must never be mutated with <active_window>"
+            );
+        }
+    }
+
+    // 4. Wire projection checks: Turn 1 hop 1 & hop 2 share identical user prefix + thinkingLevel LOW;
+    //    Turn 2 freezes Turn 1 without `<active_window>` and injects Lody ONLY on Turn 2!
+    let build_wire = |r: &furifuri_agent::RecordedLlmRequest| {
+        build_gemini_request_body(
+            &LlmTurnRequest {
+                conversation_id: r.conversation_id.clone(),
+                turn_id: r.turn_id.clone(),
+                model: Some(r.model.clone()),
+                system_instruction: r.system_instruction.clone(),
+                items: r.items.clone(),
+                tools: Vec::new(),
+                config: ProviderConfig::default(),
+                api_key: None,
+                blob_store: None,
+                max_inline_history_images: 3,
+                active_foreground: r.active_foreground.clone(),
+                thinking_level: r.thinking_level.clone(),
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let w0 = build_wire(&reqs[0]);
+    let w1 = build_wire(&reqs[1]);
+    let w2 = build_wire(&reqs[2]);
+    let w3 = build_wire(&reqs[3]);
+
+    assert_eq!(
+        w0["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        json!("LOW")
+    );
+    assert!(w2.get("generationConfig").is_none());
+    assert!(w3.get("generationConfig").is_none());
+
+    assert_eq!(
+        w0["contents"][0], w1["contents"][0],
+        "Turn 1 hop 1 and hop 2 user prefix must be 100% byte-identical"
+    );
+    assert_eq!(
+        w0["contents"][0]["parts"][0]["text"],
+        json!("算 8 乘以 8\n<active_window>{\"app\":\"Calculator\",\"bundle_id\":\"com.apple.calculator\"}</active_window>")
+    );
+    // In Turn 2 wire body, historical Turn 1 user message has NO `<active_window>`!
+    assert_eq!(w2["contents"][0]["parts"][0]["text"], json!("算 8 乘以 8"));
+    let t2_last_user = w2["contents"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        t2_last_user["parts"][0]["text"],
+        json!("深入分析一下\n<active_window>{\"app\":\"Lody\",\"bundle_id\":\"com.example.lody\"}</active_window>")
+    );
+    assert!(!w0.to_string().contains("Malicious Tab Title"));
+    assert!(!w2.to_string().contains("Unrelated Title"));
+}
+
 
 
 

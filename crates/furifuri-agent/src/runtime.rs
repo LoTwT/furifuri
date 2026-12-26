@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
 use crate::gemini::{
-    DEFAULT_MAX_INLINE_HISTORY_IMAGES, select_inline_history_image_slots,
+    DEFAULT_MAX_INLINE_HISTORY_IMAGES, resolve_thinking_level, select_inline_history_image_slots,
 };
 use crate::gui_lease::{ConversationTaintState, SharedGuiLease};
 use crate::provider::{
@@ -971,9 +971,14 @@ struct BackgroundTaskControl {
     closed_rx: watch::Receiver<Option<InterruptSummary>>,
 }
 
+/// Callback invoked once per turn to obtain read-only OS foreground application metadata
+/// (`app_name` / `bundle_id`) for cache-friendly `<active_window>` wire projection.
+pub type ForegroundProvider = Arc<dyn Fn() -> Option<ForegroundContext> + Send + Sync>;
+
 struct RuntimeInner {
     store: Arc<dyn ConversationStore>,
     memory_store: Mutex<Option<Arc<dyn MemoryStore>>>,
+    foreground_provider: Mutex<Option<ForegroundProvider>>,
     settings: Arc<dyn SettingsStore>,
     secrets: Arc<dyn SecretStore>,
     blobs: Arc<BlobStore>,
@@ -1560,6 +1565,7 @@ impl AgentRuntime {
             inner: Arc::new(RuntimeInner {
                 store,
                 memory_store: Mutex::new(None),
+                foreground_provider: Mutex::new(None),
                 settings,
                 secrets,
                 blobs,
@@ -1598,6 +1604,18 @@ impl AgentRuntime {
             .memory_store
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(memory_store);
+        self
+    }
+
+    /// Attaches a read-only OS [`ForegroundProvider`] queried once at the start of each turn
+    /// to supply app-level `<active_window>` metadata on the current turn's wire projection
+    /// (without mutating `systemInstruction` or persisted SQLite messages).
+    pub fn with_foreground_provider(self, provider: ForegroundProvider) -> Self {
+        *self
+            .inner
+            .foreground_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(provider);
         self
     }
 
@@ -3368,6 +3386,8 @@ impl AgentRuntime {
             api_key,
             blob_store: None,
             max_inline_history_images: 0,
+            active_foreground: None,
+            thinking_level: None,
         };
 
         let mut stream = self
@@ -4782,6 +4802,17 @@ async fn run_turn_body(
         inner.update_run_axis(&conversation_id, &turn_id, RunAxis::Thinking);
     }
 
+    // Capture active foreground app metadata once per turn (step 0) so intra-turn wire prefixes
+    // stay 100% cache-stable across tool hops, without ever writing into `systemInstruction` or SQLite.
+    let turn_wire_foreground = tracker.active_foreground.clone().or_else(|| {
+        inner
+            .foreground_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .and_then(|provider| provider())
+    });
+
     let max_steps = inner.config.max_tool_steps.max(1);
     for step in 0..max_steps {
         if cancel_token.is_cancelled() {
@@ -4861,6 +4892,12 @@ async fn run_turn_body(
             .effective_model_for_tier(active_tier)
             .trim()
             .to_owned();
+        let effective_model_for_thinking = if selected_model.is_empty() {
+            settings.provider.primary_model.as_str()
+        } else {
+            selected_model.as_str()
+        };
+        let thinking_level = resolve_thinking_level(active_tier, effective_model_for_thinking);
         let model_override = (!selected_model.is_empty()).then_some(selected_model);
 
         let request = LlmTurnRequest {
@@ -4874,6 +4911,8 @@ async fn run_turn_body(
             api_key,
             blob_store: Some(inner.blobs.clone()),
             max_inline_history_images: inner.config.max_inline_history_images,
+            active_foreground: turn_wire_foreground.clone(),
+            thinking_level,
         };
 
         let mut stream = inner

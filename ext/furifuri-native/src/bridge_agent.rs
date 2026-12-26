@@ -2634,6 +2634,8 @@ mod tests {
                 api_key: None,
                 blob_store: Some(Arc::clone(host.blobs())),
                 max_inline_history_images: furifuri_agent::DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+                active_foreground: None,
+                thinking_level: None,
             },
             None,
         )

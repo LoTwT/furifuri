@@ -694,6 +694,13 @@ impl From<UiPatchBatch> for JsUiPatchBatch {
     }
 }
 
+/// Captures lightweight OS app-level foreground metadata (`app_name` + `bundle_id` ONLY,
+/// intentionally omitting `window_title` and skipping window-list/AX IPC) for cache-friendly
+/// `<active_window>` wire projection.
+pub(crate) fn capture_active_window_app_metadata() -> Option<ForegroundContext> {
+    platform_foreground::capture_active_app_metadata()
+}
+
 /// Native bridge exposing UI projection coalescing, local blob storage, and
 /// foreground focus capture/restoration to TSX.
 #[module]
@@ -1151,6 +1158,34 @@ mod platform_foreground {
         ctx
     }
 
+    pub fn capture_active_app_metadata() -> Option<ForegroundContext> {
+        let _pool = AutoreleasePoolGuard::new();
+        let workspace_cls = unsafe { objc_getClass(c"NSWorkspace".as_ptr()) };
+        if workspace_cls.is_null() {
+            return None;
+        }
+        let sel_shared = unsafe { sel_registerName(c"sharedWorkspace".as_ptr()) };
+        let workspace = msg_send_id(workspace_cls, sel_shared);
+        if workspace.is_null() {
+            return None;
+        }
+        let sel_frontmost = unsafe { sel_registerName(c"frontmostApplication".as_ptr()) };
+        let app = msg_send_id(workspace, sel_frontmost);
+        if app.is_null() {
+            return None;
+        }
+        let sel_name = unsafe { sel_registerName(c"localizedName".as_ptr()) };
+        let sel_bundle = unsafe { sel_registerName(c"bundleIdentifier".as_ptr()) };
+        let app_name = nsstring_to_rust(msg_send_id(app, sel_name));
+        let bundle_id = nsstring_to_rust(msg_send_id(app, sel_bundle));
+        if app_name.trim().is_empty() && bundle_id.trim().is_empty() {
+            return None;
+        }
+        let mut ctx = ForegroundContext::new(app_name, String::new(), String::new());
+        ctx.bundle_id = (!bundle_id.trim().is_empty()).then_some(bundle_id);
+        Some(ctx)
+    }
+
     pub fn restore_foreground(token: &str) -> bool {
         let Some(ForegroundToken::MacOsPid(pid)) = ForegroundToken::parse(token) else {
             return false;
@@ -1285,6 +1320,18 @@ mod platform_foreground {
         ForegroundContext::new(app_name, window_title, handle_token)
     }
 
+    pub fn capture_active_app_metadata() -> Option<ForegroundContext> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return None;
+        }
+        let app_name = read_process_name(hwnd);
+        if app_name.trim().is_empty() {
+            return None;
+        }
+        Some(ForegroundContext::new(app_name, String::new(), String::new()))
+    }
+
     pub fn restore_foreground(token: &str) -> bool {
         let Some(ForegroundToken::Win32Hwnd(raw_hwnd)) = ForegroundToken::parse(token) else {
             return false;
@@ -1323,6 +1370,10 @@ mod platform_foreground {
 
     pub fn capture_foreground_context() -> ForegroundContext {
         ForegroundContext::default()
+    }
+
+    pub fn capture_active_app_metadata() -> Option<ForegroundContext> {
+        None
     }
 
     pub fn restore_foreground(_token: &str) -> bool {
