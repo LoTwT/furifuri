@@ -66,6 +66,11 @@ const DEFAULT_PLAYBACK_DRAIN_FAILSAFE: Duration = Duration::from_secs(30);
 /// hands-free restoration after an approval clears.
 const HANDS_FREE_RESUME_PTT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Periodic silent keepalive interval for refreshing `PttRuntime::Latched` while Live
+/// hands-free is actively conversing, playing back, or tracking an active background task
+/// so sessions lasting `> 60s` are not prematurely dropped by the stuck-mic watchdog.
+const HANDS_FREE_PTT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
 const MODE_IDLE: u8 = 0;
 const MODE_HOLD: u8 = 1;
 const MODE_HANDS_FREE: u8 = 2;
@@ -115,6 +120,10 @@ pub(crate) struct LiveCoordinatorDeps {
     pub(crate) runtime: AgentRuntime,
     pub(crate) task_bus: LiveTaskBus,
     pub(crate) audio: Arc<AudioEngine>,
+    /// Shared lifecycle mutex serializing `AudioEngine::start_capture` / `stop_capture`
+    /// transitions inside `spawn_blocking` between `LiveCoordinator` and Cascade `VoiceActor`
+    /// so post-approval hands-free restoration can never TOCTOU-race into a dead mic.
+    pub(crate) capture_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) settings: Arc<dyn SettingsStore>,
     pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) memory_store: Option<Arc<dyn MemoryStore>>,
@@ -128,6 +137,9 @@ pub(crate) struct LiveCoordinatorDeps {
     /// seamlessly resuming hands-free after an approval pause. Returns `false` if the physical
     /// PTT key is still depressed or `PttRuntime` is not `Idle`.
     pub(crate) on_restore_ptt_latch: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Silently refreshes `PttRuntime`'s `60s` hard-timeout anchor while `PttState::Latched`
+    /// during active hands-free speech, playback, or active background tasks.
+    pub(crate) on_refresh_ptt_latch_keepalive: Arc<dyn Fn() + Send + Sync>,
     /// Invoked when Live encounters a non-recoverable error and hands off cleanly to Cascade.
     pub(crate) on_fallback: Arc<dyn Fn(LiveFallbackHandoff) + Send + Sync>,
     /// Emits a concise diagnostic/user notice (level code, message).
@@ -728,53 +740,72 @@ impl LiveActorCtx {
         if self.deps.voice_mock_mode.load(Ordering::Acquire) {
             return;
         }
-        if self.deps.audio.is_capturing() {
-            return;
-        }
         let cfg = CaptureConfig {
             device_id: settings.voice.input_device_id.clone(),
             ..CaptureConfig::default()
         };
         let audio = Arc::clone(&self.deps.audio);
+        let lock = Arc::clone(&self.deps.capture_lifecycle_lock);
+        let capturing_live = Arc::clone(&self.capturing_live);
         tokio::task::spawn_blocking(move || {
-            let _ = audio.start_capture(cfg);
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if capturing_live.load(Ordering::Acquire) && !audio.is_capturing() {
+                let _ = audio.start_capture(cfg);
+            }
         });
     }
 
-    /// Awaits microphone capture startup so callers (such as post-approval hands-free restoration)
-    /// can verify hardware readiness and gracefully roll back `PttRuntime` on open failure.
+    /// Awaits microphone capture startup under the shared capture lifecycle mutex so callers
+    /// (such as post-approval hands-free restoration) serialize strictly against Cascade
+    /// `stop_capture()` (zero TOCTOU dead-mic) and can gracefully roll back `PttRuntime` on
+    /// hardware open failure.
     async fn ensure_mic_started(&self, settings: &AppSettings) -> Result<(), String> {
         if self.deps.voice_mock_mode.load(Ordering::Acquire) {
             return Ok(());
         }
-        if self.deps.audio.is_capturing() {
-            return Ok(());
-        }
         let cfg = CaptureConfig {
             device_id: settings.voice.input_device_id.clone(),
             ..CaptureConfig::default()
         };
         let audio = Arc::clone(&self.deps.audio);
-        match tokio::task::spawn_blocking(move || audio.start_capture(cfg)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => Err(format!("麦克风启动失败：{err}")),
+        let lock = Arc::clone(&self.deps.capture_lifecycle_lock);
+        let capturing_live = Arc::clone(&self.capturing_live);
+        match tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !capturing_live.load(Ordering::Acquire) {
+                return Err("Live 采集已被取消".to_owned());
+            }
+            if audio.is_capturing() {
+                return Ok(());
+            }
+            audio
+                .start_capture(cfg)
+                .map(|_| ())
+                .map_err(|err| format!("麦克风启动失败：{err}"))
+        })
+        .await
+        {
+            Ok(res) => res,
             Err(err) => Err(format!("麦克风启动任务异常：{err}")),
         }
     }
 
-    /// Stops microphone capture and awaits completion so subsequent Cascade fallback can never
-    /// race against a detached background `stop_capture()`.
+    /// Stops microphone capture under the shared capture lifecycle mutex and awaits completion
+    /// so subsequent Cascade fallback or post-approval restore never races against a detached
+    /// `stop_capture()`.
     async fn stop_mic_awaited(&self) {
         self.capturing_live.store(false, Ordering::Release);
         if self.deps.voice_mock_mode.load(Ordering::Acquire) {
             return;
         }
-        if !self.deps.audio.is_capturing() {
-            return;
-        }
         let audio = Arc::clone(&self.deps.audio);
+        let lock = Arc::clone(&self.deps.capture_lifecycle_lock);
+        let capturing_live = Arc::clone(&self.capturing_live);
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = audio.stop_capture();
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !capturing_live.load(Ordering::Acquire) && audio.is_capturing() {
+                let _ = audio.stop_capture();
+            }
         })
         .await;
     }
@@ -935,6 +966,8 @@ struct ActorState {
     idle_sleep_deadline: Option<Instant>,
     hands_free_silence_deadline: Option<Instant>,
     hands_free_last_voice_at: Option<Instant>,
+    /// Last timestamp `on_refresh_ptt_latch_keepalive` was invoked in `MODE_HANDS_FREE`.
+    last_ptt_keepalive_at: Option<Instant>,
     /// `true` after `TurnComplete` while the speaker playback ring still has queued samples.
     awaiting_playback_drain: bool,
     /// Bounded failsafe deadline ensuring L1 never hangs in `Speaking` if an output driver stalls.
@@ -969,6 +1002,7 @@ impl ActorState {
             idle_sleep_deadline: None,
             hands_free_silence_deadline: None,
             hands_free_last_voice_at: None,
+            last_ptt_keepalive_at: None,
             awaiting_playback_drain: false,
             playback_drain_deadline: None,
         }
@@ -2262,16 +2296,30 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
         st.hands_free_voice_detected = false;
     }
 
-    // 2. Hands-Free continuous silence timeout (default 18s) -> pause countdown while any
-    //    delegated background task, server turn, or playback drain is active; once all finish,
-    //    count down the silence window before exiting latch to warm standby & resetting PTT.
+    // 2. Hands-Free continuous silence timeout (default 18s) -> pause countdown while the
+    //    active conversation has an in-flight delegated background task, server turn, or playback
+    //    drain; also silently refresh `PttRuntime::Latched` keepalive while actively conversing /
+    //    running background tasks so `> 60s` hands-free sessions are not dropped by the watchdog.
     if st.input_mode == MODE_HANDS_FREE {
-        if ctx.deps.task_bus.has_active_tasks()
+        let active_conv = ctx.active_conv_id();
+        let has_active_bg = ctx
+            .deps
+            .task_bus
+            .has_active_tasks_for_conversation(&active_conv);
+        let hands_free_busy = has_active_bg
             || st.server_turn_in_flight
             || st.awaiting_playback_drain
             || ctx.get_state() == LiveSessionState::Speaking
-            || ctx.deps.audio.is_playing()
+            || ctx.deps.audio.is_playing();
+        if (hands_free_busy || st.activity_open)
+            && st
+                .last_ptt_keepalive_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= HANDS_FREE_PTT_KEEPALIVE_INTERVAL)
         {
+            (ctx.deps.on_refresh_ptt_latch_keepalive)();
+            st.last_ptt_keepalive_at = Some(now);
+        }
+        if hands_free_busy {
             st.hands_free_silence_deadline =
                 Some(now + ctx.hands_free_silence_duration(&settings));
         } else if let Some(deadline) = st.hands_free_silence_deadline
@@ -2440,6 +2488,7 @@ async fn exit_hands_free_to_warm_standby(
     st.hands_free_voice_detected = false;
     st.hands_free_silence_deadline = None;
     st.hands_free_last_voice_at = None;
+    st.last_ptt_keepalive_at = None;
     if reset_ptt {
         (ctx.deps.on_reset_ptt)();
     }
@@ -2889,6 +2938,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus,
                     audio: Arc::clone(&audio),
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
@@ -2898,6 +2948,7 @@ mod tests {
                         reset_clone.fetch_add(1, Ordering::AcqRel);
                     }),
                     on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(move |handoff| {
                         fb_clone.lock().unwrap().push(handoff);
                     }),
@@ -3431,6 +3482,7 @@ mod tests {
                     runtime,
                     task_bus,
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: None,
@@ -3440,6 +3492,7 @@ mod tests {
                         let _ = ptt_for_reset.cancel(CancelReason::ExplicitCancel);
                     }),
                     on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -3784,6 +3837,7 @@ mod tests {
                     runtime,
                     task_bus,
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: None,
@@ -3795,6 +3849,7 @@ mod tests {
                         suppress_reset.store(false, Ordering::Release);
                     }),
                     on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -3982,6 +4037,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus: task_bus.clone(),
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
@@ -3989,6 +4045,7 @@ mod tests {
                     active_conversation_id: Arc::new(|| "conv-e2e-bus".to_owned()),
                     on_reset_ptt: Arc::new(|| {}),
                     on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -4595,6 +4652,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus,
                     audio: Arc::clone(&audio),
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
@@ -4606,6 +4664,7 @@ mod tests {
                         ptt_reset_clone.fetch_add(1, Ordering::AcqRel);
                     }),
                     on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(move |c, m| {
                         notice_clone.lock().unwrap().push((c, m));
@@ -5122,6 +5181,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus: task_bus.clone(),
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: None,
@@ -5133,6 +5193,7 @@ mod tests {
                         suppress_reset.store(false, Ordering::Release);
                     }),
                     on_restore_ptt_latch: Arc::new(move || ptt_restore.restore_latch_silent()),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -5191,7 +5252,8 @@ mod tests {
             }));
             assert!(
                 wait_until(Duration::from_secs(2), || {
-                    started.load(Ordering::Acquire) && task_bus.has_active_tasks()
+                    started.load(Ordering::Acquire)
+                        && task_bus.has_active_tasks_for_conversation("conv-hf-bg")
                 })
                 .await
             );
@@ -5199,8 +5261,16 @@ mod tests {
             // 2. Stay silent for 280ms (> 2x the 120ms hands-free silence timeout) while task runs!
             tokio::time::sleep(Duration::from_millis(280)).await;
             assert!(
-                task_bus.has_active_tasks(),
+                task_bus.has_active_tasks_for_conversation("conv-hf-bg"),
                 "background task should still be active"
+            );
+            assert!(
+                !task_bus.has_active_tasks_for_conversation("conv-other"),
+                "unrelated conversation must never observe conv-hf-bg active tasks"
+            );
+            assert!(
+                !task_bus.has_active_tasks_for_conversation(""),
+                "empty conversation ID must fail-closed to false"
             );
             assert_eq!(
                 ptt.snapshot().state,
@@ -5221,7 +5291,10 @@ mod tests {
             //    Hands-Free exits cleanly to warm Ready standby and resets PttRuntime to Idle!
             release.notify_one();
             assert!(
-                wait_until(Duration::from_secs(2), || !task_bus.has_active_tasks()).await
+                wait_until(Duration::from_secs(2), || {
+                    !task_bus.has_active_tasks_for_conversation("conv-hf-bg")
+                })
+                .await
             );
             assert!(
                 wait_until(Duration::from_secs(2), || {
@@ -5302,6 +5375,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus,
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: None,
@@ -5313,6 +5387,7 @@ mod tests {
                     on_restore_ptt_latch: Arc::new(move || {
                         allow_restore_cb.load(Ordering::Acquire)
                     }),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(move |code, _| {
                         notices_cb.lock().unwrap().push(code);

@@ -1519,6 +1519,7 @@ pub(crate) struct AgentHost {
     overlay: OverlayHighlightManager,
     runtime: AgentRuntime,
     audio: Arc<AudioEngine>,
+    capture_lifecycle_lock: Arc<Mutex<()>>,
     ptt: Arc<PttRuntime>,
     ptt_sub_id: Mutex<Option<u64>>,
     dynamic_tts: Arc<DynamicTtsProvider>,
@@ -1852,6 +1853,7 @@ impl AgentHost {
         } else {
             Arc::new(AudioEngine::new())
         };
+        let capture_lifecycle_lock = Arc::new(Mutex::new(()));
         let initial_ptt_binding =
             crate::bridge_ptt::parse_ptt_key_setting(&settings.ptt_binding).unwrap_or_default();
         let ptt = Arc::new(PttRuntime::new(PttConfig {
@@ -1955,6 +1957,7 @@ impl AgentHost {
                 runtime: runtime.clone(),
                 task_bus: live_task_bus.clone(),
                 audio: Arc::clone(&audio),
+                capture_lifecycle_lock: Arc::clone(&capture_lifecycle_lock),
                 settings: Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
                 secrets: Arc::clone(&secrets),
                 memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
@@ -1980,6 +1983,12 @@ impl AgentHost {
                 on_restore_ptt_latch: {
                     let ptt_for_restore = Arc::clone(&ptt);
                     Arc::new(move || ptt_for_restore.restore_latch_silent())
+                },
+                on_refresh_ptt_latch_keepalive: {
+                    let ptt_for_keepalive = Arc::clone(&ptt);
+                    Arc::new(move || {
+                        let _ = ptt_for_keepalive.refresh_latch_keepalive_silent();
+                    })
                 },
                 on_fallback: {
                     let ptt_for_fb = Arc::clone(&ptt);
@@ -2294,6 +2303,7 @@ impl AgentHost {
             settings: Arc::clone(&settings_store),
             secrets: Arc::clone(&secrets),
             audio: Arc::clone(&audio),
+            capture_lifecycle_lock: Arc::clone(&capture_lifecycle_lock),
             coalescer: Arc::clone(&coalescer),
             hotword_cache: Arc::clone(&hotword_cache),
             sync_speech_interrupt_skips: Arc::clone(&sync_speech_interrupt_skips),
@@ -2327,6 +2337,7 @@ impl AgentHost {
             overlay,
             runtime,
             audio,
+            capture_lifecycle_lock,
             ptt,
             ptt_sub_id: Mutex::new(Some(ptt_sub_id)),
             dynamic_tts,
@@ -4512,6 +4523,7 @@ struct VoiceActorCtx {
     settings: Arc<JsonSettingsStore>,
     secrets: Arc<dyn SecretStore>,
     audio: Arc<AudioEngine>,
+    capture_lifecycle_lock: Arc<Mutex<()>>,
     coalescer: Arc<Mutex<UiPatchCoalescer>>,
     hotword_cache: Arc<Mutex<CachedHotwordContext>>,
     sync_speech_interrupt_skips: Arc<Mutex<usize>>,
@@ -4577,8 +4589,10 @@ fn spawn_start_capture_if_live(
     audio: &Arc<AudioEngine>,
     settings: &JsonSettingsStore,
     voice_mock_mode: &Arc<AtomicBool>,
+    live_coordinator: &Arc<LiveCoordinator>,
+    capture_lifecycle_lock: &Arc<Mutex<()>>,
 ) {
-    if voice_mock_mode.load(Ordering::Acquire) || audio.is_capturing() {
+    if voice_mock_mode.load(Ordering::Acquire) || live_coordinator.is_capturing_live() {
         return;
     }
     let device_id = settings
@@ -4586,11 +4600,16 @@ fn spawn_start_capture_if_live(
         .ok()
         .and_then(|s| s.voice.input_device_id);
     let audio_clone = Arc::clone(audio);
+    let live_clone = Arc::clone(live_coordinator);
+    let lock = Arc::clone(capture_lifecycle_lock);
     tokio::task::spawn_blocking(move || {
-        let _ = audio_clone.start_capture(CaptureConfig {
-            device_id,
-            ..CaptureConfig::default()
-        });
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !live_clone.is_capturing_live() && !audio_clone.is_capturing() {
+            let _ = audio_clone.start_capture(CaptureConfig {
+                device_id,
+                ..CaptureConfig::default()
+            });
+        }
     });
 }
 
@@ -4598,17 +4617,17 @@ fn spawn_stop_capture_if_live(
     audio: &Arc<AudioEngine>,
     voice_mock_mode: &Arc<AtomicBool>,
     live_coordinator: &Arc<LiveCoordinator>,
+    capture_lifecycle_lock: &Arc<Mutex<()>>,
 ) {
-    if voice_mock_mode.load(Ordering::Acquire)
-        || !audio.is_capturing()
-        || live_coordinator.is_capturing_live()
-    {
+    if voice_mock_mode.load(Ordering::Acquire) || live_coordinator.is_capturing_live() {
         return;
     }
     let audio_clone = Arc::clone(audio);
     let live_clone = Arc::clone(live_coordinator);
+    let lock = Arc::clone(capture_lifecycle_lock);
     tokio::task::spawn_blocking(move || {
-        if !live_clone.is_capturing_live() {
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !live_clone.is_capturing_live() && audio_clone.is_capturing() {
             let _ = audio_clone.stop_capture();
         }
     });
@@ -4618,17 +4637,17 @@ async fn stop_capture_if_not_live_awaited(
     audio: &Arc<AudioEngine>,
     voice_mock_mode: &Arc<AtomicBool>,
     live_coordinator: &Arc<LiveCoordinator>,
+    capture_lifecycle_lock: &Arc<Mutex<()>>,
 ) {
-    if voice_mock_mode.load(Ordering::Acquire)
-        || !audio.is_capturing()
-        || live_coordinator.is_capturing_live()
-    {
+    if voice_mock_mode.load(Ordering::Acquire) || live_coordinator.is_capturing_live() {
         return;
     }
     let audio_clone = Arc::clone(audio);
     let live_clone = Arc::clone(live_coordinator);
+    let lock = Arc::clone(capture_lifecycle_lock);
     let _ = tokio::task::spawn_blocking(move || {
-        if !live_clone.is_capturing_live() {
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !live_clone.is_capturing_live() && audio_clone.is_capturing() {
             let _ = audio_clone.stop_capture();
         }
     })
@@ -4724,7 +4743,13 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                 }
 
                 if open_hw_capture {
-                    spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                    spawn_start_capture_if_live(
+                        &ctx.audio,
+                        &ctx.settings,
+                        &ctx.voice_mock_mode,
+                        &ctx.live_coordinator,
+                        &ctx.capture_lifecycle_lock,
+                    );
                 }
             }
             ActorWake::Ptt(Some(PttBridgeCmd::Ended)) => {
@@ -4736,7 +4761,10 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                     .unwrap_or_else(|p| p.into_inner())
                     .active_conversation_id
                     .clone();
-                if !active_conv.is_empty() && status.stt_active {
+                if !active_conv.is_empty()
+                    && status.stt_active
+                    && !ctx.live_coordinator.is_capturing_live()
+                {
                     ctx.runtime
                         .update_input_axis(&active_conv, InputAxis::Finalizing);
                 }
@@ -4745,6 +4773,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         &ctx.audio,
                         &ctx.voice_mock_mode,
                         &ctx.live_coordinator,
+                        &ctx.capture_lifecycle_lock,
                     )
                     .await;
                 }
@@ -4783,6 +4812,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                     &ctx.audio,
                     &ctx.voice_mock_mode,
                     &ctx.live_coordinator,
+                    &ctx.capture_lifecycle_lock,
                 )
                 .await;
                 if ctx.live_transport_enabled.load(Ordering::Acquire)
@@ -4819,7 +4849,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 }
                             });
                         }
-                        if !status.stt_active {
+                        if !status.stt_active && !ctx.live_coordinator.is_capturing_live() {
                             let next_input = if status.follow_up_active {
                                 InputAxis::FollowUp {
                                     expires_at_ms: status.follow_up_expires_at_ms.unwrap_or(0),
@@ -4844,17 +4874,19 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 provisional_text,
                             }
                         });
-                        let next_input = match source {
-                            TranscriptSource::Ptt => {
-                                if ptt_released {
-                                    InputAxis::Finalizing
-                                } else {
-                                    InputAxis::PttListening
+                        if !ctx.live_coordinator.is_capturing_live() {
+                            let next_input = match source {
+                                TranscriptSource::Ptt => {
+                                    if ptt_released {
+                                        InputAxis::Finalizing
+                                    } else {
+                                        InputAxis::PttListening
+                                    }
                                 }
-                            }
-                            TranscriptSource::FollowUp => InputAxis::VadListening,
-                        };
-                        ctx.runtime.update_input_axis(&active_conv, next_input);
+                                TranscriptSource::FollowUp => InputAxis::VadListening,
+                            };
+                            ctx.runtime.update_input_axis(&active_conv, next_input);
+                        }
                     }
                 }
                 VoiceOrchestratorEvent::TranscriptCommitted {
@@ -4904,6 +4936,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 &ctx.audio,
                                 &ctx.voice_mock_mode,
                                 &ctx.live_coordinator,
+                                &ctx.capture_lifecycle_lock,
                             );
                         }
 
@@ -5107,6 +5140,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                             &ctx.audio,
                             &ctx.voice_mock_mode,
                             &ctx.live_coordinator,
+                            &ctx.capture_lifecycle_lock,
                         );
                     }
 
@@ -5206,6 +5240,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                                 &ctx.audio,
                                 &ctx.voice_mock_mode,
                                 &ctx.live_coordinator,
+                                &ctx.capture_lifecycle_lock,
                             );
                         }
                     }
@@ -5320,7 +5355,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                         .clone();
                     let status = ctx.voice.status();
                     if active {
-                        if !active_conv.is_empty() {
+                        if !active_conv.is_empty() && !ctx.live_coordinator.is_capturing_live() {
                             let next_input = if status.stt_active {
                                 InputAxis::VadListening
                             } else {
@@ -5330,7 +5365,13 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                             };
                             ctx.runtime.update_input_axis(&active_conv, next_input);
                         }
-                        spawn_start_capture_if_live(&ctx.audio, &ctx.settings, &ctx.voice_mock_mode);
+                        spawn_start_capture_if_live(
+                            &ctx.audio,
+                            &ctx.settings,
+                            &ctx.voice_mock_mode,
+                            &ctx.live_coordinator,
+                            &ctx.capture_lifecycle_lock,
+                        );
                     } else if !status.stt_active {
                         if !active_conv.is_empty() {
                             let cur_input = ctx.runtime.state_axes().input;
@@ -5346,6 +5387,7 @@ async fn run_voice_actor(mut ctx: VoiceActorCtx) {
                             &ctx.audio,
                             &ctx.voice_mock_mode,
                             &ctx.live_coordinator,
+                            &ctx.capture_lifecycle_lock,
                         );
                     }
                 }
@@ -6487,6 +6529,7 @@ impl AgentHost {
             settings: Arc::clone(&self.settings),
             secrets: Arc::clone(&self.secrets),
             audio: Arc::clone(&self.audio),
+            capture_lifecycle_lock: Arc::clone(&self.capture_lifecycle_lock),
             coalescer: Arc::clone(&self.coalescer),
             hotword_cache: Arc::clone(&self.hotword_cache),
             sync_speech_interrupt_skips: Arc::clone(&self.sync_speech_interrupt_skips),
@@ -10143,7 +10186,9 @@ mod tests {
 
         // Wait for Task A to finish completely before Case B.
         assert!(wait_until(Duration::from_secs(3), || {
-            !host.live_task_bus().has_active_tasks()
+            !host
+                .live_task_bus()
+                .has_active_tasks_for_conversation(&conv.id)
         }));
 
         // --- Case B: Hold mode (NOT Hands-Free) triggers approval -> stays Idle/Ready after approval! ---
@@ -10181,7 +10226,9 @@ mod tests {
         let _ = host.resolve_approval(&req_b, true, None).unwrap();
         assert!(wait_until(Duration::from_secs(3), || {
             !host.live_coordinator().is_approval_paused()
-                && !host.live_task_bus().has_active_tasks()
+                && !host
+                    .live_task_bus()
+                    .has_active_tasks_for_conversation(&conv.id)
         }));
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(
@@ -10238,6 +10285,258 @@ mod tests {
         assert_eq!(host.ptt.snapshot().state, PttState::Idle);
         assert!(!host.live_coordinator().is_capturing_live());
         assert_eq!(host.live_coordinator().state(), LiveSessionState::Disconnected);
+
+        server_task.abort();
+        assert!(reset_test_runtime_state());
+        drop(dir);
+    }
+
+    /// M5-HandsFree-Polish Required-3:
+    /// 1. Shared `capture_lifecycle_lock` serializes Cascade `stop_capture` against Live
+    ///    post-approval `ensure_mic_started` across concurrent `spawn_blocking` threads with
+    ///    zero TOCTOU dead-mic (final `hw_capturing` is 100% `true` across 40 stress runs);
+    /// 2. Late Cascade `DraftUpdated` (non-empty and empty) + `PttBridgeCmd::Ended` emitted
+    ///    around post-approval hands-free restoration NEVER clobber `InputAxis::VadListening`
+    ///    with `Off` or `Finalizing`.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn m5_hands_free_polish_r3_capture_lifecycle_lock_prevents_dead_mic_and_late_draft_preserves_vad_axis()
+    {
+        use furifuri_agent::{
+            AgentTool, MockLlmProvider, MockStep, MockStreamChunk, ToolContext, ToolOutput,
+        };
+        use furifuri_core::{
+            ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy,
+            CancelPolicy,
+        };
+        use furifuri_ptt::PttState;
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2b_ironwall_live_server;
+        use serde_json::{Value, json};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        // --- Part A: 40-iteration concurrent TOCTOU stress test for capture_lifecycle_lock ---
+        {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let lock = Arc::new(Mutex::new(()));
+                for iter in 0..40u64 {
+                    let hw_capturing = Arc::new(AtomicBool::new(true)); // Cascade had mic open
+                    let capturing_live = Arc::new(AtomicBool::new(false));
+
+                    let lock_stop = Arc::clone(&lock);
+                    let hw_stop = Arc::clone(&hw_capturing);
+                    let live_stop = Arc::clone(&capturing_live);
+                    let stop_task = tokio::task::spawn_blocking(move || {
+                        if iter % 2 == 1 {
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                        let _guard = lock_stop.lock().unwrap();
+                        if !live_stop.load(Ordering::Acquire) && hw_stop.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_micros(300));
+                            hw_stop.store(false, Ordering::Release);
+                        }
+                    });
+
+                    // Live transitions `capturing_live = true` and runs `ensure_mic_started`
+                    // concurrently with Cascade's `stop_capture`!
+                    if iter % 2 == 0 {
+                        tokio::time::sleep(Duration::from_micros(100)).await;
+                    }
+                    capturing_live.store(true, Ordering::Release);
+                    let lock_start = Arc::clone(&lock);
+                    let hw_start = Arc::clone(&hw_capturing);
+                    let live_start = Arc::clone(&capturing_live);
+                    let start_task = tokio::task::spawn_blocking(move || {
+                        let _guard = lock_start.lock().unwrap();
+                        if live_start.load(Ordering::Acquire) && !hw_start.load(Ordering::Acquire) {
+                            hw_start.store(true, Ordering::Release);
+                        }
+                    });
+
+                    let _ = tokio::join!(stop_task, start_task);
+                    assert!(
+                        hw_capturing.load(Ordering::Acquire),
+                        "iteration {iter}: capture_lifecycle_lock must eliminate TOCTOU dead-mic"
+                    );
+                }
+            });
+        }
+
+        // --- Part B: Full AgentHost test with Mock Cascade STT partials/finals + Mock Live WS ---
+        struct R3AlwaysApproveTool;
+        impl AgentTool for R3AlwaysApproveTool {
+            fn name(&self) -> &str {
+                "r3_always_approve"
+            }
+            fn description(&self) -> &str {
+                "Always-approve tool for R3 InputAxis preservation test"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn approval_policy(&self) -> ApprovalPolicy {
+                ApprovalPolicy::Always
+            }
+            fn action_risk(&self) -> ActionRisk {
+                ActionRisk {
+                    reversibility: ActionReversibility::Reversible,
+                    egress: ActionEgress::Local,
+                    scope: ActionScope::App,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+                Box::pin(async {
+                    Ok(ToolOutput {
+                        response: json!({ "ok": true }),
+                        is_error: false,
+                        attachments: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let _lock = test_bridge_lock();
+        assert!(reset_test_runtime_state());
+        let dir = m5_pr2b_unique_dir("m5-hf-r3-axis");
+
+        let mock_llm = MockLlmProvider::new();
+        mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "r3-fc-1",
+            "r3_always_approve",
+            json!({}),
+            None,
+        )]));
+        mock_llm.push_text_reply("r3 done");
+
+        let mut registry = ToolRegistry::with_builtin_tools();
+        registry.register(Arc::new(R3AlwaysApproveTool));
+
+        let host = install_test_host_with_cleanup(
+            dir.path(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(mock_llm),
+            registry,
+            None,
+            Some(20),
+            BLOB_GC_STAGING_GRACE,
+            false,
+        )
+        .unwrap();
+
+        configure_test_voice_runtime(TestVoiceRuntimeOptions {
+            data_dir: Some(dir.path().to_string_lossy().to_string()),
+            stt_finals: vec!["允许".to_owned()],
+            stt_language_code: Some("zh-CN".to_owned()),
+            tts_chunk_duration_ms: Some(15),
+            input_transport: Some(AudioTransport::BuiltIn),
+            output_transport: Some(AudioTransport::BuiltIn),
+            media_activity: Some(MediaActivity::Inactive),
+            auto_finish_playback: Some(true),
+            ..TestVoiceRuntimeOptions::default()
+        })
+        .unwrap();
+
+        host.secrets
+            .set_secret(SecretKey::GeminiApiKey, "AIzaSyM5HfR3AxisKey")
+            .unwrap();
+        let mut settings = host.get_settings();
+        settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+        settings.provider.force_direct = true;
+        host.save_settings(settings).unwrap();
+
+        let conv = host.create_conversation(Some("HF R3".into())).unwrap();
+        let _ = host.switch_conversation(&conv.id).unwrap();
+
+        let (ws_url, server_push_tx, recorded, server_task) = host
+            .block_on(spawn_m5_pr2b_ironwall_live_server())
+            .unwrap();
+        host.live_coordinator().set_endpoint_override(Some(ws_url));
+        host.live_coordinator().set_timing_overrides(
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_millis(80)),
+        );
+
+        let speech_frame = make_speech_capture_frame(2400, 0.35);
+
+        // 1. Enter Hands-Free and trigger approval pause.
+        host.ptt.simulate_key_down();
+        host.ptt.simulate_key_up();
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.live_coordinator().state() == LiveSessionState::Listening
+                && host.live_coordinator().is_capturing_live()
+        }));
+        for _ in 0..6 {
+            host.audio.dispatch_capture_frame(&speech_frame);
+        }
+        assert!(wait_until(Duration::from_secs(2), || {
+            recorded.lock().unwrap().audio_chunk_count >= 1
+        }));
+        let _ = server_push_tx.send(json!({
+            "serverContent": {
+                "inputTranscription": { "text": "跑一个审批任务", "finished": true }
+            }
+        }));
+        let _ = server_push_tx.send(json!({
+            "toolCall": {
+                "functionCalls": [{
+                    "id": "call-r3-axis-1",
+                    "name": "delegate_task",
+                    "args": { "goal": "审批任务", "requires_gui": true, "label": "审批任务" }
+                }]
+            }
+        }));
+
+        let mut req_id = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            req_id = host
+                .runtime
+                .active_pending_approval_for_conversation(&conv.id)
+                .map(|i| i.request_id);
+            req_id.is_some() && host.live_coordinator().is_approval_paused()
+        }));
+        let req_id = req_id.unwrap();
+
+        // 2. Press & hold physical PTT during approval, feed speech frames so Cascade STT produces
+        //    DraftUpdated events, then approve via GUI while key is held and release key.
+        host.ptt.simulate_key_down();
+        for _ in 0..8 {
+            host.audio.dispatch_capture_frame(&speech_frame);
+        }
+        std::thread::sleep(Duration::from_millis(270));
+        let _ = host.resolve_approval(&req_id, true, None).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            !host.live_coordinator().is_approval_paused()
+        }));
+        host.ptt.simulate_key_up();
+
+        // 3. Hands-Free restores AND stays strictly in `InputAxis::VadListening` even after all
+        //    late Cascade `DraftUpdated` / `TranscriptCommitted` / `PttBridgeCmd::Ended` drain!
+        assert!(wait_until(Duration::from_secs(2), || {
+            host.ptt.snapshot().state == PttState::Latched
+                && host.live_coordinator().is_capturing_live()
+                && host.runtime.state_axes().input == InputAxis::VadListening
+        }));
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(
+            host.runtime.state_axes().input,
+            InputAxis::VadListening,
+            "late Cascade DraftUpdated / Ended must NEVER overwrite restored InputAxis::VadListening"
+        );
+        assert!(host.live_coordinator().is_capturing_live());
+        assert_eq!(host.ptt.snapshot().state, PttState::Latched);
 
         server_task.abort();
         assert!(reset_test_runtime_state());

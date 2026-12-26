@@ -473,6 +473,24 @@ impl PttStateMachine {
         true
     }
 
+    /// Silently refreshes the `hard_timeout` anchor (`started_at = clock.now()`) while in
+    /// `PttState::Latched` without emitting any `PttEvent`.
+    ///
+    /// Returns `false` with zero side effects in every other state (`Idle`, `Pressing`,
+    /// `Holding`, `LatchReleasing`), preserving the 60s stuck-mic hard ceiling for Cascade
+    /// and all physical key-down states while allowing active Live hands-free sessions
+    /// (ongoing speech, playback, or active background tasks) to exceed 60s safely.
+    pub fn refresh_latch_keepalive_silent(&mut self) -> bool {
+        if self.state != PttState::Latched {
+            return false;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        active.started_at = self.clock.now();
+        true
+    }
+
     /// Explicitly cancel an active session (e.g. `Esc` or programmatic cancel).
     pub fn cancel(&mut self, reason: CancelReason) -> Vec<PttEvent> {
         let Some(active) = self.active.take() else {
