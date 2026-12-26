@@ -1,6 +1,6 @@
 # M5 总览与收口报告（`m5-summary`）
 
-> **状态**：M5 规划的全部 5 个垂直切片（`M5-PR0` `#41` `274c2ca`、`M5-PR1` `#42` `92c681b`、`M5-PR2a` `#43` `c9432d1`、`M5-PR2b` `#44` `d833a86`、`M5-PR3` `#45` `e209cb5`）及后续 `M5-Polish`（基于真实 SQLite 性能追踪的 3 项桌面交互提速优化）已全部完成代码落地与全量验证。**macOS 全量自动化校验（`473` Rust Workspace 单测 + `246` `nsh test`［`106` 原生 + `140` TSX］）、`Cargo.lock` 全程 0 行改动、`furifuri-voice` 严格双依赖边界、双目标 0 `aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / macOS Release / Windows MSVC Release 交叉检查（`cargo xwin check --release`）与 `nsh build -v` 全部 0 错误 0 警告通过**；`LO-WINDOWS`（Qingyi）M3–M5 真机全量回归按 [development.md](../development.md#5-m1-跨平台-windows-验证策略) 确立的策略，待 macOS Gate C 签收后一次性批量执行。  
+> **状态**：M5 规划的全部 5 个垂直切片（`M5-PR0` `#41` `274c2ca`、`M5-PR1` `#42` `92c681b`、`M5-PR2a` `#43` `c9432d1`、`M5-PR2b` `#44` `d833a86`、`M5-PR3` `#45` `e209cb5`）及后续 `M5-Polish`（`#46` `9ba37c9`，3 项桌面交互提速优化）与 `M5-HandsFree-Polish`（`#47`，免提全双工三大体验断点修复及 Phoenix 审查 4 项 Required + 2 项 Follow-up 闭合）已全部完成代码落地与全量验证。**macOS 全量自动化校验（`482` Rust Workspace 单测 + `251` `nsh test`［`111` 原生 + `140` TSX］）、`Cargo.lock` 全程 0 行改动、`furifuri-voice` 严格双依赖边界、双目标 0 `aws-lc-sys`、单一 `objc2 v0.6.5`、Clippy / macOS Release / Windows MSVC Release 交叉检查（`cargo xwin check --release`）与 `nsh build -v` 全部 0 错误 0 警告通过**；`LO-WINDOWS`（Qingyi）M3–M5 真机全量回归按 [development.md](../development.md#5-m1-跨平台-windows-验证策略) 确立的策略，待 macOS Gate C 签收后一次性批量执行。  
 > **关联架构**：[architecture.md](../architecture.md) §4、§9–§11  
 > **开发与验证策略**：[development.md](../development.md)  
 > **前序里程碑**：[m4-summary.md](m4-summary.md) · [m3-summary.md](m3-summary.md) · [m2-summary.md](m2-summary.md) · [m1-summary.md](m1-summary.md) · [m0-summary.md](m0-summary.md)
@@ -28,13 +28,14 @@ M5 围绕“多步桌面加速 + `gemini-live-1` 全双工语音 Talker + 后台
 | **M5-PR2a** | `#43` | 已合入 `main` `@c9432d1` | `LiveTaskBus`（`ext/furifuri-native/src/live_task_bus.rs`）：注册+派发双校验 4 工具安全白名单（`delegate_task` `NON_BLOCKING`、`task_status`、`cancel_task`、`recall_user_memories`）、绑定本地采集 `utterance_epoch` 的防自激不变量、并发上限（`1` GUI + `2` 非 GUI = `3`）、`toolCallCancellation` 取消联动；统一 `Semaphore(1)` GUI 租约（`crates/furifuri-agent/src/gui_lease.rs`，支持协作取消与 `task_local!` 重入）；双向粘性污染（`ConversationTaintState ↔ LiveSessionTaint`）与 `InputProvenance::LiveDelegation` 原话溯源；`BackgroundTaskSnapshot`（20 条有界）投影、`bg-summary-*` SQLite 摘要卡与 `m5-background-tasks-e2e.test.tsx`。**Phoenix 审查闭合**：闭合全部 5 项 `Required`（防自激语音能量/时长门控、屏蔽 Barge-in 过期转写、`memory_enabled` 隐私开关、主对话过滤 `live-task-*` 过程气泡、多会话严格隔离）及 `Follow-up-2`/`3`/`4`，登记 1 项非阻塞 `M5-PR2a Follow-up-1` |
 | **M5-PR2b** | `#44` | 已合入 `main` `@d833a86` | 严格跨会话隔离 + 每会话 1 卡 FIFO 审批队列（`approval_presentation_queues` + RAII 守卫）；全双工审批铁壁（`CaptureFrameSink` 无锁原子门 `live_uplink_blocked_for_approval` 物理切 16 kHz 上行、`LiveCoordinator::enter_approval_pause()` 即刻停播清环与静默退出免提、确定性本地 `EarconKind::ApprovalPrompt` 提示音、零审批元数据外发 Live、`WHEN_IDLE` 暂缓与审批归零后热恢复）；物理 PTT 专属 Cascade 语音审批路由（拒 `< 250ms` 免提锁麦与 Live ASR）；双因子 `LiveAppForTurnLease`（`120s` + 新轮发言失效）；`EmergencyStop <= 80ms` 单一硬截止；`m5-approval-ironwall-e2e.test.tsx`。**Phoenix 审查闭合**：闭合全部 5 项 `Required` 与 3 项 `Follow-up`（跨会话状态轴过滤、`approval_gate_lock` 序列化与 RAII 防 panic、无条件 `routed_to_cascade_ptt` 防音频黑洞、保活 `ApprovalPrompt` 提示音与中段关 `activityEnd`、`80ms` 单一截止与立即释放 `gui_guard`），Round 2 获 **Approved（`0 Required`、`0 Follow-up`）** |
 | **M5-PR3** | `#45` | 已合入 `main` `@e209cb5` | ① 闭合 `M5-PR1 [Follow-up-2]`：`AgentEvent::LiveSessionStateChanged` 低频实时推送至 `SessionProjection`（零轮询、零 `effect-write-signal`）与 `TurnComplete` 扬声器播完游标对齐（`flush_playback()` 后保持 `Speaking` 至 `!playback_cursor().is_playing`，支持 Barge-in 即刻打断与 `30s` 兜底）；② `CapsuleView` 紧凑 7 态 Live 状态徽标与按会话过滤的后台任务计数徽标（极端四重同屏严守 `420×232`），`Main.tsx` 活跃后台任务状态条与 `FrozenMarkdownStream.tsx` `bg-summary-*` 专用摘要卡；③ 双平台全链路无头 E2E（`src/windows/m5-live-full-e2e.test.tsx`）；④ M5 全套项目文档收官（`architecture.md`、`development.md`、`m5-summary.md`、`index.md`）。**Phoenix 审查 Fix Round 1 闭合**：全部 3 项 `Required`（会话新建/切换/删除同步隔离 Live 与 `LiveTurnAccumulator` 绑定 `conversation_id` 防跨会话错写 SQLite；`state` 锁内原子写+发射消除急停 `seq` 乱序；免提退麦播完保持 `Speaking` 与瞬时审批早退清空 `awaiting_playback_drain`）及 3 项 `Follow-up`（`emit_test_stream_event` `any(debug_assertions, test)`、空 `conversationId` fail-closed 与微标 `numberOfLines: 1`、文档交叉引用与精确计数同步） |
-| **M5-Polish** | 本 PR | Draft PR（分支 `fix/m5-desktop-speedup-polish`） | 基于真实 SQLite 性能追踪的 3 项桌面交互提速优化：① 历史 `read_ui` 压缩摘要移除过期 `snapshot_id` 并更新 `COMPACTED_READ_UI_NOTE`，消除跨轮 `snapshot_owner_mismatch` 空跑（省 `~6s`）；② 每轮仅在当前活跃轮次最后一条 `ItemRole::User` 文本 wire 投影末尾注入 `<active_window>{"app":...,"bundle_id":...}</active_window>`（零 `window_title` 防提示注入、不碰 `systemInstruction` 与 SQLite、同轮首跳采样保前缀缓存稳定，省 `~4–5s`）；③ `ModelTier::Fast` 命中 Gemini 3.x Flash 时下发 `thinkingLevel: "LOW"`（绝不发 `"MINIMAL"`，`Pro` 与 Gemini 2.5 不下发）+ `run_ui_sequence` 末步 `80ms / max_depth=8 / max_nodes=60` 安全有界显示回读 `post_action_display`（过滤敏感应用/密码框/PID 漂移，超时或取消静默降级，消除末轮额外 `read_ui`，省 `~4s`） |
+| **M5-Polish** | `#46` | 已合入 `main` `@9ba37c9` | 基于真实 SQLite 性能追踪的 3 项桌面交互提速优化：① 历史 `read_ui` 压缩摘要移除过期 `snapshot_id` 并更新 `COMPACTED_READ_UI_NOTE`，消除跨轮 `snapshot_owner_mismatch` 空跑（省 `~6s`）；② 每轮仅在当前活跃轮次最后一条 `ItemRole::User` 文本 wire 投影末尾注入 `<active_window>{"app":...,"bundle_id":...}</active_window>`（零 `window_title` 防提示注入、不碰 `systemInstruction` 与 SQLite、同轮首跳采样保前缀缓存稳定，省 `~4–5s`）；③ `ModelTier::Fast` 命中 Gemini 3.x Flash 时下发 `thinkingLevel: "LOW"`（绝不发 `"MINIMAL"`，`Pro` 与 Gemini 2.5 不下发）+ `run_ui_sequence` 末步 `80ms / max_depth=8 / max_nodes=60` 安全有界显示回读 `post_action_display`（过滤敏感应用/密码框/PID 漂移，超时或取消静默降级，消除末轮额外 `read_ui`，省 `~4s`） |
+| **M5-HandsFree-Polish** | `#47` | Draft PR（分支 `fix/m5-hands-free-duplex-polish`） | 修复免提全双工三大体验断点同时坚守全部安全红线：① 免提 `UserVoiceHandsFree` / `req.hands_free` 不再强制降级 `Strict`，遵循用户 `DesktopApprovalMode::Relaxed` 放行本地原生应用可逆 L1，完整保留预污染、外部内容应用、L2/L3、禁免提语音审批与 Sunna P0 原话子串铁律（`Strict` 下免提强制清空开放麦 `user_utterance`，污染态 `>= 2` 次文本写入升格不可租赁 L2 且在 FIFO 排队唤醒与漂移重评后恒保持）；② 新增按会话严格隔离的 `LiveTaskBus::has_active_tasks_for_conversation()`（删除会话 fail-closed），在当前会话后台任务活跃或模型播报/排空期暂停 `18s` 免提静音退麦，并经 `PttRuntime::refresh_latch_keepalive_silent()` 防止 `> 60s` 连续免提被看门狗提前踢掉；③ 审批铁壁期内维持 0 上行/静默复位/零复述，审批解除后若原本处于免提态则通过 `PttRuntime::restore_latch_silent()`（零伪事件、物理键未松时延后恢复并设 `2s` 有界兜底）+ 共享 `capture_lifecycle_lock` + `ensure_mic_started()` 无缝恢复免提全双工（杜绝 TOCTOU 死麦与迟到 `DraftUpdated`/`Ended` 覆写 `InputAxis::VadListening`，硬件开麦失败优雅回退 `Ready` + `on_reset_ptt`），并同步修复 `LiveCoordinator::on_ptt_started()` 快速短按竞态 |
 
 ---
 
 ## 2. macOS 全量 8 项收口验证矩阵与 Windows 交叉/真机状态
 
-### 2.1 macOS（`aarch64`）8 项收口验证矩阵（`M5-Polish` 实测）
+### 2.1 macOS（`aarch64`）8 项收口验证矩阵（`M5-HandsFree-Polish` 实测）
 
 | # | 检查项 | 命令 | 结果与精确实测数据 |
 |---:|---|---|---|
@@ -42,10 +43,10 @@ M5 围绕“多步桌面加速 + `gemini-live-1` 全双工语音 Talker + 后台
 | 2 | macOS 零 `aws-lc-sys` 与 `furifuri-voice` 分层红线 | `cargo tree -i aws-lc-sys --locked` 与 `cargo tree -p furifuri-voice --depth 1 --locked` | **PASS（0 匹配；`furifuri-voice` 严格仅依赖 `furifuri-core` 与 `furifuri-net`）** |
 | 3 | Windows 目标零 `aws-lc-sys` 核验 | `cargo tree -i aws-lc-sys --target x86_64-pc-windows-msvc --locked` | **PASS（0 匹配）** |
 | 4 | 单一 `objc2` 版本核验 | `cargo tree -i objc2 --locked` | **PASS（单一 `objc2 v0.6.5`）** |
-| 5 | Rust Workspace 全量单测 | `cargo test --workspace --locked` | **473 / 473 passed**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `92` [`33` lib + `59` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `34` / `furifuri-desktop` `41` / `furifuri-native` `106`） |
+| 5 | Rust Workspace 全量单测 | `cargo test --workspace --locked` | **482 / 482 passed**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `94` [`33` lib + `61` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `23` / `furifuri-audio` `34` / `furifuri-desktop` `41` / `furifuri-native` `111`） |
 | 6 | Clippy 严格零警告检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **PASS（0 errors, 0 warnings）** |
 | 7 | 双平台 Release 编译检查 | `cargo check --workspace --all-targets --release --locked` 与 `cargo xwin check --target x86_64-pc-windows-msvc --release --workspace --all-targets --locked` | **PASS（macOS & Windows MSVC Release 均 0 errors, 0 warnings）** |
-| 8 | NSH 类型检查、无头测试与打包 | `nsh check && nsh test && nsh build -v` | **PASS（246 / 246 passed = 106 原生 + 140 TSX；0 错误、0 警告、0 `effect-write-signal`、0 临时残留）** |
+| 8 | NSH 类型检查、无头测试与打包 | `nsh check && nsh test && nsh build -v` | **PASS（251 / 251 passed = 111 原生 + 140 TSX；0 错误、0 警告、0 `effect-write-signal`、0 临时残留）** |
 
 ### 2.2 Windows 交叉检查与双平台无头 E2E 状态
 
@@ -85,7 +86,7 @@ M5 围绕“多步桌面加速 + `gemini-live-1` 全双工语音 Talker + 后台
 - [ ] **（Pending）4. Live 活跃期审批铁壁（静音停播、本地提示音、物理 PTT 级联审批、零 Live 复述）**：
   - 在 Live 播报或免提状态下，让后台任务触发一项需确认的高危/外部应用操作；
   - 验证审批卡片与琥珀色 `Overlay` 弹出瞬间：Live **立刻静音停播**、免提自动退出、响起清晰本地 `ApprovalPrompt` 提示音，且 **`gemini-live-1` 绝不复述审批内容**、直接对着开放空气说“确认”**绝不会被批准**；
-  - 物理长按右 `Option` 说“确认”或“取消”（或点击 `Capsule` 按钮）：验证经 Cascade STT 精准裁决，确认后 Live 仅恢复 `Live 在线` 热待机（绝不自动重开麦/免提），暂缓的 `WHEN_IDLE` 完成汇报正常补播。
+  - 物理长按右 `Option` 说“确认”或“取消”（或点击 `Capsule` 按钮）：验证经 Cascade STT 精准裁决；若审批前处于 Hold/待机则确认后返回 `Live 在线` 热待机（绝不误开麦），若审批前处于免提全双工则确认后无缝恢复 `Live 免提` + `PttRuntime::Latched` 可立刻继续边聊边干活且再次轻按右 `Option` 干净退麦，暂缓的 `WHEN_IDLE` 完成汇报正常补播。
 - [ ] **（Pending）5. `EmergencyStop <= 80ms` 紧急急停**：
   - 在 Live 播报 + 后台任务执行 + 审批卡/Overlay 同时活跃的重载场景下触发紧急急停（`ControlAction::EmergencyStop` / 急停入口）；
   - 验证扬声器即时静音、麦克风立刻关闭、Overlay 立即熄灭、后台任务与待审批队列全部取消、`Capsule` 徽标收敛至 `Live 休眠` / 空闲态，整体收敛流畅无残留卡死。
@@ -115,7 +116,7 @@ M5 围绕“多步桌面加速 + `gemini-live-1` 全双工语音 Talker + 后台
 
 | 编号 / 来源 | 事项 | 处置状态 |
 |---|---|---|
-| **M5-PR1 `Follow-up-2`** | `LiveSessionState` 实时低频推送至 `SessionProjection` / `Capsule` / `SettingsPanel`（0 轮询），以及 `TurnComplete` 等待扬声器播放环排空后再置 `SpeechAxis::Silent` | **已闭合（`M5-PR3` 本 PR）** |
+| **M5-PR1 `Follow-up-2`** | `LiveSessionState` 实时低频推送至 `SessionProjection` / `Capsule` / `SettingsPanel`（0 轮询），以及 `TurnComplete` 等待扬声器播放环排空后再置 `SpeechAxis::Silent` | **已闭合（`M5-PR3` `#45`）** |
 | **M5-PR0 `Follow-up-1` / `2`** | `has_control_or_newline` 扩展 `\u{2028}`/`\u{2029}`/BiDi；`OpenAppTool` 4s 缓存未命中/启动失败自动失效重扫 | **已闭合（`M5-PR0` `#41`）** |
 | **M5-PR1 `Follow-up-1` / `3`** | `150ms`/`400ms` 重连退避与活动恢复；宿主代理/API 密钥全量透传 `GeminiLiveConfig` 脱敏 | **已闭合（`M5-PR1` `#42`）** |
 | **M5-PR2a `Follow-up-2` / `3` / `4`** | `cancelled_call_ids` 有界上限、`finalize_delegated_task` 保留原取消原因、多会话隔离与 `bg-summary-*` 独立水合 | **已闭合（`M5-PR2a` `#43`）** |
@@ -141,7 +142,7 @@ M5 围绕“多步桌面加速 + `gemini-live-1` 全双工语音 Talker + 后台
 
 ## 7. 收口结论
 
-M5 全部 5 个切片（`M5-PR0` `#41`、`M5-PR1` `#42`、`M5-PR2a` `#43`、`M5-PR2b` `#44`、`M5-PR3` 本 PR）已达成全部工程、安全与体验目标：
+M5 全部 5 个切片（`M5-PR0` `#41`、`M5-PR1` `#42`、`M5-PR2a` `#43`、`M5-PR2b` `#44`、`M5-PR3` `#45`）及后续 `M5-Polish`（`#46`）与 `M5-HandsFree-Polish`（`#47`）已达成全部工程、安全与体验目标：
 
-- **macOS 全量 8 项门禁全绿**：`473 / 473` Rust Workspace 单测 + `246 / 246` NSH 无头测试（`106` 原生 + `140` TSX）全绿；`Cargo.lock` 全程 `0` 行改动；`furifuri-voice` 严格 2 依赖；双目标 `0 aws-lc-sys`；单一 `objc2 v0.6.5`；Clippy / macOS Release / Windows MSVC `cargo xwin check --release` / `nsh build -v` 全部 0 错误 0 警告；
-- **下一步**：完成 `M5-PR3` 审查与合入后，按第 4 节清单完成 macOS 真机 Gate C 签收，随后按第 5 节清单在 `LO-WINDOWS`（Qingyi）一次性集中执行 M3–M5 真机回归。
+- **macOS 全量 8 项门禁全绿**：`482 / 482` Rust Workspace 单测 + `251 / 251` NSH 无头测试（`111` 原生 + `140` TSX）全绿；`Cargo.lock` 全程 `0` 行改动；`furifuri-voice` 严格 2 依赖；双目标 `0 aws-lc-sys`；单一 `objc2 v0.6.5`；Clippy / macOS Release / Windows MSVC `cargo xwin check --release` / `nsh build -v` 全部 0 错误 0 警告；
+- **下一步**：完成 `M5-HandsFree-Polish`（`#47`）审查与合入后，按第 4 节清单完成 macOS 真机 Gate C 签收，随后按第 5 节清单在 `LO-WINDOWS`（Qingyi）一次性集中执行 M3–M5 真机回归。

@@ -62,6 +62,15 @@ const LIVE_RECONNECT_BACKOFFS_MS: [u64; 2] = [150, 400];
 /// `TurnComplete` so a hung audio driver can never strand L1 in `Speaking` forever.
 const DEFAULT_PLAYBACK_DRAIN_FAILSAFE: Duration = Duration::from_secs(30);
 
+/// Bounded timeout for waiting on physical PTT release before giving up deferred
+/// hands-free restoration after an approval clears.
+const HANDS_FREE_RESUME_PTT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Periodic silent keepalive interval for refreshing `PttRuntime::Latched` while Live
+/// hands-free is actively conversing, playing back, or tracking an active background task
+/// so sessions lasting `> 60s` are not prematurely dropped by the stuck-mic watchdog.
+const HANDS_FREE_PTT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
 const MODE_IDLE: u8 = 0;
 const MODE_HOLD: u8 = 1;
 const MODE_HANDS_FREE: u8 = 2;
@@ -84,6 +93,7 @@ enum LiveCommand {
     PttCancelled,
     ApprovalPause,
     ApprovalResume,
+    TryResumeHandsFreeAfterApproval,
     StopSpeech,
     InterruptTurn,
     EmergencyStop { seq: u64 },
@@ -110,6 +120,10 @@ pub(crate) struct LiveCoordinatorDeps {
     pub(crate) runtime: AgentRuntime,
     pub(crate) task_bus: LiveTaskBus,
     pub(crate) audio: Arc<AudioEngine>,
+    /// Shared lifecycle mutex serializing `AudioEngine::start_capture` / `stop_capture`
+    /// transitions inside `spawn_blocking` between `LiveCoordinator` and Cascade `VoiceActor`
+    /// so post-approval hands-free restoration can never TOCTOU-race into a dead mic.
+    pub(crate) capture_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) settings: Arc<dyn SettingsStore>,
     pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) memory_store: Option<Arc<dyn MemoryStore>>,
@@ -119,6 +133,13 @@ pub(crate) struct LiveCoordinatorDeps {
     /// Resets `PttRuntime` out of `Latched`/`Active` whenever Live exits hands-free without a
     /// physical second key press (18s silence, Esc/StopSpeech, interruptTurn, fallback, mode switch).
     pub(crate) on_reset_ptt: Arc<dyn Fn() + Send + Sync>,
+    /// Silently restores `PttRuntime` from `Idle` -> `Latched` (emitting zero `PttEvent`s) when
+    /// seamlessly resuming hands-free after an approval pause. Returns `false` if the physical
+    /// PTT key is still depressed or `PttRuntime` is not `Idle`.
+    pub(crate) on_restore_ptt_latch: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Silently refreshes `PttRuntime`'s `60s` hard-timeout anchor while `PttState::Latched`
+    /// during active hands-free speech, playback, or active background tasks.
+    pub(crate) on_refresh_ptt_latch_keepalive: Arc<dyn Fn() + Send + Sync>,
     /// Invoked when Live encounters a non-recoverable error and hands off cleanly to Cascade.
     pub(crate) on_fallback: Arc<dyn Fn(LiveFallbackHandoff) + Send + Sync>,
     /// Emits a concise diagnostic/user notice (level code, message).
@@ -154,6 +175,8 @@ pub(crate) struct LiveCoordinator {
     vad_hangover_override: Arc<Mutex<Option<Duration>>>,
     #[cfg(test)]
     playback_drain_failsafe_override: Arc<Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    hands_free_resume_timeout_override: Arc<Mutex<Option<Duration>>>,
     audio: Arc<AudioEngine>,
     cmd_tx: tokio_mpsc::UnboundedSender<LiveCommand>,
     audio_tx: tokio_mpsc::Sender<LiveAudioFrame>,
@@ -182,6 +205,7 @@ impl LiveCoordinator {
         let hands_free_silence_override = Arc::new(Mutex::new(None));
         let vad_hangover_override = Arc::new(Mutex::new(None));
         let playback_drain_failsafe_override = Arc::new(Mutex::new(None));
+        let hands_free_resume_timeout_override = Arc::new(Mutex::new(None));
         let shutdown_token = parent_shutdown.child_token();
 
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
@@ -207,6 +231,7 @@ impl LiveCoordinator {
             hands_free_silence_override: Arc::clone(&hands_free_silence_override),
             vad_hangover_override: Arc::clone(&vad_hangover_override),
             playback_drain_failsafe_override: Arc::clone(&playback_drain_failsafe_override),
+            hands_free_resume_timeout_override: Arc::clone(&hands_free_resume_timeout_override),
             shutdown: shutdown_token.clone(),
         };
 
@@ -235,6 +260,8 @@ impl LiveCoordinator {
             vad_hangover_override,
             #[cfg(test)]
             playback_drain_failsafe_override,
+            #[cfg(test)]
+            hands_free_resume_timeout_override,
             audio,
             cmd_tx,
             audio_tx,
@@ -286,14 +313,24 @@ impl LiveCoordinator {
     }
 
     /// Releases the approval ironwall once ALL pending/queued approvals are resolved/cancelled,
-    /// returning Live to warm `Ready` standby (NEVER auto-reopening the microphone or latch)
-    /// and flushing any deferred `WHEN_IDLE` background task completion reports.
+    /// seamlessly restoring hands-free full-duplex when approval interrupted an active hands-free
+    /// session (otherwise returning to warm `Ready` standby) and flushing any deferred `WHEN_IDLE`
+    /// background task completion reports.
     pub(crate) fn exit_approval_pause(&self) {
         self.approval_paused.store(false, Ordering::Release);
         self.live_uplink_blocked_for_approval
             .store(false, Ordering::Release);
         self.task_bus.set_approval_paused(false);
         let _ = self.cmd_tx.send(LiveCommand::ApprovalResume);
+    }
+
+    /// Notifies the Live actor after a Cascade-routed physical PTT press finishes releasing so
+    /// any deferred post-approval hands-free restoration runs immediately without waiting for the
+    /// 25ms timer tick.
+    pub(crate) fn try_resume_hands_free_after_approval(&self) {
+        let _ = self
+            .cmd_tx
+            .send(LiveCommand::TryResumeHandsFreeAfterApproval);
     }
 
     /// Returns `true` when Live has fallen back to Cascade due to a connection/auth failure.
@@ -368,6 +405,15 @@ impl LiveCoordinator {
             .unwrap_or_else(|p| p.into_inner()) = timeout;
     }
 
+    /// Overrides the deferred hands-free post-approval PTT-release timeout for fast tests.
+    #[cfg(test)]
+    pub(crate) fn set_hands_free_resume_timeout_override(&self, timeout: Option<Duration>) {
+        *self
+            .hands_free_resume_timeout_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = timeout;
+    }
+
     /// Non-blocking 100Hz capture frame ingestion from `AudioEngine::set_capture_frame_sink`.
     pub(crate) fn push_capture_frame(&self, pcm_i16: &[i16], vad_active: bool, rms: f32) {
         if self
@@ -386,6 +432,11 @@ impl LiveCoordinator {
     }
 
     pub(crate) fn on_ptt_started(&self) {
+        if !self.approval_paused.load(Ordering::Acquire)
+            && !self.live_uplink_blocked_for_approval.load(Ordering::Acquire)
+        {
+            self.active_mode.store(MODE_HOLD, Ordering::Release);
+        }
         let _ = self.cmd_tx.send(LiveCommand::PttStarted);
     }
 
@@ -606,6 +657,7 @@ struct LiveActorCtx {
     hands_free_silence_override: Arc<Mutex<Option<Duration>>>,
     vad_hangover_override: Arc<Mutex<Option<Duration>>>,
     playback_drain_failsafe_override: Arc<Mutex<Option<Duration>>>,
+    hands_free_resume_timeout_override: Arc<Mutex<Option<Duration>>>,
     shutdown: CancellationToken,
 }
 
@@ -673,6 +725,13 @@ impl LiveActorCtx {
             .unwrap_or(DEFAULT_PLAYBACK_DRAIN_FAILSAFE)
     }
 
+    fn hands_free_resume_timeout_duration(&self) -> Duration {
+        self.hands_free_resume_timeout_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(HANDS_FREE_RESUME_PTT_RELEASE_TIMEOUT)
+    }
+
     fn active_conv_id(&self) -> String {
         (self.deps.active_conversation_id)()
     }
@@ -681,32 +740,72 @@ impl LiveActorCtx {
         if self.deps.voice_mock_mode.load(Ordering::Acquire) {
             return;
         }
-        if self.deps.audio.is_capturing() {
-            return;
+        let cfg = CaptureConfig {
+            device_id: settings.voice.input_device_id.clone(),
+            ..CaptureConfig::default()
+        };
+        let audio = Arc::clone(&self.deps.audio);
+        let lock = Arc::clone(&self.deps.capture_lifecycle_lock);
+        let capturing_live = Arc::clone(&self.capturing_live);
+        tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if capturing_live.load(Ordering::Acquire) && !audio.is_capturing() {
+                let _ = audio.start_capture(cfg);
+            }
+        });
+    }
+
+    /// Awaits microphone capture startup under the shared capture lifecycle mutex so callers
+    /// (such as post-approval hands-free restoration) serialize strictly against Cascade
+    /// `stop_capture()` (zero TOCTOU dead-mic) and can gracefully roll back `PttRuntime` on
+    /// hardware open failure.
+    async fn ensure_mic_started(&self, settings: &AppSettings) -> Result<(), String> {
+        if self.deps.voice_mock_mode.load(Ordering::Acquire) {
+            return Ok(());
         }
         let cfg = CaptureConfig {
             device_id: settings.voice.input_device_id.clone(),
             ..CaptureConfig::default()
         };
         let audio = Arc::clone(&self.deps.audio);
-        tokio::task::spawn_blocking(move || {
-            let _ = audio.start_capture(cfg);
-        });
+        let lock = Arc::clone(&self.deps.capture_lifecycle_lock);
+        let capturing_live = Arc::clone(&self.capturing_live);
+        match tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !capturing_live.load(Ordering::Acquire) {
+                return Err("Live 采集已被取消".to_owned());
+            }
+            if audio.is_capturing() {
+                return Ok(());
+            }
+            audio
+                .start_capture(cfg)
+                .map(|_| ())
+                .map_err(|err| format!("麦克风启动失败：{err}"))
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => Err(format!("麦克风启动任务异常：{err}")),
+        }
     }
 
-    /// Stops microphone capture and awaits completion so subsequent Cascade fallback can never
-    /// race against a detached background `stop_capture()`.
+    /// Stops microphone capture under the shared capture lifecycle mutex and awaits completion
+    /// so subsequent Cascade fallback or post-approval restore never races against a detached
+    /// `stop_capture()`.
     async fn stop_mic_awaited(&self) {
         self.capturing_live.store(false, Ordering::Release);
         if self.deps.voice_mock_mode.load(Ordering::Acquire) {
             return;
         }
-        if !self.deps.audio.is_capturing() {
-            return;
-        }
         let audio = Arc::clone(&self.deps.audio);
+        let lock = Arc::clone(&self.deps.capture_lifecycle_lock);
+        let capturing_live = Arc::clone(&self.capturing_live);
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = audio.stop_capture();
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !capturing_live.load(Ordering::Acquire) && audio.is_capturing() {
+                let _ = audio.stop_capture();
+            }
         })
         .await;
     }
@@ -852,6 +951,14 @@ struct ActorState {
     /// `true` while any pending approval has engaged the approval ironwall (all Live downlink
     /// `AudioChunk` / `OutputTranscription` / `InputTranscription` and uplink PCM are blocked).
     approval_paused: bool,
+    /// `true` when `ApprovalPause` interrupted an active `MODE_HANDS_FREE` session, recording
+    /// intent to seamlessly restore hands-free full-duplex once the approval ironwall clears.
+    resume_hands_free_after_approval: bool,
+    /// `true` when `ApprovalResume` deferred hands-free restoration because `on_restore_ptt_latch`
+    /// returned `false` (physical PTT key still held down).
+    pending_hands_free_resume_after_ptt_release: bool,
+    /// Bounded failsafe deadline for `pending_hands_free_resume_after_ptt_release` (default `2s`).
+    pending_hands_free_resume_deadline: Option<Instant>,
     processed_emergency_stop_seq: u64,
     turn_epoch: u64,
     uplink_pcm_buf: Vec<i16>,
@@ -859,6 +966,8 @@ struct ActorState {
     idle_sleep_deadline: Option<Instant>,
     hands_free_silence_deadline: Option<Instant>,
     hands_free_last_voice_at: Option<Instant>,
+    /// Last timestamp `on_refresh_ptt_latch_keepalive` was invoked in `MODE_HANDS_FREE`.
+    last_ptt_keepalive_at: Option<Instant>,
     /// `true` after `TurnComplete` while the speaker playback ring still has queued samples.
     awaiting_playback_drain: bool,
     /// Bounded failsafe deadline ensuring L1 never hangs in `Speaking` if an output driver stalls.
@@ -883,6 +992,9 @@ impl ActorState {
             new_turn_uplink_sent_after_barge_in: false,
             old_turn_drain_deadline: None,
             approval_paused: false,
+            resume_hands_free_after_approval: false,
+            pending_hands_free_resume_after_ptt_release: false,
+            pending_hands_free_resume_deadline: None,
             processed_emergency_stop_seq: 0,
             turn_epoch: initial_epoch,
             uplink_pcm_buf: Vec::with_capacity(LIVE_UPLINK_BATCH_SAMPLES * 2),
@@ -890,6 +1002,7 @@ impl ActorState {
             idle_sleep_deadline: None,
             hands_free_silence_deadline: None,
             hands_free_last_voice_at: None,
+            last_ptt_keepalive_at: None,
             awaiting_playback_drain: false,
             playback_drain_deadline: None,
         }
@@ -898,6 +1011,12 @@ impl ActorState {
     fn clear_playback_drain_wait(&mut self) {
         self.awaiting_playback_drain = false;
         self.playback_drain_deadline = None;
+    }
+
+    fn clear_hands_free_resume_intent(&mut self) {
+        self.resume_hands_free_after_approval = false;
+        self.pending_hands_free_resume_after_ptt_release = false;
+        self.pending_hands_free_resume_deadline = None;
     }
 
     fn cancel_pending_connect(&mut self) {
@@ -924,6 +1043,7 @@ async fn run_live_actor(
         tokio::select! {
             biased;
             _ = ctx.shutdown.cancelled() => {
+                st.clear_hands_free_resume_intent();
                 st.cancel_pending_connect();
                 ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
                 ctx.deps.task_bus.cancel_all_active_tasks("Live 会话关闭，后台任务已取消。");
@@ -1152,6 +1272,19 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             // `approval_paused` — STILL clear any stale `awaiting_playback_drain` so a later
             // 25ms tick cannot mis-clear the next turn's speech!
             if !ctx.approval_paused.load(Ordering::Acquire) {
+                if st.input_mode == MODE_HANDS_FREE {
+                    // Rapid enter -> exit cleared `capturing_live` synchronously; normalize
+                    // state + PttRuntime now so the queued `ApprovalResume` restores cleanly.
+                    st.resume_hands_free_after_approval = true;
+                    st.input_mode = MODE_IDLE;
+                    ctx.active_mode.store(MODE_IDLE, Ordering::Release);
+                    ctx.stop_mic_awaited().await;
+                    if st.has_pending_emergency_stop(ctx) {
+                        st.clear_hands_free_resume_intent();
+                        return;
+                    }
+                    (ctx.deps.on_reset_ptt)();
+                }
                 if st.awaiting_playback_drain {
                     st.clear_playback_drain_wait();
                     if !st.server_turn_in_flight && !ctx.deps.audio.playback_cursor().is_playing {
@@ -1192,11 +1325,18 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.hands_free_silence_deadline = None;
             st.hands_free_last_voice_at = None;
             st.idle_sleep_deadline = None;
+            let was_hands_free = st.input_mode == MODE_HANDS_FREE;
             let was_active_mode = st.input_mode != MODE_IDLE;
+            if was_hands_free {
+                st.resume_hands_free_after_approval = true;
+            }
+            st.pending_hands_free_resume_after_ptt_release = false;
+            st.pending_hands_free_resume_deadline = None;
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             ctx.stop_mic_awaited().await;
             if st.has_pending_emergency_stop(ctx) {
+                st.clear_hands_free_resume_intent();
                 return;
             }
             if was_active_mode {
@@ -1256,7 +1396,6 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             st.clear_playback_drain_wait();
             release_old_turn_barge_in_gate(st);
             st.turn_epoch = ctx.deps.audio.playback_epoch();
-            // Never auto-reopen microphone or hands-free after approval resolves.
             st.input_mode = MODE_IDLE;
             ctx.active_mode.store(MODE_IDLE, Ordering::Release);
             ctx.capturing_live.store(false, Ordering::Release);
@@ -1277,17 +1416,39 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
                     });
                 }
             }
-            if st.client.is_some() {
+            let resumed_hands_free = if st.resume_hands_free_after_approval {
+                attempt_resume_hands_free_after_approval(ctx, st).await
+            } else {
+                false
+            };
+            if !resumed_hands_free
+                && st.client.is_some()
+                && !st.has_pending_emergency_stop(ctx)
+                && !ctx.approval_paused.load(Ordering::Acquire)
+            {
                 let settings = ctx.load_settings();
                 ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Ready);
                 st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
             }
             ctx.deps.task_bus.flush_deferred_tool_responses().await;
         }
+        LiveCommand::TryResumeHandsFreeAfterApproval => {
+            if st.pending_hands_free_resume_after_ptt_release {
+                let expired = st
+                    .pending_hands_free_resume_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline);
+                if expired {
+                    st.clear_hands_free_resume_intent();
+                } else {
+                    let _ = attempt_resume_hands_free_after_approval(ctx, st).await;
+                }
+            }
+        }
         LiveCommand::PttStarted => {
             if st.approval_paused || ctx.live_uplink_blocked_for_approval.load(Ordering::Acquire) {
                 return;
             }
+            st.clear_hands_free_resume_intent();
             let settings = ctx.load_settings();
             ctx.fallback_active.store(false, Ordering::Release);
             st.idle_sleep_deadline = None;
@@ -1439,6 +1600,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
         }
         LiveCommand::PttCancelled => {
             let settings = ctx.load_settings();
+            st.clear_hands_free_resume_intent();
             st.uplink_pcm_buf.clear();
             st.pending_hold_ended = false;
             st.hands_free_voice_detected = false;
@@ -1468,6 +1630,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
         }
         LiveCommand::StopSpeech | LiveCommand::InterruptTurn => {
             let settings = ctx.load_settings();
+            st.clear_hands_free_resume_intent();
             let was_capturing = st.input_mode != MODE_IDLE;
             if was_capturing {
                 st.uplink_pcm_buf.clear();
@@ -1502,6 +1665,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
         }
         LiveCommand::EmergencyStop { seq } => {
             st.processed_emergency_stop_seq = st.processed_emergency_stop_seq.max(seq);
+            st.clear_hands_free_resume_intent();
             st.clear_playback_drain_wait();
             st.cancel_pending_connect();
             st.uplink_pcm_buf.clear();
@@ -1544,6 +1708,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             discard_active_turn,
         } => {
             st.processed_emergency_stop_seq = st.processed_emergency_stop_seq.max(seq);
+            st.clear_hands_free_resume_intent();
             st.clear_playback_drain_wait();
             st.cancel_pending_connect();
             st.uplink_pcm_buf.clear();
@@ -1605,6 +1770,7 @@ async fn handle_command(ctx: &LiveActorCtx, st: &mut ActorState, cmd: LiveComman
             if settings.voice.voice_transport_mode != VoiceTransportMode::Live {
                 // Immediately tear down Live, clear playback/jitter/keepalive, reset PttRuntime,
                 // cancel any active draft/caption, and restore clean Cascade axes.
+                st.clear_hands_free_resume_intent();
                 st.clear_playback_drain_wait();
                 st.cancel_pending_connect();
                 st.uplink_pcm_buf.clear();
@@ -2106,6 +2272,19 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
         }
     }
 
+    // 0c. Deferred post-approval hands-free restoration (when physical PTT was still depressed
+    //     at `ApprovalResume`). Retries cleanly until `PttRuntime` returns to `Idle` or timeout.
+    if st.pending_hands_free_resume_after_ptt_release {
+        if st
+            .pending_hands_free_resume_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            st.clear_hands_free_resume_intent();
+        } else {
+            let _ = attempt_resume_hands_free_after_approval(ctx, st).await;
+        }
+    }
+
     // 1. Hands-Free VAD hangover -> emit `activityEnd` after user pauses speech.
     if st.input_mode == MODE_HANDS_FREE
         && st.activity_open
@@ -2117,14 +2296,37 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
         st.hands_free_voice_detected = false;
     }
 
-    // 2. Hands-Free continuous silence timeout (default 18s) -> exit latch to warm standby & reset PTT.
-    if st.input_mode == MODE_HANDS_FREE
-        && ctx.get_state() != LiveSessionState::Speaking
-        && !ctx.deps.audio.is_playing()
-        && let Some(deadline) = st.hands_free_silence_deadline
-        && now >= deadline
-    {
-        exit_hands_free_to_warm_standby(ctx, st, &settings, true).await;
+    // 2. Hands-Free continuous silence timeout (default 18s) -> pause countdown while the
+    //    active conversation has an in-flight delegated background task, server turn, or playback
+    //    drain; also silently refresh `PttRuntime::Latched` keepalive while actively conversing /
+    //    running background tasks so `> 60s` hands-free sessions are not dropped by the watchdog.
+    if st.input_mode == MODE_HANDS_FREE {
+        let active_conv = ctx.active_conv_id();
+        let has_active_bg = ctx
+            .deps
+            .task_bus
+            .has_active_tasks_for_conversation(&active_conv);
+        let hands_free_busy = has_active_bg
+            || st.server_turn_in_flight
+            || st.awaiting_playback_drain
+            || ctx.get_state() == LiveSessionState::Speaking
+            || ctx.deps.audio.is_playing();
+        if (hands_free_busy || st.activity_open)
+            && st
+                .last_ptt_keepalive_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= HANDS_FREE_PTT_KEEPALIVE_INTERVAL)
+        {
+            (ctx.deps.on_refresh_ptt_latch_keepalive)();
+            st.last_ptt_keepalive_at = Some(now);
+        }
+        if hands_free_busy {
+            st.hands_free_silence_deadline =
+                Some(now + ctx.hands_free_silence_duration(&settings));
+        } else if let Some(deadline) = st.hands_free_silence_deadline
+            && now >= deadline
+        {
+            exit_hands_free_to_warm_standby(ctx, st, &settings, true).await;
+        }
     }
 
     // 3. Idle warm-standby sleep timeout (default 45s) -> close WS, drop keepalive/jitter, enter Sleeping.
@@ -2137,6 +2339,108 @@ async fn handle_timers(ctx: &LiveActorCtx, st: &mut ActorState) {
     {
         enter_idle_sleep(ctx, st).await;
     }
+}
+
+async fn attempt_resume_hands_free_after_approval(
+    ctx: &LiveActorCtx,
+    st: &mut ActorState,
+) -> bool {
+    if !st.resume_hands_free_after_approval {
+        return false;
+    }
+    let settings = ctx.load_settings();
+    if st.client.is_none()
+        || ctx.fallback_active.load(Ordering::Acquire)
+        || settings.voice.voice_transport_mode != VoiceTransportMode::Live
+        || st.has_pending_emergency_stop(ctx)
+        || ctx.shutdown.is_cancelled()
+    {
+        st.clear_hands_free_resume_intent();
+        return false;
+    }
+    if st.approval_paused
+        || ctx.approval_paused.load(Ordering::Acquire)
+        || ctx.live_uplink_blocked_for_approval.load(Ordering::Acquire)
+        || st.input_mode != MODE_IDLE
+    {
+        return false;
+    }
+
+    if !(ctx.deps.on_restore_ptt_latch)() {
+        // Physical PTT key is still depressed (e.g., user has not released Right Option after
+        // physical PTT voice approval): defer restoration with a bounded failsafe timeout.
+        st.pending_hands_free_resume_after_ptt_release = true;
+        st.pending_hands_free_resume_deadline
+            .get_or_insert_with(|| Instant::now() + ctx.hands_free_resume_timeout_duration());
+        return false;
+    }
+
+    // `PttRuntime` is now silently in `PttState::Latched`; re-enable Live capture hardware.
+    ctx.deps.audio.set_playback_keepalive(true);
+    ctx.deps
+        .audio
+        .set_playout_jitter_ms(DEFAULT_PLAYOUT_JITTER_MS);
+    ctx.capturing_live.store(true, Ordering::Release);
+
+    let mic_res = ctx.ensure_mic_started(&settings).await;
+    if st.has_pending_emergency_stop(ctx)
+        || ctx.shutdown.is_cancelled()
+        || ctx.approval_paused.load(Ordering::Acquire)
+        || ctx.live_uplink_blocked_for_approval.load(Ordering::Acquire)
+    {
+        ctx.capturing_live.store(false, Ordering::Release);
+        ctx.stop_mic_awaited().await;
+        (ctx.deps.on_reset_ptt)();
+        if st.has_pending_emergency_stop(ctx) || ctx.shutdown.is_cancelled() {
+            st.clear_hands_free_resume_intent();
+        }
+        return false;
+    }
+
+    if let Err(err) = mic_res {
+        ctx.capturing_live.store(false, Ordering::Release);
+        (ctx.deps.on_reset_ptt)();
+        st.clear_hands_free_resume_intent();
+        st.input_mode = MODE_IDLE;
+        ctx.active_mode.store(MODE_IDLE, Ordering::Release);
+        if st.client.is_some() {
+            ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Ready);
+            st.idle_sleep_deadline = Some(Instant::now() + ctx.idle_sleep_duration(&settings));
+        }
+        (ctx.deps.on_notice)(
+            "live_hands_free_resume_mic_failed".to_owned(),
+            format!("审批结束后恢复免提开麦失败，已回退待机：{err}"),
+        );
+        return false;
+    }
+
+    st.clear_hands_free_resume_intent();
+    st.input_mode = MODE_HANDS_FREE;
+    ctx.active_mode.store(MODE_HANDS_FREE, Ordering::Release);
+    st.activity_is_hands_free = true;
+    st.hands_free_voice_detected = false;
+    st.effective_speech_samples_in_activity = 0;
+    st.hands_free_last_voice_at = None;
+    st.idle_sleep_deadline = None;
+    st.hands_free_silence_deadline =
+        Some(Instant::now() + ctx.hands_free_silence_duration(&settings));
+
+    let conv_id = ctx.active_conv_id();
+    if !conv_id.is_empty() {
+        ctx.deps.task_bus.mark_live_session_tainted(&conv_id);
+        ctx.deps
+            .runtime
+            .update_input_axis(&conv_id, InputAxis::VadListening);
+    }
+
+    let is_speaking = st.server_turn_in_flight
+        || st.awaiting_playback_drain
+        || ctx.get_state() == LiveSessionState::Speaking
+        || ctx.deps.audio.playback_cursor().is_playing;
+    if !is_speaking {
+        ctx.set_state(st.processed_emergency_stop_seq, LiveSessionState::Listening);
+    }
+    true
 }
 
 fn finish_turn_playback_drain(
@@ -2184,6 +2488,7 @@ async fn exit_hands_free_to_warm_standby(
     st.hands_free_voice_detected = false;
     st.hands_free_silence_deadline = None;
     st.hands_free_last_voice_at = None;
+    st.last_ptt_keepalive_at = None;
     if reset_ptt {
         (ctx.deps.on_reset_ptt)();
     }
@@ -2215,6 +2520,7 @@ async fn exit_hands_free_to_warm_standby(
 }
 
 async fn enter_idle_sleep(ctx: &LiveActorCtx, st: &mut ActorState) {
+    st.clear_hands_free_resume_intent();
     st.clear_playback_drain_wait();
     st.idle_sleep_deadline = None;
     st.hands_free_silence_deadline = None;
@@ -2403,6 +2709,7 @@ async fn attempt_reconnect_or_fallback(ctx: &LiveActorCtx, st: &mut ActorState, 
 }
 
 async fn trigger_fallback(ctx: &LiveActorCtx, st: &mut ActorState, reason: String) {
+    st.clear_hands_free_resume_intent();
     st.clear_playback_drain_wait();
     st.cancel_pending_connect();
     ctx.deps.task_bus.detach_ws_session(Some(st.ws_session_gen));
@@ -2631,6 +2938,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus,
                     audio: Arc::clone(&audio),
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
@@ -2639,6 +2947,8 @@ mod tests {
                     on_reset_ptt: Arc::new(move || {
                         reset_clone.fetch_add(1, Ordering::AcqRel);
                     }),
+                    on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(move |handoff| {
                         fb_clone.lock().unwrap().push(handoff);
                     }),
@@ -3172,6 +3482,7 @@ mod tests {
                     runtime,
                     task_bus,
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: None,
@@ -3180,6 +3491,8 @@ mod tests {
                     on_reset_ptt: Arc::new(move || {
                         let _ = ptt_for_reset.cancel(CancelReason::ExplicitCancel);
                     }),
+                    on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -3524,6 +3837,7 @@ mod tests {
                     runtime,
                     task_bus,
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: None,
@@ -3534,6 +3848,8 @@ mod tests {
                         let _ = ptt_reset.cancel(CancelReason::ExplicitCancel);
                         suppress_reset.store(false, Ordering::Release);
                     }),
+                    on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -3721,12 +4037,15 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus: task_bus.clone(),
                     audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
                     voice_mock_mode: Arc::new(AtomicBool::new(true)),
                     active_conversation_id: Arc::new(|| "conv-e2e-bus".to_owned()),
                     on_reset_ptt: Arc::new(|| {}),
+                    on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(|_, _| {}),
                 },
@@ -4333,6 +4652,7 @@ mod tests {
                     runtime: runtime.clone(),
                     task_bus,
                     audio: Arc::clone(&audio),
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
                     settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
                     secrets,
                     memory_store: Some(Arc::clone(&store) as Arc<dyn MemoryStore>),
@@ -4343,6 +4663,8 @@ mod tests {
                     on_reset_ptt: Arc::new(move || {
                         ptt_reset_clone.fetch_add(1, Ordering::AcqRel);
                     }),
+                    on_restore_ptt_latch: Arc::new(|| true),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
                     on_fallback: Arc::new(|_| {}),
                     on_notice: Arc::new(move |c, m| {
                         notice_clone.lock().unwrap().push((c, m));
@@ -4726,6 +5048,496 @@ mod tests {
 
             fx.coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
             server_task.abort();
+        });
+    }
+
+    /// M5-HandsFree-Polish Fix 2: While a delegated background task is active (`has_active_tasks()`),
+    /// hands-free silence timeout MUST pause (extending `hands_free_silence_deadline`) so the user
+    /// can wait quietly or chat anytime without being kicked out of hands-free. Once all tasks and
+    /// playback finish, the silence window resumes and exits to warm `Ready` standby + resets PTT.
+    #[test]
+    fn m5_hands_free_silence_paused_while_background_task_active_and_exits_after_completion() {
+        use furifuri_agent::{AgentTool, MockStep, MockStreamChunk, ToolContext, ToolOutput};
+        use furifuri_core::{
+            ActionEgress, ActionReversibility, ActionRisk, ActionScope, ApprovalPolicy,
+            CancelPolicy,
+        };
+        use furifuri_ptt::{CancelReason, PttConfig, PttEvent, PttRuntime, PttState};
+        use furifuri_voice::gemini_live::test_mock_server::spawn_m5_pr2b_ironwall_live_server;
+        use serde_json::{Value, json};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct GatedBackgroundTool {
+            started: Arc<AtomicBool>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl AgentTool for GatedBackgroundTool {
+            fn name(&self) -> &str {
+                "gated_bg_silence_probe"
+            }
+            fn description(&self) -> &str {
+                "Waits on a Notify gate to test hands-free silence pause during active background tasks."
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn approval_policy(&self) -> ApprovalPolicy {
+                ApprovalPolicy::Never
+            }
+            fn action_risk(&self) -> ActionRisk {
+                ActionRisk {
+                    reversibility: ActionReversibility::ReadOnly,
+                    egress: ActionEgress::None,
+                    scope: ActionScope::Session,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, AgentError>> + Send + 'a>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.store(true, Ordering::Release);
+                    release.notified().await;
+                    Ok(ToolOutput::ok(json!({ "done": true })))
+                })
+            }
+        }
+
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_push_tx, _recorded, server_task) =
+                spawn_m5_pr2b_ironwall_live_server().await;
+            let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-live-coord-hf-bg-silence-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let store = Arc::new(SqliteConversationStore::open(dir.join("live.sqlite")).unwrap());
+            store
+                .create_conversation("conv-hf-bg", "HF Bg Silence", 1000)
+                .unwrap();
+            let settings = Arc::new(JsonSettingsStore::new(dir.join("settings.json")));
+            let mut app_settings = AppSettings::default();
+            app_settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+            app_settings.provider.force_direct = true;
+            settings.save_settings(&app_settings).unwrap();
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockHfBgSilenceKey".into(),
+            ))));
+            let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+
+            let started = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut registry = ToolRegistry::new();
+            registry.register(Arc::new(GatedBackgroundTool {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }));
+            let mock_llm = MockLlmProvider::new();
+            mock_llm.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+                "bg-s-1",
+                "gated_bg_silence_probe",
+                json!({}),
+                None,
+            )]));
+            mock_llm.push_text_reply("后台任务已完成");
+
+            let runtime = AgentRuntime::new(
+                Arc::clone(&store) as Arc<dyn ConversationStore>,
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Arc::clone(&secrets),
+                blobs,
+                Arc::new(mock_llm),
+                Arc::new(registry),
+                AgentRuntimeConfig::default(),
+            );
+            let audio = Arc::new(AudioEngine::with_no_devices_for_test());
+            let ptt = Arc::new(PttRuntime::new(PttConfig::default()));
+            let suppress_cancel = Arc::new(AtomicBool::new(false));
+            let shutdown = CancellationToken::new();
+
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                None,
+                Arc::new(|_, _| {}),
+            );
+            let ptt_reset = Arc::clone(&ptt);
+            let suppress_reset = Arc::clone(&suppress_cancel);
+            let ptt_restore = Arc::clone(&ptt);
+            let coordinator = Arc::new(LiveCoordinator::spawn(
+                &tokio::runtime::Handle::current(),
+                LiveCoordinatorDeps {
+                    runtime: runtime.clone(),
+                    task_bus: task_bus.clone(),
+                    audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
+                    settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                    secrets,
+                    memory_store: None,
+                    voice_mock_mode: Arc::new(AtomicBool::new(true)),
+                    active_conversation_id: Arc::new(|| "conv-hf-bg".to_owned()),
+                    on_reset_ptt: Arc::new(move || {
+                        suppress_reset.store(true, Ordering::Release);
+                        let _ = ptt_reset.cancel(CancelReason::ExplicitCancel);
+                        suppress_reset.store(false, Ordering::Release);
+                    }),
+                    on_restore_ptt_latch: Arc::new(move || ptt_restore.restore_latch_silent()),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
+                    on_fallback: Arc::new(|_| {}),
+                    on_notice: Arc::new(|_, _| {}),
+                },
+                shutdown.clone(),
+            ));
+            coordinator.set_endpoint_override(Some(ws_url));
+            coordinator.set_timing_overrides(
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_millis(120)),
+                Some(Duration::from_millis(40)),
+            );
+
+            let coord_sub = Arc::clone(&coordinator);
+            let suppress_sub = Arc::clone(&suppress_cancel);
+            let sub_id = ptt.subscribe(Arc::new(move |ev| match ev {
+                PttEvent::Started { .. } => coord_sub.on_ptt_started(),
+                PttEvent::Latched { .. } => coord_sub.on_ptt_latched(),
+                PttEvent::Ended { mode, .. } => {
+                    coord_sub.on_ptt_ended(mode == furifuri_ptt::PttSessionMode::TapToLatch);
+                }
+                PttEvent::Cancelled { .. } if !suppress_sub.load(Ordering::Acquire) => {
+                    coord_sub.on_ptt_cancelled();
+                }
+                _ => {}
+            }));
+
+            // 1. Short tap enters Hands-Free Latched mode and speaks a phrase to unlock delegation.
+            ptt.simulate_key_down();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ptt.simulate_key_up();
+            assert_eq!(ptt.snapshot().state, PttState::Latched);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            coordinator.push_capture_frame(&[280i16; 640], true, 0.25);
+            let _ = server_push_tx.send(json!({
+                "serverContent": {
+                    "inputTranscription": { "text": "跑一个耗时后台任务", "finished": true }
+                }
+            }));
+            let _ = server_push_tx.send(json!({
+                "toolCall": {
+                    "functionCalls": [{
+                        "id": "call-bg-silence-1",
+                        "name": "delegate_task",
+                        "args": {
+                            "goal": "运行耗时任务",
+                            "requires_gui": false,
+                            "label": "耗时任务"
+                        }
+                    }]
+                }
+            }));
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    started.load(Ordering::Acquire)
+                        && task_bus.has_active_tasks_for_conversation("conv-hf-bg")
+                })
+                .await
+            );
+
+            // 2. Stay silent for 280ms (> 2x the 120ms hands-free silence timeout) while task runs!
+            tokio::time::sleep(Duration::from_millis(280)).await;
+            assert!(
+                task_bus.has_active_tasks_for_conversation("conv-hf-bg"),
+                "background task should still be active"
+            );
+            assert!(
+                !task_bus.has_active_tasks_for_conversation("conv-other"),
+                "unrelated conversation must never observe conv-hf-bg active tasks"
+            );
+            assert!(
+                !task_bus.has_active_tasks_for_conversation(""),
+                "empty conversation ID must fail-closed to false"
+            );
+            assert_eq!(
+                ptt.snapshot().state,
+                PttState::Latched,
+                "PttRuntime MUST remain Latched while background task is active"
+            );
+            assert!(
+                coordinator.is_capturing_live(),
+                "Hands-Free mic MUST remain online while background task is active"
+            );
+            assert_eq!(
+                coordinator.state(),
+                LiveSessionState::Listening,
+                "LiveSessionState MUST stay Listening during active background task"
+            );
+
+            // 3. Release background task -> completes -> after 120ms silence window expires,
+            //    Hands-Free exits cleanly to warm Ready standby and resets PttRuntime to Idle!
+            release.notify_one();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    !task_bus.has_active_tasks_for_conversation("conv-hf-bg")
+                })
+                .await
+            );
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    !coordinator.is_capturing_live()
+                        && coordinator.state() == LiveSessionState::Ready
+                        && ptt.snapshot().state == PttState::Idle
+                        && runtime.state_axes().input == InputAxis::Off
+                })
+                .await,
+                "Hands-Free must auto-exit to warm Ready standby and reset PttRuntime after task completes and silence window elapses"
+            );
+
+            ptt.unsubscribe(sub_id);
+            coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            shutdown.cancel();
+            server_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// M5-HandsFree-Polish Fix 3: Verifies bounded deferred restoration timeout (gives up cleanly
+    /// if `on_restore_ptt_latch` stays `false`) AND verifies `StopSpeech`, `InterruptTurn`,
+    /// `EmergencyStop`, and `SettingsUpdated(Cascade)` all unconditionally clear
+    /// `resume_hands_free_after_approval`.
+    #[test]
+    fn m5_hands_free_polish_resume_timeout_and_clear_intent_guards() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let (ws_url, server_task) = spawn_scripted_live_server(0).await;
+            let nonce = LIVE_SEG_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "furifuri-live-coord-hf-guards-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let store = Arc::new(SqliteConversationStore::open(dir.join("live.sqlite")).unwrap());
+            store
+                .create_conversation("conv-hf-guards", "HF Guards", 1000)
+                .unwrap();
+            let settings = Arc::new(JsonSettingsStore::new(dir.join("settings.json")));
+            let mut app_settings = AppSettings::default();
+            app_settings.voice.voice_transport_mode = VoiceTransportMode::Live;
+            app_settings.provider.force_direct = true;
+            settings.save_settings(&app_settings).unwrap();
+            let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(Mutex::new(Some(
+                "AIzaMockHfGuardsKey".into(),
+            ))));
+            let blobs = Arc::new(BlobStore::open(dir.join("blobs")).unwrap());
+            let runtime = AgentRuntime::new(
+                Arc::clone(&store) as Arc<dyn ConversationStore>,
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                Arc::clone(&secrets),
+                blobs,
+                Arc::new(MockLlmProvider::new()),
+                Arc::new(ToolRegistry::new()),
+                AgentRuntimeConfig::default(),
+            );
+            let audio = Arc::new(AudioEngine::with_no_devices_for_test());
+            let allow_restore = Arc::new(AtomicBool::new(false));
+            let voice_mock_mode = Arc::new(AtomicBool::new(true));
+            let reset_count = Arc::new(AtomicU64::new(0));
+            let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+            let shutdown = CancellationToken::new();
+            let task_bus = LiveTaskBus::new(
+                runtime.clone(),
+                Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                None,
+                Arc::new(|_, _| {}),
+            );
+            let allow_restore_cb = Arc::clone(&allow_restore);
+            let reset_cb = Arc::clone(&reset_count);
+            let notices_cb = Arc::clone(&notices);
+            let coordinator = LiveCoordinator::spawn(
+                &tokio::runtime::Handle::current(),
+                LiveCoordinatorDeps {
+                    runtime: runtime.clone(),
+                    task_bus,
+                    audio,
+                    capture_lifecycle_lock: Arc::new(Mutex::new(())),
+                    settings: Arc::clone(&settings) as Arc<dyn SettingsStore>,
+                    secrets,
+                    memory_store: None,
+                    voice_mock_mode: Arc::clone(&voice_mock_mode),
+                    active_conversation_id: Arc::new(|| "conv-hf-guards".to_owned()),
+                    on_reset_ptt: Arc::new(move || {
+                        reset_cb.fetch_add(1, Ordering::AcqRel);
+                    }),
+                    on_restore_ptt_latch: Arc::new(move || {
+                        allow_restore_cb.load(Ordering::Acquire)
+                    }),
+                    on_refresh_ptt_latch_keepalive: Arc::new(|| {}),
+                    on_fallback: Arc::new(|_| {}),
+                    on_notice: Arc::new(move |code, _| {
+                        notices_cb.lock().unwrap().push(code);
+                    }),
+                },
+                shutdown.clone(),
+            );
+            coordinator.set_endpoint_override(Some(ws_url));
+            coordinator.set_timing_overrides(
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_millis(50)),
+            );
+            coordinator.set_hands_free_resume_timeout_override(Some(Duration::from_millis(80)));
+
+            // 1. Timeout guard: enter Hands-Free -> ApprovalPause -> ApprovalResume while
+            //    `allow_restore == false` -> after 80ms timeout expires, flipping `allow_restore`
+            //    back to `true` MUST NOT unexpectedly reopen mic (gave up cleanly at Ready)!
+            coordinator.on_ptt_started();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Listening
+                })
+                .await
+            );
+            coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            coordinator.enter_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.is_approval_paused()
+                        && coordinator.state() == LiveSessionState::Ready
+                })
+                .await
+            );
+            coordinator.exit_approval_pause();
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            allow_restore.store(true, Ordering::Release);
+            coordinator.try_resume_hands_free_after_approval();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !coordinator.is_capturing_live(),
+                "timed-out deferred restore must give up cleanly and stay in Ready"
+            );
+            assert_eq!(coordinator.state(), LiveSessionState::Ready);
+
+            // 2. StopSpeech during approval pause clears resume_hands_free_after_approval!
+            coordinator.on_ptt_started();
+            coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            coordinator.enter_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.is_approval_paused()
+                        && coordinator.state() == LiveSessionState::Ready
+                })
+                .await
+            );
+            coordinator.on_stop_speech();
+            coordinator.exit_approval_pause();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !coordinator.is_capturing_live(),
+                "StopSpeech during approval pause must clear resume_hands_free_after_approval"
+            );
+            assert_eq!(coordinator.state(), LiveSessionState::Ready);
+
+            // 2b. Hardware mic open failure during post-approval restore gracefully rolls back
+            //     `PttRuntime` via `on_reset_ptt`, stays in `Ready`/`MODE_IDLE`, and emits notice!
+            coordinator.on_ptt_started();
+            coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            coordinator.enter_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.is_approval_paused()
+                        && coordinator.state() == LiveSessionState::Ready
+                })
+                .await
+            );
+            let resets_before_mic_fail = reset_count.load(Ordering::Acquire);
+            voice_mock_mode.store(false, Ordering::Release);
+            coordinator.exit_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    reset_count.load(Ordering::Acquire) > resets_before_mic_fail
+                        && notices
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|c| c == "live_hands_free_resume_mic_failed")
+                })
+                .await,
+                "mic open failure on hands-free resume must call on_reset_ptt and emit notice"
+            );
+            assert!(!coordinator.is_capturing_live());
+            assert_eq!(coordinator.state(), LiveSessionState::Ready);
+            voice_mock_mode.store(true, Ordering::Release);
+
+            // 3. SettingsUpdated(Live -> Cascade) during approval pause clears resume intent!
+            coordinator.on_ptt_started();
+            coordinator.on_ptt_latched();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.active_mode.load(Ordering::Acquire) == MODE_HANDS_FREE
+                })
+                .await
+            );
+            coordinator.enter_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.is_approval_paused()
+                        && coordinator.state() == LiveSessionState::Ready
+                })
+                .await
+            );
+            let mut cascade_settings = app_settings.clone();
+            cascade_settings.voice.voice_transport_mode = VoiceTransportMode::Cascade;
+            settings.save_settings(&cascade_settings).unwrap();
+            coordinator.on_settings_updated(cascade_settings);
+            coordinator.exit_approval_pause();
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    coordinator.state() == LiveSessionState::Disconnected
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!coordinator.is_capturing_live());
+            assert_eq!(coordinator.state(), LiveSessionState::Disconnected);
+
+            coordinator.shutdown(LIVE_SHUTDOWN_HARD_BUDGET).await;
+            shutdown.cancel();
+            server_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

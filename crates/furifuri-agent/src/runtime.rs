@@ -2450,7 +2450,9 @@ impl AgentRuntime {
     ///   (fail-closed to `""` when missing/empty) and NEVER `req.goal`;
     /// - `req.pre_tainted || req.hands_free || conversation_taint.is_tainted(&conv_id)` starts
     ///   the background turn in pre-tainted state;
-    /// - `req.hands_free == true` forces effective `DesktopApprovalMode::Strict`;
+    /// - `turn_start_approval_mode` follows user-configured `DesktopSettings.approval_mode`
+    ///   (`Strict` confirms all L1; `Relaxed` auto-allows only reversible L1 on local native apps
+    ///   while still enforcing external-content-app confirmation and all L2/L3 redlines);
     /// - `req.gui_lease_held` propagates outer `SharedGuiLease` ownership to avoid deadlock.
     pub async fn send_live_delegated_turn(
         &self,
@@ -2491,18 +2493,23 @@ impl AgentRuntime {
             client_turn_id: Some(turn_id.clone()),
         };
 
+        let hands_free_or_untrusted =
+            req.hands_free || is_untrusted_provenance(req.provenance);
         let opts = BackgroundTurnLaunchOptions {
             label_override: req.label.filter(|s| !s.trim().is_empty()),
-            raw_user_transcript_override: Some(
-                req.raw_user_transcript
-                    .map(|s| s.trim().to_owned())
-                    .unwrap_or_default(),
-            ),
+            raw_user_transcript_override: if hands_free_or_untrusted {
+                None
+            } else {
+                Some(
+                    req.raw_user_transcript
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default(),
+                )
+            },
             pre_tainted: req.pre_tainted
                 || req.hands_free
                 || self.inner.conversation_taint().is_tainted(&conversation_id),
-            force_strict_approval: req.hands_free
-                || req.provenance == InputProvenance::UserVoiceHandsFree,
+            hands_free: req.hands_free,
             gui_lease_held: req.gui_lease_held,
             is_live_delegation: true,
             external_cancel_token: req.external_cancel_token,
@@ -3761,7 +3768,7 @@ struct BackgroundTurnLaunchOptions {
     label_override: Option<String>,
     raw_user_transcript_override: Option<String>,
     pre_tainted: bool,
-    force_strict_approval: bool,
+    hands_free: bool,
     gui_lease_held: bool,
     is_live_delegation: bool,
     external_cancel_token: Option<CancellationToken>,
@@ -3924,16 +3931,11 @@ async fn execute_foreground_turn(
     } else {
         initial_input.primary_text()
     };
-    let turn_start_approval_mode = if initial_input.provenance == InputProvenance::UserVoiceHandsFree
-    {
-        DesktopApprovalMode::Strict
-    } else {
-        inner
-            .settings
-            .load_settings()
-            .map(|s| s.desktop.approval_mode)
-            .unwrap_or(DesktopApprovalMode::Strict)
-    };
+    let turn_start_approval_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
     let pre_tainted_from_session = inner.conversation_taint().is_tainted(&conversation_id);
     let initial_tainted = is_turn_input_tainted(&initial_input) || pre_tainted_from_session;
     if initial_tainted {
@@ -3996,28 +3998,26 @@ async fn execute_background_turn(
     interrupt_metadata: Arc<Mutex<Option<InterruptMetadata>>>,
 ) -> Result<TurnOutcome, AgentError> {
     // Sunna P0 raw-utterance invariant: for LiveDelegation (and explicit delegated requests),
-    // NEVER use `initial_input.primary_text()` (Live's rewritten `goal` summary). Strictly use
-    // server-observed `raw_user_transcript_override`, failing closed to `""` if missing/empty.
-    let initial_utterance = match opts.raw_user_transcript_override {
-        Some(raw) => raw,
-        None if initial_input.provenance == InputProvenance::LiveDelegation
-            || is_untrusted_provenance(initial_input.provenance) =>
-        {
-            String::new()
-        }
-        None => initial_input.primary_text(),
-    };
-    let turn_start_approval_mode = if opts.force_strict_approval
-        || initial_input.provenance == InputProvenance::UserVoiceHandsFree
+    // NEVER use `initial_input.primary_text()` (Live's rewritten `goal` summary). Furthermore,
+    // hands-free or untrusted provenances (`opts.hands_free || is_untrusted_provenance(...)`)
+    // MUST NEVER treat ambient/open-mic transcripts as trusted user utterances (always `""`).
+    // Only physical Hold `LiveDelegation` (`!opts.hands_free`) may use server-observed
+    // `raw_user_transcript_override`, failing closed to `""` if missing/empty.
+    let initial_utterance = if opts.hands_free || is_untrusted_provenance(initial_input.provenance)
     {
-        DesktopApprovalMode::Strict
+        String::new()
     } else {
-        inner
-            .settings
-            .load_settings()
-            .map(|s| s.desktop.approval_mode)
-            .unwrap_or(DesktopApprovalMode::Strict)
+        match opts.raw_user_transcript_override {
+            Some(raw) => raw,
+            None if initial_input.provenance == InputProvenance::LiveDelegation => String::new(),
+            None => initial_input.primary_text(),
+        }
     };
+    let turn_start_approval_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
     let pre_tainted_from_session =
         opts.pre_tainted || inner.conversation_taint().is_tainted(&conversation_id);
     let initial_tainted = is_turn_input_tainted(&initial_input) || pre_tainted_from_session;
@@ -4096,31 +4096,46 @@ fn resolve_effective_approval_mode(
     turn_start_mode.stricter(live_mode)
 }
 
-/// [M4-PR1 R1 / M5-PR0] Enforces at most one auto-admitted (non-prompted) draft text write per
-/// tainted turn; any 2nd+ text write (parallel, serial, or multi-step inside `run_ui_sequence`)
-/// is forcibly escalated to user confirmation to prevent fragment-stitching bypasses.
+/// Applies the non-leasable L2 escalation for repeated tainted draft text writes so neither
+/// an existing `AppForTurn` lease nor FIFO / drift re-evaluation can bypass confirmation.
+fn apply_repeated_tainted_stage_escalation(eval: &mut ApprovalEvaluation) {
+    let was_already_required = eval.requires_approval;
+    eval.requires_approval = true;
+    eval.tainted_triggered = true;
+    eval.assessment.risk.reversibility = ActionReversibility::Irreversible;
+    if !was_already_required || eval.risk_reason.is_none() {
+        eval.risk_reason = Some("受外部内容影响 · 多次连续填字需确认".to_owned());
+    }
+}
+
+/// [M4-PR1 R1 / M5-PR0 / M5-HandsFree-Polish Required-2] Enforces at most one auto-admitted
+/// (non-prompted) draft text write per tainted turn; any 2nd+ text write (parallel, serial, or
+/// multi-step inside `run_ui_sequence`) is forcibly escalated to non-leasable L2 user
+/// confirmation (`allow_app_for_turn == false`, existing leases bypassed) to prevent
+/// fragment-stitching bypasses. Returns `true` when escalation fired.
 fn maybe_escalate_repeated_tainted_stage_text(
     eval: &mut ApprovalEvaluation,
     text_writes: usize,
     effective_tainted: bool,
     tracker: &mut TurnExecutionTracker,
-) {
-    if !effective_tainted || text_writes == 0 || eval.requires_approval {
-        return;
+) -> bool {
+    if !effective_tainted || text_writes == 0 {
+        return false;
     }
     if tracker
         .tainted_auto_staged_text_count
         .saturating_add(text_writes)
         >= 2
     {
-        eval.requires_approval = true;
-        eval.tainted_triggered = true;
-        eval.risk_reason = Some("受外部内容影响 · 多次连续填字需确认".to_owned());
-    } else {
+        apply_repeated_tainted_stage_escalation(eval);
+        return true;
+    }
+    if !eval.requires_approval {
         tracker.tainted_auto_staged_text_count = tracker
             .tainted_auto_staged_text_count
             .saturating_add(text_writes);
     }
+    false
 }
 
 /// Returns `true` when `eval` is eligible for a per-turn ordinary-app lease AND its
@@ -4231,6 +4246,7 @@ async fn run_tool_approval_gate(
     fc: &ProviderFunctionCall,
     tool: &Arc<dyn AgentTool>,
     effective_tainted: bool,
+    repeated_tainted_stage_escalated: bool,
     initial_eval: ApprovalEvaluation,
     assessment_ctx: &ToolAssessmentContext,
     cancel_token: &CancellationToken,
@@ -4304,7 +4320,7 @@ async fn run_tool_approval_gate(
         let effective_mode =
             resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
         let refreshed_assessment = tool.assess_call(&fc.args, assessment_ctx);
-        let refreshed_eval = evaluate_tool_approval_requirement_with_mode(
+        let mut refreshed_eval = evaluate_tool_approval_requirement_with_mode(
             tool.name(),
             tool.approval_policy(),
             refreshed_assessment,
@@ -4312,6 +4328,9 @@ async fn run_tool_approval_gate(
             &tracker.user_utterance,
             effective_mode,
         );
+        if repeated_tainted_stage_escalated {
+            apply_repeated_tainted_stage_escalation(&mut refreshed_eval);
+        }
         if !refreshed_eval.requires_approval
             || is_covered_by_app_for_turn_lease_for_tracker(inner, tracker, &refreshed_eval)
         {
@@ -4670,6 +4689,9 @@ async fn run_tool_approval_gate(
                         &tracker.user_utterance,
                         effective_mode,
                     );
+                    if repeated_tainted_stage_escalated {
+                        apply_repeated_tainted_stage_escalation(&mut recheck_eval);
+                    }
                     if recheck_eval.binding_hash == approved_binding_hash {
                         if scope == ApprovalGrantScope::AppForTurn
                             && is_eligible_for_app_for_turn_lease(&recheck_eval.assessment)
@@ -5274,7 +5296,8 @@ async fn run_turn_body(
         //      while preserving natural approval and result ordering.
         let mut slot_results: Vec<Option<SlotToolResult>> =
             (0..step_calls.len()).map(|_| None).collect();
-        let mut ready_to_run: Vec<(usize, Arc<dyn AgentTool>, Option<String>)> = Vec::new();
+        type ReadyToolSlot = (usize, Arc<dyn AgentTool>, Option<String>, bool);
+        let mut ready_to_run: Vec<ReadyToolSlot> = Vec::new();
         let mut any_approval_awaited = false;
         let mut phase1_taint_producers: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
         let mut phase2_ordered: Vec<(usize, Arc<dyn AgentTool>)> = Vec::new();
@@ -5400,7 +5423,7 @@ async fn run_turn_body(
                 &tracker.user_utterance,
                 effective_mode,
             );
-            maybe_escalate_repeated_tainted_stage_text(
+            let repeated_tainted_stage_escalated = maybe_escalate_repeated_tainted_stage_text(
                 &mut eval,
                 text_writes,
                 effective_tainted,
@@ -5417,7 +5440,7 @@ async fn run_turn_body(
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
                 let bound_hash = covered_by_lease.then_some(eval.binding_hash);
-                ready_to_run.push((idx, tool, bound_hash));
+                ready_to_run.push((idx, tool, bound_hash, repeated_tainted_stage_escalated));
             } else {
                 any_approval_awaited = true;
                 match run_tool_approval_gate(
@@ -5426,6 +5449,7 @@ async fn run_turn_body(
                     fc,
                     &tool,
                     effective_tainted,
+                    repeated_tainted_stage_escalated,
                     eval,
                     &assessment_ctx,
                     cancel_token,
@@ -5442,7 +5466,12 @@ async fn run_turn_body(
                                 step_admitted_ui_actions.saturating_add(weight);
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
-                        ready_to_run.push((idx, tool, Some(approved_hash)));
+                        ready_to_run.push((
+                            idx,
+                            tool,
+                            Some(approved_hash),
+                            repeated_tainted_stage_escalated,
+                        ));
                     }
                     ApprovalGateOutcome::Denied(denied_out) => {
                         slot_results[idx] = Some(SlotToolResult::Immediate {
@@ -5483,7 +5512,7 @@ async fn run_turn_body(
                 &tracker.user_utterance,
                 effective_mode,
             );
-            maybe_escalate_repeated_tainted_stage_text(
+            let repeated_tainted_stage_escalated = maybe_escalate_repeated_tainted_stage_text(
                 &mut eval,
                 text_writes,
                 effective_tainted,
@@ -5499,6 +5528,7 @@ async fn run_turn_body(
                     fc,
                     &tool,
                     effective_tainted,
+                    repeated_tainted_stage_escalated,
                     eval,
                     &assessment_ctx,
                     cancel_token,
@@ -5515,7 +5545,12 @@ async fn run_turn_body(
                                 step_admitted_ui_actions.saturating_add(weight);
                         }
                         slot_results[idx] = Some(SlotToolResult::PendingRun);
-                        ready_to_run.push((idx, tool, Some(approved_hash)));
+                        ready_to_run.push((
+                            idx,
+                            tool,
+                            Some(approved_hash),
+                            repeated_tainted_stage_escalated,
+                        ));
                     }
                     ApprovalGateOutcome::Denied(denied_out) => {
                         slot_results[idx] = Some(SlotToolResult::Immediate {
@@ -5534,7 +5569,7 @@ async fn run_turn_body(
                 }
                 slot_results[idx] = Some(SlotToolResult::PendingRun);
                 let bound_hash = covered_by_lease.then_some(eval.binding_hash);
-                ready_to_run.push((idx, tool, bound_hash));
+                ready_to_run.push((idx, tool, bound_hash, repeated_tainted_stage_escalated));
             }
         }
 
@@ -5549,8 +5584,10 @@ async fn run_turn_body(
                 let effective_mode =
                     resolve_effective_approval_mode(inner, tracker.turn_start_approval_mode);
                 let mut preflight_failed: Option<(usize, usize, ToolOutput)> = None;
-                let mut drifted: Option<(usize, Option<String>, ApprovalEvaluation)> = None;
-                for (pos, (idx, tool, approved_hash)) in ready_to_run.iter().enumerate() {
+                let mut drifted: Option<(usize, Option<String>, ApprovalEvaluation, bool)> = None;
+                for (pos, (idx, tool, approved_hash, repeated_escalated)) in
+                    ready_to_run.iter().enumerate()
+                {
                     let fc = &step_calls[*idx].0;
                     // [MEDIUM-1 / M5-PR0] Re-run context-aware fast preflight before TOCTOU drift
                     // re-check so a sibling whose snapshot expired during parallel approval wait
@@ -5562,7 +5599,7 @@ async fn run_turn_body(
                         break;
                     }
                     let recheck_assessment = tool.assess_call(&fc.args, &assessment_ctx);
-                    let recheck_eval = evaluate_tool_approval_requirement_with_mode(
+                    let mut recheck_eval = evaluate_tool_approval_requirement_with_mode(
                         tool.name(),
                         tool.approval_policy(),
                         recheck_assessment,
@@ -5570,10 +5607,17 @@ async fn run_turn_body(
                         &tracker.user_utterance,
                         effective_mode,
                     );
+                    if *repeated_escalated {
+                        apply_repeated_tainted_stage_escalation(&mut recheck_eval);
+                    }
                     match approved_hash.as_deref() {
                         Some(expected_hash) if recheck_eval.binding_hash != expected_hash => {
-                            drifted =
-                                Some((pos, Some(expected_hash.to_owned()), recheck_eval));
+                            drifted = Some((
+                                pos,
+                                Some(expected_hash.to_owned()),
+                                recheck_eval,
+                                *repeated_escalated,
+                            ));
                             break;
                         }
                         None if recheck_eval.requires_approval
@@ -5583,7 +5627,7 @@ async fn run_turn_body(
                                 &recheck_eval,
                             ) =>
                         {
-                            drifted = Some((pos, None, recheck_eval));
+                            drifted = Some((pos, None, recheck_eval, *repeated_escalated));
                             break;
                         }
                         _ => {}
@@ -5599,7 +5643,8 @@ async fn run_turn_body(
                     continue;
                 }
 
-                let Some((pos, expected_hash, mut recheck_eval)) = drifted else {
+                let Some((pos, expected_hash, mut recheck_eval, repeated_escalated)) = drifted
+                else {
                     break;
                 };
 
@@ -5621,6 +5666,7 @@ async fn run_turn_body(
                         fc,
                         &tool,
                         effective_tainted,
+                        repeated_escalated,
                         recheck_eval,
                         &assessment_ctx,
                         cancel_token,
@@ -5661,11 +5707,13 @@ async fn run_turn_body(
         }
 
         if !ready_to_run.is_empty() {
-            let ran_tainting_tool = ready_to_run.iter().any(|(_, tool, _)| tool.taints_context());
+            let ran_tainting_tool = ready_to_run
+                .iter()
+                .any(|(_, tool, _, _)| tool.taints_context());
             if !tracker.is_background {
                 let tool_ids: Vec<String> = ready_to_run
                     .iter()
-                    .map(|(idx, _, _)| step_calls[*idx].0.call_id.clone())
+                    .map(|(idx, _, _, _)| step_calls[*idx].0.call_id.clone())
                     .collect();
                 inner.update_run_axis(
                     &conversation_id,
@@ -5677,7 +5725,7 @@ async fn run_turn_body(
             let grace = inner.config.must_complete_grace;
             let gui_lease = inner.gui_lease();
             let turn_holds_gui_lease = tracker.gui_lease_held;
-            let futs = ready_to_run.iter().map(|(idx, tool, _)| {
+            let futs = ready_to_run.iter().map(|(idx, tool, _, _)| {
                 let idx = *idx;
                 let fc = &step_calls[idx].0;
                 let policy = tool.cancel_policy();
@@ -5800,7 +5848,7 @@ async fn run_turn_body(
 
             let ui_actions_executed: usize = ready_to_run
                 .iter()
-                .map(|(idx, tool, _)| tool.ui_action_weight(&step_calls[*idx].0.args))
+                .map(|(idx, tool, _, _)| tool.ui_action_weight(&step_calls[*idx].0.args))
                 .sum();
             tracker.executed_ui_actions = tracker
                 .executed_ui_actions

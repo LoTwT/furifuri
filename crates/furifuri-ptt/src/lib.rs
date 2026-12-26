@@ -777,4 +777,169 @@ mod tests {
         );
         assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
+
+    #[test]
+    fn restore_latch_silent_requires_idle_released_emits_no_events_and_allows_clean_single_tap_exit()
+    {
+        let clock = Arc::new(MockClock::new());
+        let probe = Arc::new(MockKeyStateProbe::new(false));
+        let factory: BackendFactory = Arc::new(|_, _| Err(PttError::UnsupportedPlatform));
+        let runtime = PttRuntime::with_dependencies(
+            PttConfig::default(),
+            clock.clone(),
+            probe.clone(),
+            factory,
+        );
+
+        let received: Arc<Mutex<Vec<PttEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_cb = received.clone();
+        let _sub = runtime.subscribe(Arc::new(move |ev| {
+            received_cb.lock().unwrap().push(ev);
+        }));
+
+        // 1. Refuses to restore if physical key probe says key is currently held down.
+        probe.set_pressed(true);
+        assert!(!runtime.restore_latch_silent());
+        assert_eq!(runtime.snapshot().state, PttState::Idle);
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. Refuses to restore while actively Pressing / Holding.
+        let _ = runtime.simulate_key_down();
+        assert_eq!(runtime.snapshot().state, PttState::Pressing);
+        assert!(!runtime.restore_latch_silent());
+        assert_eq!(runtime.snapshot().state, PttState::Pressing);
+
+        // 3. Cancel while key held -> awaiting_physical_release == true -> refuses restore until keyUp!
+        let _ = runtime.cancel(CancelReason::ExplicitCancel);
+        assert_eq!(runtime.snapshot().state, PttState::Idle);
+        probe.set_pressed(false);
+        assert!(!runtime.restore_latch_silent());
+        let _ = runtime.simulate_key_up(); // clears awaiting_physical_release
+        received.lock().unwrap().clear();
+
+        // 4. Now Idle + released -> restore_latch_silent() succeeds silently with 0 emitted events!
+        assert!(runtime.restore_latch_silent());
+        let snap = runtime.snapshot();
+        assert_eq!(snap.state, PttState::Latched);
+        assert_eq!(snap.mode, Some(PttSessionMode::TapToLatch));
+        assert!(snap.active_session_id.is_some());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "restore_latch_silent must NEVER emit Started or Latched events"
+        );
+
+        // 5. Already Latched -> returns false (idempotent guard).
+        assert!(!runtime.restore_latch_silent());
+
+        // 6. Single physical tap cleanly exits Latched -> LatchReleasing -> Idle!
+        probe.set_pressed(true);
+        let ev_down = runtime.simulate_key_down();
+        assert_eq!(runtime.snapshot().state, PttState::LatchReleasing);
+        assert!(matches!(
+            ev_down.as_slice(),
+            [PttEvent::LatchReleaseArmed { .. }]
+        ));
+        clock.advance(Duration::from_millis(60));
+        probe.set_pressed(false);
+        let ev_up = runtime.simulate_key_up();
+        assert_eq!(runtime.snapshot().state, PttState::Idle);
+        assert!(matches!(
+            ev_up.as_slice(),
+            [PttEvent::Ended {
+                mode: PttSessionMode::TapToLatch,
+                reason: EndReason::LatchReleased,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn refresh_latch_keepalive_silent_extends_latched_past_60s_without_events_and_ignores_other_states()
+    {
+        let clock = Arc::new(MockClock::new());
+        let probe = Arc::new(MockKeyStateProbe::new(false));
+        let factory: BackendFactory = Arc::new(|_, _| Err(PttError::UnsupportedPlatform));
+        let runtime = PttRuntime::with_dependencies(
+            PttConfig::default(),
+            clock.clone(),
+            probe.clone(),
+            factory,
+        );
+
+        let received: Arc<Mutex<Vec<PttEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_cb = received.clone();
+        let _sub = runtime.subscribe(Arc::new(move |ev| {
+            received_cb.lock().unwrap().push(ev);
+        }));
+
+        // 1. Idle -> returns false, no events.
+        assert!(!runtime.refresh_latch_keepalive_silent());
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. Pressing & Holding -> returns false and MUST NOT extend the 60s hard timeout!
+        let (mut sm, sm_clock, sm_probe) = make_machine();
+        sm_probe.set_pressed(true);
+        let _ = sm.on_key_down();
+        assert_eq!(sm.state(), PttState::Pressing);
+        assert!(!sm.refresh_latch_keepalive_silent());
+
+        sm_clock.advance(Duration::from_millis(300));
+        let _ = sm.tick();
+        assert_eq!(sm.state(), PttState::Holding);
+        sm_clock.advance(Duration::from_secs(50));
+        assert!(!sm.refresh_latch_keepalive_silent());
+        sm_clock.advance(Duration::from_secs(10));
+        let ev_hold_timeout = sm.tick();
+        assert_eq!(sm.state(), PttState::Idle);
+        assert!(matches!(
+            ev_hold_timeout.as_slice(),
+            [PttEvent::Ended {
+                mode: PttSessionMode::Hold,
+                reason: EndReason::HardTimeout,
+                ..
+            }]
+        ));
+        sm_probe.set_pressed(false);
+        let _ = sm.on_key_up();
+
+        // 3. Latched -> silent keepalive refreshes `started_at`, survives > 60s (100s total) with
+        //    zero emitted events, and still triggers HardTimeout after 60s of inactivity.
+        sm_probe.set_pressed(true);
+        let _ = sm.on_key_down();
+        sm_clock.advance(Duration::from_millis(100));
+        sm_probe.set_pressed(false);
+        let _ = sm.on_key_up();
+        assert_eq!(sm.state(), PttState::Latched);
+
+        sm_clock.advance(Duration::from_secs(50));
+        assert!(sm.refresh_latch_keepalive_silent());
+        assert!(sm.tick().is_empty());
+        assert_eq!(sm.state(), PttState::Latched);
+
+        sm_clock.advance(Duration::from_secs(50));
+        assert!(
+            sm.tick().is_empty(),
+            "refreshed Latched session must survive past 60s (100s total elapsed)"
+        );
+        assert_eq!(sm.state(), PttState::Latched);
+
+        // Also check runtime wrapper emits 0 events on Latched refresh.
+        assert!(runtime.restore_latch_silent());
+        received.lock().unwrap().clear();
+        assert!(runtime.refresh_latch_keepalive_silent());
+        assert!(received.lock().unwrap().is_empty());
+
+        // Stop refreshing -> after 60s from last refresh, HardTimeout still protects against stuck mic.
+        sm_clock.advance(Duration::from_secs(10));
+        let ev_latch_timeout = sm.tick();
+        assert_eq!(sm.state(), PttState::Idle);
+        assert!(matches!(
+            ev_latch_timeout.as_slice(),
+            [PttEvent::Ended {
+                mode: PttSessionMode::TapToLatch,
+                reason: EndReason::HardTimeout,
+                ..
+            }]
+        ));
+    }
 }

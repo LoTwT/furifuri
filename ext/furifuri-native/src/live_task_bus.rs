@@ -1015,6 +1015,26 @@ impl LiveTaskBus {
             .len()
     }
 
+    /// Returns `true` when `conversation_id` has at least one non-terminal, non-cancelled
+    /// Live-delegated background task currently in flight (fail-closed on empty ID or purged
+    /// snapshots after conversation deletion).
+    pub(crate) fn has_active_tasks_for_conversation(&self, conversation_id: &str) -> bool {
+        let trimmed = conversation_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active.values().any(|entry| {
+            entry.conversation_id == trimmed
+                && !entry.suppress_tool_response
+                && st
+                    .snapshots
+                    .iter()
+                    .find(|s| s.task_id == entry.task_id)
+                    .is_some_and(|s| !s.status.is_terminal())
+        })
+    }
+
     /// Handles incoming `LiveSessionEvent::ToolCallCancellation { ids }`:
     /// cancels every matching in-flight task via its `CancellationToken`, marks its status
     /// `Cancelled`, and permanently suppresses any future `toolResponse` for those `call_id`s.
@@ -3254,5 +3274,108 @@ mod tests {
             len <= MAX_CANCELLED_CALL_IDS,
             "cancelled_call_ids must stay bounded at <= {MAX_CANCELLED_CALL_IDS}, got {len}"
         );
+    }
+
+    #[tokio::test]
+    async fn r4_has_active_tasks_for_conversation_isolates_conversations_and_fails_closed_on_delete()
+    {
+        struct R4GatedTool {
+            gate: Arc<tokio::sync::Notify>,
+        }
+        impl AgentTool for R4GatedTool {
+            fn name(&self) -> &str {
+                "r4_gated_tool"
+            }
+            fn description(&self) -> &str {
+                "Blocks until notified"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn cancel_policy(&self) -> CancelPolicy {
+                CancelPolicy::Abortable
+            }
+            fn approval_policy(&self) -> ApprovalPolicy {
+                ApprovalPolicy::Never
+            }
+            fn action_risk(&self) -> ActionRisk {
+                ActionRisk {
+                    reversibility: ActionReversibility::ReadOnly,
+                    egress: ActionEgress::None,
+                    scope: ActionScope::Session,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+                _ctx: ToolContext,
+            ) -> BoxFuture<'a, Result<ToolOutput, AgentError>> {
+                let gate = Arc::clone(&self.gate);
+                Box::pin(async move {
+                    gate.notified().await;
+                    Ok(ToolOutput::ok(json!({ "ok": true })))
+                })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(R4GatedTool {
+            gate: Arc::clone(&gate),
+        }));
+        let fx = BusFixture::new("r4-active-scope", reg);
+        fx.store
+            .create_conversation("conv-bus-2", "Bus Conv 2", 2001)
+            .unwrap();
+        fx.mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            "fc-r4-1",
+            "r4_gated_tool",
+            json!({}),
+            None,
+        )]));
+        fx.mock.push_text_reply("done");
+
+        fx.bus.begin_user_utterance();
+        fx.bus.observe_input_transcription("启动任务");
+        let resp = fx
+            .bus
+            .dispatch_tool_calls(
+                vec![LiveToolCall {
+                    id: "call-r4-1".into(),
+                    name: "delegate_task".into(),
+                    args: json!({ "goal": "conv1 task", "requires_gui": false }),
+                }],
+                LiveToolDispatchContext {
+                    conversation_id: "conv-bus-1".into(),
+                    ws_session_gen: 1,
+                    hands_free: false,
+                },
+            )
+            .await;
+        assert!(resp.is_empty());
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                fx.bus.has_active_tasks_for_conversation("conv-bus-1")
+            })
+            .await
+        );
+        // Cross-conversation isolation + empty conversation ID fail-closed.
+        assert!(!fx.bus.has_active_tasks_for_conversation("conv-bus-2"));
+        assert!(!fx.bus.has_active_tasks_for_conversation(""));
+        assert!(!fx.bus.has_active_tasks_for_conversation("   "));
+
+        // Deleting conv-bus-1 purges its snapshots while the tokio task may still be unwinding
+        // out of `st.active` -> MUST immediately return false (never inverted by `.is_none_or`)!
+        let purged = fx
+            .bus
+            .cancel_tasks_for_conversation("conv-bus-1", "会话已删除");
+        assert_eq!(purged, 1);
+        assert!(
+            !fx.bus.has_active_tasks_for_conversation("conv-bus-1"),
+            "deleted conversation with purged snapshots MUST immediately report has_active_tasks_for_conversation == false"
+        );
+        gate.notify_waiters();
+        assert!(wait_until(Duration::from_secs(2), || fx.bus.active_task_count() == 0).await);
     }
 }
