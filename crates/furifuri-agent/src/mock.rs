@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use furifuri_core::{ConversationItem, TurnFailureKind, UsageStats};
+use furifuri_core::{ConversationItem, ForegroundContext, TurnFailureKind, UsageStats};
 use futures_util::future::BoxFuture;
 use futures_util::stream;
 use serde_json::{Map, Value, json};
@@ -126,6 +126,8 @@ pub struct RecordedLlmRequest {
     pub items: Vec<ConversationItem>,
     pub tools: Vec<ToolDeclaration>,
     pub had_api_key: bool,
+    pub active_foreground: Option<ForegroundContext>,
+    pub thinking_level: Option<String>,
 }
 
 /// Scriptable mock implementation of [`AgentLlmProvider`].
@@ -206,6 +208,8 @@ impl AgentLlmProvider for MockLlmProvider {
                     .api_key
                     .as_deref()
                     .is_some_and(|k| !k.trim().is_empty()),
+                active_foreground: request.active_foreground.clone(),
+                thinking_level: request.thinking_level.clone(),
             };
             self.recorded
                 .lock()

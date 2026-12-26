@@ -58,7 +58,7 @@ use furifuri_desktop::{
     default_ax_reader_executor, default_desktop_executor, default_screen_capture_executor,
     default_ui_action_executor_with_approval, register_all_desktop_tools,
     register_highlight_element_tool, register_read_ui_tool_with_policy_and_cache,
-    register_ui_control_tools, sanitize_ax_text,
+    register_ui_control_tools_with_ax_reader, sanitize_ax_text,
 };
 
 // Compile-time guard: `furifuri-ptt` stays dependency-free (zero Cargo.lock diff) while sharing
@@ -1558,9 +1558,10 @@ pub(crate) struct AgentHost {
     next_nonce: AtomicU64,
 }
 
-/// Concise default system guidance encouraging batching consecutive same-window UI steps
-/// into `run_ui_sequence` and passing the current turn's `snapshot_id`.
-pub(crate) const DEFAULT_DESKTOP_UI_SYSTEM_INSTRUCTION: &str = "When operating on desktop UI elements after calling read_ui, always pass the snapshot_id from the current turn's read_ui result. For consecutive clicks or typing inside the same window (such as calculator button sequences or form entry), batch 2-8 steps into a single run_ui_sequence call (putting any submit or destructive step last) to minimize round trips.";
+/// Concise default system guidance for `<active_window>` focus routing, current-turn `snapshot_id`
+/// reuse, batching consecutive same-window UI steps into `run_ui_sequence`, and reading
+/// `post_action_display` without an extra trailing `read_ui` call.
+pub(crate) const DEFAULT_DESKTOP_UI_SYSTEM_INSTRUCTION: &str = "When the user message includes <active_window> showing the target app is already frontmost, call read_ui directly without calling open_app again; if a different app is frontmost, call open_app to focus the target app before calling read_ui. When operating on desktop UI elements after calling read_ui, always pass the snapshot_id from the current turn's read_ui result. For consecutive clicks or typing inside the same window (such as calculator button sequences or form entry), batch 2-8 steps into a single run_ui_sequence call (putting any submit or destructive step last) to minimize round trips. If a completed run_ui_sequence response already includes the needed result in post_action_display (such as a calculator readout), answer the user directly without calling read_ui again.";
 
 impl AgentHost {
     /// Builds the default [`ToolRegistry`] combining Furifuri's 3 built-in safe M1 tools
@@ -1808,9 +1809,10 @@ impl AgentHost {
             && tools.get("submit_element").is_none()
             && tools.get("run_ui_sequence").is_none()
         {
-            register_ui_control_tools(
+            register_ui_control_tools_with_ax_reader(
                 &mut tools,
                 ui_action_executor,
+                Arc::clone(&ax_reader),
                 ax_snapshot_cache.clone(),
                 desktop_policy.clone(),
                 Arc::new(SensitiveAppPolicy::default()),
@@ -1819,6 +1821,16 @@ impl AgentHost {
 
         let shared_gui_lease = SharedGuiLease::new();
         let conversation_taint = ConversationTaintState::new();
+        let foreground_provider: furifuri_agent::ForegroundProvider = if use_headless_audio {
+            let screen_capture_for_fg = Arc::clone(&screen_capture);
+            Arc::new(move || {
+                screen_capture_for_fg
+                    .frontmost_app_info()
+                    .and_then(|info| info.to_foreground_context())
+            })
+        } else {
+            Arc::new(crate::bridge_ui::capture_active_window_app_metadata)
+        };
         let runtime = AgentRuntime::new(
             Arc::clone(&store) as Arc<dyn ConversationStore>,
             Arc::clone(&settings_store) as Arc<dyn SettingsStore>,
@@ -1829,6 +1841,7 @@ impl AgentHost {
             runtime_config,
         )
         .with_memory_store(Arc::clone(&store) as Arc<dyn MemoryStore>)
+        .with_foreground_provider(foreground_provider)
         .with_gui_lease(shared_gui_lease)
         .with_conversation_taint(conversation_taint);
 

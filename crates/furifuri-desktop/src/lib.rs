@@ -113,8 +113,13 @@ pub use ui_action::{
     is_commit_or_destructive_element, split_utf16_chunks, wait_for_physical_modifiers_release,
 };
 pub use ui_tools::{
-    DEFAULT_UI_ACTION_TIMEOUT, FocusAndTypeTool, MAX_UI_SEQUENCE_STEPS, MIN_UI_SEQUENCE_STEPS,
-    PressElementTool, RunUiSequenceTool, SubmitElementTool, register_ui_control_tools,
+    DEFAULT_UI_ACTION_TIMEOUT, FocusAndTypeTool, MAX_POST_ACTION_DISPLAY_CHARS,
+    MAX_POST_ACTION_DISPLAY_VALUES, MAX_UI_SEQUENCE_STEPS, MIN_UI_SEQUENCE_STEPS,
+    POST_ACTION_READBACK_ASYNC_TIMEOUT, POST_ACTION_READBACK_MAX_DEPTH,
+    POST_ACTION_READBACK_MAX_DURATION, POST_ACTION_READBACK_MAX_NODES,
+    POST_ACTION_READBACK_MESSAGING_TIMEOUT_SECS, PressElementTool, RunUiSequenceTool,
+    SubmitElementTool, extract_post_action_display_values, register_ui_control_tools,
+    register_ui_control_tools_with_ax_reader,
 };
 pub use url_guard::{
     MAX_APPROVAL_URL_CHARS, MAX_URL_BYTES, ValidatedUrl, format_url_for_approval,
@@ -4887,5 +4892,252 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn m5_polish_run_ui_sequence_post_action_display_readback_safety_and_degradation() {
+        let probe = Arc::new(MockUiInputSafetyProbe::new_idle());
+        let exec = Arc::new(MockUiActionExecutor::new(
+            AxPermissionStatus::Granted,
+            Arc::clone(&probe) as Arc<dyn UiInputSafetyProbe>,
+        ));
+        let ax_reader = Arc::new(MockAxReaderExecutor::new(AxPermissionStatus::Granted));
+        let cache = SharedAxSnapshotCache::new();
+        let policy = SharedDesktopPolicy::new(DesktopSettings {
+            ax_read_enabled: true,
+            ui_control_enabled: true,
+            ..DesktopSettings::default()
+        });
+        let sensitive = Arc::new(SensitiveAppPolicy::default());
+        let seq_tool = RunUiSequenceTool::new(
+            Arc::clone(&exec) as Arc<dyn UiActionExecutor>,
+            cache.clone(),
+            policy.clone(),
+            Arc::clone(&sensitive),
+        )
+        .with_ax_reader(Arc::clone(&ax_reader) as Arc<dyn AxReaderExecutor>)
+        .with_post_action_readback_timeout(std::time::Duration::from_millis(80));
+
+        let make_btn = |id: &str, label: &str| AxElementSnapshot {
+            element_id: id.to_owned(),
+            role: "AXButton".to_owned(),
+            subrole: None,
+            label: Some(label.to_owned()),
+            value: None,
+            placeholder: None,
+            frame: Some(furifuri_core::ScreenRect::new(120.0, 200.0, 48.0, 48.0)),
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            is_editable: false,
+            in_web_area: false,
+            actions: vec!["AXPress".to_owned()],
+        };
+        let make_text = |id: &str, role: &str, value: Option<&str>, label: Option<&str>, is_secure: bool| {
+            AxElementSnapshot {
+                element_id: id.to_owned(),
+                role: role.to_owned(),
+                subrole: None,
+                label: label.map(ToOwned::to_owned),
+                value: value.map(ToOwned::to_owned),
+                placeholder: None,
+                frame: Some(furifuri_core::ScreenRect::new(120.0, 120.0, 200.0, 40.0)),
+                enabled: true,
+                focused: false,
+                is_secure,
+                is_editable: false,
+                in_web_area: false,
+                actions: Vec::new(),
+            }
+        };
+
+        let calc_snap = AxWindowSnapshot {
+            snapshot_id: "ax-calc-rb".to_owned(),
+            pid: 5100,
+            app_name: "Calculator".to_owned(),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: "Calculator".to_owned(),
+            window_frame: Some(furifuri_core::ScreenRect::new(100.0, 100.0, 300.0, 420.0)),
+            truncated: false,
+            elapsed_ms: 3,
+            elements: vec![
+                make_btn("#1", "8"),
+                make_btn("#2", "×"),
+                make_btn("#3", "="),
+                make_text("#4", "AXStaticText", Some("0"), None, false),
+            ],
+        };
+        cache.store_for_owner("turn-rb", calc_snap.clone());
+        exec.set_live_foreground(ForegroundAppInfo::new(
+            Some(5100),
+            Some("Calculator"),
+            Some("com.apple.calculator"),
+            Some("Calculator"),
+        ));
+
+        let make_ctx = |cancel: CancellationToken| ToolContext {
+            conversation_id: "conv-rb".to_owned(),
+            turn_id: "turn-rb".to_owned(),
+            call_id: "call-rb".to_owned(),
+            cancel_token: cancel,
+            is_context_tainted: false,
+            gui_lease_held: false,
+        };
+        let seq_args = json!({
+            "snapshot_id": "ax-calc-rb",
+            "steps": [
+                { "action": "press_element", "element_id": "#1" },
+                { "action": "press_element", "element_id": "#2" },
+                { "action": "press_element", "element_id": "#1" },
+                { "action": "press_element", "element_id": "#3" }
+            ]
+        });
+
+        // 1. Normal Calculator readback extracts "64", sanitizes BiDi/control chars, deduplicates,
+        //    skips buttons, and filters out `is_secure == true` / `AXSecureTextField` nodes!
+        ax_reader.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-post-1".to_owned(),
+            pid: 5100,
+            app_name: "Calculator".to_owned(),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: "Calculator".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 4,
+            elements: vec![
+                make_btn("#1", "8"),
+                make_text("#2", "AXStaticText", Some("64\u{202E}\n"), None, false),
+                make_text("#3", "AXStaticText", Some("64"), None, false), // duplicate
+                make_text("#4", "AXSecureTextField", Some("s3cr3t-pwd"), None, true),
+                make_text("#5", "AXTextField", Some("hidden-secure"), None, true),
+                make_text("#6", "AXTextField", Some("8 × 8"), None, false),
+            ],
+        });
+        let out_ok = seq_tool
+            .execute(seq_args.clone(), make_ctx(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(out_ok.response["ok"], json!(true));
+        assert_eq!(out_ok.response["status"], json!("completed"));
+        assert_eq!(
+            out_ok.response["post_action_display"],
+            json!(["64", "8 × 8"])
+        );
+        assert!(!out_ok.response.to_string().contains("s3cr3t-pwd"));
+        assert!(!out_ok.response.to_string().contains("hidden-secure"));
+
+        // 2. SensitiveAppPolicy on post-action readback window -> skips readback cleanly (still ok: true).
+        ax_reader.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-post-sensitive".to_owned(),
+            pid: 5100,
+            app_name: "1Password".to_owned(),
+            bundle_id: Some("com.1password.1password".to_owned()),
+            window_title: "Vault".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 2,
+            elements: vec![make_text("#1", "AXStaticText", Some("VAULT-SECRET"), None, false)],
+        });
+        let out_sensitive = seq_tool
+            .execute(seq_args.clone(), make_ctx(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(out_sensitive.response["ok"], json!(true));
+        assert!(out_sensitive.response.get("post_action_display").is_none());
+        assert!(!out_sensitive.response.to_string().contains("VAULT-SECRET"));
+
+        // 3. PID drift on post-action readback -> ignores readback and leaks ZERO content from other window.
+        ax_reader.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-post-drift".to_owned(),
+            pid: 9999,
+            app_name: "Safari".to_owned(),
+            bundle_id: Some("com.apple.Safari".to_owned()),
+            window_title: "Bank".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 2,
+            elements: vec![make_text("#1", "AXStaticText", Some("OTHER-WINDOW-DATA"), None, false)],
+        });
+        let out_drift = seq_tool
+            .execute(seq_args.clone(), make_ctx(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(out_drift.response["ok"], json!(true));
+        assert!(out_drift.response.get("post_action_display").is_none());
+        assert!(!out_drift.response.to_string().contains("OTHER-WINDOW-DATA"));
+
+        // 4. Timeout during post-action readback -> silently degrades and STILL returns ok: true!
+        ax_reader.set_snapshot(AxWindowSnapshot {
+            snapshot_id: "ax-post-slow".to_owned(),
+            pid: 5100,
+            app_name: "Calculator".to_owned(),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: "Calculator".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 2,
+            elements: vec![make_text("#1", "AXStaticText", Some("64"), None, false)],
+        });
+        ax_reader.set_simulated_delay(std::time::Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let out_timeout = seq_tool
+            .execute(seq_args.clone(), make_ctx(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(out_timeout.response["ok"], json!(true));
+        assert_eq!(out_timeout.response["status"], json!("completed"));
+        assert!(out_timeout.response.get("post_action_display").is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(220),
+            "post-action readback timeout must degrade rapidly without blocking"
+        );
+
+        // 5. Cancellation during post-action readback -> silently degrades immediately and STILL returns ok: true!
+        let cancel_tok = CancellationToken::new();
+        let cancel_trigger = cancel_tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            cancel_trigger.cancel();
+        });
+        let started_cancel = std::time::Instant::now();
+        let out_cancelled = seq_tool
+            .execute(seq_args, make_ctx(cancel_tok))
+            .await
+            .unwrap();
+        assert_eq!(out_cancelled.response["ok"], json!(true));
+        assert_eq!(out_cancelled.response["status"], json!("completed"));
+        assert!(out_cancelled.response.get("post_action_display").is_none());
+        assert!(
+            started_cancel.elapsed() < std::time::Duration::from_millis(180),
+            "post-action readback must abandon immediately on cancellation"
+        );
+
+        // 6. Cap at MAX_POST_ACTION_DISPLAY_VALUES (6), 160-char truncation, label fallback, and [REDACTED] filtering.
+        let long_text = "x".repeat(220);
+        let cap_snap = AxWindowSnapshot {
+            snapshot_id: "ax-cap".to_owned(),
+            pid: 5100,
+            app_name: "Calculator".to_owned(),
+            bundle_id: Some("com.apple.calculator".to_owned()),
+            window_title: "Calculator".to_owned(),
+            window_frame: None,
+            truncated: false,
+            elapsed_ms: 1,
+            elements: vec![
+                make_text("#1", "AXStaticText", Some(REDACTED_SECURE_VALUE), None, false),
+                make_text("#2", "AXStaticText", None, Some("label-fallback"), false),
+                make_text("#3", "AXStaticText", Some(&long_text), None, false),
+                make_text("#4", "AXTextArea", Some("v3"), None, false),
+                make_text("#5", "AXValueIndicator", Some("v4"), None, false),
+                make_text("#6", "AXStaticText", Some("v5"), None, false),
+                make_text("#7", "AXStaticText", Some("v6"), None, false),
+                make_text("#8", "AXStaticText", Some("v7-overflow"), None, false),
+            ],
+        };
+        let extracted = extract_post_action_display_values(&cap_snap);
+        assert_eq!(extracted.len(), MAX_POST_ACTION_DISPLAY_VALUES);
+        assert_eq!(extracted[0], "label-fallback");
+        assert!(extracted[1].chars().count() <= MAX_POST_ACTION_DISPLAY_CHARS);
+        assert!(!extracted.iter().any(|v| v == REDACTED_SECURE_VALUE || v == "v7-overflow"));
     }
 }

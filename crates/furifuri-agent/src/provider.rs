@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use furifuri_core::{BlobStore, ConversationItem, ProviderConfig, TurnFailureKind, UsageStats};
+use furifuri_core::{
+    BlobStore, ConversationItem, ForegroundContext, ProviderConfig, TurnFailureKind, UsageStats,
+};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,13 @@ pub struct LlmTurnRequest {
     /// Maximum number of recent historical images (`ImageRef` + `FunctionResponse.attachments`)
     /// Base64-inlined into a single LLM request body; older images degrade in memory only.
     pub max_inline_history_images: usize,
+    /// Optional active foreground application metadata projected ONLY onto the current turn's
+    /// wire payload (`<active_window>{"app":...,"bundle_id":...}</active_window>`); never written
+    /// into `systemInstruction` or persisted to SQLite, and `window_title` is never serialized.
+    pub active_foreground: Option<ForegroundContext>,
+    /// Optional Gemini 3.x thinking level override (e.g. `Some("LOW")` for `ModelTier::Fast`
+    /// on Gemini 3.x Flash models).
+    pub thinking_level: Option<String>,
 }
 
 impl LlmTurnRequest {
@@ -68,6 +77,8 @@ impl fmt::Debug for LlmTurnRequest {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("has_blob_store", &self.blob_store.is_some())
             .field("max_inline_history_images", &self.max_inline_history_images)
+            .field("has_active_foreground", &self.active_foreground.is_some())
+            .field("thinking_level", &self.thinking_level)
             .finish()
     }
 }
@@ -199,6 +210,8 @@ mod tests {
             api_key: Some(secret.into()),
             blob_store: None,
             max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            active_foreground: None,
+            thinking_level: None,
         };
         let debug_str = format!("{req:?}");
         assert!(!debug_str.contains(secret));

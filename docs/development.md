@@ -209,10 +209,11 @@ for f in src/windows/m5-live-settings-e2e.test.tsx src/windows/m5-background-tas
 
 - **两档全局权限与 `run_ui_sequence` 约定**：`DesktopSettings.approval_mode` 默认 `strict`；切为 `relaxed` 后仅对非外部内容本地原生应用的非破坏性步骤放宽确认，浏览器/IM/邮件/WebView 及 `AXWebArea` 仍强制确认；`run_ui_sequence` 支持 `1..=8` 步并按 `ui_action_weight` 扣减 `DEFAULT_MAX_UI_ACTIONS_PER_TURN = 16` 加权配额。
 
-### M5 实测单测基线（macOS `aarch64`）
+### M5 实测单测基线（macOS `aarch64`，含 `M5-Polish`）
 
-- **Rust Workspace（`cargo test --workspace --locked`）**：**`469 / 469 passed`**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `89` [`31` lib + `58` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `34` / `furifuri-desktop` `40` / `furifuri-native` `106`）。
+- **Rust Workspace（`cargo test --workspace --locked`）**：**`473 / 473 passed`**（`furifuri-core` `60` / `furifuri-net` `8` / `furifuri-storage` `27` / `furifuri-agent` `92` [`33` lib + `59` integration] / `furifuri-voice` `84` [`35` lib + `21` orchestrator + `9` providers + `19` router_golden] / `furifuri-ptt` `21` / `furifuri-audio` `34` / `furifuri-desktop` `41` / `furifuri-native` `106`）。
 - **NSH 无头测试（`nsh test`）**：**`246 / 246 passed`**（`106` 原生 + `140` TSX，含全套 M1–M5 双平台 `[macos]` / `[windows]` E2E，0 `effect-write-signal`，零临时目录残留）。
+- **M5-Polish 桌面提速备注**：历史 `read_ui` 压缩摘要不再暴露过期 `snapshot_id`（防跨轮 `snapshot_owner_mismatch`）；当前活跃轮次最后一条用户文本在 wire 投影末尾附加缓存友好 `<active_window>{"app":...,"bundle_id":...}</active_window>`（零 `window_title`、零修改 `systemInstruction` 与 SQLite）；`ModelTier::Fast` 命中 Gemini 3.x Flash 时下发 `thinkingLevel: "LOW"`（绝不发 `"MINIMAL"`）；`run_ui_sequence` 完成后执行 `80ms / max_depth=8 / max_nodes=60` 安全有界显示回读并附加可选 `post_action_display`（`<= 6` 条，严格跳过密码框/敏感应用/PID 漂移，超时或取消静默降级）。
 - **依赖与跨平台门禁**：`Cargo.lock` 全程零新增 crate（0 行改动）、`furifuri-voice` 严格仅依赖 `furifuri-core` + `furifuri-net`、macOS/Windows 双目标 `0 aws-lc-sys`、单一 `objc2 v0.6.5`、`cargo clippy --workspace --all-targets --locked -- -D warnings` / `cargo check --release` / `cargo xwin check --target x86_64-pc-windows-msvc --release` 全部 0 警告。
 
 ### M2 架构与开发约束（后续迭代须保持）

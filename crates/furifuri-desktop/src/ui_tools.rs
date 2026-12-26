@@ -20,9 +20,10 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::ax::{
-    AxElementSnapshot, AxPermissionStatus, AxWindowSnapshot, DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
-    DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, MAX_AX_BUNDLE_ID_CHARS, SharedAxSnapshotCache,
-    is_external_content_app, is_secure_ax_role, sanitize_ax_text,
+    AxElementSnapshot, AxPermissionStatus, AxReadBudget, AxReaderExecutor, AxWindowSnapshot,
+    DEFAULT_AX_SNAPSHOT_HARD_CAP_MS, DEFAULT_AX_SNAPSHOT_MAX_AGE_MS, MAX_AX_BUNDLE_ID_CHARS,
+    REDACTED_SECURE_VALUE, SharedAxSnapshotCache, is_external_content_app, is_secure_ax_role,
+    sanitize_ax_text,
 };
 use crate::sensitive_app::{ForegroundAppInfo, SensitiveAppMatch, SensitiveAppPolicy};
 use crate::tools::SharedDesktopPolicy;
@@ -41,6 +42,64 @@ pub const MIN_UI_SEQUENCE_STEPS: usize = 1;
 
 /// Maximum number of steps permitted in a single `run_ui_sequence` call (`8`).
 pub const MAX_UI_SEQUENCE_STEPS: usize = 8;
+
+/// Compact wall-clock budget for optional post-action display readback after `run_ui_sequence`.
+pub const POST_ACTION_READBACK_MAX_DURATION: Duration = Duration::from_millis(80);
+
+/// Per-call Mach IPC messaging timeout for optional post-action display readback (`0.1s`).
+pub const POST_ACTION_READBACK_MESSAGING_TIMEOUT_SECS: f32 = 0.1;
+
+/// Maximum AX traversal depth for optional post-action display readback (`8`).
+pub const POST_ACTION_READBACK_MAX_DEPTH: usize = 8;
+
+/// Maximum AX nodes visited during optional post-action display readback (`60`).
+pub const POST_ACTION_READBACK_MAX_NODES: usize = 60;
+
+/// Async wall-clock ceiling wrapping blocking post-action display readback (`120ms`).
+pub const POST_ACTION_READBACK_ASYNC_TIMEOUT: Duration = Duration::from_millis(120);
+
+/// Maximum number of deduplicated non-empty display strings returned in `post_action_display`.
+pub const MAX_POST_ACTION_DISPLAY_VALUES: usize = 6;
+
+/// Maximum character length for each sanitized `post_action_display` entry.
+pub const MAX_POST_ACTION_DISPLAY_CHARS: usize = 160;
+
+/// Extracts up to [`MAX_POST_ACTION_DISPLAY_VALUES`] (`6`) deduplicated, sanitized non-button
+/// display/text values from an [`AxWindowSnapshot`], strictly skipping any secure password field
+/// (`is_secure == true`, `AXSecureTextField`, or `[REDACTED]`).
+pub fn extract_post_action_display_values(snapshot: &AxWindowSnapshot) -> Vec<String> {
+    let mut values: Vec<String> = Vec::with_capacity(MAX_POST_ACTION_DISPLAY_VALUES);
+    for elem in &snapshot.elements {
+        if values.len() >= MAX_POST_ACTION_DISPLAY_VALUES {
+            break;
+        }
+        if elem.is_secure || is_secure_ax_role(&elem.role, elem.subrole.as_deref()) {
+            continue;
+        }
+        let raw_candidate = match elem.role.trim() {
+            "AXStaticText" | "AXHeading" => elem
+                .value
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| elem.label.as_deref().filter(|s| !s.trim().is_empty())),
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXValueIndicator" => {
+                elem.value.as_deref().filter(|s| !s.trim().is_empty())
+            }
+            _ => None,
+        };
+        let Some(raw) = raw_candidate else {
+            continue;
+        };
+        let sanitized = sanitize_ax_text(raw, MAX_POST_ACTION_DISPLAY_CHARS);
+        if sanitized.is_empty() || sanitized == REDACTED_SECURE_VALUE {
+            continue;
+        }
+        if !values.iter().any(|existing| existing == &sanitized) {
+            values.push(sanitized);
+        }
+    }
+    values
+}
 
 struct CancelOnDrop {
     dropped: Arc<AtomicBool>,
@@ -2245,12 +2304,14 @@ fn parse_ui_sequence_args(args: &Value) -> Result<(String, Vec<ParsedUiSequenceS
 ///   re-verification, aborting immediately without blind retries on any human touch or drift.
 pub struct RunUiSequenceTool {
     executor: Arc<dyn UiActionExecutor>,
+    ax_reader: Option<Arc<dyn AxReaderExecutor>>,
     snapshot_cache: SharedAxSnapshotCache,
     desktop_policy: SharedDesktopPolicy,
     sensitive_policy: Arc<SensitiveAppPolicy>,
     snapshot_max_age_ms: u64,
     snapshot_hard_cap_ms: u64,
     step_timeout: Duration,
+    post_action_readback_timeout: Duration,
 }
 
 impl RunUiSequenceTool {
@@ -2262,13 +2323,22 @@ impl RunUiSequenceTool {
     ) -> Self {
         Self {
             executor,
+            ax_reader: None,
             snapshot_cache,
             desktop_policy,
             sensitive_policy,
             snapshot_max_age_ms: DEFAULT_AX_SNAPSHOT_MAX_AGE_MS,
             snapshot_hard_cap_ms: DEFAULT_AX_SNAPSHOT_HARD_CAP_MS,
             step_timeout: DEFAULT_UI_ACTION_TIMEOUT,
+            post_action_readback_timeout: POST_ACTION_READBACK_ASYNC_TIMEOUT,
         }
+    }
+
+    /// Attaches an optional read-only [`AxReaderExecutor`] used for bounded post-action display
+    /// readback (`post_action_display`) once a sequence completes cleanly.
+    pub fn with_ax_reader(mut self, ax_reader: Arc<dyn AxReaderExecutor>) -> Self {
+        self.ax_reader = Some(ax_reader);
+        self
     }
 
     pub fn with_snapshot_max_age_ms(mut self, max_age_ms: u64) -> Self {
@@ -2284,6 +2354,123 @@ impl RunUiSequenceTool {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.step_timeout = timeout.max(Duration::from_millis(1));
         self
+    }
+
+    pub fn with_post_action_readback_timeout(mut self, timeout: Duration) -> Self {
+        self.post_action_readback_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Best-effort, bounded, read-only display readback executed ONLY after all steps in
+    /// `run_ui_sequence` have already succeeded. Any error, timeout, cancellation, PID drift,
+    /// missing permission, disabled `ax_read_enabled`, or sensitive-app match silently returns
+    /// `None` so the already-completed sequence still reports `ok: true`.
+    async fn try_post_action_display_readback(
+        &self,
+        expected_snapshot: &AxWindowSnapshot,
+        ctx: &ToolContext,
+    ) -> Option<Vec<String>> {
+        let cancel_token = &ctx.cancel_token;
+        let ax_reader = self.ax_reader.as_ref()?.clone();
+        if cancel_token.is_cancelled() {
+            return None;
+        }
+        if !self.desktop_policy.snapshot().ax_read_enabled {
+            return None;
+        }
+        if ax_reader.permission_status() != AxPermissionStatus::Granted {
+            return None;
+        }
+        if expected_snapshot.pid <= 0 || expected_snapshot.pid == std::process::id() as i32 {
+            return None;
+        }
+        let expected_fg = ForegroundAppInfo {
+            pid: Some(expected_snapshot.pid),
+            app_name: Some(expected_snapshot.app_name.clone()),
+            bundle_id: expected_snapshot.bundle_id.clone(),
+            window_title: Some(expected_snapshot.window_title.clone()),
+        };
+        if self.sensitive_policy.check(&expected_fg).is_some() {
+            return None;
+        }
+
+        let expected_pid = expected_snapshot.pid;
+        let sensitive_policy = Arc::clone(&self.sensitive_policy);
+        let readback_timeout = self.post_action_readback_timeout;
+        let dropped_flag = Arc::new(AtomicBool::new(false));
+        let mut drop_guard = CancelOnDrop::new(Arc::clone(&dropped_flag));
+        let worker_cancel = cancel_token.child_token();
+        let cancel_for_worker = worker_cancel.clone();
+        let dropped_for_worker = Arc::clone(&dropped_flag);
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let cancel_check = move || {
+                cancel_for_worker.is_cancelled() || dropped_for_worker.load(Ordering::Acquire)
+            };
+            if cancel_check() {
+                return None;
+            }
+            let budget = AxReadBudget {
+                max_duration: POST_ACTION_READBACK_MAX_DURATION,
+                messaging_timeout_secs: POST_ACTION_READBACK_MESSAGING_TIMEOUT_SECS,
+                max_depth: POST_ACTION_READBACK_MAX_DEPTH,
+                max_nodes: POST_ACTION_READBACK_MAX_NODES,
+            };
+            let live_snap = ax_reader
+                .read_frontmost_window_tree(&budget, Some(&cancel_check))
+                .ok()?;
+
+            // Immediately release any temporary macOS CF handles retained for this readback so
+            // it never accumulates or disturbs the turn's active snapshot cache.
+            #[cfg(target_os = "macos")]
+            let _ = ax_reader.take_snapshot_handles(&live_snap.snapshot_id);
+
+            if cancel_check() {
+                return None;
+            }
+            // Guardrail: ignore readback if focus drifted to a different process/window.
+            if live_snap.pid != expected_pid
+                || live_snap.pid <= 0
+                || live_snap.pid == std::process::id() as i32
+            {
+                return None;
+            }
+            let live_fg = ForegroundAppInfo {
+                pid: Some(live_snap.pid),
+                app_name: Some(live_snap.app_name.clone()),
+                bundle_id: live_snap.bundle_id.clone(),
+                window_title: Some(live_snap.window_title.clone()),
+            };
+            if sensitive_policy.check(&live_fg).is_some() {
+                return None;
+            }
+
+            let values = extract_post_action_display_values(&live_snap);
+            (!values.is_empty()).then_some(values)
+        });
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                worker_cancel.cancel();
+                dropped_flag.store(true, Ordering::Release);
+                return None;
+            }
+            res = tokio::time::timeout(readback_timeout, handle) => {
+                drop_guard.disarm();
+                res
+            }
+        };
+
+        match outcome {
+            Ok(Ok(values)) => values,
+            Ok(Err(_)) => None,
+            Err(_) => {
+                worker_cancel.cancel();
+                dropped_flag.store(true, Ordering::Release);
+                None
+            }
+        }
     }
 
     fn resolve_steps_for_snapshot(
@@ -2751,6 +2938,7 @@ impl AgentTool for RunUiSequenceTool {
             let total_steps = steps.len();
             let mut completed_steps: Vec<Value> = Vec::with_capacity(total_steps);
             let mut last_app_name = String::new();
+            let mut last_snapshot: Option<AxWindowSnapshot> = None;
 
             for (step_idx, step) in steps.iter().enumerate() {
                 if ctx.cancel_token.is_cancelled() {
@@ -2803,6 +2991,7 @@ impl AgentTool for RunUiSequenceTool {
                     }
                 };
                 last_app_name = snapshot.app_name.clone();
+                last_snapshot = Some(snapshot.clone());
                 let elem = resolved_elems[step_idx].clone();
                 let is_nav_or_l2 = step.is_navigation_or_l2(elem.as_ref());
                 let elem_frame = elem.as_ref().and_then(|e| e.frame);
@@ -3027,14 +3216,23 @@ impl AgentTool for RunUiSequenceTool {
                 }
             }
 
-            Ok(ToolOutput::ok(json!({
+            let mut payload = json!({
                 "ok": true,
                 "status": "completed",
                 "snapshot_id": snapshot_id,
                 "app_name": last_app_name,
                 "total_steps": total_steps,
                 "completed_steps": completed_steps,
-            })))
+            });
+            if let Some(ref expected_snap) = last_snapshot
+                && let Some(display_values) = self
+                    .try_post_action_display_readback(expected_snap, &ctx)
+                    .await
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("post_action_display".to_owned(), json!(display_values));
+            }
+            Ok(ToolOutput::ok(payload))
         })
     }
 }
@@ -3044,6 +3242,44 @@ impl AgentTool for RunUiSequenceTool {
 pub fn register_ui_control_tools(
     registry: &mut ToolRegistry,
     executor: Arc<dyn UiActionExecutor>,
+    snapshot_cache: SharedAxSnapshotCache,
+    desktop_policy: SharedDesktopPolicy,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
+) {
+    register_ui_control_tools_inner(
+        registry,
+        executor,
+        None,
+        snapshot_cache,
+        desktop_policy,
+        sensitive_policy,
+    );
+}
+
+/// Registers all 4 controlled semantic UI action tools into `registry`, wiring `ax_reader`
+/// into [`RunUiSequenceTool`] for bounded post-action `post_action_display` readback.
+pub fn register_ui_control_tools_with_ax_reader(
+    registry: &mut ToolRegistry,
+    executor: Arc<dyn UiActionExecutor>,
+    ax_reader: Arc<dyn AxReaderExecutor>,
+    snapshot_cache: SharedAxSnapshotCache,
+    desktop_policy: SharedDesktopPolicy,
+    sensitive_policy: Arc<SensitiveAppPolicy>,
+) {
+    register_ui_control_tools_inner(
+        registry,
+        executor,
+        Some(ax_reader),
+        snapshot_cache,
+        desktop_policy,
+        sensitive_policy,
+    );
+}
+
+fn register_ui_control_tools_inner(
+    registry: &mut ToolRegistry,
+    executor: Arc<dyn UiActionExecutor>,
+    ax_reader: Option<Arc<dyn AxReaderExecutor>>,
     snapshot_cache: SharedAxSnapshotCache,
     desktop_policy: SharedDesktopPolicy,
     sensitive_policy: Arc<SensitiveAppPolicy>,
@@ -3066,10 +3302,10 @@ pub fn register_ui_control_tools(
         desktop_policy.clone(),
         Arc::clone(&sensitive_policy),
     )));
-    registry.register(Arc::new(RunUiSequenceTool::new(
-        executor,
-        snapshot_cache,
-        desktop_policy,
-        sensitive_policy,
-    )));
+    let mut seq_tool =
+        RunUiSequenceTool::new(executor, snapshot_cache, desktop_policy, sensitive_policy);
+    if let Some(reader) = ax_reader {
+        seq_tool = seq_tool.with_ax_reader(reader);
+    }
+    registry.register(Arc::new(seq_tool));
 }
