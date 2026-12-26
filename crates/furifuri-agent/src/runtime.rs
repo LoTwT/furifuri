@@ -2450,7 +2450,9 @@ impl AgentRuntime {
     ///   (fail-closed to `""` when missing/empty) and NEVER `req.goal`;
     /// - `req.pre_tainted || req.hands_free || conversation_taint.is_tainted(&conv_id)` starts
     ///   the background turn in pre-tainted state;
-    /// - `req.hands_free == true` forces effective `DesktopApprovalMode::Strict`;
+    /// - `turn_start_approval_mode` follows user-configured `DesktopSettings.approval_mode`
+    ///   (`Strict` confirms all L1; `Relaxed` auto-allows only reversible L1 on local native apps
+    ///   while still enforcing external-content-app confirmation and all L2/L3 redlines);
     /// - `req.gui_lease_held` propagates outer `SharedGuiLease` ownership to avoid deadlock.
     pub async fn send_live_delegated_turn(
         &self,
@@ -2501,8 +2503,6 @@ impl AgentRuntime {
             pre_tainted: req.pre_tainted
                 || req.hands_free
                 || self.inner.conversation_taint().is_tainted(&conversation_id),
-            force_strict_approval: req.hands_free
-                || req.provenance == InputProvenance::UserVoiceHandsFree,
             gui_lease_held: req.gui_lease_held,
             is_live_delegation: true,
             external_cancel_token: req.external_cancel_token,
@@ -3761,7 +3761,6 @@ struct BackgroundTurnLaunchOptions {
     label_override: Option<String>,
     raw_user_transcript_override: Option<String>,
     pre_tainted: bool,
-    force_strict_approval: bool,
     gui_lease_held: bool,
     is_live_delegation: bool,
     external_cancel_token: Option<CancellationToken>,
@@ -3924,16 +3923,11 @@ async fn execute_foreground_turn(
     } else {
         initial_input.primary_text()
     };
-    let turn_start_approval_mode = if initial_input.provenance == InputProvenance::UserVoiceHandsFree
-    {
-        DesktopApprovalMode::Strict
-    } else {
-        inner
-            .settings
-            .load_settings()
-            .map(|s| s.desktop.approval_mode)
-            .unwrap_or(DesktopApprovalMode::Strict)
-    };
+    let turn_start_approval_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
     let pre_tainted_from_session = inner.conversation_taint().is_tainted(&conversation_id);
     let initial_tainted = is_turn_input_tainted(&initial_input) || pre_tainted_from_session;
     if initial_tainted {
@@ -4007,17 +4001,11 @@ async fn execute_background_turn(
         }
         None => initial_input.primary_text(),
     };
-    let turn_start_approval_mode = if opts.force_strict_approval
-        || initial_input.provenance == InputProvenance::UserVoiceHandsFree
-    {
-        DesktopApprovalMode::Strict
-    } else {
-        inner
-            .settings
-            .load_settings()
-            .map(|s| s.desktop.approval_mode)
-            .unwrap_or(DesktopApprovalMode::Strict)
-    };
+    let turn_start_approval_mode = inner
+        .settings
+        .load_settings()
+        .map(|s| s.desktop.approval_mode)
+        .unwrap_or(DesktopApprovalMode::Strict);
     let pre_tainted_from_session =
         opts.pre_tainted || inner.conversation_taint().is_tainted(&conversation_id);
     let initial_tainted = is_turn_input_tainted(&initial_input) || pre_tainted_from_session;

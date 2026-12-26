@@ -445,6 +445,34 @@ impl PttStateMachine {
         }
     }
 
+    /// Silently transitions from `PttState::Idle` into `PttState::Latched` without emitting
+    /// any `PttEvent` (used to resynchronize `PttRuntime` when Live hands-free resumes after
+    /// an approval pause).
+    ///
+    /// Returns `false` without mutating state whenever the machine is not `Idle`, is still
+    /// waiting for physical key release after a cancel/hard-timeout, or the physical key probe
+    /// reports the binding is currently depressed.
+    pub fn restore_latch_silent(&mut self) -> bool {
+        if self.state != PttState::Idle || self.awaiting_physical_release {
+            return false;
+        }
+        if self.probe.is_binding_pressed(&self.config.binding) == Some(true) {
+            return false;
+        }
+        let now = self.clock.now();
+        let session_id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1);
+        self.active = Some(ActiveSession {
+            id: session_id,
+            started_at: now,
+            mode: PttSessionMode::TapToLatch,
+            first_missing_up_at: None,
+            missing_up_polls: 0,
+        });
+        self.state = PttState::Latched;
+        true
+    }
+
     /// Explicitly cancel an active session (e.g. `Esc` or programmatic cancel).
     pub fn cancel(&mut self, reason: CancelReason) -> Vec<PttEvent> {
         let Some(active) = self.active.take() else {

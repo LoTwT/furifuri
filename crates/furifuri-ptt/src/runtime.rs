@@ -355,6 +355,14 @@ impl PttRuntime {
         self.snapshot()
     }
 
+    /// Silently transitions the state machine from `PttState::Idle` into `PttState::Latched`
+    /// without emitting any [`PttEvent`] to subscribers. Returns `false` if the runtime is
+    /// not idle or the physical key is currently held down.
+    pub fn restore_latch_silent(&self) -> bool {
+        let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+        machine.restore_latch_silent()
+    }
+
     /// Explicitly cancels an active PTT session (e.g. UI Cancel button or Escape key).
     pub fn cancel(&self, reason: CancelReason) -> PttSnapshot {
         let events = {

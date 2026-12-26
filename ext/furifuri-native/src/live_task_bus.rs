@@ -1015,6 +1015,17 @@ impl LiveTaskBus {
             .len()
     }
 
+    /// Returns `true` when at least one non-terminal Live-delegated background task is in flight.
+    pub(crate) fn has_active_tasks(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active.keys().any(|task_id| {
+            st.snapshots
+                .iter()
+                .find(|s| s.task_id == *task_id)
+                .is_none_or(|s| !s.status.is_terminal())
+        })
+    }
+
     /// Handles incoming `LiveSessionEvent::ToolCallCancellation { ids }`:
     /// cancels every matching in-flight task via its `CancellationToken`, marks its status
     /// `Cancelled`, and permanently suppresses any future `toolResponse` for those `call_id`s.

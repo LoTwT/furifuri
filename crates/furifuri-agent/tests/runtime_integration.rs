@@ -8673,17 +8673,20 @@ async fn m5_pr0_required_1_approval_gate_passes_real_turn_ctx_to_approval_summar
 }
 
 #[tokio::test]
-async fn hands_free_voice_provenance_forces_tainted_context_and_strict_approval_mode() {
-    struct LocalNativeStageTool {
+async fn hands_free_voice_provenance_respects_relaxed_for_local_native_while_holding_all_redlines()
+{
+    struct ConfigurableDesktopTool {
+        name: &'static str,
+        assessment: furifuri_core::ActionRiskAssessment,
         executions: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl AgentTool for LocalNativeStageTool {
+    impl AgentTool for ConfigurableDesktopTool {
         fn name(&self) -> &str {
-            "local_stage_action"
+            self.name
         }
         fn description(&self) -> &str {
-            "Local reversible stage action auto-allowed in Relaxed mode when clean."
+            "Configurable desktop action tool for hands-free approval matrix."
         }
         fn parameters_schema(&self) -> Value {
             json!({ "type": "object" })
@@ -8699,22 +8702,7 @@ async fn hands_free_voice_provenance_forces_tainted_context_and_strict_approval_
             _args: &Value,
             _ctx: &furifuri_agent::ToolAssessmentContext,
         ) -> furifuri_core::ActionRiskAssessment {
-            furifuri_core::ActionRiskAssessment {
-                risk: furifuri_core::ActionRisk {
-                    reversibility: furifuri_core::ActionReversibility::Reversible,
-                    egress: furifuri_core::ActionEgress::Local,
-                    scope: furifuri_core::ActionScope::App,
-                },
-                phase: furifuri_core::ActionPhase::Commit,
-                target_app_id: Some("com.apple.calculator".into()),
-                target_app: Some("Calculator".into()),
-                target_summary: Some("Press =".into()),
-                text_payload: None,
-                high_risk_sink: false,
-                external_content_app: false,
-                approval_binding_hash: None,
-                target_rect: None,
-            }
+            self.assessment.clone()
         }
         fn execute<'a>(
             &'a self,
@@ -8730,53 +8718,177 @@ async fn hands_free_voice_provenance_forces_tainted_context_and_strict_approval_
     }
 
     let dir = std::env::temp_dir().join(format!(
-        "furifuri-m5-pr1-hands-free-strict-{}",
+        "furifuri-m5-hands-free-relaxed-matrix-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let blobs = Arc::new(BlobStore::open(dir.clone()).unwrap());
     let store = InMemoryStore::new_with_conversation("conv-hf");
-    // Explicitly configure Relaxed mode globally; UserVoiceHandsFree MUST downgrade to Strict!
     let mut settings = store.load_settings().unwrap();
     settings.desktop.approval_mode = furifuri_core::DesktopApprovalMode::Relaxed;
     store.save_settings(&settings).unwrap();
 
-    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calc_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chrome_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let submit_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_url_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let iterm_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     let mut reg = ToolRegistry::new();
-    reg.register(Arc::new(LocalNativeStageTool {
-        executions: Arc::clone(&executions),
+    reg.register(Arc::new(ConfigurableDesktopTool {
+        name: "calc_local_l1",
+        assessment: furifuri_core::ActionRiskAssessment {
+            risk: furifuri_core::ActionRisk {
+                reversibility: furifuri_core::ActionReversibility::Reversible,
+                egress: furifuri_core::ActionEgress::Local,
+                scope: furifuri_core::ActionScope::App,
+            },
+            phase: furifuri_core::ActionPhase::Commit,
+            target_app_id: Some("com.apple.calculator".into()),
+            target_app: Some("Calculator".into()),
+            target_summary: Some("Press =".into()),
+            text_payload: None,
+            high_risk_sink: false,
+            external_content_app: false,
+            approval_binding_hash: None,
+            target_rect: None,
+        },
+        executions: Arc::clone(&calc_execs),
+    }));
+    reg.register(Arc::new(ConfigurableDesktopTool {
+        name: "chrome_external_l1",
+        assessment: furifuri_core::ActionRiskAssessment {
+            risk: furifuri_core::ActionRisk {
+                reversibility: furifuri_core::ActionReversibility::Reversible,
+                egress: furifuri_core::ActionEgress::Local,
+                scope: furifuri_core::ActionScope::App,
+            },
+            phase: furifuri_core::ActionPhase::Commit,
+            target_app_id: Some("com.google.Chrome".into()),
+            target_app: Some("Google Chrome".into()),
+            target_summary: Some("Click tab".into()),
+            text_payload: None,
+            high_risk_sink: false,
+            external_content_app: true,
+            approval_binding_hash: None,
+            target_rect: None,
+        },
+        executions: Arc::clone(&chrome_execs),
+    }));
+    reg.register(Arc::new(ConfigurableDesktopTool {
+        name: "submit_element",
+        assessment: furifuri_core::ActionRiskAssessment {
+            risk: furifuri_core::ActionRisk {
+                reversibility: furifuri_core::ActionReversibility::Irreversible,
+                egress: furifuri_core::ActionEgress::Local,
+                scope: furifuri_core::ActionScope::App,
+            },
+            phase: furifuri_core::ActionPhase::Commit,
+            target_app_id: Some("com.apple.calculator".into()),
+            target_app: Some("Calculator".into()),
+            target_summary: Some("Submit form".into()),
+            text_payload: None,
+            high_risk_sink: false,
+            external_content_app: false,
+            approval_binding_hash: None,
+            target_rect: None,
+        },
+        executions: Arc::clone(&submit_execs),
+    }));
+    reg.register(Arc::new(ConfigurableDesktopTool {
+        name: "open_url",
+        assessment: furifuri_core::ActionRiskAssessment {
+            risk: furifuri_core::ActionRisk {
+                reversibility: furifuri_core::ActionReversibility::Reversible,
+                egress: furifuri_core::ActionEgress::External,
+                scope: furifuri_core::ActionScope::System,
+            },
+            phase: furifuri_core::ActionPhase::Commit,
+            target_app_id: None,
+            target_app: Some("Default Browser".into()),
+            target_summary: Some("https://example.com".into()),
+            text_payload: None,
+            high_risk_sink: false,
+            external_content_app: true,
+            approval_binding_hash: None,
+            target_rect: None,
+        },
+        executions: Arc::clone(&open_url_execs),
+    }));
+    reg.register(Arc::new(ConfigurableDesktopTool {
+        name: "iterm_l3",
+        assessment: furifuri_core::ActionRiskAssessment {
+            risk: furifuri_core::ActionRisk {
+                reversibility: furifuri_core::ActionReversibility::Reversible,
+                egress: furifuri_core::ActionEgress::Local,
+                scope: furifuri_core::ActionScope::App,
+            },
+            phase: furifuri_core::ActionPhase::Stage,
+            target_app_id: Some("com.googlecode.iterm2".into()),
+            target_app: Some("iTerm2".into()),
+            target_summary: Some("Focus terminal".into()),
+            text_payload: None,
+            high_risk_sink: true,
+            external_content_app: false,
+            approval_binding_hash: None,
+            target_rect: None,
+        },
+        executions: Arc::clone(&iterm_execs),
     }));
 
     let mock = MockLlmProvider::new();
-    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
-        "c-hf-1",
-        "local_stage_action",
-        json!({}),
-        None,
-    )]));
-    mock.push_text_reply("已完成");
-
     let runtime = AgentRuntime::new(
         Arc::clone(&store) as Arc<dyn ConversationStore>,
         Arc::clone(&store) as Arc<dyn SettingsStore>,
         Arc::clone(&store) as Arc<dyn SecretStore>,
         blobs,
-        Arc::new(mock),
+        Arc::new(mock.clone()),
         Arc::new(reg),
         AgentRuntimeConfig::default(),
     );
 
+    // 1. Invariant: UserVoiceHandsFree STILL marks input as untrusted/tainted!
     let input = TurnInput::text("帮我按等号", InputProvenance::UserVoiceHandsFree);
     assert!(
         furifuri_agent::is_turn_input_tainted(&input),
-        "UserVoiceHandsFree must mark input tainted"
+        "UserVoiceHandsFree must still mark input tainted"
     );
 
+    // 2. Relaxed + UserVoiceHandsFree on Calculator (local native L1) -> auto-allow with 0 prompts!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-hf-calc-1",
+        "calc_local_l1",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("计算器已按等号");
     let mut rx = runtime.subscribe_events();
     let handle = runtime.send_turn("conv-hf", input).await.unwrap();
+    handle.wait().await.unwrap();
+    assert_eq!(calc_execs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, AgentEvent::ApprovalRequested { .. }),
+            "Relaxed + UserVoiceHandsFree local native L1 (Calculator) must execute with 0 prompts"
+        );
+    }
 
-    // Even under global Relaxed mode, UserVoiceHandsFree forces Strict + tainted -> requires approval!
-    let (req_id, tainted_triggered) = tokio::time::timeout(Duration::from_secs(2), async {
+    // 3. Relaxed + UserVoiceHandsFree on Chrome (external content app) -> MUST require confirmation!
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-hf-chrome-1",
+        "chrome_external_l1",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("Chrome 已处理");
+    let h_chrome = runtime
+        .send_turn(
+            "conv-hf",
+            TurnInput::text("点一下 Chrome 标签", InputProvenance::UserVoiceHandsFree),
+        )
+        .await
+        .unwrap();
+    let (req_chrome, tainted_chrome) = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Ok(AgentEvent::ApprovalRequested {
                 request_id,
@@ -8789,13 +8901,98 @@ async fn hands_free_voice_provenance_forces_tainted_context_and_strict_approval_
         }
     })
     .await
-    .expect("UserVoiceHandsFree must downgrade Relaxed -> Strict and require approval");
-    assert!(tainted_triggered);
-    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+    .expect("Relaxed + UserVoiceHandsFree MUST still confirm external content app (Chrome)");
+    assert!(tainted_chrome);
+    assert_eq!(chrome_execs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    runtime.resolve_approval(&req_chrome, true, None).unwrap();
+    h_chrome.wait().await.unwrap();
+    assert_eq!(chrome_execs.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    runtime.resolve_approval(&req_id, true, None).unwrap();
-    handle.wait().await.unwrap();
-    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // 4. Relaxed + UserVoiceHandsFree on L2 (`submit_element` / `open_url`) & L3 (`iTerm2`)
+    //    -> MUST ALL require confirmation AND forbid `AppForTurn`!
+    for (call_id, tool_name, exec_counter) in [
+        ("c-hf-submit", "submit_element", &submit_execs),
+        ("c-hf-url", "open_url", &open_url_execs),
+        ("c-hf-iterm", "iterm_l3", &iterm_execs),
+    ] {
+        mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+            call_id,
+            tool_name,
+            json!({}),
+            None,
+        )]));
+        mock.push_text_reply("done");
+        let h = runtime
+            .send_turn(
+                "conv-hf",
+                TurnInput::text("继续执行", InputProvenance::UserVoiceHandsFree),
+            )
+            .await
+            .unwrap();
+        let (req_id, allow_app_for_turn) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested {
+                    request_id,
+                    allow_app_for_turn,
+                    ..
+                }) = rx.recv().await
+                {
+                    return (request_id, allow_app_for_turn);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Relaxed + UserVoiceHandsFree MUST confirm `{tool_name}`"));
+        assert!(
+            !allow_app_for_turn,
+            "L2/L3 tool `{tool_name}` must forbid AppForTurn"
+        );
+        assert_eq!(exec_counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+        runtime.resolve_approval(&req_id, false, None).unwrap();
+        h.wait().await.unwrap();
+        assert_eq!(exec_counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // 5. Strict + UserVoiceHandsFree on Calculator (local native L1) -> MUST still require approval!
+    {
+        let mut s = store.load_settings().unwrap();
+        s.desktop.approval_mode = furifuri_core::DesktopApprovalMode::Strict;
+        store.save_settings(&s).unwrap();
+    }
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-hf-calc-strict",
+        "calc_local_l1",
+        json!({}),
+        None,
+    )]));
+    mock.push_text_reply("严格模式已完成");
+    let h_strict = runtime
+        .send_turn(
+            "conv-hf",
+            TurnInput::text("帮我按等号", InputProvenance::UserVoiceHandsFree),
+        )
+        .await
+        .unwrap();
+    let (req_strict, tainted_strict) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tainted_triggered,
+                ..
+            }) = rx.recv().await
+            {
+                return (request_id, tainted_triggered);
+            }
+        }
+    })
+    .await
+    .expect("Strict + UserVoiceHandsFree MUST require approval even for Calculator L1");
+    assert!(tainted_strict);
+    assert_eq!(calc_execs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    runtime.resolve_approval(&req_strict, true, None).unwrap();
+    h_strict.wait().await.unwrap();
+    assert_eq!(calc_execs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8903,14 +9100,16 @@ async fn persist_live_turn_shares_turn_ord_allocation_and_projects_ui_events() {
 }
 
 /// M5-PR2a Sunna P0 Adversarial Test:
-/// When a background task originates from `InputProvenance::LiveDelegation`,
+/// When a background task originates from `InputProvenance::LiveDelegation` / `UserVoiceHandsFree`,
 /// `ToolAssessmentContext.user_utterance` and `is_user_utterance_substring` MUST strictly use
 /// server-observed `raw_user_transcript` and NEVER Live's rewritten `delegate_task.goal`.
 /// Also verifies:
 /// 1) Missing/empty `raw_user_transcript` fails closed to `""`;
-/// 2) `hands_free = true` forces `DesktopApprovalMode::Strict` even when global settings are `Relaxed`.
+/// 2) `hands_free = true` always starts `pre_tainted = true` (requiring approval in `Strict` mode
+///    and escalating `>= 2` non-utterance text writes even in `Relaxed` mode, while still obeying
+///    `Relaxed` for a single reversible local-native draft write).
 #[tokio::test]
-async fn m5_pr2a_sunna_p0_live_delegation_blocks_goal_summary_laundering_and_forces_strict_hands_free()
+async fn m5_pr2a_sunna_p0_live_delegation_blocks_goal_summary_laundering_and_preserves_hands_free_taint()
 {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use furifuri_agent::ToolAssessmentContext;
@@ -9084,13 +9283,8 @@ async fn m5_pr2a_sunna_p0_live_delegation_blocks_goal_summary_laundering_and_for
         "ToolAssessmentContext.user_utterance must strictly equal raw_user_transcript, never goal"
     );
 
-    // Case 2: Missing/empty `raw_user_transcript` + `hands_free = true` under `Relaxed` mode
-    // -> MUST fail-closed to `""` AND downgrade effective DesktopApprovalMode to `Strict`!
-    {
-        let mut s = store.load_settings().unwrap();
-        s.desktop.approval_mode = furifuri_core::DesktopApprovalMode::Relaxed;
-        store.save_settings(&s).unwrap();
-    }
+    // Case 2: Missing/empty `raw_user_transcript` + `hands_free = true` under `Strict` mode
+    // -> MUST fail-closed to `""` AND pre-taint -> requires approval!
     observed_utterances.lock().unwrap().clear();
 
     mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
@@ -9107,10 +9301,10 @@ async fn m5_pr2a_sunna_p0_live_delegation_blocks_goal_summary_laundering_and_for
             turn_id: Some("bg-launder-2".into()),
             goal: "Type hello world into Notes".into(),
             label: Some("Hands-free Notes".into()),
-            provenance: InputProvenance::LiveDelegation,
+            provenance: InputProvenance::UserVoiceHandsFree,
             raw_user_transcript: None, // missing raw transcript -> fail-closed ""
             pre_tainted: false,
-            hands_free: true, // forces pre_tainted = true AND Strict mode!
+            hands_free: true, // forces pre_tainted = true!
             gui_lease_held: false,
             foreground: None,
             external_cancel_token: None,
@@ -9132,7 +9326,7 @@ async fn m5_pr2a_sunna_p0_live_delegation_blocks_goal_summary_laundering_and_for
         }
     })
     .await
-    .expect("hands_free=true with empty raw_user_transcript MUST force Strict approval even in Relaxed mode");
+    .expect("hands_free=true with empty raw_user_transcript MUST pre-taint and require approval in Strict mode");
 
     runtime
         .resolve_approval(&req_id2, false, Some("denied".into()))
@@ -9142,6 +9336,76 @@ async fn m5_pr2a_sunna_p0_live_delegation_blocks_goal_summary_laundering_and_for
     assert!(
         observed_utterances.lock().unwrap().iter().all(|u| u.is_empty()),
         "missing raw_user_transcript must fail-closed to empty string"
+    );
+
+    // Case 3: Under `Relaxed` mode + `hands_free = true` + missing `raw_user_transcript`:
+    // 1st reversible local-native draft write auto-allows, while 2nd write in the same pre-tainted
+    // turn MUST still trip the tainted anti-stitching L2 ceiling and require approval (with
+    // `user_utterance == ""`, proving Sunna P0 + pre-taint invariants stay 100% intact)!
+    {
+        let mut s = store.load_settings().unwrap();
+        s.desktop.approval_mode = furifuri_core::DesktopApprovalMode::Relaxed;
+        store.save_settings(&s).unwrap();
+    }
+    observed_utterances.lock().unwrap().clear();
+
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-launder-3a",
+        "stage_text_probe",
+        json!({ "text": "part one" }),
+        None,
+    )]));
+    mock.push_step(MockStep::new(vec![MockStreamChunk::function_call(
+        "c-launder-3b",
+        "stage_text_probe",
+        json!({ "text": "part two" }),
+        None,
+    )]));
+    mock.push_text_reply("Stopped on 2nd write.");
+
+    let handle3 = runtime
+        .send_live_delegated_turn(furifuri_agent::LiveDelegatedTurnRequest {
+            conversation_id: "conv-sunna-p0".into(),
+            turn_id: Some("bg-launder-3".into()),
+            goal: "Type part one and part two into Notes".into(),
+            label: Some("Hands-free Notes Relaxed".into()),
+            provenance: InputProvenance::UserVoiceHandsFree,
+            raw_user_transcript: None,
+            pre_tainted: false,
+            hands_free: true,
+            gui_lease_held: false,
+            foreground: None,
+            external_cancel_token: None,
+        })
+        .await
+        .unwrap();
+
+    let req_id3 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(AgentEvent::ApprovalRequested {
+                request_id,
+                tainted_triggered,
+                ..
+            }) = events.recv().await
+            {
+                assert!(tainted_triggered);
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("2nd text write in Relaxed + hands_free pre-tainted turn MUST require approval");
+
+    // 1st write auto-allowed (count == 1), 2nd write blocked pending approval.
+    assert_eq!(executed_count.load(Ordering::Acquire), 1);
+    runtime
+        .resolve_approval(&req_id3, false, Some("anti-stitching".into()))
+        .expect("denying approval 3 must succeed");
+    handle3.wait().await.unwrap();
+    assert_eq!(executed_count.load(Ordering::Acquire), 1);
+    assert!(
+        observed_utterances.lock().unwrap().iter().all(|u| u.is_empty()),
+        "missing raw_user_transcript must still fail-closed to empty string in Relaxed mode"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

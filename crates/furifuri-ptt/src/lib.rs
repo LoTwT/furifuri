@@ -777,4 +777,79 @@ mod tests {
         );
         assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
+
+    #[test]
+    fn restore_latch_silent_requires_idle_released_emits_no_events_and_allows_clean_single_tap_exit()
+    {
+        let clock = Arc::new(MockClock::new());
+        let probe = Arc::new(MockKeyStateProbe::new(false));
+        let factory: BackendFactory = Arc::new(|_, _| Err(PttError::UnsupportedPlatform));
+        let runtime = PttRuntime::with_dependencies(
+            PttConfig::default(),
+            clock.clone(),
+            probe.clone(),
+            factory,
+        );
+
+        let received: Arc<Mutex<Vec<PttEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_cb = received.clone();
+        let _sub = runtime.subscribe(Arc::new(move |ev| {
+            received_cb.lock().unwrap().push(ev);
+        }));
+
+        // 1. Refuses to restore if physical key probe says key is currently held down.
+        probe.set_pressed(true);
+        assert!(!runtime.restore_latch_silent());
+        assert_eq!(runtime.snapshot().state, PttState::Idle);
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. Refuses to restore while actively Pressing / Holding.
+        let _ = runtime.simulate_key_down();
+        assert_eq!(runtime.snapshot().state, PttState::Pressing);
+        assert!(!runtime.restore_latch_silent());
+        assert_eq!(runtime.snapshot().state, PttState::Pressing);
+
+        // 3. Cancel while key held -> awaiting_physical_release == true -> refuses restore until keyUp!
+        let _ = runtime.cancel(CancelReason::ExplicitCancel);
+        assert_eq!(runtime.snapshot().state, PttState::Idle);
+        probe.set_pressed(false);
+        assert!(!runtime.restore_latch_silent());
+        let _ = runtime.simulate_key_up(); // clears awaiting_physical_release
+        received.lock().unwrap().clear();
+
+        // 4. Now Idle + released -> restore_latch_silent() succeeds silently with 0 emitted events!
+        assert!(runtime.restore_latch_silent());
+        let snap = runtime.snapshot();
+        assert_eq!(snap.state, PttState::Latched);
+        assert_eq!(snap.mode, Some(PttSessionMode::TapToLatch));
+        assert!(snap.active_session_id.is_some());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "restore_latch_silent must NEVER emit Started or Latched events"
+        );
+
+        // 5. Already Latched -> returns false (idempotent guard).
+        assert!(!runtime.restore_latch_silent());
+
+        // 6. Single physical tap cleanly exits Latched -> LatchReleasing -> Idle!
+        probe.set_pressed(true);
+        let ev_down = runtime.simulate_key_down();
+        assert_eq!(runtime.snapshot().state, PttState::LatchReleasing);
+        assert!(matches!(
+            ev_down.as_slice(),
+            [PttEvent::LatchReleaseArmed { .. }]
+        ));
+        clock.advance(Duration::from_millis(60));
+        probe.set_pressed(false);
+        let ev_up = runtime.simulate_key_up();
+        assert_eq!(runtime.snapshot().state, PttState::Idle);
+        assert!(matches!(
+            ev_up.as_slice(),
+            [PttEvent::Ended {
+                mode: PttSessionMode::TapToLatch,
+                reason: EndReason::LatchReleased,
+                ..
+            }]
+        ));
+    }
 }
