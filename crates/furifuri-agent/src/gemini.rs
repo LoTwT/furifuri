@@ -13,7 +13,8 @@
 //! - Enforces `<= 14 MiB` total raw `inlineData` image bytes before Base64 encoding.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -125,8 +126,8 @@ pub fn format_active_window_tag(fg: &ForegroundContext) -> Option<String> {
     Some(format!("<active_window>{safe_json}</active_window>"))
 }
 
-/// Returns `true` when `model` identifies a Gemini 3.x Flash model (excluding Gemini 2.5 and Pro
-/// models) eligible for `thinkingLevel: "LOW"` in [`ModelTier::Fast`].
+/// Returns `true` when `model` identifies a non-lite Gemini 3.x Flash model (excluding Gemini
+/// 2.5, Pro, and Flash-Lite models) eligible for `thinkingLevel: "LOW"` in [`ModelTier::Fast`].
 pub fn is_gemini_3_flash_model(model: &str) -> bool {
     let trimmed = model.trim().trim_start_matches('/');
     let normalized = trimmed
@@ -136,13 +137,14 @@ pub fn is_gemini_3_flash_model(model: &str) -> bool {
     normalized.starts_with("gemini-3")
         && normalized.contains("flash")
         && !normalized.contains("pro")
+        && !normalized.contains("lite")
 }
 
 /// Resolves the Gemini 3.x `thinkingLevel` override for `(tier, effective_model)`.
 ///
-/// Only emits `Some("LOW")` for [`ModelTier::Fast`] on Gemini 3.x Flash models (never emits
-/// `"MINIMAL"`, which returns HTTP 400 on `gemini-3.8-flash`). [`ModelTier::Pro`] and non-3.x-Flash
-/// models always return `None`.
+/// Only emits `Some("LOW")` for [`ModelTier::Fast`] on non-lite Gemini 3.x Flash models (never
+/// emits `"MINIMAL"`, which returns HTTP 400 on `gemini-3.8-flash`). [`ModelTier::Pro`],
+/// `flash-lite`, and non-3.x-Flash models always return `None`.
 pub fn resolve_thinking_level(tier: ModelTier, effective_model: &str) -> Option<String> {
     if tier == ModelTier::Fast && is_gemini_3_flash_model(effective_model) {
         Some("LOW".to_owned())
@@ -340,18 +342,40 @@ pub fn build_model_metadata_url(base_url: &str, model: &str) -> String {
     format!("{base}/v1beta/models/{model_seg}")
 }
 
-fn build_http_client(
-    config: &ProviderConfig,
+/// Maximum number of distinct `reqwest::Client` connection pools retained in [`GeminiProvider`]'s
+/// LRU cache (keyed by `(ProxyDecision, connect_timeout, read_timeout)`).
+pub const MAX_CACHED_HTTP_CLIENTS: usize = 8;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct HttpClientCacheKey {
+    proxy_decision: ProxyDecision,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<(reqwest::Client, ProxyDecision), AgentError> {
-    furifuri_net::build_http_client(config, connect_timeout, read_timeout).map_err(|err| match err
-    {
-        NetError::InvalidProxy(msg) => AgentError::InvalidProxy(msg),
-        NetError::HttpClient(msg) | NetError::TlsConfig(msg) => {
-            AgentError::provider(TurnFailureKind::NetworkError, msg, &[])
-        }
-    })
+}
+
+impl fmt::Debug for HttpClientCacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClientCacheKey")
+            .field("proxy_decision", &self.proxy_decision)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .finish()
+    }
+}
+
+fn build_http_client_for_decision(
+    decision: &ProxyDecision,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, AgentError> {
+    furifuri_net::build_http_client_for_decision(decision, connect_timeout, read_timeout).map_err(
+        |err| match err {
+            NetError::InvalidProxy(msg) => AgentError::InvalidProxy(msg),
+            NetError::HttpClient(msg) | NetError::TlsConfig(msg) => {
+                AgentError::provider(TurnFailureKind::NetworkError, msg, &[])
+            }
+        },
+    )
 }
 
 struct GeminiContentBuilder {
@@ -1282,6 +1306,27 @@ pub struct GeminiProvider {
     connect_timeout: Duration,
     min_stream_read_timeout: Duration,
     connectivity_read_timeout: Duration,
+    /// Bounded LRU pool of `reqwest::Client` instances keyed by `(ProxyDecision,
+    /// connect_timeout, read_timeout)` so consecutive turns reuse warm TCP/TLS keep-alive
+    /// connections while immediately honoring proxy or timeout config changes.
+    http_clients: Arc<Mutex<VecDeque<(HttpClientCacheKey, reqwest::Client)>>>,
+}
+
+impl fmt::Debug for GeminiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cached_http_clients = self
+            .http_clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        f.debug_struct("GeminiProvider")
+            .field("has_blob_store", &self.blob_store.is_some())
+            .field("connect_timeout", &self.connect_timeout)
+            .field("min_stream_read_timeout", &self.min_stream_read_timeout)
+            .field("connectivity_read_timeout", &self.connectivity_read_timeout)
+            .field("cached_http_clients", &cached_http_clients)
+            .finish()
+    }
 }
 
 impl Default for GeminiProvider {
@@ -1299,6 +1344,7 @@ impl GeminiProvider {
             connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
             min_stream_read_timeout: Duration::from_millis(MIN_STREAM_READ_TIMEOUT_MS),
             connectivity_read_timeout: Duration::from_secs(CONNECTIVITY_READ_TIMEOUT_SECS),
+            http_clients: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_HTTP_CLIENTS))),
         }
     }
 
@@ -1324,6 +1370,61 @@ impl GeminiProvider {
     fn effective_stream_read_timeout(&self, config: &ProviderConfig) -> Duration {
         let configured = Duration::from_millis(config.request_timeout_ms);
         configured.max(self.min_stream_read_timeout)
+    }
+
+    /// Resolves the live [`ProxyDecision`] for `config` and returns a pooled [`reqwest::Client`]
+    /// matching `(decision, self.connect_timeout, read_timeout)`.
+    ///
+    /// Never holds the cache mutex across client construction or `.await` points.
+    fn get_or_build_http_client(
+        &self,
+        config: &ProviderConfig,
+        read_timeout: Duration,
+    ) -> Result<(reqwest::Client, ProxyDecision), AgentError> {
+        let decision = resolve_proxy_decision(config);
+        let key = HttpClientCacheKey {
+            proxy_decision: decision.clone(),
+            connect_timeout: self.connect_timeout,
+            read_timeout,
+        };
+
+        {
+            let mut cache = self.http_clients.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = cache.iter().position(|(cached_key, _)| *cached_key == key)
+                && let Some((cached_key, client)) = cache.remove(pos)
+            {
+                let cloned = client.clone();
+                cache.push_back((cached_key, client));
+                return Ok((cloned, decision));
+            }
+        }
+
+        let client = build_http_client_for_decision(&decision, self.connect_timeout, read_timeout)?;
+
+        {
+            let mut cache = self.http_clients.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = cache.iter().position(|(cached_key, _)| *cached_key == key)
+                && let Some((cached_key, existing)) = cache.remove(pos)
+            {
+                let cloned = existing.clone();
+                cache.push_back((cached_key, existing));
+                return Ok((cloned, decision));
+            }
+            while cache.len() >= MAX_CACHED_HTTP_CLIENTS {
+                cache.pop_front();
+            }
+            cache.push_back((key, client.clone()));
+        }
+
+        Ok((client, decision))
+    }
+
+    #[cfg(test)]
+    fn cached_http_client_count(&self) -> usize {
+        self.http_clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 }
 
@@ -1361,7 +1462,7 @@ impl AgentLlmProvider for GeminiProvider {
             let url = build_stream_url(&request.config.api_base_url, &model);
             let read_timeout = self.effective_stream_read_timeout(&request.config);
             let (client, _proxy_decision) =
-                build_http_client(&request.config, self.connect_timeout, read_timeout)?;
+                self.get_or_build_http_client(&request.config, read_timeout)?;
 
             let send_fut = client
                 .post(&url)
@@ -1540,11 +1641,9 @@ impl AgentLlmProvider for GeminiProvider {
                 });
             };
 
-            let (client, decision) = match build_http_client(
-                &request.config,
-                self.connect_timeout,
-                self.connectivity_read_timeout,
-            ) {
+            let (client, decision) = match self
+                .get_or_build_http_client(&request.config, self.connectivity_read_timeout)
+            {
                 Ok(pair) => pair,
                 Err(err) => {
                     return Ok(ConnectivityReport {
@@ -3395,10 +3494,14 @@ mod tests {
 
     #[test]
     fn m5_polish_thinking_level_low_only_for_fast_gemini_3_flash_models() {
-        // Model classification & tier resolution (NEVER emits "MINIMAL").
+        // Model classification & tier resolution (NEVER emits "MINIMAL"; excludes `flash-lite`).
         assert!(is_gemini_3_flash_model("gemini-3.8-flash"));
+        assert!(is_gemini_3_flash_model("gemini-3.5-flash"));
         assert!(is_gemini_3_flash_model("gemini-3-flash-preview"));
         assert!(is_gemini_3_flash_model("models/GEMINI-3.0-FLASH"));
+        assert!(!is_gemini_3_flash_model("gemini-3.5-flash-lite"));
+        assert!(!is_gemini_3_flash_model("gemini-3.1-flash-lite"));
+        assert!(!is_gemini_3_flash_model("models/gemini-3.5-flash-lite"));
         assert!(!is_gemini_3_flash_model("gemini-3.1-pro-preview"));
         assert!(!is_gemini_3_flash_model("gemini-2.5-flash"));
         assert!(!is_gemini_3_flash_model("gemini-2.5-pro"));
@@ -3406,6 +3509,26 @@ mod tests {
         assert_eq!(
             resolve_thinking_level(ModelTier::Fast, "gemini-3.8-flash"),
             Some("LOW".to_owned())
+        );
+        assert_eq!(
+            resolve_thinking_level(ModelTier::Fast, "gemini-3.5-flash"),
+            Some("LOW".to_owned())
+        );
+        assert_eq!(
+            resolve_thinking_level(ModelTier::Fast, "gemini-3-flash-preview"),
+            Some("LOW".to_owned())
+        );
+        assert_eq!(
+            resolve_thinking_level(ModelTier::Fast, "gemini-3.5-flash-lite"),
+            None
+        );
+        assert_eq!(
+            resolve_thinking_level(ModelTier::Fast, "gemini-3.1-flash-lite"),
+            None
+        );
+        assert_eq!(
+            resolve_thinking_level(ModelTier::Fast, "models/gemini-3.5-flash-lite"),
+            None
         );
         assert_eq!(
             resolve_thinking_level(ModelTier::Pro, "gemini-3.1-pro-preview"),
@@ -3455,6 +3578,14 @@ mod tests {
             json!("LOW")
         );
 
+        let req_lite = LlmTurnRequest {
+            model: Some("gemini-3.5-flash-lite".into()),
+            thinking_level: resolve_thinking_level(ModelTier::Fast, "gemini-3.5-flash-lite"),
+            ..req_fast.clone()
+        };
+        let body_lite = build_gemini_request_body(&req_lite, None).unwrap();
+        assert!(body_lite.get("generationConfig").is_none());
+
         let req_pro = LlmTurnRequest {
             model: Some("gemini-3.1-pro-preview".into()),
             thinking_level: resolve_thinking_level(ModelTier::Pro, "gemini-3.1-pro-preview"),
@@ -3470,5 +3601,313 @@ mod tests {
         };
         let body_25 = build_gemini_request_body(&req_25, None).unwrap();
         assert!(body_25.get("generationConfig").is_none());
+    }
+
+    #[tokio::test]
+    async fn gemini_provider_reuses_http_keep_alive_tcp_connection_across_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GeminiProvider>();
+
+        fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            };
+            let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let content_length = headers_str
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            Some(headers_str)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let request_count_srv = Arc::clone(&request_count);
+
+        let server = thread::spawn(move || {
+            while request_count_srv.load(Ordering::SeqCst) < 2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set read timeout");
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+
+                while request_count_srv.load(Ordering::SeqCst) < 2 {
+                    let Some(headers) = read_http_request(&mut stream) else {
+                        break;
+                    };
+                    let req_idx = request_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let first_line = headers.lines().next().unwrap_or("");
+                    assert!(
+                        first_line.starts_with(
+                            "POST /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse "
+                        ),
+                        "unexpected request line: {first_line}"
+                    );
+                    let sse = format!(
+                        "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"hop-{req_idx}\"}}]}},\"finishReason\":\"STOP\"}}]}}\r\n\r\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+        });
+
+        let provider = GeminiProvider::new();
+        let config = ProviderConfig {
+            api_base_url: format!("http://{addr}"),
+            force_direct: true,
+            ..ProviderConfig::default()
+        };
+
+        let make_req = |turn_id: &str| LlmTurnRequest {
+            conversation_id: "c-pool".into(),
+            turn_id: turn_id.into(),
+            model: None,
+            system_instruction: None,
+            items: vec![
+                ConversationItem::from_content(
+                    format!("u-{turn_id}"),
+                    turn_id,
+                    0,
+                    ItemRole::User,
+                    &ItemContent::Text {
+                        markdown: "hi".into(),
+                        tainted_context: false,
+                    },
+                    None,
+                    None,
+                    1,
+                )
+                .unwrap(),
+            ],
+            tools: Vec::new(),
+            config: config.clone(),
+            api_key: Some("secret-keepalive-key".into()),
+            blob_store: None,
+            max_inline_history_images: DEFAULT_MAX_INLINE_HISTORY_IMAGES,
+            active_foreground: None,
+            thinking_level: None,
+        };
+
+        let mut outputs = Vec::new();
+        for turn_id in ["t-ka-1", "t-ka-2"] {
+            let mut stream = provider
+                .stream_turn(make_req(turn_id), CancellationToken::new())
+                .await
+                .expect("stream_turn should succeed");
+            let mut collected = String::new();
+            while let Some(ev) = stream.next().await {
+                if let ProviderStreamEvent::TextDelta { text, .. } = ev.expect("event ok") {
+                    collected.push_str(&text);
+                }
+            }
+            drop(stream);
+            outputs.push(collected);
+        }
+
+        server.join().unwrap();
+        assert_eq!(outputs, vec!["hop-1", "hop-2"]);
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "consecutive stream_turn calls with identical config must reuse one TCP keep-alive socket"
+        );
+        assert_eq!(provider.cached_http_client_count(), 1);
+    }
+
+    #[test]
+    fn gemini_provider_http_client_cache_isolates_proxy_and_timeout_changes_and_redacts_debug() {
+        let provider = GeminiProvider::new();
+
+        // 1. Direct with default stream timeout (120s floor).
+        let cfg_direct = ProviderConfig {
+            force_direct: true,
+            request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS,
+            ..ProviderConfig::default()
+        };
+        let rt_direct = provider.effective_stream_read_timeout(&cfg_direct);
+        let (_, dec_direct) = provider
+            .get_or_build_http_client(&cfg_direct, rt_direct)
+            .expect("direct client");
+        assert_eq!(dec_direct, ProxyDecision::Direct);
+        assert_eq!(provider.cached_http_client_count(), 1);
+
+        // Repeat identical config -> cache hit, size unchanged.
+        let (_, dec_direct_again) = provider
+            .get_or_build_http_client(&cfg_direct, rt_direct)
+            .expect("direct client hit");
+        assert_eq!(dec_direct_again, ProxyDecision::Direct);
+        assert_eq!(provider.cached_http_client_count(), 1);
+
+        // 2. Switch force_direct=false + explicit proxy_url -> new cache slot (zero stale direct reuse).
+        let cfg_proxy_a = ProviderConfig {
+            force_direct: false,
+            proxy_url: Some("http://userA:topsecret-pass-A@127.0.0.1:8080".into()),
+            request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS,
+            ..ProviderConfig::default()
+        };
+        let rt_proxy_a = provider.effective_stream_read_timeout(&cfg_proxy_a);
+        let (_, dec_proxy_a) = provider
+            .get_or_build_http_client(&cfg_proxy_a, rt_proxy_a)
+            .expect("proxy A client");
+        assert_eq!(
+            dec_proxy_a,
+            ProxyDecision::Explicit {
+                url: "http://userA:topsecret-pass-A@127.0.0.1:8080".into(),
+                source: ProxySource::Config,
+            }
+        );
+        assert_eq!(provider.cached_http_client_count(), 2);
+
+        // 3. Switch proxy_url to another proxy -> new cache slot.
+        let cfg_proxy_b = ProviderConfig {
+            force_direct: false,
+            proxy_url: Some("http://127.0.0.1:8081".into()),
+            request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS,
+            ..ProviderConfig::default()
+        };
+        let rt_proxy_b = provider.effective_stream_read_timeout(&cfg_proxy_b);
+        let (_, dec_proxy_b) = provider
+            .get_or_build_http_client(&cfg_proxy_b, rt_proxy_b)
+            .expect("proxy B client");
+        assert_eq!(
+            dec_proxy_b,
+            ProxyDecision::Explicit {
+                url: "http://127.0.0.1:8081".into(),
+                source: ProxySource::Config,
+            }
+        );
+        assert_eq!(provider.cached_http_client_count(), 3);
+
+        // 4. Switch request_timeout_ms above the 120s floor -> new cache slot.
+        let cfg_longer_timeout = ProviderConfig {
+            force_direct: true,
+            request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS + 60_000,
+            ..ProviderConfig::default()
+        };
+        let rt_longer = provider.effective_stream_read_timeout(&cfg_longer_timeout);
+        assert_ne!(rt_longer, rt_direct);
+        let (_, dec_longer) = provider
+            .get_or_build_http_client(&cfg_longer_timeout, rt_longer)
+            .expect("longer timeout client");
+        assert_eq!(dec_longer, ProxyDecision::Direct);
+        assert_eq!(provider.cached_http_client_count(), 4);
+
+        // 5. Debug output on GeminiProvider & HttpClientCacheKey must NEVER leak proxy credentials.
+        let provider_debug = format!("{provider:?}");
+        assert!(!provider_debug.contains("topsecret-pass-A"));
+        assert!(!provider_debug.contains("userA"));
+        let key_debug = format!(
+            "{:?}",
+            HttpClientCacheKey {
+                proxy_decision: dec_proxy_a,
+                connect_timeout: provider.connect_timeout,
+                read_timeout: rt_proxy_a,
+            }
+        );
+        assert!(!key_debug.contains("topsecret-pass-A"));
+        assert!(!key_debug.contains("userA"));
+        assert!(key_debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn gemini_provider_http_client_cache_enforces_bounded_lru_eviction() {
+        let provider = GeminiProvider::new();
+
+        for i in 0..(MAX_CACHED_HTTP_CLIENTS + 4) {
+            let cfg = ProviderConfig {
+                force_direct: false,
+                proxy_url: Some(format!("http://127.0.0.1:{}", 18_000 + i)),
+                request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS,
+                ..ProviderConfig::default()
+            };
+            let rt = provider.effective_stream_read_timeout(&cfg);
+            provider
+                .get_or_build_http_client(&cfg, rt)
+                .expect("client build");
+            assert!(
+                provider.cached_http_client_count() <= MAX_CACHED_HTTP_CLIENTS,
+                "cache size must never exceed MAX_CACHED_HTTP_CLIENTS ({MAX_CACHED_HTTP_CLIENTS})"
+            );
+        }
+        assert_eq!(provider.cached_http_client_count(), MAX_CACHED_HTTP_CLIENTS);
+
+        // Entries 0..4 were evicted; 4..12 remain, with 4 as oldest.
+        // Promote entry 4 via cache hit, then insert entry 12 -> entry 5 is evicted while 4 survives.
+        let cfg_4 = ProviderConfig {
+            force_direct: false,
+            proxy_url: Some("http://127.0.0.1:18004".into()),
+            request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS,
+            ..ProviderConfig::default()
+        };
+        let rt = provider.effective_stream_read_timeout(&cfg_4);
+        provider.get_or_build_http_client(&cfg_4, rt).expect("hit 4");
+
+        let cfg_12 = ProviderConfig {
+            force_direct: false,
+            proxy_url: Some("http://127.0.0.1:18012".into()),
+            request_timeout_ms: MIN_STREAM_READ_TIMEOUT_MS,
+            ..ProviderConfig::default()
+        };
+        provider
+            .get_or_build_http_client(&cfg_12, rt)
+            .expect("insert 12");
+        assert_eq!(provider.cached_http_client_count(), MAX_CACHED_HTTP_CLIENTS);
+
+        let cache = provider
+            .http_clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let has_port = |port: u16| {
+            let expected = format!("http://127.0.0.1:{port}");
+            cache.iter().any(|(k, _)| {
+                matches!(
+                    &k.proxy_decision,
+                    ProxyDecision::Explicit { url, .. } if url == &expected
+                )
+            })
+        };
+        assert!(has_port(18004), "promoted LRU entry 4 must survive eviction");
+        assert!(!has_port(18005), "oldest unpromoted entry 5 must be evicted");
+        assert!(has_port(18012), "newest entry 12 must be present");
     }
 }

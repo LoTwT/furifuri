@@ -1565,10 +1565,11 @@ pub(crate) struct AgentHost {
 pub(crate) const DEFAULT_DESKTOP_UI_SYSTEM_INSTRUCTION: &str = "When the user message includes <active_window> showing the target app is already frontmost, call read_ui directly without calling open_app again; if a different app is frontmost, call open_app to focus the target app before calling read_ui. When operating on desktop UI elements after calling read_ui, always pass the snapshot_id from the current turn's read_ui result. For consecutive clicks or typing inside the same window (such as calculator button sequences or form entry), batch 2-8 steps into a single run_ui_sequence call (putting any submit or destructive step last) to minimize round trips. If a completed run_ui_sequence response already includes the needed result in post_action_display (such as a calculator readout), answer the user directly without calling read_ui again.";
 
 impl AgentHost {
-    /// Builds the default [`ToolRegistry`] combining Furifuri's 3 built-in safe M1 tools
-    /// with all 5 desktop tools (`open_app`, `open_url`, `quit_app`, `reveal_path`,
-    /// `capture_screen`), sharing `desktop_policy` and `blobs` for immediate runtime settings
-    /// updates and content-addressed screenshot persistence.
+    /// Builds the default production [`ToolRegistry`] combining Furifuri's production built-in
+    /// tools (`get_current_time`, `read_environment_summary` — excluding the test-only
+    /// `record_turn_checkpoint` placeholder) with all 5 desktop tools (`open_app`, `open_url`,
+    /// `quit_app`, `reveal_path`, `capture_screen`), sharing `desktop_policy` and `blobs` for
+    /// immediate runtime settings updates and content-addressed screenshot persistence.
     pub(crate) fn build_default_tool_registry(
         action_executor: Arc<dyn DesktopActionExecutor>,
         capture_executor: Arc<dyn ScreenCaptureExecutor>,
@@ -1576,7 +1577,7 @@ impl AgentHost {
         desktop_policy: SharedDesktopPolicy,
         on_screen_captured: Option<ScreenCaptureNoticeCallback>,
     ) -> ToolRegistry {
-        let mut registry = ToolRegistry::with_builtin_tools();
+        let mut registry = ToolRegistry::with_production_builtin_tools();
         register_all_desktop_tools(
             &mut registry,
             action_executor,
@@ -10546,5 +10547,37 @@ mod tests {
         server_task.abort();
         assert!(reset_test_runtime_state());
         drop(dir);
+    }
+
+    #[test]
+    fn default_production_tool_registry_excludes_record_turn_checkpoint() {
+        let dir = TempTestDir::new("default-prod-tools");
+        let blobs = Arc::new(BlobStore::open(dir.path().join("blobs")).unwrap());
+        let desktop_executor: Arc<dyn DesktopActionExecutor> =
+            Arc::new(MockDesktopExecutor::with_sample_apps());
+        let capture_executor: Arc<dyn ScreenCaptureExecutor> = Arc::new(
+            MockScreenCaptureExecutor::new(ScreenCapturePermissionStatus::Granted),
+        );
+        let desktop_policy = SharedDesktopPolicy::default();
+
+        let tools = AgentHost::build_default_tool_registry(
+            desktop_executor,
+            capture_executor,
+            blobs,
+            desktop_policy,
+            None,
+        );
+
+        assert!(tools.get("get_current_time").is_some());
+        assert!(tools.get("read_environment_summary").is_some());
+        assert!(
+            tools.get("record_turn_checkpoint").is_none(),
+            "production default tool registry must NOT expose test-only record_turn_checkpoint"
+        );
+        assert!(tools.get("open_app").is_some());
+        assert!(tools.get("open_url").is_some());
+        assert!(tools.get("quit_app").is_some());
+        assert!(tools.get("reveal_path").is_some());
+        assert!(tools.get("capture_screen").is_some());
     }
 }

@@ -4,21 +4,37 @@
 //! `force_direct` > `config.proxy_url` > `HTTPS_PROXY`/`https_proxy`/`ALL_PROXY`/`all_proxy` >
 //! system proxy > direct. Always upgrades `socks5://` to remote-DNS `socks5h://`.
 
+use std::fmt;
+
 use furifuri_core::ProviderConfig;
 
 /// Origin of an explicit proxy URL selected for an outbound client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProxySource {
     Config,
     Env,
 }
 
 /// Resolved proxy policy for a [`ProviderConfig`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ProxyDecision {
     Direct,
     Explicit { url: String, source: ProxySource },
     SystemOrDirect,
+}
+
+impl fmt::Debug for ProxyDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Explicit { source, .. } => f
+                .debug_struct("Explicit")
+                .field("url", &"[REDACTED]")
+                .field("source", source)
+                .finish(),
+            Self::SystemOrDirect => f.write_str("SystemOrDirect"),
+        }
+    }
 }
 
 impl ProxyDecision {
@@ -129,5 +145,14 @@ mod tests {
             resolve_proxy_decision_with_env(&cfg, |_| None),
             ProxyDecision::SystemOrDirect
         );
+
+        let with_creds = ProxyDecision::Explicit {
+            url: "http://alice:super-secret-pass@127.0.0.1:7890".into(),
+            source: ProxySource::Config,
+        };
+        let debug_str = format!("{with_creds:?}");
+        assert!(!debug_str.contains("super-secret-pass"));
+        assert!(!debug_str.contains("alice"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 }

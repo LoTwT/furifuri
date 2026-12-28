@@ -345,15 +345,26 @@ impl ToolRegistry {
         Self::default()
     }
 
+    /// Creates a registry pre-populated with Furifuri's production built-in tools:
+    /// 1. `get_current_time` (`Abortable`)
+    /// 2. `read_environment_summary` (`NeedsUserConfirm`)
+    ///
+    /// Intentionally excludes the test-only `record_turn_checkpoint` (`MustComplete`) placeholder
+    /// so production LLMs never invoke it unnecessarily.
+    pub fn with_production_builtin_tools() -> Self {
+        let mut registry = Self::new();
+        registry.register(Arc::new(GetCurrentTimeTool));
+        registry.register(Arc::new(ReadEnvironmentSummaryTool));
+        registry
+    }
+
     /// Creates a registry pre-populated with Furifuri's 3 built-in safe M1 tools covering all
     /// three `CancelPolicy` modes:
     /// 1. `get_current_time` (`Abortable`)
     /// 2. `read_environment_summary` (`NeedsUserConfirm`)
     /// 3. `record_turn_checkpoint` (`MustComplete`)
     pub fn with_builtin_tools() -> Self {
-        let mut registry = Self::new();
-        registry.register(Arc::new(GetCurrentTimeTool));
-        registry.register(Arc::new(ReadEnvironmentSummaryTool));
+        let mut registry = Self::with_production_builtin_tools();
         registry.register(Arc::new(RecordTurnCheckpointTool::new()));
         registry
     }
@@ -695,6 +706,19 @@ mod tests {
             CancelPolicy::MustComplete
         );
         assert_eq!(reg.declarations().len(), 3);
+    }
+
+    #[test]
+    fn production_builtin_registry_excludes_record_turn_checkpoint() {
+        let reg = ToolRegistry::with_production_builtin_tools();
+        assert_eq!(
+            reg.list_names(),
+            vec!["get_current_time", "read_environment_summary"]
+        );
+        assert!(reg.get("get_current_time").is_some());
+        assert!(reg.get("read_environment_summary").is_some());
+        assert!(reg.get("record_turn_checkpoint").is_none());
+        assert_eq!(reg.declarations().len(), 2);
     }
 
     #[test]
