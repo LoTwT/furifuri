@@ -11,7 +11,7 @@ pub mod sse;
 pub mod tls;
 
 pub use error::{NetError, redact_secrets};
-pub use http::build_http_client;
+pub use http::{build_http_client, build_http_client_for_decision};
 pub use proxy::{
     ProxyDecision, ProxySource, normalize_proxy_url, resolve_proxy_decision,
     resolve_proxy_decision_with_env,
